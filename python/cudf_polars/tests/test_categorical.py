@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import io
-import subprocess
-import sys
 import uuid
 import weakref
 from typing import TYPE_CHECKING, Any
@@ -497,21 +495,18 @@ def test_scan_parquet_hive_categorical_with_schema(engine, tmp_path):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def _write_named_categorical(path: Path) -> None:
-    name = f"scan_{uuid.uuid4().hex}"
-    script = (
-        "import sys\n"
-        "import polars as pl\n"
-        "path, name = sys.argv[1:]\n"
-        "pl.DataFrame({\n"
-        "    'int': list(range(10)),\n"
-        "    'cat': pl.Series(\n"
-        "        ['keep'] * 5 + ['dropped'] * 5,\n"
-        "        dtype=pl.Categorical(pl.Categories(name)),\n"
-        "    ),\n"
-        "}).write_parquet(path)\n"
+def _write_categorical_with_dropped_value(path: Path) -> str:
+    dropped = f"dropped_{uuid.uuid4().hex}"
+    pq.write_table(
+        pa.table(
+            {
+                "int": list(range(10)),
+                "cat": pa.array(["keep"] * 5 + [dropped] * 5).dictionary_encode(),
+            }
+        ),
+        path,
     )
-    subprocess.run([sys.executable, "-c", script, str(path), name], check=True)
+    return dropped
 
 
 def _in_categories(categories: pl.Categories, value: str) -> bool:
@@ -536,16 +531,16 @@ def _in_categories(categories: pl.Categories, value: str) -> bool:
     ],
 )
 @pytest.mark.parametrize("chunked", [True, False], ids=["chunked", "not_chunked"])
-def test_scan_parquet_filter_does_not_grow_named_mapping(tmp_path, make_query, chunked):
+def test_scan_parquet_filter_does_not_grow_mapping(tmp_path, make_query, chunked):
     engine = pl.GPUEngine(
         executor="in-memory", raise_on_fail=True, parquet_options={"chunked": chunked}
     )
-    path = tmp_path / "named.parquet"
-    _write_named_categorical(path)
+    path = tmp_path / "categorical.parquet"
+    dropped = _write_categorical_with_dropped_value(path)
 
     result = make_query(pl.scan_parquet(path)).collect(engine=engine)
 
-    assert not _in_categories(result["cat"].dtype.categories, "dropped")
+    assert not _in_categories(result["cat"].dtype.categories, dropped)
 
 
 @pytest.mark.parametrize(
@@ -555,16 +550,16 @@ def test_scan_parquet_filter_does_not_grow_named_mapping(tmp_path, make_query, c
         pytest.param((pl.col("int") >= 0) & (pl.col("int").abs() < 5), id="residual"),
     ],
 )
-def test_scan_parquet_hybrid_does_not_grow_named_mapping(
+def test_scan_parquet_hybrid_does_not_grow_mapping(
     hybrid_engine, hybrid_scan_calls, tmp_path, predicate
 ):
-    path = tmp_path / "named.parquet"
-    _write_named_categorical(path)
+    path = tmp_path / "categorical.parquet"
+    dropped = _write_categorical_with_dropped_value(path)
 
     result = pl.scan_parquet(path).filter(predicate).collect(engine=hybrid_engine)
 
     assert hybrid_scan_calls
-    assert not _in_categories(result["cat"].dtype.categories, "dropped")
+    assert not _in_categories(result["cat"].dtype.categories, dropped)
 
 
 def test_scan_parquet_schema_override_raises(in_memory_engine, tmp_path):

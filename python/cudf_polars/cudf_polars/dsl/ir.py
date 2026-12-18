@@ -1634,6 +1634,8 @@ class Scan(IR):
                     ]
                 )
             if filters is not None and effective_predicate is None:
+                # The reader keeps each row group's whole dictionary, and to_polars
+                # adds every key to the Categories, including keys of filtered rows.
                 return remove_unused_keys(df, dict32_columns)
         elif typ == "ndjson":
 
@@ -1716,6 +1718,8 @@ class Scan(IR):
             c.obj.type() == schema[name].plc_type for name, c in df.column_map.items()
         )
         df = apply_predicate(df, effective_predicate)
+        # Filtering keeps the dictionary keys of removed rows, and to_polars
+        # adds every key to the Categories.
         return df if predicate is None else remove_unused_keys(df, dict32_columns)
 
 

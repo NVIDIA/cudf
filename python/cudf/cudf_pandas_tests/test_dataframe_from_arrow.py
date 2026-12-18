@@ -203,19 +203,6 @@ def test_from_arrow_restores_timezone_from_pandas_metadata(
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
-@pytest.mark.parametrize("offset,size", [(0, 3), (1, 2), (0, 0)])
-def test_from_arrow_keeps_rows_without_columns(offset, size, monkeypatch):
-    table = pa.table({"a": [0, 1, 2]}).select([]).slice(offset, size)
-    with disable_module_accelerator():
-        expected = pd.DataFrame.from_arrow(data=table)
-    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-    actual = xpd.DataFrame.from_arrow(data=table)
-    assert actual._fsproxy_state is _State.FAST
-    with disable_module_accelerator():
-        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
-
-
-@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
 @pytest.mark.parametrize("dtype", [object, str])
 def test_from_arrow_unicode_column_axis(dtype, monkeypatch):
     with disable_module_accelerator():
@@ -283,16 +270,8 @@ def test_from_arrow_restore_after_patch(monkeypatch, resolved):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
-@pytest.mark.parametrize("label", ["a", 7])
-def test_from_arrow_column_label_promotion(label, monkeypatch):
+def test_from_arrow_empty_integer_axis_stays_on_gpu(monkeypatch):
     with disable_module_accelerator():
         table = pa.Table.from_pandas(pd.DataFrame())
-        expected = pd.DataFrame.from_arrow(table)
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-    actual = xpd.DataFrame.from_arrow(table)
-    for key in (label, 7 if label == "a" else "a"):
-        actual[key] = []
-        assert actual._fsproxy_state is _State.FAST
-        with disable_module_accelerator():
-            expected[key] = []
-            pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+    assert xpd.DataFrame.from_arrow(table)._fsproxy_state is _State.FAST

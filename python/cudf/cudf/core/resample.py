@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import cupy as cp
+import numpy as np
 import pandas as pd
 
 import cudf
@@ -16,6 +18,8 @@ from cudf.core.groupby.groupby import (
     SeriesGroupBy,
     _Grouping,
 )
+from cudf.options import get_option
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 
 if TYPE_CHECKING:
     import pylibcudf as plc
@@ -156,8 +160,52 @@ class _Resampler(GroupBy):
         return out
 
 
+def _resampler_selection_key(key):
+    if isinstance(key, tuple):
+        _warn_pandas_31_deprecation(
+            "Passing a tuple to __getitem__ is deprecated and "
+            "will raise a KeyError in a future version. Use a list instead."
+        )
+        return list(key)
+    if isinstance(key, (cudf.Index, cudf.Series)):
+        key = key.to_pandas()
+    elif isinstance(key, cp.ndarray):
+        key = key.get()
+    if isinstance(key, (pd.Index, pd.Series, np.ndarray)):
+        return list(key)
+    return key
+
+
 class DataFrameResampler(_Resampler, DataFrameGroupBy):
-    pass
+    def _validate_selection(self, key):
+        columns = self.obj._data.to_pandas_index
+        if len(columns.intersection(key)) != len(set(key)):
+            missing = list(set(key).difference(columns))
+            raise KeyError(f"Columns not found: {str(missing)[1:-1]}")
+
+    def __getitem__(self, key):
+        normalize = PANDAS_GE_31 and get_option("mode.pandas_compatible")
+        if normalize:
+            key = _resampler_selection_key(key)
+        if normalize and isinstance(key, list):
+            self._validate_selection(key)
+            grouping = self.grouping
+            selected = self.obj[key]
+            child = DataFrameGroupBy(
+                selected,
+                grouping,
+                sort=self._sort,
+                dropna=self._dropna,
+                as_index=self._as_index,
+                group_keys=self._group_keys,
+            )
+            child._selection = tuple(key)
+        else:
+            child = super().__getitem__(key)
+        # The child owns a copy of the bins. Every selected column,
+        # including an explicitly selected `on` column, is a value.
+        child.grouping._named_columns.clear()
+        return child
 
 
 class SeriesResampler(_Resampler, SeriesGroupBy):

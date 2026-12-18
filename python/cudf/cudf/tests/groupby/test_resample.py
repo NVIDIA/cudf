@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import warnings
 from contextlib import nullcontext
 
 import numpy as np
@@ -356,6 +357,81 @@ def test_resampler_sum_empty_bin(as_series):
             cudf.from_pandas(source).resample("D").sum(),
             source.resample("D").sum(),
         )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 resampler tuple selection"
+)
+@pytest.mark.parametrize("warning_filter", ["always", "error"])
+@pytest.mark.parametrize("key", [("a", "b"), (True, True)])
+def test_resampler_tuple_warning_precedes_validation(key, warning_filter):
+    columns = {"a": [1, 2]}
+    if key == ("a", "b"):
+        columns["b"] = [3, 4]
+    pdf = pd.DataFrame(
+        columns, index=pd.date_range("2024-01-01", periods=2).to_numpy()
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        gdf = cudf.from_pandas(pdf)
+        results = []
+        for frame in (pdf, gdf):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter(warning_filter, pd.errors.Pandas4Warning)
+                try:
+                    selected = frame.resample("2D")[key].sum()
+                except (KeyError, pd.errors.Pandas4Warning) as error:
+                    outcome = type(error), str(error)
+                else:
+                    outcome = selected
+            results.append(
+                (outcome, [(w.category, str(w.message)) for w in caught])
+            )
+    (expected, expected_warnings), (actual, actual_warnings) = results
+    assert actual_warnings == expected_warnings
+    if isinstance(expected, tuple):
+        assert actual == expected
+    else:
+        assert_eq(expected, actual, check_freq=False)
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_resampler_select_grouping_column(compatible):
+    pdf = pd.DataFrame(
+        {"t": pd.DatetimeIndex(["2024-01-01", "2024-01-03"]), "a": [4, 2]}
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", compatible),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        expected = pdf.resample("D", on="t")
+        actual = cudf.from_pandas(pdf).resample("D", on="t")
+        for keys in (["t", "a"], ["a"]):
+            for op in ("min", "count"):
+                assert_eq(expected[keys].agg(op), actual[keys].agg(op))
+        assert_eq(expected.agg("min"), actual.agg("min"))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("on", [None, "t"])
+def test_resampler_all_true_tuple_mask(on):
+    pdf = pd.DataFrame(
+        {
+            (True, True): [2, 3],
+            True: [5, 6],
+            "a": [7, 8],
+            "t": pd.date_range("2024-01-01", periods=2),
+        }
+    )
+    if on is None:
+        pdf = pdf.set_index("t")
+    with cudf.option_context("mode.pandas_compatible", True):
+        results = []
+        for frame in (pdf, cudf.from_pandas(pdf)):
+            with pytest.warns(pd.errors.Pandas4Warning, match="tuple"):
+                results.append(frame.resample("2D", on=on)[(True, True)].min())
+        assert_eq(*results)
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")

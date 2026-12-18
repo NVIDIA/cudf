@@ -9,6 +9,7 @@ import inspect
 import os
 import pickle
 
+import numpy as np
 import pandas as pd
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
@@ -1397,10 +1398,47 @@ Resampler = make_intermediate_proxy_type(
     "Resampler", cudf.core.resample._Resampler, pd.api.typing.Resampler
 )
 
+
+_resampler_getitem = _FunctionProxy(
+    cudf.core.resample.DataFrameResampler.__getitem__,
+    pd.api.typing.Resampler.__getitem__,
+)
+
+
+def _DataFrameResampler_getitem(self, key):
+    if (
+        PANDAS_GE_31
+        and isinstance(
+            key, (tuple, list, np.ndarray, pd.Index, pd.Series, Index, Series)
+        )
+        and cudf.get_option("mode.pandas_compatible")
+    ):
+        # pandas converts tuples before validation but preserves an Index
+        # for the column intersection.
+        is_tuple = isinstance(key, tuple)
+        if is_tuple:
+            key = cudf.core.resample._resampler_selection_key(key)
+        source = self._fsproxy_wrapped
+        if (
+            isinstance(source, cudf.core.resample.DataFrameResampler)
+            and not self._fsproxy_parents_changed()
+            and (is_tuple or source.obj._data.multiindex)
+        ):
+            # Validate the components even for a partial MultiIndex key
+            # before a backend retry can log the labels and exception.
+            if is_proxy_object(key):
+                key = key._fsproxy_wrapped
+                if isinstance(key, (cudf.Index, cudf.Series)):
+                    key = key.to_pandas()
+            source._validate_selection(key)
+    return _resampler_getitem(self, key)
+
+
 DataFrameResampler = make_intermediate_proxy_type(
     "DataFrameResampler",
     cudf.core.resample.DataFrameResampler,
     pd.api.typing.Resampler,
+    additional_attributes={"__getitem__": _DataFrameResampler_getitem},
 )
 
 SeriesResampler = make_intermediate_proxy_type(

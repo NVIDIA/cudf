@@ -10,10 +10,11 @@ import uuid
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable
 
     import cudf_polars_quent as quent_bindings
 
+    from rapidsmpf.memory.buffer import MemoryType
     from rapidsmpf.memory.buffer_resource import SpillEvent, SpillEventBatch
 
     from cudf_polars.quent._context import ReservationContextResolver
@@ -33,9 +34,9 @@ class SpillEventIngestor:
         The worker on which the spills happened.
     query_id
         The query during which the spills were recorded.
-    channel_ids
-        Mapping from ``(source, destination)`` memory type names to the
-        worker's tier-to-tier data channels.
+    get_channel_id
+        Return or declare the worker's channel for the source and destination
+        memory types at the transfer's start time.
 
     Notes
     -----
@@ -48,12 +49,12 @@ class SpillEventIngestor:
         context: quent_bindings.Context,
         worker_id: uuid.UUID,
         query_id: uuid.UUID,
-        channel_ids: Mapping[tuple[str, str], uuid.UUID],
+        get_channel_id: Callable[[MemoryType, MemoryType, int], uuid.UUID | None],
     ) -> None:
         self.context = context
         self.worker_id = worker_id
         self._query_id = query_id
-        self._channel_ids = dict(channel_ids)
+        self._get_channel_id = get_channel_id
         self._dropped_event_count = 0
 
     def ingest(
@@ -75,11 +76,14 @@ class SpillEventIngestor:
     def _ingest_one(
         self, event: SpillEvent, resolve: ReservationContextResolver
     ) -> None:
-        source = event.source_type.name.lower()
-        destination = event.destination_type.name.lower()
-        channel_id = self._channel_ids.get((source, destination))
+        source, destination = event.source_type, event.destination_type
+        channel_id = self._get_channel_id(source, destination, event.start_ns)
         if channel_id is None:  # pragma: no cover
-            logger.warning("No spill channel from %s to %s", source, destination)
+            logger.warning(
+                "No spill channel from %s to %s",
+                source.name.lower(),
+                destination.name.lower(),
+            )
             return
         trigger, trigger_site = resolve(event.trigger) or (None, None)
         owner, owner_site = resolve(event.owner) or (None, None)

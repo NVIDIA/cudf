@@ -696,9 +696,10 @@ Certain entities have special lifecycle rules, so they should be modeled as a
 ### Spilling Telemetry
 
 While executing a query, cudf-polars might need to spill intermediate results to
-a larger, slower memory tier (host memory or disk). For example, a
+a larger, slower memory tier (host memory or disk). Consider a large group-by
+aggregation like
 
-```
+```python
 df = pl.scan_parquet("*.parquet").group_by("A").agg(pl.col("B").sum())
 ```
 
@@ -717,16 +718,16 @@ by default; select these in *Columns* to view the statistics):
    the operator* (e.g. a memory reservation) regardless of who owns the data.
 
 A spill might be induced by rapidsmpf's periodic spill check, which induces
-spilling when it sees that the outstanding reservations exceed memory. Since the
-periodic spill thread isn't an Operator, it won't be included in the
-**Operators** view  (though
-*Bytes spilled* will appear, under the operator's owner).
+spilling when it sees that the outstanding reservations exceed the available
+memory. Since the periodic spill thread isn't an Operator, it won't be included
+in the **Operators** view (though the spilled data still count to the *Bytes spilled*
+of the operator who owns the spilled buffers).
 
 A query-level statistic includes
 
-- the total bytes induces to spill by the period spill thread that weren't
+- the total bytes induced to spill by the periodic spill thread that weren't
   otherwise attributed to another cause
-- the nonzero counts of dropped reservations (summed over workers)
+- the nonzero counts of dropped reservation events (summed over workers)
 - the nonzero counts of dropped spill events (summed over workers)
 
 Nonzero reservation / spill event counts indicate that the telemetry is

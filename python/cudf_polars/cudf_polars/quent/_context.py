@@ -151,7 +151,13 @@ class WorkerResources:
     filesystem_id: uuid.UUID
     disk_to_device_channel_id: uuid.UUID
     link_channel_ids: dict[int, uuid.UUID]
-    spill_channel_ids: dict[tuple[str, str], uuid.UUID]
+    namespace: uuid.UUID
+    _spill_channel_ids: dict[tuple[MemoryType, MemoryType], uuid.UUID] = (
+        dataclasses.field(default_factory=dict, init=False, compare=False, repr=False)
+    )
+    _spill_channels_lock: threading.Lock = dataclasses.field(
+        default_factory=threading.Lock, init=False, compare=False, repr=False
+    )
 
     @classmethod
     def build(
@@ -170,9 +176,6 @@ class WorkerResources:
             for name, memory_type in memory_types.items()
             if buffer_resource.is_reservable(memory_type)
         }
-        # Spills follow MemoryType's decreasing order of preference; unspills
-        # return data from a lower tier to device.
-        spill_tiers = list(available_memory_types)
 
         return cls(
             engine_id=engine_id,
@@ -198,13 +201,45 @@ class WorkerResources:
                 for target_rank in range(nranks)
                 if target_rank != rank
             },
-            spill_channel_ids={
-                (source, target): uuid.uuid5(namespace, f"spill:{source}→{target}")
-                for i, source in enumerate(spill_tiers)
-                for j, target in enumerate(spill_tiers)
-                if i < j or (source != "device" and target == "device")
-            },
+            namespace=namespace,
         )
+
+    def get_or_declare_spill_channel(
+        self,
+        session: QuentSession,
+        source: MemoryType,
+        target: MemoryType,
+        timestamp_ns: int,
+    ) -> uuid.UUID | None:
+        """Return the worker's channel for a recorded spill or unspill."""
+        key = (source, target)
+        with self._spill_channels_lock:
+            if (channel_id := self._spill_channel_ids.get(key)) is not None:
+                return channel_id
+            # Spills go down the tier order; unspills return to device.
+            if source == target or (source > target and target != MemoryType.DEVICE):
+                return None
+            source_name, target_name = source.name.lower(), target.name.lower()
+            source_id = self.reservable_memory_ids.get(source_name)
+            target_id = self.reservable_memory_ids.get(target_name)
+            if source_id is None or target_id is None:
+                return None
+            channel_id = uuid.uuid5(
+                self.namespace, f"spill:{source_name}→{target_name}"
+            )
+            channel_type = "unspill" if target == MemoryType.DEVICE else "spill"
+            session.binding_context.data_channel_observer().handle(
+                channel_id
+            ).declared_at(
+                timestamp_ns,
+                instance_name=f"{self.instance_suffix} {source_name} → {target_name} {channel_type}",
+                channel_type=channel_type,
+                worker=self.worker_id,
+                source=source_id,
+                target=target_id,
+            )
+            self._spill_channel_ids[key] = channel_id
+            return channel_id
 
     def declare(self, session: QuentSession) -> None:
         context = session.binding_context
@@ -237,15 +272,6 @@ class WorkerResources:
             source=self.filesystem_id,
             target=self.device_memory_id,
         )
-        for (source, target), channel_id in self.spill_channel_ids.items():
-            channel_type = "unspill" if target == "device" else "spill"
-            context.data_channel_observer().handle(channel_id).declared(
-                instance_name=f"{self.instance_suffix} {source} → {target} {channel_type}",
-                channel_type=channel_type,
-                worker=self.worker_id,
-                source=self.reservable_memory_ids[source],
-                target=self.reservable_memory_ids[target],
-            )
         for target_rank, channel_id in self.link_channel_ids.items():
             context.data_channel_observer().handle(
                 channel_id

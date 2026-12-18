@@ -12,6 +12,7 @@ import logging
 import socket
 import threading
 import uuid
+from functools import partial
 from typing import TYPE_CHECKING
 
 from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
@@ -317,7 +318,7 @@ class QuentWorkerRuntime:
             self.session.binding_context,
             self.worker_resources.worker_id,
             query_id,
-            self.worker_resources.spill_channel_ids,
+            partial(self.worker_resources.get_or_declare_spill_channel, self.session),
         )
         state = QuentQueryWorkerState(
             runtime=self,

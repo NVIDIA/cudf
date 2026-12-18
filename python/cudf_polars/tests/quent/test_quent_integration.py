@@ -272,6 +272,7 @@ def test_quent_records_spills_and_unspills(
         for transfer in transfers
     )
     used_channels = {transfer["channel"]["target"] for transfer in transfers}
+    assert transfer_channels.keys() == used_channels
     assert {
         transfer_channels[channel_id]["channel_type"] for channel_id in used_channels
     } == {"spill", "unspill"}

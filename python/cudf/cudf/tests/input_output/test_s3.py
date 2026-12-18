@@ -536,6 +536,44 @@ def test_write_chunked_parquet(s3_bucket_public, s3so, fs_kwargs):
     )
 
 
+def test_pyarrow_index_only_native_s3_dataset(
+    s3_bucket_public, moto_server, monkeypatch
+):
+    from urllib.parse import urlsplit
+
+    import pyarrow as pa
+    import pyarrow.fs as pa_fs
+    import pyarrow.parquet as pq
+
+    s3_bucket_public.put_object(Key="dataset/.keep", Body=b"")
+    endpoint = urlsplit(moto_server).netloc
+    uri = (
+        f"s3://{s3_bucket_public.name}/dataset"
+        f"?scheme=http&endpoint_override={endpoint}&region=us-east-1"
+    )
+    filesystem, path = pa_fs.FileSystem.from_uri(uri)
+    frame = pd.DataFrame(index=pd.Index([4, 5], name="row"))
+
+    def unexpected_fsspec(*args, **kwargs):
+        pytest.fail("Native S3 writes should use the Arrow filesystem")
+
+    monkeypatch.setattr("fsspec.core.url_to_fs", unexpected_fsspec)
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(uri, engine="pyarrow")
+        with pytest.raises(pa.ArrowInvalid):
+            cudf.from_pandas(frame).to_parquet(
+                uri.replace("endpoint_override", "endpoint_overide"),
+                engine="pyarrow",
+            )
+        with pytest.raises(ValueError, match="storage_options"):
+            cudf.from_pandas(frame).to_parquet(
+                uri, engine="pyarrow", storage_options={"anon": False}
+            )
+    pd.testing.assert_frame_equal(
+        pq.read_table(path, filesystem=filesystem).to_pandas(), frame
+    )
+
+
 @pytest.mark.parametrize("compatible", [False, True])
 def test_pyarrow_dataset_uses_configured_endpoint_for_create_and_append(
     s3_bucket_public, s3so, monkeypatch, compatible

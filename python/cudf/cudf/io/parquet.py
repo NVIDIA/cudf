@@ -1674,6 +1674,92 @@ def _pyarrow_destination(path, filesystem, storage_options):
     return _parquet_fsspec_path(path, storage_options)
 
 
+def _existing_parquet_index_fields(path, filesystem, df, options, metadata):
+    import pyarrow.dataset as ds
+
+    delete = (
+        bool(path)
+        and options.get("existing_data_behavior") == "delete_matching"
+        and options.get("create_dir", True)
+    )
+    names = metadata["index_columns"]
+    sizes = {("", ""): len(df)}
+    template = options.get("basename_template")
+    if (
+        not df._num_columns
+        and isinstance(template, str)
+        and template.startswith((".", "_"))
+        and any(not prefix for _, prefix in sizes)
+    ):
+        raise _UnsafeWriteError(
+            "basename_template would create a hidden Parquet fragment"
+        )
+    # Rolled-over files can occupy slots until Arrow finishes closing
+    # them. Budget for every file needed without eviction. Passing an
+    # unlimited (zero) limit can crash Arrow 26.
+    rows_per_file = options.get("max_rows_per_file") or len(df)
+    required_files = sum(math.ceil(n / rows_per_file) for n in sizes.values())
+    if not df._num_columns and options.get("max_open_files") == 0:
+        options["max_open_files"] = required_files
+    replaced = {directory for directory, _ in sizes} if delete else set()
+    if (
+        path is None
+        or (delete and "" in replaced)
+        or options.get("existing_data_behavior") == "error"
+    ):
+        return None
+    if template:
+        before, _, after = template.partition("{i}")
+        numbered = re.compile(
+            rf"{re.escape(before)}(0|[1-9][0-9]*){re.escape(after)}\Z"
+        )
+    # Supplying a schema prevents discovery from reading an obsolete footer.
+    dataset = ds.dataset(
+        path, filesystem=filesystem, format="parquet", schema=pa.schema([])
+    )
+    logical = [c["name"] for c in metadata["columns"][-len(names) :]]
+    existing = None
+    for fragment in dataset.get_fragments():
+        relative = posixpath.relpath(fragment.path, path or ".")
+        if delete:
+            if any(
+                relative.startswith(directory + "/") for directory in replaced
+            ):
+                continue
+        elif template and (match := numbered.search(relative)):
+            key = posixpath.split(relative[: match.start()])
+            rows = sizes.get(key, 0)
+            number = int(match[1])
+            if number * rows_per_file < rows:
+                # Even without eviction Arrow must replace this fragment.
+                continue
+        schema = fragment.physical_schema
+        stored = schema.pandas_metadata or {}
+        fields = stored.get("index_columns", [])
+        if fields and isinstance(fields[0], dict):
+            raise _UnsafeWriteError(
+                "Cannot append a physical index to a metadata-only RangeIndex"
+            )
+        labels = {
+            c.get("field_name", c["name"]): c["name"]
+            for c in stored.get("columns", [])
+        }
+        if [labels.get(field, field) for field in fields] != logical:
+            raise _UnsafeWriteError(
+                "Cannot append an incompatible logical Parquet index"
+            )
+        if existing is not None and (
+            existing[0] != fields
+            or existing[1].names != schema.names
+            or existing[1].types != schema.types
+        ):
+            raise _UnsafeWriteError(
+                "Incompatible physical Parquet index fields"
+            )
+        existing = fields, schema
+    return existing
+
+
 def _index_only_parquet_table(df, index, partition_fields, flavor):
     if len(df) and index is False:
         raise _UnsafeWriteError(
@@ -1749,18 +1835,35 @@ def _index_only_parquet_table(df, index, partition_fields, flavor):
 def _parquet_index_table(
     df,
     index,
+    directory,
+    filesystem,
     options,
 ):
     schema = options.get("schema")
-    table = _index_only_parquet_table(df, index, [], options.get("flavor"))
+    fields = []
+    table = (
+        df.to_arrow(preserve_index=index)
+        if df._num_columns
+        else _index_only_parquet_table(
+            df, index, fields, options.get("flavor")
+        )
+    )
     metadata = table.schema.pandas_metadata
     names = metadata["index_columns"]
     if not names or isinstance(names[0], dict):
         return table
 
+    surviving = None
+    if len(df):
+        surviving = _existing_parquet_index_fields(
+            directory, filesystem, df, options, metadata
+        )
+    # pandas and cuDF can use different physical names for the same index.
     row_index = df.index
     target = names
-    if isinstance(row_index, RangeIndex) or (
+    if surviving is not None:
+        target, previous = surviving
+    elif isinstance(row_index, RangeIndex) or (
         not isinstance(row_index, MultiIndex) and row_index.name is None
     ):
         if isinstance(row_index, RangeIndex):
@@ -1804,6 +1907,38 @@ def _parquet_index_table(
             table.schema.metadata
             | {b"pandas": json.dumps(metadata, ensure_ascii=False)}
         )
+    if surviving is not None:
+        # Compare the encoded schema, including nested timestamp coercions.
+        import pyarrow.parquet as pq
+
+        collector = []
+        pq.write_table(
+            table.slice(0, 0),
+            pa.MockOutputStream(),
+            metadata_collector=collector,
+            **{
+                k: options[k]
+                for k in (
+                    "coerce_timestamps",
+                    "version",
+                    "use_deprecated_int96_timestamps",
+                    "store_schema",
+                )
+                if k in options
+            },
+        )
+        physical = collector[0].schema.to_arrow_schema()
+    if surviving is not None:
+        if [n for n in physical.names if n not in fields] != previous.names:
+            raise _UnsafeWriteError(
+                "Cannot append incompatible Parquet data fields"
+            )
+        for field in previous:
+            if physical.field(field.name).type != field.type:
+                kind = "index" if field.name in names else "data"
+                raise _UnsafeWriteError(
+                    f"Cannot append an incompatible physical Parquet {kind} type"
+                )
     if schema is not None:
         if not df._num_columns and len(set(schema.names)) != len(names):
             raise _UnsafeWriteError(
@@ -2077,54 +2212,80 @@ def to_parquet(
                 path, filesystem, storage_options
             )
 
+        partitioning = partition_cols or kwargs.get("partitioning")
         index_only = engine == "pyarrow" and not df._num_columns
-        if index_only:
+        named_range = (
+            engine == "pyarrow"
+            and not partitioning
+            and isinstance(df.index, RangeIndex)
+            and df.index.name is not None
+            and index is not False
+        )
+        if index_only and partitioning:
+            raise _UnsafeWriteError(
+                "Index-only Parquet datasets cannot use partitioning"
+            )
+        if index_only or named_range:
+            import pyarrow.dataset as ds
             import pyarrow.fs as fs
 
-            file = False
+            directory = file = False
             if isinstance(path, str):
                 if isinstance(filesystem, fs.FileSystem):
                     kind = filesystem.get_file_info(path).type
+                    directory = kind == fs.FileType.Directory
                     file = kind == fs.FileType.File
                 else:
-                    file = filesystem.isfile(path)
-        if index_only and (file or not isinstance(path, str)):
-            import pyarrow.dataset as ds
-
-            dataset_options = inspect.signature(
-                ds.write_dataset
-            ).parameters.keys() - {
-                "data",
-                "base_dir",
-                "format",
-                "file_options",
-                "schema",
-            }
-            single_file = partition_cols is None and kwargs.keys().isdisjoint(
-                dataset_options
-            )
-            if single_file:
-                if index is None and len(df):
-                    index = True
-                backend, target = _parquet_file_backend(filesystem, path)
-                in_transaction = getattr(backend, "_intrans", False)
-                collector = kwargs.get("metadata_collector")
-                if in_transaction and collector is not None:
+                    directory = filesystem.isdir(path)
+                    file = not directory and filesystem.isfile(path)
+            single_file = False
+            if index_only and (file or not isinstance(path, str)):
+                dataset_options = inspect.signature(
+                    ds.write_dataset
+                ).parameters.keys() - {
+                    "data",
+                    "base_dir",
+                    "format",
+                    "file_options",
+                    "schema",
+                }
+                single_file = (
+                    partition_cols is None
+                    and kwargs.keys().isdisjoint(dataset_options)
+                )
+                if not single_file:
+                    raise _UnsafeWriteError(
+                        "PyArrow dataset options require a directory path"
+                    )
+            if index is None and (len(df) or not single_file):
+                index = True
+            backend, target = _parquet_file_backend(filesystem, path)
+            in_transaction = index_only and getattr(backend, "_intrans", False)
+            collector = kwargs.get("metadata_collector")
+            if in_transaction:
+                if collector is not None:
                     raise _UnsafeWriteError(
                         "metadata_collector cannot track fsspec transaction commits"
                     )
-                pa_table = _parquet_index_table(
-                    df,
-                    index,
-                    kwargs,
-                )
-                schema = kwargs.pop("schema", None)
-                if schema is not None:
-                    pa_table = pa_table.cast(
-                        schema.with_metadata(
-                            (schema.metadata or {}) | pa_table.schema.metadata
-                        )
+                if not single_file:
+                    raise _UnsafeWriteError(
+                        "Index-only Parquet dataset writes require a filesystem outside an fsspec transaction"
                     )
+            pa_table = _parquet_index_table(
+                df,
+                index,
+                path if directory else None,
+                filesystem,
+                kwargs,
+            )
+            schema = kwargs.pop("schema", None)
+            if schema is not None:
+                pa_table = pa_table.cast(
+                    schema.with_metadata(
+                        (schema.metadata or {}) | pa_table.schema.metadata
+                    )
+                )
+            if single_file:
                 filesystem, path = backend, target
                 kwargs["compression"] = compression
                 return_bytes = path is None
@@ -2196,9 +2357,6 @@ def to_parquet(
                     err._cudf_no_fallback = True  # type: ignore[attr-defined]
                     raise
                 return path.getvalue() if return_bytes else None
-            raise _UnsafeWriteError(
-                "PyArrow dataset options require a directory path"
-            )
         else:
             pa_table = df.to_arrow(
                 preserve_index=True if index is None else index

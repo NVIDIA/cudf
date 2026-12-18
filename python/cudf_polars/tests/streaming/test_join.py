@@ -663,40 +663,38 @@ def test_join_conditional_distributed_backends(reverse, streaming_engine_factory
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.engine_params(["spmd", "spmd-small"])
-@pytest.mark.parametrize("how", ["inner", "left", "right", "full", "semi", "anti"])
-@pytest.mark.parametrize("reverse", [True, False])
+# Both partition limits are explicit, so a second SPMD mode repeats the layout.
+@pytest.mark.engine_params(["spmd"])
 @pytest.mark.parametrize(
-    "options",
+    "how,broadcast_limit",
     [
-        StreamingOptions(
-            max_rows_per_partition=1, target_partition_size=24, broadcast_limit=24
+        *(
+            (how, limit)
+            for how in ("inner", "left", "right", "semi", "anti")
+            for limit in (24, 384)
         ),
-        StreamingOptions(
-            max_rows_per_partition=1, target_partition_size=24, broadcast_limit=384
-        ),
-        StreamingOptions(
-            max_rows_per_partition=5, target_partition_size=24, broadcast_limit=24
-        ),
-        StreamingOptions(
-            max_rows_per_partition=5, target_partition_size=24, broadcast_limit=384
-        ),
-        StreamingOptions(
-            max_rows_per_partition=10, target_partition_size=24, broadcast_limit=24
-        ),
-        StreamingOptions(
-            max_rows_per_partition=10, target_partition_size=24, broadcast_limit=384
-        ),
-        StreamingOptions(
-            max_rows_per_partition=15, target_partition_size=24, broadcast_limit=24
-        ),
-        StreamingOptions(
-            max_rows_per_partition=15, target_partition_size=24, broadcast_limit=384
-        ),
+        # Full joins preserve both sides, so the broadcast limit is immaterial.
+        ("full", 24),
     ],
 )
-def test_join(left, right, how, reverse, streaming_engine_factory, options):
-    streaming_engine = streaming_engine_factory(options)
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("max_rows_per_partition", [1, 5, 10, 15])
+def test_join(
+    left,
+    right,
+    how,
+    reverse,
+    streaming_engine_factory,
+    max_rows_per_partition,
+    broadcast_limit,
+):
+    streaming_engine = streaming_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=max_rows_per_partition,
+            target_partition_size=24,
+            broadcast_limit=broadcast_limit,
+        )
+    )
     if reverse:
         left, right = right, left
 
@@ -721,7 +719,7 @@ def test_join_distributed_backends(left, right, how, reverse, streaming_engine_f
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
-@pytest.mark.engine_params(["spmd", "spmd-small", "dask", "ray"])
+@pytest.mark.engine_params(["spmd", "dask", "ray"])
 @pytest.mark.parametrize("how", ["inner", "left", "right"])
 def test_join_reuses_shuffles(left, right, how, streaming_engine_factory):
     """A second join on the same key must reuse the first join's shuffle."""
@@ -886,8 +884,11 @@ def test_shared_join_correctness(streaming_engine_factory, cross_side, monkeypat
         )
     )
 
-    left = pl.LazyFrame({"key": list(range(20)) * 5, "val_a": range(100)})
-    right = pl.LazyFrame({"key": list(range(20)) * 5, "val_b": range(100)})
+    # Repeat each key across input partitions so both consumers still read
+    # shared join output from multiple chunks.
+    keys = list(range(8)) * 3
+    left = pl.LazyFrame({"key": keys, "val_a": range(len(keys))})
+    right = pl.LazyFrame({"key": keys, "val_b": range(len(keys))})
     joined = left.join(right, on="key")
 
     # Use joined result twice to trigger Cache (CSE)

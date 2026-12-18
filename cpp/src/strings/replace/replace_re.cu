@@ -12,7 +12,7 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/offsets_iterator_factory.cuh>
-#include <cudf/strings/detail/gather.cuh>
+#include <cudf/strings/detail/gather.hpp>
 #include <cudf/strings/detail/replace.hpp>
 #include <cudf/strings/detail/utilities.cuh>
 #include <cudf/strings/replace_re.hpp>
@@ -137,7 +137,7 @@ auto make_replace_children(replace_regex_fn fn,
 
   // copy the rows without a match directly from the input
   copy_unchanged_rows(
-    input, matched.data(), chars.data(), d_out_offsets, char_bytes / strings_count, stream);
+    input, matched.data(), chars.data(), offsets->view(), char_bytes / strings_count, stream);
 
   // run the regex again on only the matched rows to write their output
   fn.d_chars   = chars.data();

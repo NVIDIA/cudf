@@ -1804,12 +1804,11 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         or the inplace replacement is already performed (fill-in-place).
         """
         start, stop, step = key.indices(len(self))
-        if start >= stop:
-            return None
         rng = range(start, stop, step)
         num_keys = len(rng)
-
         self._check_scatter_key_length(num_keys, value)
+        if num_keys == 0:
+            return None
 
         if step == 1 and not isinstance(self.dtype, (StructDtype, ListDtype)):
             # NOTE: List & Struct dtypes aren't supported by both

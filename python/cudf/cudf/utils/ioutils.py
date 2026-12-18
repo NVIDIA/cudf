@@ -269,6 +269,7 @@ path : str, list of str, file-like object or None
     to write parts of the dataframe to different files.
     For index-only frames, ``engine="pyarrow"`` accepts writable buffers
     and returns Parquet bytes if ``path=None``.
+    The engine can also replace an existing file.
 compression : {{'snappy', 'ZSTD', 'LZ4', 'GZIP', None}}, default 'snappy'
     Name of the compression to use; case insensitive.
     Use ``None`` for no compression.
@@ -280,7 +281,7 @@ index : bool, default None
     ``RangeIndex`` will be stored as a range in the metadata so it
     doesn't require much space and is faster. Other indexes will
     be included as columns in the file output.
-    When writing index-only frames to buffers with
+    When writing index-only frames to buffers or existing files with
     ``engine="pyarrow"``, a nonempty frame needs a physical index.
     ``index=None`` writes a ``RangeIndex`` as a column and ``index=False`` raises.
 partition_cols : list, optional, default None
@@ -382,7 +383,24 @@ file_columns : set, optional, default None
     output with the Parquet ``FILE`` logical type.
 **kwargs
     Additional parameters will be passed to execution engines other
-    than ``cudf``.
+    than ``cudf``. For index-only single-file writes, PyArrow appends
+    metadata to ``metadata_collector`` after publication. A collector
+    error leaves the written file in place.
+
+Notes
+-----
+Outside a transaction, remote file replacements use a staging object
+in the destination directory. Apply the
+same access restrictions to keys beginning with ``.cudf-parquet-`` as
+to the destination. The staging object contains the full index, schema
+and frame attributes. The backend determines whether the final copy
+is atomic. If cleanup fails, the staging object can remain after a
+successful write or retry until deleted or expired by a lifecycle rule.
+
+For local file replacement, coordinate writes and permission changes
+externally. The final permission check and atomic rename are separate
+operations. Atomic replacement refuses files with multiple hard links.
+Pass an open file to write in place through all links.
 
 See Also
 --------

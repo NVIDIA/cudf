@@ -9,13 +9,15 @@ import itertools
 import json
 import math
 import operator
+import os
+import posixpath
 import re
 import shutil
 import tempfile
 import warnings
 from collections import defaultdict
 from collections.abc import Hashable, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from functools import partial, reduce
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
@@ -1826,6 +1828,94 @@ def _parquet_index_table(
     return table
 
 
+_PARQUET_STAGE_PREFIX = ".cudf-parquet-"
+
+
+def _parquet_arrow_filesystem(filesystem):
+    from pyarrow import fs
+
+    if isinstance(filesystem, fs.FileSystem):
+        return filesystem
+    # Arrow would replace fsspec's LocalFileSystem with its own and
+    # publish files ahead of the caller's transaction commit.
+    return fs.PyFileSystem(fs.FSSpecHandler(filesystem))
+
+
+def _write_staged_parquet_file(table, path, filesystem, *args, **kwargs):
+    import pyarrow.parquet as pq
+
+    filesystem = _parquet_arrow_filesystem(filesystem)
+    # Dataset discovery ignores hidden files, including a partial fragment
+    # left behind if the process exits before it can run cleanup.
+    staged = posixpath.join(
+        posixpath.dirname(path), _PARQUET_STAGE_PREFIX + uuid4().hex
+    )
+    try:
+        pq.write_table(table, staged, *args, filesystem=filesystem, **kwargs)
+        # A remote move may copy and then fail to delete the source.
+        # Publication succeeds as soon as the copy completes.
+        filesystem.copy_file(staged, path)
+    finally:
+        if staged is not None:
+            with suppress(OSError):
+                filesystem.delete_file(staged)
+
+
+def _parquet_file_backend(filesystem, path):
+    """Resolve Arrow wrappers to honor fsspec transactions and stage local files."""
+    from pyarrow import fs
+
+    while isinstance(filesystem, fs.SubTreeFileSystem):
+        if isinstance(path, str):
+            path = posixpath.join(
+                filesystem.base_path, filesystem.normalize_path(path)
+            )
+        filesystem = filesystem.base_fs
+    if isinstance(filesystem, fs.PyFileSystem) and isinstance(
+        filesystem.handler, fs.FSSpecHandler
+    ):
+        filesystem = filesystem.handler.fs
+        if isinstance(path, str):
+            path = filesystem._strip_protocol(path)
+    return filesystem, path
+
+
+def _open_parquet_output(filesystem, path):
+    from pyarrow import fs
+
+    if isinstance(filesystem, fs.FileSystem):
+        return filesystem.open_output_stream(path, compression=None)
+    return filesystem.open(path, "wb")
+
+
+def _publish_local_parquet(staged, path, current):
+    # Preserve access policy before the atomic rename. If the owner or ACL
+    # cannot be reproduced, leave the destination untouched.
+    replacement = os.stat(staged)
+    if (current.st_uid, current.st_gid) != (
+        replacement.st_uid,
+        replacement.st_gid,
+    ):
+        os.chown(staged, current.st_uid, current.st_gid)
+    shutil.copymode(path, staged)
+    if hasattr(os, "listxattr"):
+        acl = "system.posix_acl_access"
+        if acl in os.listxattr(path):
+            os.setxattr(staged, acl, os.getxattr(path, acl))
+        elif acl in os.listxattr(staged):
+            os.removexattr(staged, acl)
+    # Rename cannot conditionally compare metadata. Refuse a stale policy
+    # if the destination changed while staging its ownership and access ACL.
+    latest = os.stat(path, follow_symlinks=False)
+    if (
+        not os.path.samestat(current, latest)
+        or current.st_ctime_ns != latest.st_ctime_ns
+        or current.st_mode != latest.st_mode
+    ):
+        raise OSError("Parquet destination changed while copying permissions")
+    os.replace(staged, path)
+
+
 @ioutils.doc_to_parquet()
 @_performance_tracking
 def to_parquet(
@@ -1987,11 +2077,18 @@ def to_parquet(
                 path, filesystem, storage_options
             )
 
-        if (
-            engine == "pyarrow"
-            and not df._num_columns
-            and not isinstance(path, str)
-        ):
+        index_only = engine == "pyarrow" and not df._num_columns
+        if index_only:
+            import pyarrow.fs as fs
+
+            file = False
+            if isinstance(path, str):
+                if isinstance(filesystem, fs.FileSystem):
+                    kind = filesystem.get_file_info(path).type
+                    file = kind == fs.FileType.File
+                else:
+                    file = filesystem.isfile(path)
+        if index_only and (file or not isinstance(path, str)):
             import pyarrow.dataset as ds
 
             dataset_options = inspect.signature(
@@ -2003,35 +2100,105 @@ def to_parquet(
                 "file_options",
                 "schema",
             }
-            if partition_cols is not None or not kwargs.keys().isdisjoint(
+            single_file = partition_cols is None and kwargs.keys().isdisjoint(
                 dataset_options
-            ):
-                raise _UnsafeWriteError(
-                    "PyArrow dataset options require a directory path"
-                )
-            if index is None and len(df):
-                index = True
-            pa_table = _parquet_index_table(df, index, kwargs)
-            schema = kwargs.pop("schema", None)
-            if schema is not None:
-                pa_table = pa_table.cast(
-                    schema.with_metadata(
-                        (schema.metadata or {}) | pa_table.schema.metadata
+            )
+            if single_file:
+                if index is None and len(df):
+                    index = True
+                backend, target = _parquet_file_backend(filesystem, path)
+                in_transaction = getattr(backend, "_intrans", False)
+                collector = kwargs.get("metadata_collector")
+                if in_transaction and collector is not None:
+                    raise _UnsafeWriteError(
+                        "metadata_collector cannot track fsspec transaction commits"
                     )
+                pa_table = _parquet_index_table(
+                    df,
+                    index,
+                    kwargs,
                 )
-            kwargs["compression"] = compression
-            return_bytes = path is None
-            if return_bytes:
-                path = io.BytesIO()
-            try:
-                kwargs["filesystem"] = filesystem
-                pq.write_table(pa_table, path, *args, **kwargs)
-            except Exception as err:
-                # A pandas retry opens the destination before validating
-                # writer options and can truncate a previously valid file.
-                err._cudf_no_fallback = True  # type: ignore[attr-defined]
-                raise
-            return path.getvalue() if return_bytes else None
+                schema = kwargs.pop("schema", None)
+                if schema is not None:
+                    pa_table = pa_table.cast(
+                        schema.with_metadata(
+                            (schema.metadata or {}) | pa_table.schema.metadata
+                        )
+                    )
+                filesystem, path = backend, target
+                kwargs["compression"] = compression
+                return_bytes = path is None
+                if return_bytes:
+                    path = io.BytesIO()
+                try:
+                    if collector is not None:
+                        # Validate the collector before publishing the file.
+                        append_metadata = collector.append
+                        if not callable(append_metadata):
+                            raise TypeError(
+                                "metadata_collector.append must be callable"
+                            )
+                        kwargs["metadata_collector"] = []
+                    current = None
+                    if file and (
+                        isinstance(filesystem, fs.LocalFileSystem)
+                        or ioutils._is_local_filesystem(filesystem)
+                    ):
+                        # Both local replacement and fsspec commit rename
+                        # the file. Follow symlinks and avoid splitting links.
+                        path = os.path.realpath(path, strict=True)
+                        current = os.stat(path)
+                        if current.st_nlink > 1:
+                            raise OSError(
+                                "Cannot replace a Parquet file with multiple hard links. "
+                                "Pass an open file to write in place."
+                            )
+                    if not in_transaction and file and current is None:
+                        _write_staged_parquet_file(
+                            pa_table, path, filesystem, *args, **kwargs
+                        )
+                    elif current is not None and not in_transaction:
+                        with tempfile.TemporaryDirectory(
+                            prefix=_PARQUET_STAGE_PREFIX,
+                            dir=os.path.dirname(path) or ".",
+                        ) as folder:
+                            staged = os.path.join(folder, "part.parquet")
+                            with _open_parquet_output(
+                                filesystem, staged
+                            ) as output:
+                                pq.write_table(
+                                    pa_table, output, *args, **kwargs
+                                )
+                            _publish_local_parquet(staged, path, current)
+                    elif file:
+                        # A caller-supplied filesystem owns its transaction,
+                        # even when it ultimately writes to a local path.
+                        sink = pa.BufferOutputStream()
+                        pq.write_table(pa_table, sink, *args, **kwargs)
+                        with _open_parquet_output(filesystem, path) as output:
+                            output.write(sink.getvalue())
+                    else:
+                        kwargs["filesystem"] = filesystem
+                        pq.write_table(pa_table, path, *args, **kwargs)
+                    if collector is not None:
+                        for metadata in kwargs["metadata_collector"]:
+                            try:
+                                append_metadata(metadata)
+                            except Exception as err:
+                                err.add_note(
+                                    "The Parquet file was written successfully. "
+                                    "Metadata collection failed."
+                                )
+                                raise
+                except Exception as err:
+                    # A pandas retry opens the destination before validating
+                    # writer options and can truncate a previously valid file.
+                    err._cudf_no_fallback = True  # type: ignore[attr-defined]
+                    raise
+                return path.getvalue() if return_bytes else None
+            raise _UnsafeWriteError(
+                "PyArrow dataset options require a directory path"
+            )
         else:
             pa_table = df.to_arrow(
                 preserve_index=True if index is None else index

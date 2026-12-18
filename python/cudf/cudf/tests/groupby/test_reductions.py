@@ -1774,7 +1774,11 @@ def test_groupby_arrow_extrema_with_valid_nan(dtype, distinguish):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow group medians")
-def test_arrow_group_median_with_separate_nan_and_numeric_groups():
+@pytest.mark.parametrize("dropna", [False, True])
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_arrow_group_median_with_separate_nan_and_numeric_groups(
+    dropna, distinguish
+):
     with pd.option_context("future.distinguish_nan_and_na", True):
         frame = pd.DataFrame(
             {
@@ -1784,14 +1788,18 @@ def test_arrow_group_median_with_separate_nan_and_numeric_groups():
                 ),
             }
         )
-    with cudf.option_context("mode.pandas_compatible", True):
+    ops = ["median", "min", "count"]
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+    ):
+        expected = frame.groupby("key", dropna=dropna)["value"].agg(ops)
         result = (
             cudf.from_pandas(frame)
-            .groupby("key", sort=True)["value"]
-            .agg(["median", "min", "count"])
+            .groupby("key", sort=True, dropna=dropna)["value"]
+            .agg(ops)
         )
-    expected = frame.groupby("key")["value"].agg(["median", "min", "count"])
-    pd.testing.assert_frame_equal(result.to_pandas(), expected)
+        pd.testing.assert_frame_equal(result.to_pandas(), expected)
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow group medians")

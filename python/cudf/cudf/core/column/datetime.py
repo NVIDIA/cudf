@@ -29,6 +29,7 @@ from cudf.core.column.column import (
     ColumnBase,
     PylibcudfFunction,
     bool_same_kind_policy,
+    concat_columns,
     int16_same_kind_policy,
     pylibcudf_result_dtype_policy,
     same_dtype_policy,
@@ -111,6 +112,51 @@ def _get_tz_data(zone_name: str) -> tuple[ColumnBase, ColumnBase]:
         # if that fails, we fall back to using `tzdata`
         tz_table = _find_and_read_tzfile_tzdata(zone_name)
     return tz_table
+
+
+@functools.lru_cache(maxsize=20)
+def _get_localization_tz_data(zone_name: str) -> tuple[ColumnBase, ColumnBase]:
+    """Use the same chronological transitions for gap detection and shifting."""
+    # Validate the IANA key before handing it to the TZif reader. Arrow
+    # timestamp metadata alone does not validate its timezone string.
+    zone = zoneinfo.ZoneInfo(zone_name)
+    times, offsets = _get_tz_data(zone_name)
+    if len(times) == 1:
+        return times, offsets
+
+    # libcudf appends a 400-year cycle of two transitions per year.
+    # Historical rules take precedence where the two tables overlap.
+    history_end = len(times) - 2 * 400
+    future = history_end
+    if history_end > 1:
+        future += int(
+            times.slice(history_end, len(times))
+            .searchsorted(
+                times.slice(history_end - 1, history_end), side="right"
+            )
+            .element_indexing(0)
+        )
+
+    # Row zero duplicates a standard offset. Recover the actual offset
+    # before the first transition, which can itself introduce a gap.
+    initial = datetime.datetime.min.replace(tzinfo=zone).utcoffset()
+    assert initial is not None
+    return (
+        concat_columns(
+            [
+                as_column([np.datetime64("0001-01-01", "s")]),
+                times.slice(1, history_end),
+                times.slice(future, len(times)),
+            ]
+        ),
+        concat_columns(
+            [
+                as_column([np.timedelta64(initial, "s")]),
+                offsets.slice(1, history_end),
+                offsets.slice(future, len(offsets)),
+            ]
+        ),
+    )
 
 
 def _find_and_read_tzfile_tzpath(
@@ -948,8 +994,10 @@ class DatetimeColumn(TemporalBaseColumn):
         transitions occur in the time zone database for the given timezone.
         If no transitions occur, the tuple `(False, False)` is returned.
         """
-        transition_times, offsets = _get_tz_data(zone_name)
-        offsets = offsets.astype(np.dtype(f"timedelta64[{self.time_unit}]"))
+        transition_times, offsets = _get_localization_tz_data(zone_name)
+        # Search at transition resolution. Future table entries can
+        # overflow when converted to nanoseconds.
+        wall = self.cast(np.dtype("datetime64[s]"))
 
         if len(offsets) == 1:  # no transitions
             return False, False
@@ -974,7 +1022,7 @@ class DatetimeColumn(TemporalBaseColumn):
         # The end of an ambiguous time period is what Clock 2 reads at
         # the moment of transition:
         ambiguous_end = clock_2.apply_retention_mask(cond)
-        ambiguous = self.label_bins(
+        ambiguous = wall.label_bins(
             left_edge=ambiguous_begin,
             left_inclusive=True,
             right_edge=ambiguous_end,
@@ -989,7 +1037,7 @@ class DatetimeColumn(TemporalBaseColumn):
         # The end of the non-existent time period is what Clock 1 reads
         # at the moment of transition:
         nonexistent_end = clock_1.apply_retention_mask(cond)
-        nonexistent = self.label_bins(
+        nonexistent = wall.label_bins(
             left_edge=nonexistent_begin,
             left_inclusive=True,
             right_edge=nonexistent_end,
@@ -1022,15 +1070,10 @@ class DatetimeColumn(TemporalBaseColumn):
             ),
         )
 
-        transition_times, offsets = _get_tz_data(tzname)
-        # Use the raw cast: transition tables contain sentinel entries
-        # beyond the finer units' bounds that intentionally wrap around.
-        transition_times_local = (transition_times + offsets).cast(
-            localized.dtype
-        )
-        indices = (
-            transition_times_local.searchsorted(localized, side="right") - 1
-        )
+        transition_times, offsets = _get_localization_tz_data(tzname)
+        transition_times_local = transition_times + offsets
+        wall = localized.cast(np.dtype("datetime64[s]"))
+        indices = transition_times_local.searchsorted(wall, side="right") - 1
         offsets_to_utc = offsets.take(indices, nullify=True)
         gmt_data = localized - offsets_to_utc
         if is_arrow:
@@ -1076,19 +1119,6 @@ class DatetimeTZColumn(DatetimeColumn):
                 "There is no nullable pandas type for datetime with timezone."
             )
         else:
-            # TODO: Using self._utc_time.to_pandas().tz_localize("UTC").tz_convert(self.tz)
-            # would be the more definitive conversion
-            if "_local_time" in self.__dict__:
-                # _local_time was explicitly cached (e.g., by tz_localize) and holds
-                # the original naive timestamps; re-localizing with pandas is correct.
-                return self._local_time.to_pandas().tz_localize(
-                    self.tz,
-                    ambiguous="NaT",
-                    nonexistent="NaT",
-                )
-            # When _local_time is not cached, computing it via searchsorted on the
-            # timezone transition table can return wrong results due to the table
-            # not being globally sorted.  Use UTC directly instead.
             return (
                 self._utc_time.to_pandas()
                 .tz_localize("UTC")
@@ -1120,17 +1150,11 @@ class DatetimeTZColumn(DatetimeColumn):
     @functools.cached_property
     def _local_time(self) -> DatetimeColumn:
         """Return the local time as naive timestamps."""
-        transition_times, offsets = _get_tz_data(str(self.tz))
-        base_dtype = _get_base_dtype(self.dtype)
-        indices = (
-            # Use the raw cast: transition tables contain sentinel
-            # entries beyond the finer units' bounds that intentionally
-            # wrap around.
-            transition_times.cast(base_dtype).searchsorted(
-                self._utc_time.astype(base_dtype), side="right"
-            )
-            - 1
-        )
+        transition_times, offsets = _get_localization_tz_data(str(self.tz))
+        # Search at transition resolution, as in tz_localize. Casting the
+        # transition table to nanoseconds can overflow and reorder it.
+        utc = self._utc_time.cast(np.dtype("datetime64[s]"))
+        indices = transition_times.searchsorted(utc, side="right") - 1
         offsets_from_utc = offsets.take(indices, nullify=True)
         # Perform the add on the tz-naive UTC view so the result is naive
         # (``self + offsets`` now preserves tz by default). The local-time

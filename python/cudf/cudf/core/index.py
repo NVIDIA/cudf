@@ -1720,11 +1720,14 @@ class Index(SingleColumnFrame):
             other_name = getattr(other, "name", self.name)
 
         ret.name = self.name if _is_same_name(self.name, other_name) else None
-        # pandas preserves the freq on a DatetimeIndex when shifting it by a
-        # constant timedelta / Tick offset (vector shifts drop the freq).
+        # A scalar shift preserves fixed ticks. A calendar day also has
+        # fixed duration for timezone-naive timestamps.
         if (
             isinstance(self, DatetimeIndex)
-            and self.freq is not None
+            and (
+                isinstance(self.freq, pd.offsets.Tick)
+                or (self.tz is None and isinstance(self.freq, pd.offsets.Day))
+            )
             and op in {"__add__", "__sub__"}
             and isinstance(ret, DatetimeIndex)
             and is_scalar(other)
@@ -3661,6 +3664,10 @@ class DatetimeIndex(Index):
                 normalize=header_payload.get("normalize", False),
                 **header_payload["kwds"],
             )
+        elif isinstance(header_payload, str) and header_payload.endswith("W"):
+            # Serialized Week.freqstr uses W for relative weeks and W-SUN
+            # for Sundays. Only the public W alias implies Sunday.
+            freq = cudf.DateOffset._from_freqstr(header_payload)
         else:
             freq = header_payload
 
@@ -4519,9 +4526,9 @@ class DatetimeIndex(Index):
         >>> import cudf
         >>> datetime_index = cudf.date_range("2017-12-30", periods=6, freq='W')
         >>> datetime_index
-        DatetimeIndex(['2017-12-30', '2018-01-06', '2018-01-13', '2018-01-20',
-                    '2018-01-27', '2018-02-03'],
-                      dtype='datetime64[us]', freq='W')
+        DatetimeIndex(['2017-12-31', '2018-01-07', '2018-01-14', '2018-01-21',
+                       '2018-01-28', '2018-02-04'],
+                      dtype='datetime64[us]', freq='W-SUN')
         >>> datetime_index.month_name()
         Index(['December', 'January', 'January', 'January', 'January', 'February'], dtype='str')
         """
@@ -5905,7 +5912,7 @@ def _as_index(
         return cudf.DatetimeIndex._from_data(
             {None: as_column(data, nan_as_null=nan_as_null)},
             name=data.name,
-            freq=data.freq.freqstr if data.freq else None,
+            freq=data.freq,
         )
     elif isinstance(data, pd.MultiIndex):
         if dtype is not None:
@@ -6086,7 +6093,11 @@ def _validate_freq(freq: Any) -> pd.tseries.offsets.BaseOffset | None:
         # cudf supports a subset of pandas frequency strings; parse with
         # cudf's DateOffset (which raises for unsupported ones) and store
         # the equivalent pandas offset.
-        return DateOffset._from_freqstr(freq)._maybe_as_fast_pandas_offset()
+        offset = DateOffset._from_freqstr(freq)._maybe_as_fast_pandas_offset()
+        if isinstance(offset, pd.offsets.Week):
+            # The relative week offset does not carry the caller's weekday.
+            return pd.tseries.frequencies.to_offset(freq)
+        return offset
     if not isinstance(freq, pd.tseries.offsets.BaseOffset):
         raise ValueError(f"Invalid frequency: {freq}")
     # gate pandas offsets on the same supported subset

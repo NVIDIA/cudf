@@ -756,7 +756,8 @@ TEST_F(DeviceCompressScratchTest, LargeBatch)
   constexpr size_t large_chunk_size = 1 << 20;
   constexpr size_t small_chunk_size = 1 << 10;
   // Scratch is limited to an eighth of the device memory, so the full batch needs twice that
-  auto const num_chunks = rmm::available_device_memory().second / 4 /
+  auto const max_scratch_bytes = rmm::available_device_memory().second / 8;
+  auto const num_chunks        = 2 * max_scratch_bytes /
                           cudf::io::detail::get_compression_scratch_size(
                             compression, 1, large_chunk_size, large_chunk_size, stream);
   auto const input   = cudf::host_span<uint8_t const>{roundtrip_input().data(), large_chunk_size};
@@ -786,13 +787,8 @@ TEST_F(DeviceCompressScratchTest, LargeBatch)
   auto harness = cudf::test::memory_resource_test_harness{};
   cudf::io::detail::compress(compression, hd_srcs, hd_dsts, hd_stats, stream, harness.resources());
   harness.synchronize(stream);
-  EXPECT_LT(harness.temporary_mr().get_bytes_counter().peak,
-            cudf::io::detail::get_compression_scratch_size(
-              compression,
-              num_chunks,
-              large_chunk_size,
-              large_chunk_size + (num_chunks - 1) * small_chunk_size,
-              stream));
+  // Sorting and per-chunk bookkeeping need well under 1 KiB per chunk on top of the scratch
+  EXPECT_LE(harness.temporary_mr().get_bytes_counter().peak, max_scratch_bytes + num_chunks * 1024);
 
   hd_stats.device_to_host(stream);
   EXPECT_TRUE(std::ranges::all_of(

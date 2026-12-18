@@ -17,12 +17,14 @@ from cudf.api.types import (
     is_integer,
     is_list_like,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column.column import as_column
 from cudf.core.copy_types import BooleanMask, GatherMap
 from cudf.core.dtypes import CategoricalDtype, IntervalDtype
 from cudf.core.index import Index
 from cudf.core.multiindex import MultiIndex
 from cudf.core.series import Series
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.dtypes import dtype_from_pylibcudf_column
 
 if TYPE_CHECKING:
@@ -94,6 +96,40 @@ def validate_scalar_key(key: Any, error_msg: str) -> None:
         for k in key:
             if is_list_like(k):
                 raise ValueError(error_msg)
+
+
+def invalid_at_indexer(legacy_error: object) -> pd.errors.InvalidIndexError:
+    if PANDAS_GE_31:
+        return pd.errors.InvalidIndexError(
+            ".at-based indexing can only have scalar indexers; use .loc instead"
+        )
+    return pd.errors.InvalidIndexError(legacy_error)
+
+
+def at_series_key(key: Any, *, expanding_index=None) -> Any:
+    if isinstance(key, tuple) and len(key) == 1:
+        key = key[0]
+    if isinstance(key, tuple) and expanding_index is not None:
+        # pandas validates the remaining dimensions after warning on a miss.
+        if not key:
+            raise ValueError(
+                "Not enough indexers for scalar access (setting)!"
+            )
+        if isinstance(expanding_index, (MultiIndex, pd.MultiIndex)):
+            return key
+        if len(key) > 1:
+            raise pd.errors.IndexingError("Too many indexers")
+        return key[0]
+    return key
+
+
+def warn_at_expansion(name: str) -> None:
+    _warn_pandas_31_deprecation(
+        f"Setting a value on a {name} via .at with a key "
+        "that does not exist in the index is deprecated "
+        "and will raise a KeyError in a future version. "
+        "Use .loc instead."
+    )
 
 
 def check_dict_or_set_indexers(key: Any) -> None:

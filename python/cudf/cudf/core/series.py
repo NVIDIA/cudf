@@ -344,10 +344,13 @@ class _SeriesLocIndexer(_FrameIndexer):
                 and not isinstance(self._frame.index, cudf.MultiIndex)
                 and is_scalar(value)
             ):
-                self.append_new_row(key, value, column=True)
+                self.append_new_row(key, value)
                 return
             else:
                 raise e
+        self._set_by_position(key, value)
+
+    def _set_by_position(self, key, value):
         if isinstance(value, (pd.Series, cudf.Series)):
             value = cudf.Series(value)
             value = value._align_to_index(self._frame.index, how="right")
@@ -360,6 +363,15 @@ class _SeriesLocIndexer(_FrameIndexer):
             arg = arg[0]
         if _is_scalar_or_zero_d_array(arg):
             index_dtype = self._frame.index.dtype
+            if (
+                is_integer(arg)
+                and not isinstance(self._frame.index, RangeIndex)
+                and isinstance(index_dtype, np.dtype)
+                and index_dtype.kind in "iu"
+            ):
+                limits = np.iinfo(index_dtype)
+                if not limits.min <= int(arg) <= limits.max:
+                    raise KeyError(arg)
             if isinstance(index_dtype, cudf.IntervalDtype) and not isinstance(
                 arg, pd.Interval
             ):
@@ -440,12 +452,35 @@ class _SeriesAtIndexer(_SeriesLocIndexer):
         )
         return super().__getitem__(key)
 
+    def _set_existing(self, key, value):
+        key = indexing_utils.at_series_key(key)
+        labels = key if isinstance(key, tuple) else (key,)
+        if not isinstance(key, slice) and any(
+            not is_scalar(label) for label in labels
+        ):
+            raise indexing_utils.invalid_at_indexer(key)
+        multiindex = isinstance(self._frame.index, cudf.MultiIndex)
+        if isinstance(key, tuple) and (not multiindex or not key):
+            # A tuple is a single missing label, never a sequence of rows.
+            return False
+        try:
+            if multiindex and not isinstance(key, slice):
+                position = self._frame.index.get_loc(key)
+            else:
+                position = self._loc_to_iloc(key)
+        except KeyError:
+            return False
+        self._set_by_position(position, value)
+        return True
+
     @_performance_tracking
     def __setitem__(self, key, value):
-        indexing_utils.validate_scalar_key(
-            key, "Invalid call for scalar access (getting)!"
-        )
-        return super().__setitem__(key, value)
+        if not self._set_existing(key, value):
+            indexing_utils.warn_at_expansion(type(self._frame).__name__)
+            key = indexing_utils.at_series_key(
+                key, expanding_index=self._frame.index
+            )
+            super().__setitem__(key, value)
 
 
 class Series(SingleColumnFrame, IndexedFrame):

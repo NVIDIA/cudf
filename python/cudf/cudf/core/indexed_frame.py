@@ -32,6 +32,7 @@ import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
     is_dict_like,
+    is_integer,
     is_list_like,
     is_scalar,
     is_string_dtype,
@@ -85,6 +86,7 @@ from cudf.utils.dtypes import (
     is_mixed_with_object_dtype,
     is_pandas_nullable_extension_dtype,
     is_pandas_nullable_numpy_dtype,
+    min_signed_type,
     np_dtypes_to_pandas_dtypes,
 )
 from cudf.utils.performance_tracking import _performance_tracking
@@ -274,14 +276,18 @@ class _FrameIndexer:
     def __init__(self, frame):
         self._frame = frame
 
-    def append_new_row(self, key, value, columns_df=None, column=None):
+    def append_new_row(self, key, value, columns_df=None):
         idx = self._frame.index
 
         # Normalize key for tuple/list or int
         key_val = key[0] if isinstance(key, (tuple, list)) else key
 
         if isinstance(idx, RangeIndex):
-            if isinstance(key_val, int) and (key_val == idx[-1] + idx.step):
+            if (
+                len(idx)
+                and isinstance(key_val, int)
+                and (key_val == idx[-1] + idx.step)
+            ):
                 idx_copy = cudf.RangeIndex(
                     start=idx.start,
                     stop=idx.stop + idx.step,
@@ -295,31 +301,45 @@ class _FrameIndexer:
                     new_index_col, name=int_idx.name
                 )
         else:
-            new_index_col = _append_new_row(idx._column, key_val)
+            index_col = idx._column
+            if (
+                is_integer(key_val)
+                and isinstance(idx.dtype, np.dtype)
+                and idx.dtype.kind in "iu"
+                and idx.dtype.itemsize < 8
+            ):
+                if isinstance(key_val, np.integer):
+                    dtype = key_val.dtype
+                elif idx.dtype.kind == "i" and key_val < 2**63:
+                    dtype = min_signed_type(key_val)
+                else:
+                    dtype = np.min_scalar_type(key_val)
+                # Combining uint64 and a signed index would round via float64.
+                if idx.dtype.kind == "i" and dtype == np.dtype("uint64"):
+                    if int(key_val) <= np.iinfo(np.int64).max:
+                        dtype = np.dtype("int64")
+                    elif index_col.is_all_null or index_col.min() >= 0:
+                        index_col = index_col.astype(dtype)
+                    elif int(float(key_val)) != int(key_val):
+                        raise MixedTypeError(
+                            "Cannot represent both negative and unsigned labels exactly"
+                        )
+                key_val = dtype.type(int(key_val))
+            new_index_col = _append_new_row(index_col, key_val)
             idx_copy = cudf.Index._from_column(new_index_col, name=idx.name)
 
-        # Append value(s) to column(s) without mutating the existing
-        # column object. Column objects can be shared between Series
-        # and DataFrame views, so in-place mutation would corrupt views.
-        # Bypass ColumnAccessor's length-validation by writing to the
-        # underlying mapping directly; both `nrows` and the cached
-        # `columns` tuple are invalidated so the frame's view of its
-        # columns reflects the new lengths.
-        old_ncols = len(self._frame._data)
-        if columns_df is not None:
-            for col in columns_df._column_names:
-                self._frame._data._data[col] = _append_new_row(
-                    self._frame._data[col], value
-                )
-        elif column is not None:
-            new_col = _append_new_row(self._frame._column, value)
-            self._frame._data._data[self._frame.name] = new_col
-
-        try:
-            del self._frame._data.nrows
-        except AttributeError:
-            pass
-        self._frame._data._clear_cache(old_ncols, len(self._frame._data))
+        # Build a complete row before replacing any columns. Unselected
+        # columns also need a null for the new label.
+        columns = (
+            _append_new_row(
+                col,
+                value
+                if columns_df is None or name in columns_df._data
+                else None,
+            )
+            for name, col in self._frame._data.items()
+        )
+        self._frame._data = self._frame._data._from_columns_like_self(columns)
         self._frame._index = idx_copy
 
 

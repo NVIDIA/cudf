@@ -6,6 +6,7 @@ import copyreg
 import datetime
 import functools
 import inspect
+import operator
 import os
 import pickle
 
@@ -39,6 +40,7 @@ from pandas.tseries.holiday import (
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.core.indexing_utils import at_series_key, warn_at_expansion
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -392,10 +394,59 @@ def _slow_to_fast_series(slow):
     return cudf.from_pandas(slow)
 
 
+def _at_setitem(self, key, value):
+    deferred = None
+
+    def set_or_defer(assign, indexer, key, value):
+        nonlocal deferred
+        if not isinstance(
+            indexer,
+            (
+                cudf.core.series._SeriesAtIndexer,
+                cudf.core.dataframe._DataFrameAtIndexer,
+            ),
+        ):
+            # Debug mode also calls this on the live pandas object. Do not
+            # commit a deferred write before its warning has run.
+            if deferred is None:
+                assign(indexer, key, value)
+            return
+
+        # pandas needs an object index even when cuDF can store all labels
+        # exactly as uint64. Fall back before warning or mutating the frame.
+        row = key[0] if isinstance(key, tuple) and key else key
+        if (
+            cudf.api.types.is_integer(row)
+            and int(row) >= 2**63
+            and cudf.api.types.is_signed_integer_dtype(
+                indexer._frame.index.dtype
+            )
+        ):
+            raise cudf.errors.MixedTypeError(
+                "Mixed signed and unsigned labels require object storage"
+            )
+        if not PANDAS_GE_31:
+            assign(indexer, key, value)
+        elif not indexer._set_existing(key, value):
+            deferred = type(indexer._frame).__name__
+
+    # A warning hook can raise or change the parent's backing object.
+    _fast_slow_function_call(set_or_defer, operator.setitem, self, key, value)
+    if deferred is not None:
+        warn_at_expansion(deferred)
+        parent = self._fsproxy_parents[0]
+        if deferred == "Series":
+            key = at_series_key(
+                key, expanding_index=parent._fsproxy_wrapped.index
+            )
+        parent.loc[key] = value
+
+
 _SeriesAtIndexer = make_intermediate_proxy_type(
     "_SeriesAtIndexer",
     cudf.core.series._SeriesAtIndexer,
     pd.core.indexing._AtIndexer,
+    additional_attributes={"__setitem__": _at_setitem},
 )
 
 
@@ -1305,6 +1356,7 @@ _AtIndexer = make_intermediate_proxy_type(
     "_AtIndexer",
     cudf.core.dataframe._DataFrameAtIndexer,
     pd.core.indexing._AtIndexer,
+    additional_attributes={"__setitem__": _at_setitem},
 )
 
 _iAtIndexer = make_intermediate_proxy_type(

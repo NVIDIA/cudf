@@ -1913,6 +1913,9 @@ TEST_F(StringsContainsTests, AnchorsMatchThompson)
   // Patterns with ^ before the first character and $ at the end run on the Glushkov engine.
   // Each result is compared with the Thompson engine, which is selected by setting
   // LIBCUDF_DISABLE_GLUSHKOV while the program is created (see create_thompson_program).
+  if (std::getenv(disable_glushkov_guard::name) != nullptr) {
+    GTEST_SKIP() << "LIBCUDF_DISABLE_GLUSHKOV is set so there is no Glushkov program to compare";
+  }
   auto input = cudf::test::strings_column_wrapper({"abc",
                                                    "xabc",
                                                    "abcx",

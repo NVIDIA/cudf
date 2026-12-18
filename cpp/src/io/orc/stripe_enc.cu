@@ -17,6 +17,7 @@
 #include <cudf/io/orc_types.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/logger.hpp>
+#include <cudf/strings/detail/gather.cuh>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -559,6 +560,10 @@ static __device__ uint32_t IntegerRLE(
 /**
  * @brief Store a group of strings as a single concatenated string
  *
+ * Threads copy long strings in groups, so each thread may read the `strenc->str_data` entries
+ * of other threads in its group. Callers can write those entries right before the call without a
+ * barrier, because the block scan here synchronizes the block before any copy.
+ *
  * @param[in] dst destination buffer
  * @param[in] strenc string encoder state
  * @param[in] len(t) string length (per thread)
@@ -574,9 +579,30 @@ static __device__ uint32_t store_string_data(
   uint32_t pos;
   uint32_t char_count;
   cub::BlockScan<uint32_t, block_size>(scan_storage).ExclusiveSum(len, pos, char_count);
-  // TBD: Might be more efficient to loop over 4 strings and copy 8 consecutive character at a time
-  // rather than have each thread to a memcpy
-  if (len > 0) { memcpy(dst + pos, strenc->str_data[t], len); }
+  // Tuned with the ORC writer benchmark on A100: per-thread copies are faster for strings under 16
+  // bytes; larger groups were slower for strings up to 128 bytes and barely faster above that.
+  constexpr uint32_t cooperative_min_bytes = 16;
+  constexpr uint32_t copy_group_size       = 8;
+  if (len != 0 && len < cooperative_min_bytes) { memcpy(dst + pos, strenc->str_data[t], len); }
+
+  // Each group of threads copies its long strings together
+  auto const copy_group =
+    cooperative_groups::tiled_partition<copy_group_size>(cooperative_groups::this_thread_block());
+  auto const out_chars        = reinterpret_cast<char*>(dst);
+  auto const alignment_offset = reinterpret_cast<std::uintptr_t>(out_chars) % sizeof(uint4);
+  auto long_strings           = copy_group.ballot(len >= cooperative_min_bytes);
+  while (long_strings != 0) {
+    auto const source    = __ffs(long_strings) - 1;
+    auto const out_start = static_cast<int64_t>(copy_group.shfl(pos, source));
+    cudf::strings::detail::copy_string_warp(strenc->str_data[t - copy_group.thread_rank() + source],
+                                            out_chars,
+                                            out_start,
+                                            out_start + copy_group.shfl(len, source),
+                                            alignment_offset,
+                                            copy_group.thread_rank(),
+                                            copy_group_size);
+    long_strings &= long_strings - 1;
+  }
   return char_count;
 }
 

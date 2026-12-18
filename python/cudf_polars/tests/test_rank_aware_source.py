@@ -16,6 +16,7 @@ from cudf_polars.containers import DataFrame
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph.io import _find_rank_aware_source
 from cudf_polars.streaming.rank_aware_source import RankAwareSource, SizedChunks
+from cudf_polars.testing.asserts import assert_gpu_result_equal
 from cudf_polars.utils.cuda_stream import get_cuda_stream
 
 # The scan-source classes below are defined in this test module. When shipped to
@@ -96,11 +97,9 @@ def test_rank_aware_source(engine: pl.GPUEngine):
         {"a": pl.Series([1, 2, 3, 4, 5], dtype=pl.Int8()), "b": [10, 20, 30, 40, 50]}
     )
     q = register_io_source(Source(df), schema={"a": pl.Int8, "b": pl.Int64})
-    assert_frame_equal(q.collect(engine=engine), df)
-    assert_frame_equal(q.select("a").collect(engine=engine), df.select("a"))
-    assert_frame_equal(
-        q.filter(pl.col("a") > 2).collect(engine=engine), df.filter(pl.col("a") > 2)
-    )
+    assert_gpu_result_equal(q, engine=engine)
+    assert_gpu_result_equal(q.select("a"), engine=engine)
+    assert_gpu_result_equal(q.filter(pl.col("a") > 2), engine=engine)
 
 
 def test_rank_aware_source_multi_chunk(engine: pl.GPUEngine):
@@ -120,7 +119,7 @@ def test_rank_aware_source_multi_chunk(engine: pl.GPUEngine):
 
     chunks = [pl.DataFrame({"a": [1, 2]}), pl.DataFrame({"a": [3, 4]})]
     q = register_io_source(MultiChunkSource(chunks), schema={"a": pl.Int64})
-    assert_frame_equal(q.collect(engine=engine), pl.DataFrame({"a": [1, 2, 3, 4]}))
+    assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.engine_params(["ray"])
@@ -150,8 +149,7 @@ def test_set_sorted_uneven_rank_chunks(streaming_engine_factory, ray_num_ranks) 
     assert engine.nranks == ray_num_ranks
     source = register_io_source(UnevenSource(), schema={"a": pl.Int64, "v": pl.Int64})
     q = source.set_sorted("a").group_by("a", maintain_order=True).agg(pl.col("v").sum())
-    expected = pl.DataFrame({"a": [1, 2, 3, 4, 5], "v": [10, 90, 50, 60, 70]})
-    assert_frame_equal(q.collect(engine=engine), expected)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_rank_aware_source_gpu_chunks(engine: pl.GPUEngine):
@@ -189,7 +187,7 @@ class PartitioningSource(RankAwareSource):
 def test_rank_aware_source_self_partition(engine: pl.GPUEngine):
     df = pl.DataFrame({"a": list(range(10))})
     q = register_io_source(PartitioningSource(df), schema={"a": pl.Int64})
-    assert_frame_equal(q.collect(engine=engine), df)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_sized_chunks_reports_count_and_iterates():

@@ -293,6 +293,8 @@ partition_cols : list, optional, default None
     Columns are partitioned in the order they are given.
     For remote filesystems, partition files are built in host memory and
     uploaded concurrently.
+    At least one physical index field must remain outside the partition keys
+    when writing index-only frames with PyArrow.
 partition_file_name : str, optional, default None
     File name to use for partitioned datasets. Different partitions
     will be written to different directories, but all files will

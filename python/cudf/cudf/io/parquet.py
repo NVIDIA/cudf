@@ -1674,7 +1674,60 @@ def _pyarrow_destination(path, filesystem, storage_options):
     return _parquet_fsspec_path(path, storage_options)
 
 
-def _existing_parquet_index_fields(path, filesystem, df, options, metadata):
+def _parquet_partition_sizes(df, names, partitioning):
+    """Count rows by Arrow's output directory and filename prefix."""
+    import pyarrow.dataset as ds
+
+    counts = {("", ""): len(df)}
+    if partitioning:
+        # Group the original columns. DataFrame.groupby converts valid NaNs
+        # to nulls, which Arrow writes to a different partition.
+        fields = partitioning.schema.names
+        cols = [df.index._columns[names.index(n)] for n in fields]
+        with access_columns(*cols, mode="read", scope="internal"):
+            keys = plc.Table([col.plc_column for col in cols])
+            include = plc.types.NullPolicy.INCLUDE
+            groups, sizes = plc.groupby.GroupBy(keys, include).aggregate(
+                [
+                    plc.groupby.GroupByRequest(
+                        cols[0].plc_column, [plc.aggregation.count(include)]
+                    )
+                ]
+            )
+        columns = (
+            ColumnBase.create(key, col.dtype).to_arrow()
+            for key, col in zip(groups.columns(), cols, strict=True)
+        )
+        counts = defaultdict(int)
+        for values, number in zip(
+            zip(*columns, strict=True),
+            sizes[0].columns()[0].to_arrow().to_pylist(),
+            strict=True,
+        ):
+            expression = reduce(
+                operator.and_,
+                (
+                    ds.field(name) == key
+                    if key.is_valid
+                    else ds.field(name).is_null()
+                    for name, key in zip(fields, values, strict=True)
+                ),
+            )
+            directory, prefix = partitioning.format(expression)
+            if any(
+                part.startswith(("_", "."))
+                for part in [*directory.split("/"), prefix]
+            ):
+                raise _UnsafeWriteError(
+                    "Cannot write an index level to a hidden partition"
+                )
+            counts[directory, prefix] += number
+    return counts
+
+
+def _existing_parquet_index_fields(
+    path, filesystem, df, partitioning, options, metadata
+):
     import pyarrow.dataset as ds
 
     delete = (
@@ -1683,7 +1736,7 @@ def _existing_parquet_index_fields(path, filesystem, df, options, metadata):
         and options.get("create_dir", True)
     )
     names = metadata["index_columns"]
-    sizes = {("", ""): len(df)}
+    sizes = _parquet_partition_sizes(df, names, partitioning)
     template = options.get("basename_template")
     if (
         not df._num_columns
@@ -1713,6 +1766,9 @@ def _existing_parquet_index_fields(path, filesystem, df, options, metadata):
         numbered = re.compile(
             rf"{re.escape(before)}(0|[1-9][0-9]*){re.escape(after)}\Z"
         )
+        open_files = options.get("max_open_files")
+        if open_files is None:
+            open_files = 1024  # pyarrow.dataset.write_dataset default
     # Supplying a schema prevents discovery from reading an obsolete footer.
     dataset = ds.dataset(
         path, filesystem=filesystem, format="parquet", schema=pa.schema([])
@@ -1733,6 +1789,16 @@ def _existing_parquet_index_fields(path, filesystem, df, options, metadata):
             if number * rows_per_file < rows:
                 # Even without eviction Arrow must replace this fragment.
                 continue
+            if (
+                len(sizes) > 1
+                and 0 < open_files < required_files
+                and number < rows
+            ):
+                # Reopening an evicted partition advances the file number
+                # even when the previous file did not reach its row limit.
+                raise _UnsafeWriteError(
+                    f"Reopening a partition may overwrite surviving fragment {relative!r}"
+                )
         schema = fragment.physical_schema
         stored = schema.pandas_metadata or {}
         fields = stored.get("index_columns", [])
@@ -1835,12 +1901,20 @@ def _index_only_parquet_table(df, index, partition_fields, flavor):
 def _parquet_index_table(
     df,
     index,
+    partition_cols,
     directory,
     filesystem,
     options,
 ):
+    import pyarrow.dataset as ds
+
     schema = options.get("schema")
-    fields = []
+    partitioning = partition_cols or options.get("partitioning")
+    fields = (
+        partitioning.schema.names
+        if isinstance(partitioning, ds.Partitioning)
+        else partitioning or []
+    )
     table = (
         df.to_arrow(preserve_index=index)
         if df._num_columns
@@ -1853,16 +1927,39 @@ def _parquet_index_table(
     if not names or isinstance(names[0], dict):
         return table
 
+    if len(df) and partitioning:
+        if set(names).issubset(fields) or (
+            len(names) == 1
+            and ("__index_level_0__" in fields or "index" in fields)
+        ):
+            raise _UnsafeWriteError(
+                "An index-only Parquet dataset needs at least one non-partition field "
+                "to preserve its rows"
+            )
+        if not set(fields).issubset(names):
+            raise _UnsafeWriteError("Missing Parquet partition field")
+        if not isinstance(partitioning, ds.Partitioning):
+            partitioning = ds.partitioning(
+                table.select(fields).schema,
+                flavor="hive"
+                if partition_cols
+                else options.get("partitioning_flavor"),
+            )
     surviving = None
     if len(df):
         surviving = _existing_parquet_index_fields(
-            directory, filesystem, df, options, metadata
+            directory, filesystem, df, partitioning, options, metadata
         )
     # pandas and cuDF can use different physical names for the same index.
     row_index = df.index
     target = names
     if surviving is not None:
         target, previous = surviving
+        if any(
+            a != b and (a in fields or b in fields)
+            for a, b in zip(names, target, strict=True)
+        ):
+            raise _UnsafeWriteError("Cannot rename a Parquet partition field")
     elif isinstance(row_index, RangeIndex) or (
         not isinstance(row_index, MultiIndex) and row_index.name is None
     ):
@@ -2221,14 +2318,12 @@ def to_parquet(
             and df.index.name is not None
             and index is not False
         )
-        if index_only and partitioning:
-            raise _UnsafeWriteError(
-                "Index-only Parquet datasets cannot use partitioning"
-            )
         if index_only or named_range:
             import pyarrow.dataset as ds
             import pyarrow.fs as fs
 
+            if isinstance(partition_cols, str):
+                partition_cols = [partition_cols]
             directory = file = False
             if isinstance(path, str):
                 if isinstance(filesystem, fs.FileSystem):
@@ -2274,6 +2369,7 @@ def to_parquet(
             pa_table = _parquet_index_table(
                 df,
                 index,
+                partition_cols,
                 path if directory else None,
                 filesystem,
                 kwargs,

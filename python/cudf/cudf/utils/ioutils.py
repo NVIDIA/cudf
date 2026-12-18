@@ -215,6 +215,8 @@ case_sensitive_names : boolean, default True
     matched case-sensitively against the column names in Parquet schema.
     Otherwise, if there are multiple case-insensitive matches, the first
     matched column from the Parquet schema is selected.
+    With ``allow_mismatched_pq_schemas``, an error is raised if the
+    case-insensitive match is ambiguous in any file.
 prefetch_options : dict, default None
     WARNING: This is an experimental feature and may be removed at any
     time without warning or deprecation period.

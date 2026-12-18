@@ -16,25 +16,6 @@ if not LOADED:
 pd = xpd._fsproxy_slow
 
 
-@pytest.mark.parametrize("box", ["dict", "matrix"])
-@pytest.mark.parametrize("dtype", [None, "float64", ">f8"])
-@pytest.mark.parametrize("input_dtype", [">f8", ">i4"])
-def test_host_array_byteorder_survives_column_selection(
-    box, dtype, input_dtype, monkeypatch
-):
-    values = np.array([1, 256], dtype=input_dtype)
-    data = {"a": values} if box == "dict" else values[:, None]
-    with disable_module_accelerator():
-        expected = pd.DataFrame(data, dtype=dtype)
-    with monkeypatch.context() as patch:
-        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        actual = xpd.DataFrame(data, dtype=dtype)
-        selected = actual[list(expected.columns)]
-        assert isinstance(selected._fsproxy_wrapped, cudf.DataFrame)
-    with disable_module_accelerator():
-        assert_eq(selected._fsproxy_slow, expected[expected.columns])
-
-
 @pytest.mark.parametrize("dtype", [">i4", ">i8", ">f8"])
 @pytest.mark.parametrize("box", ["series", "frame", "dict"])
 def test_non_native_byteorder_constructor(dtype, box, monkeypatch):

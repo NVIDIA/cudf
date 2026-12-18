@@ -10,15 +10,21 @@ from cudf.testing import assert_eq
 
 
 @pytest.mark.parametrize("box", ["dict", "matrix"])
-@pytest.mark.parametrize("dtype", [None, "float64"])
+@pytest.mark.parametrize("dtype", [None, "float64", ">f8"])
 @pytest.mark.parametrize("compatible", [False, True])
-def test_non_native_host_array_constructor(box, dtype, compatible):
-    values = np.array([1.0, np.nan, 256.0], dtype=">f8")
+@pytest.mark.parametrize(
+    "input_dtype,values", [(">i4", [1, 256]), (">f8", [1.0, np.nan, 256.0])]
+)
+def test_non_native_host_array_constructor(
+    box, dtype, compatible, input_dtype, values
+):
+    values = np.array(values, dtype=input_dtype)
     data = {"a": values} if box == "dict" else values[:, None]
     with cudf.option_context("mode.pandas_compatible", compatible):
         actual = cudf.DataFrame(data, dtype=dtype)
         expected = pd.DataFrame(data, dtype=dtype)
         assert_eq(actual, expected)
+        assert_eq(actual[list(expected.columns)], expected[expected.columns])
 
 
 @pytest.mark.parametrize("box", ["frame", "series"])

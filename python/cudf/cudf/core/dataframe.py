@@ -1712,6 +1712,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         6  6  6  6
         8  8  8  8
         """
+        return self._getitem_with_selection(arg)[0]
+
+    def _getitem_with_selection(self, arg):
+        """Return the result and whether the key explicitly selected columns."""
         if _is_scalar_or_zero_d_array(arg) or isinstance(arg, tuple):
             if isinstance(arg, tuple) and any(
                 isinstance(k, slice) for k in arg
@@ -1749,10 +1753,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 out.index = self.index
                 out.name = arg
                 self._propagate_metadata(out)
-            return out
+            return out, True
 
         elif isinstance(arg, slice):
-            return self._slice(arg)
+            return self._slice(arg), False
 
         elif can_convert_to_column(arg):
             mask = arg
@@ -1760,11 +1764,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 dtype = None
                 mask = pd.Series(mask, dtype=dtype)
             if getattr(mask.dtype, "kind", None) == "b":
-                return self._apply_boolean_mask(BooleanMask(mask, len(self)))
+                return self._apply_boolean_mask(
+                    BooleanMask(mask, len(self))
+                ), False
             else:
-                return self._get_columns_by_label(mask)
+                return self._get_columns_by_label(mask), True
         elif isinstance(arg, DataFrame):
-            return self.where(arg)
+            return self.where(arg), False
         else:
             raise TypeError(
                 f"__getitem__ on type {type(arg)} is not supported"

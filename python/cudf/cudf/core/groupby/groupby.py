@@ -1299,6 +1299,9 @@ class GroupBy(Serializable, Reducible, Scannable):
             and len(self.grouping.bin_labels) > len(result_index)
         )
         data = {}
+        empty_bin_values = (
+            {} if has_empty_bins and self._selection is not None else None
+        )
         for col_name, aggs, cols, orig_dtype in zip(
             column_names,
             included_aggregations,
@@ -1423,6 +1426,15 @@ class GroupBy(Serializable, Reducible, Scannable):
                 if cast_dtype is not None:
                     result_col = result_col.astype(cast_dtype)
                 data[key] = result_col
+                if empty_bin_values is not None:
+                    if agg_kind in {"COUNT", "SIZE", "NUNIQUE", "SUM"}:
+                        empty_bin_values[key] = (
+                            pd.Timedelta(0)
+                            if result_col.dtype.kind == "m"
+                            else 0
+                        )
+                    elif agg_kind == "PRODUCT":
+                        empty_bin_values[key] = 1
         # Preserve the column axis label-dtype/level_names from the source
         # DataFrame so that aggregations such as ``nunique`` keep the column
         # axis name (matching pandas behavior).
@@ -1557,6 +1569,21 @@ class GroupBy(Serializable, Reducible, Scannable):
             # the output, regardless of ``as_index``.
             return self._mimic_pandas_order(result)
 
+        if empty_bin_values is not None:
+            labels = self.grouping.bin_labels
+            observed = result.index
+            result = result._align_to_index(
+                labels, how="right", sort=False, allow_non_unique=True
+            )
+            if empty_bin_values:
+                # Fill only newly inserted bins. Observed groups can have
+                # missing values, including NaN from opposite infinities.
+                keep = labels._column.isin(observed._column)
+                for key, value in empty_bin_values.items():
+                    result._data[key] = result._data[key].where(
+                        keep, value, inplace=True
+                    )
+            result.index = labels.copy(deep=False)
         return result
 
     def _reduce_numeric_only(self, op: str):
@@ -3958,13 +3985,23 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
         return self[columns].agg(op)
 
     def __getitem__(self, key):
+        from cudf.core.resample import _ResampleGrouping
+
+        # A column selection is a GroupBy, but its bin labels still include
+        # empty groups not represented among the observed keys.
         new = self.obj[key].groupby(
-            by=self.grouping.keys,
+            by=self.grouping
+            if isinstance(self.grouping, _ResampleGrouping)
+            else self.grouping.keys,
             dropna=self._dropna,
             sort=self._sort,
             group_keys=self._group_keys,
             as_index=self._as_index,
         )
+        if isinstance(new.grouping, _ResampleGrouping):
+            # GroupBy copied the grouping. Every selected column, including
+            # an explicit on= key, is now a value column.
+            new.grouping._named_columns.clear()
         # Track explicit column selection so include_groups=False does not
         # strip columns the user explicitly asked for (matches pandas
         # behavior of returning group-key columns when reselected).

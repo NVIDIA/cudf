@@ -453,7 +453,7 @@ class parquet_filter_normalizer : public parquet::detail::parquet_filter_normali
                             table_metadata const& metadata,
                             std::vector<SchemaElement> const& schema_tree,
                             cudf::io::parquet_reader_options const& options,
-                            bool case_sensitive_names);
+                            parquet::detail::column_path_resolver const& resolver);
 
   using parquet::detail::parquet_filter_normalizer::visit;
 

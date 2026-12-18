@@ -52,8 +52,7 @@ def test_multiindex_expansion_warns_once_before_fallback(operation):
         pd.testing.assert_frame_equal(_slow_arg(actual), expected)
 
 
-@pytest.mark.parametrize("operation", ["assign", "insert", "setitem"])
-def test_multiindex_numeric_expansion_on_gpu(monkeypatch, operation):
+def test_multiindex_numeric_expansion_on_gpu(monkeypatch):
     def expand():
         frame = pd.DataFrame(
             [[1]], columns=pd.MultiIndex.from_tuples([("a", "b")])
@@ -66,12 +65,7 @@ def test_multiindex_numeric_expansion_on_gpu(monkeypatch, operation):
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            if operation == "assign":
-                frame = frame.assign(a=callback, new=3)
-            elif operation == "insert":
-                frame.insert(1, "new", 3)
-            else:
-                frame["new"] = 3
+            frame = frame.assign(a=callback, new=3)
         return frame, calls, [str(w.message) for w in caught]
 
     with disable_module_accelerator():

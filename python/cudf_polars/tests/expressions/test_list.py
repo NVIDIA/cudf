@@ -19,15 +19,17 @@ from cudf_polars.utils.versions import POLARS_VERSION_LT_21
 
 
 @pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
-def test_as_list_issue_example(engine: pl.GPUEngine) -> None:
+def test_as_list_columns_and_scalars(engine: pl.GPUEngine) -> None:
     lf = pl.LazyFrame({"a": [7, -7, 5, 10, 11], "b": [2, 2, -3, 4, -6]})
-    assert_gpu_result_equal(lf.select(pl.list("a", "b")), engine=engine)
-
-
-@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
-def test_as_list_single_input(engine: pl.GPUEngine) -> None:
-    lf = pl.LazyFrame({"a": [1, 2, 3]})
-    assert_gpu_result_equal(lf.select(pl.list("a")), engine=engine)
+    query = lf.select(
+        pl.list("a", "b").alias("columns"),
+        pl.list("a").alias("single_input"),
+        pl.list("a", pl.lit(9)).alias("trailing_literal"),
+        pl.list(pl.lit(9), "a").alias("leading_literal"),
+        pl.list("b", pl.col("a").sum()).alias("trailing_reduction"),
+        pl.list(pl.col("a").sum(), "b").alias("leading_reduction"),
+    )
+    assert_gpu_result_equal(query, engine=engine)
 
 
 @pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
@@ -35,24 +37,21 @@ def test_as_list_single_input(engine: pl.GPUEngine) -> None:
     "values",
     [[1, 2, 3], [1, None, 3], [None, None, None]],
 )
-def test_as_list_coerces_inputs(engine: pl.GPUEngine, values: list[int | None]) -> None:
-    lf = pl.LazyFrame({"a": pl.Series(values, dtype=pl.Int64), "b": [1.5, 2.5, 3.5]})
-    assert_gpu_result_equal(lf.select(pl.list("a", "b")), engine=engine)
-
-
-@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
-@pytest.mark.parametrize(
-    "values",
-    [[1, None, 3], [None, None, None]],
-)
-def test_as_list_null_elements(engine: pl.GPUEngine, values: list[int | None]) -> None:
+def test_as_list_nullable_inputs(
+    engine: pl.GPUEngine, values: list[int | None]
+) -> None:
     lf = pl.LazyFrame(
         {
             "a": pl.Series(values, dtype=pl.Int64),
             "b": [4, 5, 6],
+            "c": [1.5, 2.5, 3.5],
         }
     )
-    assert_gpu_result_equal(lf.select(pl.list("a", "b")), engine=engine)
+    query = lf.select(
+        pl.list("a", "b").alias("same_dtype"),
+        pl.list("a", "c").alias("coerced"),
+    )
+    assert_gpu_result_equal(query, engine=engine)
 
 
 @pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
@@ -136,31 +135,12 @@ def test_as_list_rejects_temporal_to_string_coercion(
 
 
 @pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
-def test_as_list_scalar_broadcast(engine: pl.GPUEngine) -> None:
-    lf = pl.LazyFrame({"a": [1, 2, 3, 4, 5]})
-    assert_gpu_result_equal(lf.select(pl.list(pl.col("a"), pl.lit(9))), engine=engine)
-    assert_gpu_result_equal(lf.select(pl.list(pl.lit(9), pl.col("a"))), engine=engine)
-
-
-@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
 def test_as_list_scalar_only(engine: pl.GPUEngine) -> None:
     lf = pl.LazyFrame({"a": [1, 2, 3]})
     assert_gpu_result_equal(lf.select(pl.list(pl.lit(1), pl.lit(2))), engine=engine)
     assert_gpu_result_equal(
         lf.with_columns(result=pl.list(pl.lit(1), pl.lit(2))), engine=engine
     )
-
-
-@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
-def test_as_list_reduction_scalar(engine: pl.GPUEngine) -> None:
-    lf = pl.LazyFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]})
-    assert_gpu_result_equal(lf.select(pl.list("b", pl.col("a").sum())), engine=engine)
-
-
-@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
-def test_as_list_leading_reduction_broadcast(engine: pl.GPUEngine) -> None:
-    lf = pl.LazyFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]})
-    assert_gpu_result_equal(lf.select(pl.list(pl.col("a").sum(), "b")), engine=engine)
 
 
 @pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")

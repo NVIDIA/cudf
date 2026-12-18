@@ -196,6 +196,9 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
             # tuple arguments to index into MultiIndex dataframes.
             try:
                 return self._getitem_tuple_arg(arg)
+            except pd.errors.UnsortedIndexError:
+                # An invalid column slice must not be retried as a row lookup.
+                raise
             except _RowLabelKeyError as e:
                 # A genuine row-label miss must raise, not retry positionally.
                 raise KeyError(*e.args) from None
@@ -1713,6 +1716,31 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         8  8  8  8
         """
         if _is_scalar_or_zero_d_array(arg) or isinstance(arg, tuple):
+            if (
+                PANDAS_GE_31
+                and self._data.multiindex
+                and isinstance(arg, tuple)
+                and any(
+                    isinstance(key, (slice, list, np.ndarray)) for key in arg
+                )
+            ):
+                columns = self._data.to_pandas_index
+                assert isinstance(columns, pd.MultiIndex)
+                positions = columns.get_locs(arg)
+                selected_columns = columns[positions]
+                fixed_levels = [
+                    level
+                    for level, key in enumerate(arg)
+                    if not isinstance(key, (slice, list, np.ndarray))
+                ]
+                if fixed_levels:
+                    selected_columns = selected_columns.droplevel(fixed_levels)
+                result = self.iloc[:, positions]
+                # Selecting all columns on an empty frame can return self.
+                if result is self:
+                    result = self.copy(deep=False)
+                result.columns = selected_columns
+                return result
             if isinstance(arg, tuple) and any(
                 isinstance(k, slice) for k in arg
             ):
@@ -3390,15 +3418,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 f"Length mismatch: expected {len(other)} elements, "
                 f"got {len(self)} elements"
             )
-        self._data = ColumnAccessor(
-            data=dict(zip(other.names, self._columns, strict=True)),
-            multiindex=other.multiindex,
-            rangeindex=other.rangeindex,
-            level_names=other.level_names,
-            label_dtype=other.label_dtype,
-            level_dtypes=other._level_dtypes,
-            verify=False,
-        )
+        self._data = other._from_columns_like_self(self._columns, verify=False)
 
     @_performance_tracking
     def reindex(

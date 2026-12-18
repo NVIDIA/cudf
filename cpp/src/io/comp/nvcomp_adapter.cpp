@@ -106,6 +106,20 @@ namespace {
     CUDF_FAIL("Unsupported compression type: " + compression_type_name(compression)); \
   } while (0)
 
+/**
+ * @brief Options for nvCOMP GZIP decompression
+ *
+ * nvCOMP's hardware Decompression Engine fails on a GZIP chunk that holds more than one member
+ * (seen on GB300), so GZIP always uses the CUDA backend, whatever `LIBCUDF_HW_DECOMPRESSION` says.
+ * The temporary size queries use the same options as the decompression itself.
+ */
+[[nodiscard]] nvcompBatchedGzipDecompressOpts_t gzip_decompress_opts()
+{
+  auto opts    = nvcompBatchedGzipDecompressDefaultOpts;
+  opts.backend = NVCOMP_DECOMPRESS_BACKEND_CUDA;
+  return opts;
+}
+
 // Dispatcher for nvcompBatched<format>DecompressGetTempSize
 auto batched_decompress_get_temp_size(compression_type compression,
                                       size_t num_chunks,
@@ -152,7 +166,7 @@ auto batched_decompress_get_temp_size(compression_type compression,
                                           stream.get(),
                                           num_chunks,
                                           max_uncompressed_chunk_bytes,
-                                          nvcompBatchedGzipDecompressDefaultOpts,
+                                          gzip_decompress_opts(),
                                           temp_bytes,
                                           max_total_uncompressed_bytes);
     default: UNSUPPORTED_COMPRESSION(compression);
@@ -235,18 +249,17 @@ auto batched_decompress_async(compression_type compression,
         device_statuses,
         stream.get());
     case compression_type::GZIP:
-      return nvcompBatchedGzipDecompressAsync(
-        device_compressed_chunk_ptrs,
-        device_compressed_chunk_bytes,
-        device_uncompressed_buffer_bytes,
-        device_uncompressed_chunk_bytes,
-        num_chunks,
-        device_temp_ptr,
-        temp_bytes,
-        device_uncompressed_chunk_ptrs,
-        with_backend(nvcompBatchedGzipDecompressDefaultOpts, use_hw_decompression),
-        device_statuses,
-        stream.get());
+      return nvcompBatchedGzipDecompressAsync(device_compressed_chunk_ptrs,
+                                              device_compressed_chunk_bytes,
+                                              device_uncompressed_buffer_bytes,
+                                              device_uncompressed_chunk_bytes,
+                                              num_chunks,
+                                              device_temp_ptr,
+                                              temp_bytes,
+                                              device_uncompressed_chunk_ptrs,
+                                              gzip_decompress_opts(),
+                                              device_statuses,
+                                              stream.get());
     default: UNSUPPORTED_COMPRESSION(compression);
   }
 }
@@ -507,7 +520,7 @@ auto batched_decompress_get_temp_size_sync(compression_type compression,
                                                         max_uncompressed_chunk_bytes,
                                                         temp_bytes,
                                                         max_total_uncompressed_bytes,
-                                                        nvcompBatchedGzipDecompressDefaultOpts,
+                                                        gzip_decompress_opts(),
                                                         device_statuses,
                                                         stream);
     default: UNSUPPORTED_COMPRESSION(compression);

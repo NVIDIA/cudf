@@ -90,8 +90,16 @@ def test_divide_decimal_default_rounding_is_half_up(type_id):
     got = plc.fixed_point.math_ops.divide_decimal(
         lhs, rhs, lhs.type(), NULLIFY
     )
+    got_column_scalar = plc.fixed_point.math_ops.divide_decimal_column_scalar(
+        lhs, _scalar("2", type_id, 0), lhs.type(), NULLIFY
+    )
+    got_scalar_column = plc.fixed_point.math_ops.divide_decimal_scalar_column(
+        _scalar("0.5", type_id, 1), rhs, lhs.type(), NULLIFY
+    )
 
     assert _values(got) == _expect(["0.3"])
+    assert _values(got_column_scalar) == _expect(["0.3"])
+    assert _values(got_scalar_column) == _expect(["0.3"])
 
 
 @pytest.mark.parametrize(
@@ -257,18 +265,35 @@ def test_divide_decimal_empty(type_id):
 
     output_type = plc.DataType(plc.TypeId.DECIMAL64, -4)
 
-    got = plc.fixed_point.math_ops.divide_decimal(
-        lhs, rhs, output_type, NULLIFY
-    )
+    scalar = _scalar("1.0", type_id, 1)
 
-    assert got.size() == 0
-    assert got.type() == output_type
+    for got in (
+        plc.fixed_point.math_ops.divide_decimal(
+            lhs, rhs, output_type, NULLIFY
+        ),
+        plc.fixed_point.math_ops.divide_decimal_column_scalar(
+            lhs, scalar, output_type, NULLIFY
+        ),
+        plc.fixed_point.math_ops.divide_decimal_scalar_column(
+            scalar, rhs, output_type, NULLIFY
+        ),
+    ):
+        assert got.size() == 0
+        assert got.type() == output_type
+
+
+def test_divide_decimal_size_mismatch(type_id):
+    lhs = _column(["1.00", "2.00"], type_id, 2)
+    rhs = _column(["1"], type_id, 0)
+
+    with pytest.raises(RuntimeError, match="Column sizes must match"):
+        plc.fixed_point.math_ops.divide_decimal(lhs, rhs, lhs.type(), NULLIFY)
 
 
 def test_divide_decimal_propagate(type_id):
-    # Null inputs are not errors
+    # Null inputs are not errors, even over a zero divisor
     lhs = _column(["1.00", None, "3.00"], type_id, 2)
-    rhs = _column(["2", "1", None], type_id, 0)
+    rhs = _column(["2", "0", None], type_id, 0)
     got = plc.fixed_point.math_ops.divide_decimal(
         lhs, rhs, lhs.type(), PROPAGATE
     )
@@ -310,6 +335,12 @@ def test_divide_decimal_propagate_scalars(type_id):
         plc.fixed_point.math_ops.divide_decimal_scalar_column(
             one, col, col.type(), PROPAGATE
         )
+
+    # A null dividend is not an error, even over a zero divisor
+    got = plc.fixed_point.math_ops.divide_decimal_scalar_column(
+        _invalid_scalar(type_id, 0), col, col.type(), PROPAGATE
+    )
+    assert _values(got) == [None, None]
 
 
 @pytest.mark.parametrize(

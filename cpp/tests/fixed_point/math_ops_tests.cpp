@@ -106,10 +106,10 @@ TYPED_TEST(FixedPointDivideDecimalTest, Nulls)
   using T          = TypeParam;
   auto const scale = numeric::scale_type{-2};
 
-  // 10.00 / 2.00 = 5.00, null / 3.00 = null, 30.00 / null = null, null / null = null,
+  // 10.00 / 2.00 = 5.00, null / 0.00 = null, 30.00 / null = null, null / null = null,
   // 50.00 / 2.50 = 20.00
   auto const lhs      = fp_wrapper<T>{{1000, 2000, 3000, 4000, 5000}, {1, 0, 1, 0, 1}, scale};
-  auto const rhs      = fp_wrapper<T>{{200, 300, 400, 500, 250}, {1, 1, 0, 0, 1}, scale};
+  auto const rhs      = fp_wrapper<T>{{200, 0, 400, 500, 250}, {1, 1, 0, 0, 1}, scale};
   auto const expected = fp_wrapper<T>{{500, 0, 0, 0, 2000}, {1, 0, 0, 0, 1}, scale};
 
   auto const result = cudf::divide_decimal(lhs, rhs, decimal_type<T>(scale), nullify);
@@ -128,7 +128,7 @@ TYPED_TEST(FixedPointDivideDecimalTest, Nulls)
     fp_wrapper<T>({0, 1500, 0, 2500}, {0, 1, 0, 1}, scale),
     *cudf::divide_decimal(lhs_slice, *two, decimal_type<T>(scale), nullify));
 
-  // Null inputs are not errors
+  // Null inputs are not errors, even over a zero divisor
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     expected, *cudf::divide_decimal(lhs, rhs, decimal_type<T>(scale), propagate));
 }
@@ -248,6 +248,16 @@ TYPED_TEST(FixedPointDivideDecimalTest, RoundingTies)
     half_up, *cudf::divide_decimal(lhs, rhs, type, nullify, cudf::rounding_method::HALF_UP));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     half_even, *cudf::divide_decimal(lhs, rhs, type, nullify, cudf::rounding_method::HALF_EVEN));
+
+  // The default rounding method is HALF_UP: 2.5 / 1 = 3, -2.5 / 1 = -3, 1 / 2 = 1, 1 / -2 = -1
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(half_up, *cudf::divide_decimal(lhs, rhs, type, nullify));
+  auto const one    = cudf::make_fixed_point_scalar<T>(1, scale);
+  auto const halves = fp_wrapper<T>{{25, -25}, numeric::scale_type{-1}};
+  auto const twos   = fp_wrapper<T>{{2, -2}, scale};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(fp_wrapper<T>({3, -3}, scale),
+                                 *cudf::divide_decimal(halves, *one, type, nullify));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(fp_wrapper<T>({1, -1}, scale),
+                                 *cudf::divide_decimal(*one, twos, type, nullify));
 }
 
 TYPED_TEST(FixedPointDivideDecimalTest, DivideByZeroIsNull)
@@ -473,6 +483,10 @@ TYPED_TEST(FixedPointDivideDecimalTest, AllNullColumnGivesAllNulls)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *cudf::divide_decimal(all_null, *scalar, type, nullify));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *cudf::divide_decimal(*scalar, all_null, type, nullify));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *cudf::divide_decimal(all_null, valid, type, propagate));
+
+  // Null dividends are not errors, even over a zero divisor
+  auto const zero = cudf::make_fixed_point_scalar<T>(0, scale);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *cudf::divide_decimal(all_null, *zero, type, propagate));
 }
 
 TYPED_TEST(FixedPointDivideDecimalTest, RescaledDividendAround64Bits)

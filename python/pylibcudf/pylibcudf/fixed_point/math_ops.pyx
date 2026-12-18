@@ -69,7 +69,8 @@ cpdef Column divide_decimal(
     lhs : Column
         The dividend column. Must be a decimal type.
     rhs : Column
-        The divisor column. Must be a decimal type, of any width and scale.
+        The divisor column. Must be a decimal type, of any width and scale, with
+        the same size as ``lhs``.
     output_type : DataType
         The decimal type and scale of the result. A row has an error if its
         quotient has more digits than this type can hold, or if its divisor is
@@ -97,7 +98,8 @@ cpdef Column divide_decimal(
     TypeError
         If either operand or ``output_type`` is None or is not a decimal type.
     RuntimeError
-        If ``policy`` is ErrorPolicy.PROPAGATE and any row has an error.
+        If ``lhs`` and ``rhs`` have different sizes, or if ``policy`` is
+        ErrorPolicy.PROPAGATE and any row has an error.
     """
     _check_decimal(lhs, "Left")
     _check_decimal(rhs, "Right")

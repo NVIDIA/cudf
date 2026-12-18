@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import cupy as cp
@@ -466,3 +466,17 @@ def test_loc_zero_dim_array():
 
     assert_eq(psr[np.array(0)], gsr[np.array(0)])
     assert_eq(psr[np.array([0])[0]], gsr[np.array([0])[0]])
+
+
+def test_multiindex_tuple_with_bounded_slice():
+    index = pd.MultiIndex.from_product([[2000, 2001], [3, 4, 5]])
+    source = pd.Series(range(len(index)), index=index)
+    series = cudf.from_pandas(source)
+    key = (2000, slice(3, 4))
+    for obj in (source, series):
+        with pytest.raises(
+            TypeError, match="Expected label or tuple of labels"
+        ):
+            obj[key]
+    assert_eq(series.loc[key], source.loc[key])
+    assert_eq(series[2000, :], source[2000, :])

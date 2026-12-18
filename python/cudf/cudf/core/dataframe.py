@@ -192,6 +192,11 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
     def __getitem__(self, arg):
         indexing_utils.check_dict_or_set_indexers(arg)
         if isinstance(self._frame.index, MultiIndex):
+            if isinstance(arg, tuple) and len(arg) > 2:
+                # A DataFrame has two axes. A longer tuple indexes row levels.
+                return self._getitem_tuple_arg(
+                    (arg, slice(None)), per_level=True
+                )
             # This try/except block allows the use of pandas-like
             # tuple arguments to index into MultiIndex dataframes.
             try:
@@ -203,6 +208,16 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 # A genuine row-label miss must raise, not retry positionally.
                 raise KeyError(*e.args) from None
             except (TypeError, KeyError, IndexError, ValueError):
+                # Nested row tuples and column masks specify both axes.
+                if (
+                    isinstance(arg, tuple)
+                    and len(arg) == 2
+                    and (
+                        isinstance(arg[0], tuple)
+                        or MultiIndex._is_row_mask(arg[1])
+                    )
+                ):
+                    raise
                 # Retry treating ``arg`` as a row-only key that selects across
                 # the MultiIndex levels (e.g. ``df.loc[("a", "b")]`` matching
                 # the first two index levels), with all columns selected via
@@ -288,8 +303,17 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     return result
                 try:
                     result = columns_df.index._get_row_major(
-                        columns_df, row_arg, per_level=per_level
+                        columns_df,
+                        row_arg,
+                        per_level=per_level
+                        or (
+                            PANDAS_GE_31
+                            and isinstance(row_arg, tuple)
+                            and any(is_list_like(key) for key in row_arg)
+                        ),
                     )
+                except pd.errors.UnsortedIndexError:
+                    raise
                 except KeyError as e:
                     # Tag a row-label miss so __getitem__ raises instead of
                     # retrying it as a positional/column lookup.

@@ -8706,7 +8706,7 @@ TEST_F(ParquetReaderTest, CorruptPlainStringLengthThrows)
         if (dict_output && !dict) { continue; }
         SCOPED_TRACE(dict_output);
         auto good_opts = delta_fixture_reader_options(good, 0, std::nullopt);
-        good_opts.enable_output_dict_columns(dict_output);
+        if (dict_output) { good_opts.set_dict32_encoded_columns({}); }
         auto const result = cudf::io::read_parquet(good_opts);
         auto const col    = result.tbl->view().column(0);
         if (dict_output) {
@@ -8723,7 +8723,7 @@ TEST_F(ParquetReaderTest, CorruptPlainStringLengthThrows)
           std::memcpy(plain.data() + target_pos, &bad, sizeof(bad));
           auto const file = make_file();
           auto opts       = delta_fixture_reader_options(file, 0, std::nullopt);
-          opts.enable_output_dict_columns(dict_output);
+          if (dict_output) { opts.set_dict32_encoded_columns({}); }
           try {
             cudf::io::read_parquet(opts);
             FAIL() << "Expected a malformed string length to throw";

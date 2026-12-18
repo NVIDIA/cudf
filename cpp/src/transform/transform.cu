@@ -773,7 +773,7 @@ std::unique_ptr<table> compute_table_jit(
                                                            fragments,
                                                            table,
                                                                {},
-                                                           jit::udf_entry_point,
+                                                           jit::ast_function_name,
                                                            stream,
                                                            mr);
   auto compiled = get_user_fragment("cudf_row_ir.cu", args.udf.c_str(), {}, {}, {}, true);
@@ -902,7 +902,7 @@ transform_program::transform_program(
                                                            fragments,
                                                            table,
                                                                {},
-                                                           jit::udf_entry_point,
+                                                           jit::ast_function_name,
                                                            stream,
                                                            mr);
   auto compiled = get_user_fragment("cudf_row_ir.cu", args.udf.c_str(), {}, {}, {}, true);

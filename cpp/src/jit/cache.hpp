@@ -121,7 +121,10 @@ rtcx::blob get_kernel_fragment(std::string const& name,
                                std::span<char const* const> headers,
                                std::string const& kernel_instance);
 
-/// @brief Gets a forwarding adapter, or null if the UDF already exports target_symbol.
+/**
+ * @brief Gets an adapter that exports `target_symbol` with the kernel's parameter types and calls
+ * `symbol` with the value types of the UDF ABI, or null if the UDF already exports `target_symbol`.
+ */
 rtcx::blob get_udf_adapter(std::string_view symbol,
                            std::string_view target_symbol,
                            bool is_null_aware,

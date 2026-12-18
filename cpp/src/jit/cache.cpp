@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <xxhash.h>
 
+#include <array>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -33,6 +34,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -498,6 +500,45 @@ compiled_fragment compile_cuda_to_lto_ir(char const* source_code,
     "cudf_user_fragment.cu", source_code, include_names, includes, include_paths, use_pch));
 }
 
+namespace {
+
+void hash(XXH3_state_t* ctx, transform_input_spec const& spec)
+{
+  std::array<int32_t, 3> const fields{static_cast<int32_t>(spec.type),
+                                      static_cast<int32_t>(spec.is_scalar),
+                                      static_cast<int32_t>(spec.is_user_data)};
+  XXH3_128bits_update(ctx, fields.data(), sizeof(fields));
+  auto const num_children = spec.children.size();
+  XXH3_128bits_update(ctx, &num_children, sizeof(num_children));
+  for (auto const& child : spec.children) {
+    hash(ctx, child);
+  }
+}
+
+void hash(XXH3_state_t* ctx, transform_output_spec const& spec)
+{
+  std::array<int32_t, 2> const fields{static_cast<int32_t>(spec.type),
+                                      static_cast<int32_t>(spec.has_string_offsets)};
+  XXH3_128bits_update(ctx, fields.data(), sizeof(fields));
+  auto const num_children = spec.children.size();
+  XXH3_128bits_update(ctx, &num_children, sizeof(num_children));
+  for (auto const& child : spec.children) {
+    hash(ctx, child);
+  }
+}
+
+template <typename Spec>
+void hash(XXH3_state_t* ctx, std::span<Spec const> specs)
+{
+  auto const size = specs.size();
+  XXH3_128bits_update(ctx, &size, sizeof(size));
+  for (auto const& spec : specs) {
+    hash(ctx, spec);
+  }
+}
+
+}  // namespace
+
 rtcx::blob get_udf_adapter(std::string_view symbol,
                            std::string_view target_symbol,
                            bool is_null_aware,
@@ -509,20 +550,71 @@ rtcx::blob get_udf_adapter(std::string_view symbol,
   // Skip the adapter if the UDF already exports the entry point.
   if (symbol == target_symbol) { return {}; }
 
-  auto parameters = jit::reflect_udf_parameter_types(
-    is_null_aware, inputs, outputs, use_physical_types, index_count);
-  auto append = [&](std::string& target, size_t i, bool with_type) {
-    if (!target.empty()) { target += ", "; }
-    if (with_type) { target += parameters[i] + " "; }
-    target += std::format("arg_{}", i);
+  // Memoize adapters by their inputs so warm calls skip reflection and source formatting.
+  XXH3_state_t state;
+  XXH3_INITSTATE(&state);
+  XXH3_128bits_reset(&state);
+  hash(&state, symbol);
+  hash(&state, std::string_view{"\0", 1});
+  hash(&state, target_symbol);
+  std::array<int32_t, 3> const flags{is_null_aware, use_physical_types, index_count};
+  XXH3_128bits_update(&state, flags.data(), sizeof(flags));
+  hash(&state, inputs);
+  hash(&state, outputs);
+  auto const digest = XXH3_128bits_digest(&state);
+  auto const key    = (static_cast<__uint128_t>(digest.high64) << 64) | digest.low64;
+
+  struct key_hash {
+    std::size_t operator()(__uint128_t key) const noexcept
+    {
+      return static_cast<std::size_t>(key ^ (key >> 64));
+    }
   };
-  std::string declarations;
-  std::string arguments;
-  for (size_t i = 0; i < parameters.size(); ++i) {
-    append(declarations, i, true);
-    append(arguments, i, false);
+  static std::mutex adapters_mutex;
+  static std::unordered_map<__uint128_t, rtcx::blob, key_hash> adapters;
+  {
+    std::lock_guard lock{adapters_mutex};
+    if (auto it = adapters.find(key); it != adapters.end()) { return it->second; }
   }
-  auto source = std::format(R"CUDA(
+
+  // The target takes the kernel's parameter types, and the UDF takes the value types of the UDF
+  // ABI. Arguments whose types differ are converted between the two.
+  auto targets = jit::reflect_udf_parameter_types(
+    is_null_aware, inputs, outputs, use_physical_types, index_count);
+  auto values =
+    jit::reflect_udf_parameter_types(is_null_aware, inputs, outputs, false, index_count);
+  // Outputs follow the indices and are formatted as "<type> *".
+  auto const is_output = [&](size_t i) {
+    return std::cmp_greater_equal(i, index_count) &&
+           std::cmp_less(i, index_count + std::ssize(outputs));
+  };
+  auto const pointee = [](std::string const& pointer) {
+    return pointer.substr(0, pointer.size() - std::string_view{" *"}.size());
+  };
+  std::string target_declarations;
+  std::string value_declarations;
+  std::string arguments;
+  std::string loads;
+  std::string stores;
+  for (size_t i = 0; i < targets.size(); ++i) {
+    auto const separator = i == 0 ? "" : ", ";
+    target_declarations += std::format("{}{} arg_{}", separator, targets[i], i);
+    value_declarations += std::format("{}{} arg_{}", separator, values[i], i);
+    if (targets[i] == values[i]) {
+      arguments += std::format("{}arg_{}", separator, i);
+    } else if (is_output(i)) {
+      // The output starts from the kernel's initial value, which the UDF may leave unchanged.
+      loads += std::format(
+        "  auto value_{0} = cudf::detail::udf_value_cast<{1}>(*arg_{0});\n", i, pointee(values[i]));
+      arguments += std::format("{}&value_{}", separator, i);
+      stores += std::format(
+        "  *arg_{0} = cudf::detail::udf_value_cast<{1}>(value_{0});\n", i, pointee(targets[i]));
+    } else {
+      arguments +=
+        std::format("{}cudf::detail::udf_value_cast<{}>(arg_{})", separator, values[i], i);
+    }
+  }
+  auto source  = std::format(R"CUDA(
 #include <cudf/udf_includes.hpp>
 #pragma nv_hdrstop
 #undef {0}
@@ -531,13 +623,23 @@ namespace adapted {{
 extern "C" __device__ cudf::errc {0}({1});
 }}
 
-extern "C" __device__ cudf::errc {3}({1}) {{ return adapted::{0}({2}); }}
+extern "C" __device__ cudf::errc {2}({3})
+{{
+{4}  auto const status = adapted::{0}({5});
+{6}  return status;
+}}
 )CUDA",
                             symbol,
-                            declarations,
+                            value_declarations,
+                            target_symbol,
+                            target_declarations,
+                            loads,
                             arguments,
-                            target_symbol);
-  return get_user_fragment("cudf_udf_adapter.cu", source.c_str(), {}, {}, {}, true);
+                            stores);
+  auto adapter = get_user_fragment("cudf_udf_adapter.cu", source.c_str(), {}, {}, {}, true);
+  std::lock_guard lock{adapters_mutex};
+  adapters.emplace(key, adapter);
+  return adapter;
 }
 
 rtcx::blob get_kernel_fragment(std::string const& name,

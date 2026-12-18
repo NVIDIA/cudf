@@ -452,7 +452,7 @@ filter_join_indices_jit(cudf::table_view const& left,
                                                      fragments,
                                                      left,
                                                      right,
-                                                     jit::udf_entry_point,
+                                                     jit::ast_function_name,
                                                      stream,
                                                      mr.get_temporary_mr());
   auto compiled = get_user_fragment("cudf_row_ir.cu", filter_result.udf.c_str(), {}, {}, {}, true);

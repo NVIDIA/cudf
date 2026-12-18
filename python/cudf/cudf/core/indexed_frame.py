@@ -2611,6 +2611,15 @@ class IndexedFrame(Frame):
         9  9  9  9
         [10 more rows]
 
+        .. pandas-compat::
+            :attr:`pandas.DataFrame.iloc`
+
+            With a ``range`` on each axis, cuDF treats columns with the same
+            NumPy dtype as one block. It pairs positions for scalar and vector
+            assignments that the block can hold directly. pandas can keep those
+            columns in separate blocks after construction with ``copy=False``
+            and assign each column independently. Use lists on both axes for
+            a rectangular selection.
         """
         return self._iloc_indexer_type(self)
 

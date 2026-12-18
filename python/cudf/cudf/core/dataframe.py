@@ -593,52 +593,283 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
         )
         return self._frame._getitem_preprocessed(row_spec, col_is_scalar, ca)
 
+    def _row_count(self, rows):
+        # Count the selection without gathering either data or index columns.
+        if isinstance(rows, range):
+            return len(rows)
+        spec = indexing_utils.parse_row_iloc_indexer(rows, len(self._frame))
+        if isinstance(spec, indexing_utils.SliceIndexer):
+            return len(range(*spec.key.indices(len(self._frame))))
+        if isinstance(spec, indexing_utils.MaskIndexer):
+            return int(spec.key.column.sum())
+        if isinstance(spec, indexing_utils.EmptyIndexer):
+            return 0
+        return len(spec.key.column)
+
+    @staticmethod
+    def _block_dtype(frame):
+        dtypes = (
+            iter(frame.dtypes)
+            if isinstance(frame, pd.DataFrame)
+            else (col.dtype for col in frame._columns)
+        )
+        dtype = next(dtypes, None)
+        if isinstance(dtype, np.dtype) and all(t == dtype for t in dtypes):
+            return dtype
+        return None
+
+    def _uses_single_block(self, rows, cols, value):
+        # Equal nullable dtypes still occupy separate pandas blocks. A
+        # nontrivial MultiIndex selection also uses per-column assignment.
+        if (
+            isinstance(self._frame.index, MultiIndex)
+            and not (isinstance(rows, slice) and rows == slice(None))
+        ) or (
+            self._frame._data.multiindex
+            and not (isinstance(cols, slice) and cols == slice(None))
+        ):
+            return False
+        dtype = self._block_dtype(self._frame)
+        if dtype is None:
+            return False
+        # pandas assigns missing scalars column by column when a numeric
+        # block cannot hold them directly. Float blocks already support NaN.
+        if dtype.kind in "iuf" and (
+            value is None
+            or value is NA
+            or (
+                dtype.kind in "iu"
+                and isinstance(value, (float, np.floating))
+                and np.isnan(value)
+            )
+        ):
+            return False
+        sequence = isinstance(value, (list, tuple))
+        if sequence:
+            value = np.asarray(value)
+        if dtype.kind in "iuf" and is_column_like(value):
+            # Object vectors and nullable vectors with missing values
+            # require per-column assignment, even if some values fit.
+            source = value.dtype
+            if source.kind not in "iuf":
+                return False
+            if not isinstance(source, np.dtype):
+                if value.hasnans or (
+                    source.kind == "f" and dtype.kind in "iu"
+                ):
+                    return False
+            if dtype.kind in "iu":
+                # pandas checks individual floating or signed values only
+                # for arrays. Lists and tuples use their inferred dtype.
+                if not sequence and (
+                    source.kind == "f"
+                    or (dtype.kind == "u" and source.kind == "i")
+                ):
+                    col = as_column(value)
+                    return not col.has_nulls() and col.can_cast_safely(dtype)
+                return (
+                    source.kind in "iu" and source.itemsize <= dtype.itemsize
+                )
+        if isinstance(value, (cudf.DataFrame, pd.DataFrame)):
+            # Mixed replacements or casts that require validation must
+            # be assigned one column at a time.
+            source = self._block_dtype(value)
+            return (
+                source is not None
+                and find_common_type((source, dtype)) == dtype
+            )
+        return True
+
+    def _matrix_columns(self, rows, cols, value, width):
+        shape = (self._row_count(rows), width)
+        nrows, ncols = value.shape
+        if isinstance(value, (pd.DataFrame, cudf.DataFrame)):
+            # Split assignment consumes the first width columns by position,
+            # regardless of the replacement's labels.
+            if nrows != shape[0] or (
+                ncols != width and self._uses_single_block(rows, cols, value)
+            ):
+                _shape_mismatch_error(value.shape, shape)
+            if ncols < width:
+                raise IndexError("single positional indexer is out-of-bounds")
+            if isinstance(value, pd.DataFrame):
+                return (as_column(value.iloc[:, i]) for i in range(width))
+            return value._columns[:width]
+
+        if nrows not in (1, shape[0]) or ncols not in (1, width):
+            _shape_mismatch_error(value.shape, shape)
+        # A split block requires exact width for ndarrays. DatetimeArray
+        # replacements retain their own column broadcasting semantics.
+        if (
+            ncols != width
+            and isinstance(value, cupy.ndarray)
+            and not self._uses_single_block(rows, cols, value)
+        ):
+            _shape_mismatch_error(value.shape, shape)
+        if nrows != shape[0]:
+            if isinstance(value, cupy.ndarray):
+                value = cupy.broadcast_to(value, shape)
+            else:
+                value = value.repeat(shape[0], axis=0)
+        if ncols == 1:
+            return itertools.repeat(value[:, 0], width)
+        return (value[:, i] for i in range(width))
+
+    def _replacement_columns(self, rows, cols, value, width, paired):
+        if is_scalar(value):
+            return itertools.repeat(value, width)
+
+        original = value
+        # Keep the original scalars for per-column writes. Array inference
+        # can coerce unlike values or round large integers.
+        flat_sequence = (
+            width > 1
+            and isinstance(value, (list, tuple))
+            and all(is_scalar(item) for item in value)
+        )
+        if (
+            not flat_sequence
+            and not is_column_like(value)
+            and not isinstance(
+                value,
+                (
+                    cudf.DataFrame,
+                    pd.DataFrame,
+                    pd.arrays.DatetimeArray,
+                    pd.arrays.TimedeltaArray,
+                ),
+            )
+        ):
+            value = cupy.asarray(value)
+        if getattr(value, "ndim", 1) == 2:
+            if paired:
+                _shape_mismatch_error(value.shape, (width,))
+            return self._matrix_columns(rows, cols, value, width)
+
+        if is_scalar(cols):
+            return (value,)
+        size = len(value)
+        if width == 1 and size != 1 and not _is_scalar_or_zero_d_array(rows):
+            # pandas 3.1 added column-wise assignment for an (N, 1)
+            # cross product on a homogeneous block (GH 68021).
+            # In 3.0, a float array with NaN can widen an integer column.
+            # Check the input dtype before any list-to-CuPy conversion.
+            dtype = getattr(original, "dtype", None)
+            float_array = isinstance(dtype, np.dtype) and dtype.kind == "f"
+            nrows = self._row_count(rows)
+            if size != nrows or (
+                not PANDAS_GE_31
+                and not isinstance(rows, range)
+                and not isinstance(cols, range)
+                and self._uses_single_block(
+                    rows, cols, value if float_array else no_default
+                )
+            ):
+                _shape_mismatch_error((size,), (nrows, 1))
+            return (value,)
+
+        if (
+            size == 1
+            and width > 1
+            and not (paired or self._uses_single_block(rows, cols, original))
+        ):
+            raise ValueError(
+                "Must have equal len keys and value when setting with an iterable"
+            )
+        if size not in (1, width):
+            _shape_mismatch_error((size,), (self._row_count(rows), width))
+        if (
+            paired
+            and not flat_sequence
+            and value.dtype.kind in "Mm"
+            and value.dtype != self._frame._columns[0].dtype
+        ):
+            # Converting a Timestamp or Timedelta scalar can silently
+            # truncate sub-unit values. Validate the whole vector first.
+            value = Series._from_column(
+                self._frame._columns[0]._cast_setitem_value(value)
+            )
+        if isinstance(value, (Series, pd.Series)):
+            value = value.iloc
+        elif not paired and isinstance(original, cupy.ndarray):
+            # Extract one scalar per column in a single transfer. Indexing
+            # CuPy directly would yield 0-D arrays that cannot broadcast.
+            value = value.get()
+        if size == 1:
+            return itertools.repeat(value[0], width)
+        return (value[i] for i in range(width))
+
     @_performance_tracking
     def _setitem_tuple_arg(self, key, value):
-        columns_df = self._frame._from_data(
-            self._frame._data.select_by_index(key[1]), self._frame.index
+        rows, cols = key
+        if not is_integer(rows) and getattr(rows, "ndim", 1) != 1:
+            if is_list_like(cols):
+                raise ValueError("Cross index must be 1 dimensional")
+            if (
+                isinstance(cols, slice)
+                and cols.step is not None
+                and cols.step < 0
+                and rows.ndim == 0
+            ):
+                raise TypeError("len() of unsized object")
+
+        targets = self._frame._data.select_by_index(cols)
+        width = len(targets)
+        if not width:
+            return
+
+        # A range paired with another position vector bypasses pandas'
+        # usual cross product on a single block.
+        paired = (
+            width > 1
+            and (isinstance(rows, range) or isinstance(cols, range))
+            and (is_list_like(rows) or is_column_like(rows))
+            and (is_list_like(cols) or is_column_like(cols))
+            and self._uses_single_block(rows, cols, value)
+        )
+        if paired and not isinstance(rows, range):
+            if isinstance(rows, (Series, Index)):
+                rows = rows.values
+            elif not isinstance(rows, cupy.ndarray):
+                rows = np.asarray(rows)
+            if rows.dtype.kind == "b":
+                if len(rows) != len(self._frame):
+                    raise IndexError("Boolean index has wrong length")
+                rows = rows.nonzero()[0]
+            elif rows.dtype.kind not in "iu":
+                raise IndexError(
+                    "arrays used as indices must be of integer or boolean type"
+                )
+        if paired and len(rows) not in (1, width):
+            raise IndexError(
+                "shape mismatch: indexing arrays could not be broadcast "
+                f"together with shapes ({len(rows)},) ({width},) "
+            )
+        replacements = self._replacement_columns(
+            rows, cols, value, width, paired
         )
 
-        if is_scalar(value):
-            for col in columns_df._column_names:
-                self._frame[col].iloc[key[0]] = value
-
-        elif isinstance(value, cudf.DataFrame):
-            if value.shape != self._frame.iloc[key[0]].shape:
-                _shape_mismatch_error(
-                    value.shape,
-                    self._frame.loc[key[0]].shape,
-                )
-            value_column_names = set(value._column_names)
-            for col in columns_df._column_names:
-                columns_df[col][key[0]] = (
-                    value._data[col] if col in value_column_names else NA
-                )
-
-        else:
-            # TODO: consolidate code path with identical counterpart
-            # in `_DataFrameLocIndexer.__setitem__`
-            if not is_column_like(value):
-                value = cupy.asarray(value)
-            if getattr(value, "ndim", 1) == 2:
-                indexed_shape = columns_df.iloc[key[0]].shape
-                if value.shape[1] == 1:
-                    if value.shape[0] != indexed_shape[0]:
-                        _shape_mismatch_error(value.shape, indexed_shape)
-                    for i, col in enumerate(columns_df._column_names):
-                        self._frame[col].iloc[key[0]] = value[:, 0]
-                else:
-                    if value.shape != indexed_shape:
-                        _shape_mismatch_error(value.shape, indexed_shape)
-                    for i, col in enumerate(columns_df._column_names):
-                        self._frame._data[col][key[0]] = value[:, i]
-            else:
-                if is_scalar(key[1]):
-                    for col in columns_df._column_names:
-                        self._frame[col].iloc[key[0]] = value
-                else:
-                    for i, col in enumerate(columns_df._column_names):
-                        self._frame[col].iloc[key[0]] = value[i]
+        # Stage multi-column writes on copy-on-write columns. If a later
+        # column rejects the value, fallback must see the original frame.
+        staged = self._frame._from_data(
+            targets.copy(deep=False) if width > 1 else targets,
+            self._frame.index,
+        )
+        for i, (col, replacement) in enumerate(
+            zip(targets.names, replacements, strict=True)
+        ):
+            row_key = rows[0 if len(rows) == 1 else i] if paired else rows
+            if (
+                isinstance(replacement, (float, np.floating))
+                and np.isnan(replacement)
+                and staged._data[col].dtype.kind in "iu"
+            ):
+                replacement = NA
+            staged[col].iloc[row_key] = replacement
+        if width > 1:
+            # Rebind the columns, keeping earlier selections independent.
+            for col in targets.names:
+                self._frame._data[col] = staged._data[col]
 
 
 class _DataFrameiAtIndexer(_DataFrameIlocIndexer):

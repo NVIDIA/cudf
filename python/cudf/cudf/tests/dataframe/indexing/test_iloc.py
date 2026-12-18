@@ -2,12 +2,82 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import cupy as cp
 import numpy as np
 import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
+
+
+@pytest.mark.parametrize("dtype", ["int64", "float64", "datetime64[ns]"])
+@pytest.mark.parametrize(
+    "rows", [[2, 0], slice(1, 4), range(2), [True, False, True, False]]
+)
+@pytest.mark.parametrize("box", [np.asarray, cudf.Series, cudf.Index])
+def test_frame_iloc_single_column_vector_assignment(dtype, rows, box):
+    values = np.arange(12, dtype="int64").reshape(4, 3).astype(dtype)
+    expected = pd.DataFrame(values)
+    replacement = np.arange(100, 100 + len(values[rows]), dtype="int64")
+    replacement = replacement.astype(dtype)
+    actual = cudf.DataFrame(values)
+    if PANDAS_GE_31 or isinstance(rows, range):
+        expected.iloc[rows, [1]] = replacement
+        actual.iloc[rows, [1]] = box(replacement)
+    else:
+        # pandas 3.0 reports an internal AssertionError for datetimes.
+        with pytest.raises((ValueError, AssertionError)):
+            expected.iloc[rows, [1]] = replacement
+        with pytest.raises(ValueError):
+            actual.iloc[rows, [1]] = box(replacement)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("box", [np.asarray, cp.asarray])
+def test_frame_iloc_single_column_nan_vector(box):
+    expected = pd.DataFrame(np.arange(12).reshape(4, 3))
+    actual = cudf.from_pandas(expected)
+    replacement = np.array([100.0, np.nan])
+    expected.iloc[[2, 0], [1]] = replacement
+    actual.iloc[[2, 0], [1]] = box(replacement)
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "dtype,columns,raises",
+    [
+        (None, slice(None), True),
+        ("Int64", slice(None), True),
+        ("int64", slice(None), False),
+        (None, [0], False),
+    ],
+)
+def test_frame_iloc_singleton_vector_broadcast(dtype, columns, raises):
+    expected = pd.DataFrame({"a": [1, 2], "b": [3.0, 4.0]}, dtype=dtype)
+    actual = cudf.from_pandas(expected)
+    value = np.array([9])
+    for frame in (expected, actual):
+        if raises:
+            with pytest.raises(ValueError, match="equal len"):
+                frame.iloc[:, columns] = value
+        else:
+            frame.iloc[:, columns] = value
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("rows", [np.array(0), np.array([[0], [1]])])
+@pytest.mark.parametrize("value", [100, [1.0, 2.0]])
+def test_frame_iloc_rejects_non_1d_rows_with_list_columns(rows, value):
+    expected = pd.DataFrame(np.zeros((4, 3)))
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        with pytest.raises(
+            ValueError, match="Cross index must be 1 dimensional"
+        ):
+            frame.iloc[rows, [1]] = value
+    assert_eq(expected, actual)
 
 
 @pytest.mark.parametrize("dtype", ["int64", "datetime64[ns]"])
@@ -25,6 +95,300 @@ def test_frame_iloc_reverse_columns_assignment(dtype, rows, columns):
     actual = cudf.DataFrame(values)
     actual.iloc[rows, columns] = replacement
     assert_eq(pd.DataFrame(expected), actual)
+
+
+@pytest.mark.parametrize(
+    "kind", ["Int64", "int64[pyarrow]", "rows", "columns"]
+)
+@pytest.mark.parametrize("key", [(range(2), range(2)), ([2, 0], [0])])
+def test_iloc_split_assignment(kind, key):
+    expected = pd.DataFrame(np.arange(6).reshape(3, 2))
+    if kind in {"rows", "columns"}:
+        labels = pd.MultiIndex.from_product(
+            [["a"], range(3 if kind == "rows" else 2)]
+        )
+        if kind == "rows":
+            expected.index = labels
+        else:
+            expected.columns = labels
+    else:
+        expected = expected.astype(kind)
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.iloc[key] = np.array([100, 101])
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        (range(2), range(2)),
+        (range(2), [0, 1]),
+        ([1, 0], range(2)),
+        (range(2), np.array([1, 0])),
+        (np.array([0, 1]), range(2)),
+        (pd.Series([1, 0]), range(2)),
+        ([True, True], range(2)),
+        ([0, 1], [0, 1]),
+    ],
+)
+@pytest.mark.parametrize("dtype", ["int64", "Int64"])
+def test_iloc_range_with_position_vector(key, dtype):
+    expected = pd.DataFrame(np.arange(4).reshape(2, 2), dtype=dtype)
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.iloc[key] = np.array([100, 101])
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", ["int64", "float64"])
+@pytest.mark.parametrize(
+    "nrows,value",
+    [
+        (2, None),
+        (2, pd.NA),
+        (2, np.nan),
+        (2, 100),
+        (3, None),
+        (3, pd.NA),
+        (3, 100),
+    ],
+)
+def test_iloc_scalar_ranges(nrows, dtype, value):
+    expected = pd.DataFrame(np.arange(12).reshape(4, 3).astype(dtype))
+    actual = cudf.from_pandas(expected)
+    key = range(nrows), range(2)
+    for frame in (expected, actual):
+        if nrows != 2 and value is not None and value is not pd.NA:
+            with pytest.raises(IndexError, match="shape mismatch"):
+                frame.iloc[key] = value
+        else:
+            frame.iloc[key] = value
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "values,dtype",
+    [
+        ([None, 100], object),
+        ([100, 101], object),
+        ([None, 100], "Int64"),
+        ([100, 101], "Int64"),
+        ([100, 101], "float64"),
+        ([100, 101], "Float64"),
+    ],
+)
+def test_iloc_ranges_with_series(values, dtype):
+    expected = pd.DataFrame(np.arange(12).reshape(4, 3))
+    actual = cudf.from_pandas(expected)
+    replacement = pd.Series(values, dtype=dtype)
+    for frame in (expected, actual):
+        frame.iloc[range(2), range(2)] = replacement
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+@pytest.mark.parametrize("box", [list, tuple, np.asarray, cp.asarray])
+@pytest.mark.parametrize(
+    "values", [[100, 101], [100.0, 101.0], [100.0, np.nan]]
+)
+def test_iloc_ranges_vector_dtype(dtype, box, values):
+    expected = pd.DataFrame(np.arange(12, dtype=dtype).reshape(4, 3))
+    actual = cudf.from_pandas(expected)
+    key = range(2), range(2)
+    expected.iloc[key] = (
+        np.asarray(values) if box is cp.asarray else box(values)
+    )
+    actual.iloc[key] = box(values)
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("kind", ["datetime64", "timedelta64"])
+@pytest.mark.parametrize("fraction", [0, 1])
+def test_iloc_paired_temporal_precision(kind, fraction):
+    expected = pd.DataFrame(np.arange(4).reshape(2, 2).astype(f"{kind}[s]"))
+    actual = cudf.from_pandas(expected)
+    value = pd.Series([10**9 + fraction, 2 * 10**9], dtype=f"{kind}[ns]")
+    for frame in (expected, actual):
+        if fraction:
+            with pytest.raises(TypeError, match="Invalid value"):
+                frame.iloc[range(2), range(2)] = value
+        else:
+            frame.iloc[range(2), range(2)] = value
+    assert_eq(actual, expected)
+
+
+def test_iloc_paired_ranges_reject_matrix():
+    expected = pd.DataFrame(np.arange(12).reshape(4, 3))
+    actual = cudf.from_pandas(expected)
+    replacement = np.arange(100, 104).reshape(2, 2)
+    for frame in (expected, actual):
+        with pytest.raises(ValueError):
+            frame.iloc[range(2), range(2)] = replacement
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("shape", [(1, 2), (2, 1), (2, 2), (3, 2)])
+@pytest.mark.parametrize("mixed", [True, False])
+def test_iloc_matrix_shape(shape, mixed):
+    expected = pd.DataFrame(
+        {"a": [1, 2], "b": [3.0, 4.0]} if mixed else np.arange(4).reshape(2, 2)
+    )
+    actual = cudf.from_pandas(expected)
+    value = np.arange(10, 10 + np.prod(shape)).reshape(shape)
+    for frame in (expected, actual):
+        if shape[0] > 2 or (mixed and shape[1] == 1):
+            with pytest.raises((ValueError, TypeError)):
+                frame.iloc[[0, 1], :] = value
+        else:
+            frame.iloc[[0, 1], :] = value
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3])
+def test_iloc_split_dataframe_columns_by_position(width):
+    expected = pd.DataFrame({"a": [1, 2], "b": [3.0, 4.0]})
+    actual = cudf.from_pandas(expected)
+    value = pd.DataFrame(
+        {"a": [10, 20], "b": [30.5, 40.5], "c": [50, 60]}
+    ).iloc[:, :width]
+    value.columns = ["x"] * width
+    if width < 2:
+        with pytest.raises(IndexError):
+            actual.iloc[:, :] = value
+    else:
+        for frame in (expected, actual):
+            frame.iloc[:, :] = value
+    assert_eq(expected, actual)
+
+
+def test_iloc_preserves_multiindex_columns():
+    columns = pd.MultiIndex([["b", "a", "unused"], [0, 1]], [[0, 1], [0, 1]])
+    expected = pd.DataFrame([[1, 2]], columns=columns)
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.iloc[:, :] = 99
+    assert_eq(actual, expected)
+    assert_eq(actual.columns.levels[0], columns.levels[0])
+    np.testing.assert_array_equal(actual.columns.codes[0], columns.codes[0])
+
+
+def test_iloc_reversed_assignment_preserves_prior_selection():
+    expected = pd.DataFrame(np.arange(6).reshape(3, 2))
+    actual = cudf.from_pandas(expected)
+    previous = actual[[0, 1]]
+    original = expected.copy()
+    for frame in (expected, actual):
+        frame.iloc[[2, 0], ::-1] = np.array([[10, 20], [30, 40]])
+    assert_eq(actual, expected)
+    assert_eq(previous, original)
+
+
+def test_iloc_numpy_integer_row_position():
+    expected = pd.DataFrame({"a": [1]})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.iloc[np.int64(0), [0]] = 7
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("shape", [(2,), (2, 1), (2, 2)])
+def test_iloc_datetime_array_rectangle(shape):
+    from zoneinfo import ZoneInfo
+
+    def array(values):
+        return (
+            pd.array(values.ravel().view("datetime64[ns]"))
+            .tz_localize(ZoneInfo("UTC"))
+            .reshape(values.shape)
+        )
+
+    values = np.arange(12, dtype="int64").reshape(4, 3)
+    replacement = np.arange(100, 100 + np.prod(shape), dtype="int64").reshape(
+        shape
+    )
+    expected = pd.DataFrame(array(values))
+    frame = cudf.from_pandas(expected)
+    for target in (expected, frame):
+        target.iloc[[0, 1], [0, 1]] = array(replacement)
+    assert_eq(expected, frame)
+
+
+def test_iloc_reversed_columns_zero_dimensional_row():
+    expected = pd.DataFrame({"a": [1, 2], "b": [3, 4]}, copy=False)
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        with pytest.raises(TypeError, match="unsized object"):
+            frame.iloc[np.array(0), ::-1] = 99
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("columns", [slice(None, None, -1), [2, 0]])
+def test_iloc_dataframe_assigns_by_position(columns):
+    expected = pd.DataFrame(np.arange(6).reshape(2, 3), columns=list("abc"))
+    actual = cudf.from_pandas(expected)
+    width = len(expected.columns[columns])
+    replacement = pd.DataFrame(
+        np.arange(100, 100 + 2 * width).reshape(2, width),
+        columns=list("abc")[:width],
+    )
+    expected.iloc[::-1, columns] = replacement
+    actual.iloc[::-1, columns] = cudf.from_pandas(replacement)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("use_pandas", [True, False])
+@pytest.mark.parametrize("dtype", ["float64", "int32", "Int64"])
+def test_iloc_range_assignment_with_mixed_frame(use_pandas, dtype):
+    expected = pd.DataFrame(np.arange(4).reshape(2, 2))
+    actual = cudf.from_pandas(expected)
+    replacement = pd.DataFrame(
+        {"a": [10, 20], "b": pd.Series([30, 40], dtype=dtype)}
+    )
+    key = range(2), range(2)
+    expected.iloc[key] = replacement
+    actual.iloc[key] = (
+        replacement if use_pandas else cudf.from_pandas(replacement)
+    )
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("rows", [slice(None, None, -1), slice(0, 1)])
+def test_iloc_failed_assignment_is_atomic(rows):
+    expected = pd.DataFrame({"a": [1, 2], "b": [3.0, 4.0], "c": ["x", "y"]})
+    actual = cudf.from_pandas(expected)
+    with pytest.raises(TypeError):
+        actual.iloc[rows, :] = 42
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("fraction", [0, 1])
+def test_iloc_datetime_array_precision(fraction):
+    expected = pd.DataFrame(np.arange(4).reshape(2, 2).astype("datetime64[s]"))
+    actual = cudf.from_pandas(expected)
+    values = np.arange(100, 104) * 10**9 + fraction
+    replacement = pd.array(values.astype("datetime64[ns]")).reshape(2, 2)
+    for frame in (expected, actual):
+        if fraction:
+            with pytest.raises(TypeError, match="Invalid value"):
+                frame.iloc[[0, 1], [0, 1]] = replacement
+        else:
+            frame.iloc[[0, 1], [0, 1]] = replacement
+    assert_eq(expected, actual)
+
+
+def test_iloc_single_column_broadcast_does_not_gather(monkeypatch):
+    expected = pd.DataFrame(np.arange(20).reshape(10, 2))
+    actual = cudf.from_pandas(expected)
+
+    def unexpected_gather(*args, **kwargs):
+        pytest.fail("Assignment must not gather the selected data")
+
+    with monkeypatch.context() as context:
+        context.setattr(cudf.DataFrame, "_gather", unexpected_gather)
+        for frame in (expected, actual):
+            frame.iloc[range(0, 10, 2), [1]] = np.array([99])
+    assert_eq(expected, actual)
 
 
 @pytest.fixture(scope="module")

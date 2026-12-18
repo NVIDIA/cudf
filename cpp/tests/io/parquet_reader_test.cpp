@@ -309,16 +309,15 @@ TEST_F(ParquetReaderTest, ManyTinyStringPages)
 
 TEST_F(ParquetReaderTest, PlainStringOffsetsAcrossPageGroups)
 {
-  constexpr cudf::size_type num_rows  = 1027;
-  constexpr cudf::size_type page_rows = 37;
+  constexpr cudf::size_type page_rows = 2'000;
+  constexpr cudf::size_type num_rows  = 3 * page_rows + 17;
   std::vector<std::string> short_values;
   std::vector<std::string> long_values;
   std::vector<bool> validity;
   for (cudf::size_type i = 0; i < num_rows; ++i) {
-    // Keep the page's average length below the buffering cutoff, but put a prefix
-    // near the 1 KiB refill boundary. Other lengths vary the prefix alignment.
-    auto const length = i % page_rows == 0 ? 1019 + (i / page_rows) % 3 : (i * 17) % 49;
-    short_values.emplace_back(length, static_cast<char>('a' + i % 26));
+    // Vary prefix alignment, insert false binary candidates, and cross multiple windows.
+    auto const length = i % page_rows == 0 ? 16'509 + (i / page_rows) % 3 : (i * 17) % 49;
+    short_values.emplace_back(length, i % 7 == 0 ? '\0' : static_cast<char>('a' + i % 26));
     long_values.emplace_back(256 + i % 64, static_cast<char>('A' + i % 26));
     validity.push_back((i / page_rows) % 7 != 2 && i % 11 != 0);
   }
@@ -329,7 +328,7 @@ TEST_F(ParquetReaderTest, PlainStringOffsetsAcrossPageGroups)
   cudf::table_view const input{{short_strings, nullable_strings, long_strings}};
 
   auto const filepath = temp_env->get_temp_filepath("PlainStringOffsetsAcrossPageGroups.parquet");
-  auto const write_options =
+  auto write_options =
     cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, input)
       .compression(cudf::io::compression_type::NONE)
       .dictionary_policy(cudf::io::dictionary_policy::NEVER)
@@ -341,7 +340,7 @@ TEST_F(ParquetReaderTest, PlainStringOffsetsAcrossPageGroups)
 
   // Exercise a partial final page group, and crops spanning page boundaries.
   for (auto const& [first, count] : std::array<std::pair<cudf::size_type, cudf::size_type>, 4>{
-         {{0, num_rows}, {36, 5}, {38, 77}, {996, 31}}}) {
+         {{0, num_rows}, {page_rows - 2, 5}, {38, 77}, {2 * page_rows - 4, 31}}}) {
     SCOPED_TRACE(first);
     auto const read_options =
       cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
@@ -352,6 +351,15 @@ TEST_F(ParquetReaderTest, PlainStringOffsetsAcrossPageGroups)
     auto const expected = cudf::slice(input, {first, first + count});
     CUDF_TEST_EXPECT_TABLES_EQUAL(expected.front(), result.tbl->view());
   }
+
+  // Many short pages exercise the compact windows used for a fully occupied grid.
+  write_options.set_max_page_size_rows(8);
+  write_options.set_max_page_fragment_size(8);
+  cudf::io::write_parquet(write_options);
+  auto const read_options =
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath}).build();
+  auto const result = cudf::io::read_parquet(read_options);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(input, result.tbl->view());
 }
 
 // TODO: delete this test once `LIBCUDF_PARQUET_NZ_MAP` is removed.

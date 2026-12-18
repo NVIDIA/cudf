@@ -1483,6 +1483,26 @@ def _(
         translator._list_literals_as_elements = previous
 
 
+def _prepare_atan2_operand(operand: expr.Expr, dtype: DataType) -> expr.Expr:
+    """
+    Cast an ``atan2`` operand to ``dtype`` when libcudf cannot handle it.
+
+    libcudf rejects Decimal and chrono inputs, and widens Float32+Float64 to
+    double instead of narrowing. Leave String uncast so BinOp falls back to CPU
+    instead of using libcudf's permissive float parser.
+    """
+    plc_type = operand.dtype.plc_type
+    if (
+        plc.traits.is_fixed_point(plc_type)
+        or plc.traits.is_chrono(plc_type)
+        or (dtype.id() == plc.TypeId.FLOAT32 and plc_type.id() == plc.TypeId.FLOAT64)
+    ):
+        if isinstance(operand, expr.Literal):
+            return operand.astype(dtype)
+        return expr.Cast(dtype, strict=False, value=operand)
+    return operand
+
+
 def _translate_function(
     node: plrs._expr_nodes.Function,
     translator: Translator,
@@ -1802,6 +1822,14 @@ def _translate_function(
                 else plc.binaryop.BinaryOperator.POW,
                 base,
                 exponent,
+            )
+        elif name == "atan2":
+            y, x = children
+            return expr.BinOp(
+                dtype,
+                plc.binaryop.BinaryOperator.ATAN2,
+                _prepare_atan2_operand(y, dtype),
+                _prepare_atan2_operand(x, dtype),
             )
         elif name == "decimal_mul":
             return expr.BinOp(dtype, plc.binaryop.BinaryOperator.MUL, *children)

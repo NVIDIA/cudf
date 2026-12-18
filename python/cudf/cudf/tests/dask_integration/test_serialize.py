@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import decimal
 import itertools
+from collections import deque
 
 import msgpack
 import numpy as np
@@ -247,6 +248,28 @@ def test_serialize_groupby_df():
     expect = gb.mean()
     got = outgb.mean()
     assert_eq(got.sort_index(), expect.sort_index())
+
+
+@pytest.mark.parametrize(
+    "key,columns",
+    [
+        ([True, True, True], ["x"]),
+        (deque([True, True, True]), ["x"]),
+        (np.array([True, True, True]), ["x"]),
+        (["x", "key"], ["x", "key"]),
+        (np.array(["key", "x"]), ["key", "x"]),
+        (["x"], ["x"]),
+    ],
+)
+def test_serialize_groupby_apply_selection(key, columns):
+    gdf = cudf.DataFrame({"key": [0, 0, 1], "x": [1, 2, 3]})
+    grouped = gdf.groupby("key")[key]
+    header, frames = grouped.device_serialize()
+    header = msgpack.loads(msgpack.dumps(header), use_list=False)
+    restored = type(grouped).device_deserialize(header, frames)
+    for groupby in (grouped, restored):
+        result = groupby.apply(lambda g: g, include_groups=False)
+        assert list(result.columns) == columns
 
 
 def test_serialize_groupby_external():

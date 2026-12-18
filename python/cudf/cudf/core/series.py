@@ -28,6 +28,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.accessors import (
     CategoricalAccessor,
     ListMethods,
@@ -37,6 +38,7 @@ from cudf.core.accessors import (
 from cudf.core.column import (
     ColumnBase,
     as_column,
+    column_empty,
 )
 from cudf.core.column.column import _normalize_types_column, concat_columns
 from cudf.core.column_accessor import ColumnAccessor
@@ -50,6 +52,7 @@ from cudf.core.index import (
     DatetimeIndex,
     Index,
     RangeIndex,
+    TimedeltaIndex,
     ensure_index,
 )
 from cudf.core.indexed_frame import (
@@ -3925,6 +3928,46 @@ class Series(SingleColumnFrame, IndexedFrame):
         """
         return super()._explode(self.name, ignore_index)
 
+    def _align_where_operand(self, operand: Series) -> Series:
+        target = self.index
+        labels = operand.index
+        if (
+            isinstance(labels, (DatetimeIndex, TimedeltaIndex))
+            and isinstance(target, type(labels))
+            and labels.dtype != target.dtype
+        ):
+            if isinstance(labels, DatetimeIndex):
+                if (labels.tz is None) != (target.tz is None):
+                    raise NotImplementedError(
+                        "Cannot align timezone-aware and naive labels"
+                    )
+                if labels.tz is not None:
+                    labels = labels.tz_convert(None)
+                    target = target.tz_convert(None)
+            # Compare instants at the finest common resolution only
+            # when every label fits without loss.
+            if isinstance(labels.dtype, pd.ArrowDtype):
+                labels = labels.astype(labels.dtype.numpy_dtype, copy=False)
+            if isinstance(target.dtype, pd.ArrowDtype):
+                target = target.astype(target.dtype.numpy_dtype, copy=False)
+            dtype = np.promote_types(labels.dtype, target.dtype)
+            for idx in (labels, target):
+                if (
+                    idx.dtype != dtype
+                    and len(idx) > idx._column.null_count
+                    and not idx._column.can_cast_safely(dtype)
+                ):
+                    raise NotImplementedError(
+                        "Temporal labels exceed the common resolution"
+                    )
+            operand = operand._from_column(
+                operand._column, index=labels.astype(dtype), name=operand.name
+            )
+            target = target.astype(dtype)
+        if not operand.index.equals(target):
+            return operand.reindex(target)
+        return operand
+
     @_performance_tracking
     def where(
         self, cond, other=None, inplace: bool = False, axis=None, level=None
@@ -3937,14 +3980,82 @@ class Series(SingleColumnFrame, IndexedFrame):
             raise NotImplementedError(
                 "Only 1 dimensional other is currently supported"
             )
+        if PANDAS_GE_31 and isinstance(cond, (Series, pd.Series)):
+            if isinstance(cond, pd.Series):
+                cond = Series(cond)
+            cond = self._align_where_operand(cond)._column.fillna(inplace)
         cond = as_column(cond)
         if len(cond) != len(self):
             raise ValueError(
                 f"cond must be the same length as self ({len(self)})"
             )
 
+        if PANDAS_GE_31:
+            if (
+                isinstance(other, (set, frozenset))
+                and is_pandas_nullable_extension_dtype(self.dtype)
+                and self.dtype.kind in "biuf"
+                and not cond.fillna(False).all()
+            ):
+                raise TypeError(
+                    "Unordered sets cannot be used as replacements"
+                )
+            if is_dtype_obj_string(self.dtype) and isinstance(
+                other, (tuple, Mapping)
+            ):
+                # pandas treats these as scalar objects for string columns.
+                # A result containing strings and tuples/dicts requires object
+                # storage, so defer instead of treating them positionally.
+                raise NotImplementedError(
+                    "Tuple or mapping replacements in string columns are not supported"
+                )
+        # Nullable floating replacements carry a validity bitmap independent
+        # of the NaN payload, including when they have pandas row labels.
+        keep_validity = (
+            PANDAS_GE_31
+            and isinstance(
+                other, (pd.Series, pd.api.extensions.ExtensionArray)
+            )
+            and is_pandas_nullable_extension_dtype(other.dtype)
+            and other.dtype.kind == "f"
+        )
+        if PANDAS_GE_31 and isinstance(other, pd.Series):
+            other = Series(
+                other, nan_as_null=False if keep_validity else no_default
+            )
+        if PANDAS_GE_31 and isinstance(other, Series):
+            other = self._align_where_operand(other)
         if not is_scalar(other):
-            other = as_column(other)
+            other = as_column(
+                other, nan_as_null=False if keep_validity else None
+            )
+            if PANDAS_GE_31:
+                if len(other) == 1 and len(self) != 1:
+                    other = other.repeat(len(self))
+                elif len(other) != len(self):
+                    if not inplace or len(other) != (~cond.fillna(True)).sum():
+                        raise ValueError(
+                            "other must have length 1 or the same length as self"
+                        )
+                    if not len(other):
+                        return None
+                    if (
+                        not isinstance(self.dtype, np.dtype)
+                        or not isinstance(other.dtype, np.dtype)
+                        or self.dtype.kind not in "biuf"
+                        or self.dtype.kind != other.dtype.kind
+                        or self.dtype.itemsize < other.dtype.itemsize
+                    ):
+                        # pandas uses dtype-specific putmask behavior for EAs
+                        # and may reject even an in-range narrowing cast.
+                        raise NotImplementedError(
+                            "Compact replacements require a matching numeric dtype"
+                        )
+                    # Inplace putmask accepts one value per false position.
+                    cond = cond.fillna(True)
+                    expanded = column_empty(len(self), other.dtype)
+                    expanded[~cond] = other
+                    other = expanded
 
         return self._mimic_inplace(
             self._from_column(

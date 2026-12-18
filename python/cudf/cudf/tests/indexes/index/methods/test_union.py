@@ -76,3 +76,28 @@ def test_union_unsigned_vs_signed(
     with cudf.option_context("mode.pandas_compatible", True):
         with pytest.raises(cudf.errors.MixedTypeError):
             idx1.union(idx2)
+
+
+@pytest.mark.parametrize("start", [1, 3, 4])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("sort", [None, False])
+def test_datetime_union_frequency(start, reverse, sort):
+    index = pd.date_range("2024-03-08", periods=7, freq="D", tz="US/Eastern")
+    left, right = index[:3], index[start:]
+    if reverse:
+        left, right = right, left
+    expected = left.union(right, sort=sort)
+    actual = cudf.from_pandas(left).union(cudf.from_pandas(right), sort=sort)
+    assert_eq(actual, expected)
+    assert actual.freq == expected.freq
+
+
+@pytest.mark.parametrize("start", ["2024-01-30", "2024-02-29"])
+def test_datetime_union_relative_months(start):
+    freq = pd.DateOffset(months=1)
+    left = pd.date_range("2024-01-29", periods=3, freq=freq)
+    right = pd.date_range(start, periods=3, freq=freq)
+    expected = left.union(right)
+    actual = cudf.from_pandas(left).union(cudf.from_pandas(right))
+    assert_eq(actual, expected)
+    assert actual.freq == expected.freq

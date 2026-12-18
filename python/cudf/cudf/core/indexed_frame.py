@@ -3391,6 +3391,12 @@ class IndexedFrame(Frame):
             keep=keep,
             nulls_are_equal=nulls_are_equal,
         )
+        if (
+            not ignore_index
+            and isinstance(self.index, cudf.DatetimeIndex)
+            and result_columns[0].size() == len(self)
+        ):
+            return self._propagate_metadata(self.copy(deep=False))
         return self._from_columns_like_self(
             [
                 ColumnBase.create(col, dtype)
@@ -3581,6 +3587,8 @@ class IndexedFrame(Frame):
         )
         result._data.label_dtype = self._data.label_dtype
         result._data.rangeindex = self._data.rangeindex
+        if keep_index and isinstance(self.index, cudf.DatetimeIndex):
+            result.index._freq = self.index.freq
         return result
 
     def _split(self, splits: list[int], keep_index: bool = True) -> list[Self]:
@@ -3948,6 +3956,13 @@ class IndexedFrame(Frame):
             ),
             keep_index=not ignore_index,
         )
+        if (
+            self.ndim == 1
+            and isinstance(out.index, cudf.DatetimeIndex)
+            and out.index.freq != self.index.freq
+        ):
+            # Series.sort_values indexes with a label array, unlike sort_index.
+            out.index._freq = None
         return out
 
     def _n_largest_or_smallest(
@@ -4793,13 +4808,25 @@ class IndexedFrame(Frame):
         original_dtypes = [col.dtype for col in columns]
         keys = self._positions_from_column_names(subset)
 
+        track_positions = (
+            isinstance(self.index, cudf.DatetimeIndex)
+            and self.index.freq is not None
+        )
+        if track_positions:
+            columns.append(ColumnBase.from_range(range(len(self))))
         result_columns = self._drop_nulls_columns(
             columns,
             keys=keys,
             how=how,
             thresh=thresh,
         )
-        return self._from_columns_like_self(
+        if result_columns[0].size() == len(self):
+            # No labels changed. Reuse the original index metadata, including
+            # any frequency that cannot be inferred from the selected rows.
+            return self._propagate_metadata(self.copy(deep=False))
+        if track_positions:
+            result_columns, positions = result_columns[:-1], result_columns[-1]
+        result = self._from_columns_like_self(
             [
                 ColumnBase.create(col, dtype)
                 for col, dtype in zip(
@@ -4809,6 +4836,13 @@ class IndexedFrame(Frame):
             self._column_names,
             self.index.names,
         )
+
+        if track_positions:
+            result.index._freq = self._selection_frequency(
+                ColumnBase.create(positions, np.dtype("int64")),
+                contiguous_only=isinstance(self, cudf.Series),
+            )
+        return result
 
     def _apply_boolean_mask(self, boolean_mask: BooleanMask, keep_index=True):
         """Apply boolean mask to each row of `self`.
@@ -4828,6 +4862,13 @@ class IndexedFrame(Frame):
             else list(self._columns)
         )
         original_dtypes = [col.dtype for col in columns]
+        track_positions = (
+            keep_index
+            and isinstance(self.index, cudf.DatetimeIndex)
+            and self.index.freq is not None
+        )
+        if track_positions:
+            columns.append(ColumnBase.from_range(range(len(self))))
         mask = boolean_mask.column
         with access_columns(*columns, mask, mode="read", scope="internal") as (
             *cols,
@@ -4837,15 +4878,31 @@ class IndexedFrame(Frame):
                 plc.Table([col.plc_column for col in cols]),
                 mask_col.plc_column,
             )
+            if (
+                keep_index
+                and isinstance(self.index, cudf.DatetimeIndex)
+                and plc_table.num_rows() == len(self)
+            ):
+                return self._propagate_metadata(self.copy(deep=False))
+            result_columns = plc_table.columns()
+            if track_positions:
+                result_columns, positions = (
+                    result_columns[:-1],
+                    result_columns[-1],
+                )
             result = self._from_columns_like_self(
                 [
                     ColumnBase.create(col, dtype)
                     for col, dtype in zip(
-                        plc_table.columns(), original_dtypes, strict=True
+                        result_columns, original_dtypes, strict=True
                     )
                 ],
                 column_names=self._column_names,
                 index_names=self.index.names if keep_index else None,
+            )
+        if track_positions:
+            result.index._freq = self._selection_frequency(
+                ColumnBase.create(positions, np.dtype("int64"))
             )
         if (
             keep_index
@@ -7590,6 +7647,17 @@ def _drop_rows_by_labels(
         # but we need to preserve the type of
         # index being returned, Hence this type-cast.
         res.index = res.index.astype(orig_index_type)
+        if (
+            isinstance(obj.index, cudf.DatetimeIndex)
+            and obj.index.freq is not None
+        ):
+            # Only a contiguous deletion in index order preserves frequency.
+            if errors == "ignore":
+                idx = idx[idx.isin(obj.index)]
+            if idx.equals(obj.index[: len(idx)]) or idx.equals(
+                obj.index[len(res) :]
+            ):
+                res.index._freq = obj.index.freq
         res._attrs = obj.attrs
         return res
 

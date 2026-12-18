@@ -511,6 +511,134 @@ def test_loc_datetime_key_out_of_bounds():
         ser_cudf.loc[[key]]
 
 
+@pytest.mark.parametrize("tz", [None, "US/Eastern"])
+@pytest.mark.parametrize(
+    "start, periods, freq, key",
+    [
+        ("2024-01-01", 1, "h", "2024-01-01"),
+        ("2024-01-01 12:00", 3, "D", "2024-01-02"),
+        ("2024-01-01", 3, "49h", "2024-01-02"),
+        ("2024-03-10", 25, "h", "2024-03-10"),
+        ("2024-11-03", 26, "h", "2024-11-03"),
+        ("2024-11-03", 100, "30min", "2024-11-03"),
+    ],
+)
+def test_loc_date_string_uses_local_resolution(tz, start, periods, freq, key):
+    index = pd.date_range(start, periods=periods, freq=freq, tz=tz)
+    source = pd.Series(range(periods), index=index)
+    actual = cudf.from_pandas(source)
+    result = actual.loc[key]
+    expected = source.loc[key]
+    assert_eq(result, expected)
+    if isinstance(expected, pd.Series):
+        assert result.index.freq == expected.index.freq
+    with pytest.raises(KeyError):
+        actual.loc["2025-01-01"]
+
+
+@pytest.mark.parametrize(
+    "key", ["20240101", "2024-01-01", "2024/01/01", "2024-01-01 00:00:00"]
+)
+def test_loc_day_spelling(key):
+    source = pd.Series(
+        range(2), index=pd.date_range("2024", periods=2, freq="h")
+    )
+    assert_eq(cudf.from_pandas(source).loc[key], source.loc[key])
+
+
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize("step", [None, 2, -2])
+def test_loc_empty_datetime_slice(series, step):
+    source = pd.Series(
+        range(6), index=pd.date_range("2024", periods=6, freq="h")
+    )
+    if not series:
+        source = source.to_frame()
+    key = slice("2030", "2031", step)
+    actual = cudf.from_pandas(source).loc[key]
+    assert_eq(actual, source.loc[key])
+    assert actual.index.freq == source.loc[key].index.freq
+
+
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize(
+    "day,hour", [("2024-03-10", "02"), ("2024-11-03", "01")]
+)
+def test_loc_invalid_local_hour(series, day, hour):
+    source = pd.Series(
+        range(8),
+        index=pd.date_range(day, periods=8, freq="30min", tz="US/Eastern"),
+    )
+    if not series:
+        source = source.to_frame()
+    actual = cudf.from_pandas(source)
+    for obj in (source, actual):
+        with pytest.raises(KeyError):
+            obj.loc[f"{day} {hour}"]
+    assert_eq(actual.loc[day], source.loc[day])
+    assert actual.loc[day].index.freq == source.loc[day].index.freq
+
+
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize("stride", [1, 2])
+@pytest.mark.parametrize("freq", [None, "h"])
+def test_loc_datetime_frequency_from_labels(series, stride, freq):
+    index = pd.date_range("2024", periods=6, freq="h")
+    source = pd.Series(range(6), index=pd.DatetimeIndex(index, freq=freq))
+    if not series:
+        source = source.to_frame()
+    actual = cudf.from_pandas(source)
+    labels = index[::stride]
+    for key in (
+        labels,
+        labels[:0],
+        labels[:1],
+        labels.to_numpy(),
+        pd.DatetimeIndex(labels, freq=None),
+        list(labels),
+        [],
+    ):
+        assert actual.loc[key].index.freq == source.loc[key].index.freq
+    assert actual.index.freq == source.index.freq
+
+
+def test_loc_reversed_relative_months():
+    index = pd.date_range(
+        "2024-01-31", periods=3, freq=pd.DateOffset(months=1)
+    )
+    source = pd.Series(range(3), index=index)
+    key = index.to_numpy()[::-1]
+    result = cudf.from_pandas(source).loc[key]
+    assert_eq(result.index.to_numpy(), key)
+    # pandas scales the offset even when February clips the day.
+    assert result.index.freq == source.loc[key].index.freq
+
+
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize("tz", [None, "America/New_York"])
+def test_loc_repeated_dates_clear_label_frequency(series, tz):
+    labels = pd.date_range("2024", periods=3, freq="h", tz=tz)
+    source = pd.Series(range(4), index=labels[[0, 0, 1, 2]])
+    if not series:
+        source = source.to_frame()
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(source).loc[labels]
+    assert_eq(result, source.loc[labels])
+    assert result.index.freq is None
+
+
+def test_boolean_series_and_frame_frequency():
+    source = pd.Series(
+        range(5), index=pd.date_range("2024", periods=5, freq="h")
+    )
+    mask = [True, False, True, False, True]
+    for expected in (source, source.to_frame()):
+        actual = cudf.from_pandas(expected)
+        assert actual[mask].index.freq == expected[mask].index.freq
+        assert actual.loc[mask].index.freq == expected.loc[mask].index.freq
+        assert actual.iloc[mask].index.freq == expected.iloc[mask].index.freq
+
+
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 float32 list-key precision"
 )

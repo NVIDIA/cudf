@@ -3748,12 +3748,25 @@ class DatetimeIndex(Index):
                 "Value based partial slicing on non-monotonic DatetimeIndexes "
                 "with non-existing keys is not allowed."
             )
-        new_slice = slice(
-            pd.to_datetime(loc.start) if loc.start is not None else None,
-            pd.to_datetime(loc.stop) if loc.stop is not None else None,
-            loc.step,
-        )
-        return super().find_label_range(new_slice)
+        start = pd.to_datetime(loc.start) if loc.start is not None else None
+        stop = pd.to_datetime(loc.stop) if loc.stop is not None else None
+        # Date strings include the whole boundary day, even when the
+        # source grid is offset from midnight.
+        if isinstance(loc.start, str) or isinstance(loc.stop, str):
+            end = (
+                loc.step is None or loc.step > 0
+            ) == self.is_monotonic_increasing
+            bound = loc.stop if end else loc.start
+            if (
+                isinstance(bound, str)
+                and getattr(pd.Period(bound), "freqstr", None) == "D"
+            ):
+                delta = pd.Timedelta(days=1) - pd.Timedelta(1, self.unit)
+                if end:
+                    stop += delta
+                else:
+                    start += delta
+        return super().find_label_range(slice(start, stop, loc.step))
 
     @_performance_tracking
     def copy(self, name=None, deep=False):
@@ -3975,22 +3988,42 @@ class DatetimeIndex(Index):
             return None
         return None
 
-    def _get_slice_frequency(self, slc=None):
-        if self._freq is None:
-            # match pandas: slicing an index without a cached freq
-            # produces a result with freq=None
+    def _union_frequency(self, other, size):
+        # An ordered union of overlapping or adjacent ranges retains their
+        # common offset. No frequency inference from the full data is needed.
+        if (
+            not isinstance(other, DatetimeIndex)
+            or self.freq is None
+            or self.freq != other.freq
+            or self.freq.n <= 0
+            or self.tz != other.tz
+        ):
             return None
-        if slc.step in (1, None):
-            # no change in freq
-            return self._freq
-        if slc == slice(None, None, None):
-            return self._freq
-        else:
-            if slc:
-                # fastpath: dont introspect
-                return slc.step * self._freq
-            else:
-                return self.inferred_freq
+        overlap = size < len(self) + len(other)
+        if (
+            not len(self)
+            or not len(other)
+            or (overlap and type(self.freq) is not pd.DateOffset)
+        ):
+            return self.freq
+        left, right = sorted((self, other), key=lambda axis: axis[0])
+        if overlap:
+            # Relative month offsets can converge at February's end even
+            # when the first labels fall on different days in January.
+            return self.freq if right[0] in left else None
+        if pd.date_range(left[-1], periods=2, freq=left.freq)[-1] == right[0]:
+            return self.freq
+        return None
+
+    def _union(self, other, sort=None):
+        result = super()._union(other, sort=sort)
+        if (
+            isinstance(result, DatetimeIndex)
+            and self.freq is not None
+            and (sort is not False or result.is_monotonic_increasing)
+        ):
+            result._freq = self._union_frequency(other, len(result))
+        return result
 
     def _validate_freq_against_data(self, freq) -> None:
         if freq is None:

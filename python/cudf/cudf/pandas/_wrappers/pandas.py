@@ -8,6 +8,7 @@ import functools
 import inspect
 import os
 import pickle
+import types
 
 import pandas as pd
 
@@ -49,6 +50,7 @@ from ..fast_slow_proxy import (
     _FastSlowAttribute,
     _FunctionProxy,
     _maybe_wrap_result,
+    _MethodProxy,
     _setattr_fsproxy_no_mirror,
     _State,
     _Unusable,
@@ -260,10 +262,20 @@ def _DataFrame__dtypes(self):
 
 @functools.wraps(pd.DataFrame.columns)
 def _DataFrame_columns(self):
-    result = _fast_slow_function_call(
-        lambda self: self.columns,
-        self,
-    )[0]
+    source = self._fsproxy_wrapped
+    if (
+        isinstance(source, pd.DataFrame)
+        and isinstance(source.index, pd.DatetimeIndex)
+        and source.index.freq is not None
+    ):
+        # Reading column labels after a frequency change must not detach
+        # the pandas data still shared with the original frame.
+        result = _maybe_wrap_result(source.columns, None)
+    else:
+        result = _fast_slow_function_call(
+            lambda self: self.columns,
+            self,
+        )[0]
     result.force_state(_State.SLOW)
     return result
 
@@ -300,6 +312,16 @@ def _ExcelWriter__new__(cls, *args, **kwargs):
 
 def _ExcelWriter__init__(self, *args, **kwargs):
     pass
+
+
+def as_gpu_object(self):
+    # Explicit imports can transfer the datetime axis separately. Implicit
+    # operations continue to use the ordinary constructor for their receiver.
+    if isinstance(self._fsproxy_wrapped, pd.Series):
+        return _slow_to_fast_series(self._fsproxy_wrapped, explicit=True)
+    if self._fsproxy_state is _State.SLOW:
+        return cudf.from_pandas(self._fsproxy_wrapped)
+    return self._fsproxy_wrapped
 
 
 def _groupby_fast_rejection(*args, **kwargs):
@@ -380,7 +402,7 @@ def _Series_dtype(self):
     return _maybe_wrap_result(dtype, None)
 
 
-def _slow_to_fast_series(slow):
+def _slow_to_fast_series(slow, *, explicit=False):
     # Series.array would wrap ordinary NumPy storage just to check this flag.
     if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
         # Even a read can replace the proxy's backing Series with a writable
@@ -389,7 +411,72 @@ def _slow_to_fast_series(slow):
         raise NotImplementedError(
             "Read-only Series must remain on the slow side"
         )
-    return cudf.from_pandas(slow)
+    return cudf.from_pandas(slow) if explicit else cudf.Series(slow)
+
+
+_SERIES_REDUCTIONS = (
+    "all",
+    "any",
+    "count",
+    "max",
+    "mean",
+    "median",
+    "min",
+    "prod",
+    "std",
+    "sum",
+    "var",
+)
+_series_apply = _MethodProxy(cudf.Series.apply, pd.Series.apply)
+
+
+@functools.wraps(pd.Series.apply)
+def _Series_apply(self, func, *args, **kwargs):
+    # apply("sum") and sum() must use the same reduction, including the
+    # floating-point reduction order, even on a pandas-backed Series.
+    if (
+        isinstance(func, str)
+        and func in _SERIES_REDUCTIONS
+        and is_proxy_object(self)
+        and not args
+        and not kwargs
+    ):
+        if not len(self._fsproxy_wrapped):
+            return _maybe_wrap_result(self._fsproxy_wrapped.copy(), None)
+        return getattr(self, func)()
+    return _series_apply(self, func, *args, **kwargs)
+
+
+class _SeriesReduction(_MethodProxy):
+    def __get__(self, instance, owner):
+        return self if instance is None else types.MethodType(self, instance)
+
+    def __call__(self, *args, **kwargs):
+        # A scalar reduction needs no row labels. Transfer just its values
+        # without replacing the caller's frequency-bearing pandas index.
+        if (
+            args
+            and is_proxy_object(args[0])
+            and isinstance(args[0], Series)
+            and args[0]._fsproxy_transfer_block is None
+        ):
+            source = args[0]._fsproxy_wrapped
+            if (
+                isinstance(source, pd.Series)
+                and isinstance(source.index, pd.DatetimeIndex)
+                and source.index.freq is not None
+            ):
+                values = Series._fsproxy_wrap(
+                    pd.Series(
+                        source.array,
+                        dtype=source.dtype,
+                        name=source.name,
+                        copy=False,
+                    ),
+                    None,
+                )
+                args = (values, *args[1:])
+        return super().__call__(*args, **kwargs)
 
 
 _SeriesAtIndexer = make_intermediate_proxy_type(
@@ -413,6 +500,14 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
+        "as_gpu_object": as_gpu_object,
+        "apply": _Series_apply,
+        **{
+            name: _SeriesReduction(
+                getattr(cudf.Series, name), getattr(pd.Series, name)
+            )
+            for name in _SERIES_REDUCTIONS
+        },
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
         ),
@@ -642,9 +737,10 @@ DatetimeIndex = make_final_proxy_type(
     cudf.DatetimeIndex,
     pd.DatetimeIndex,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=cudf.Index,
     bases=(Index,),
     additional_attributes={
+        "as_gpu_object": as_gpu_object,
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "_data": _FastSlowAttribute("_data", private=True),

@@ -28,6 +28,7 @@ from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
 from cudf_polars.dsl.expressions.literal import Literal, LiteralColumn
 from cudf_polars.dsl.utils.reshape import broadcast
 from cudf_polars.utils.dtypes import make_all_null_column, make_empty_column
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from typing import Self
@@ -107,15 +108,28 @@ def _dtypes_for_json_decode(dtype: DataType) -> JsonDecodeType:
 @functools.cache
 def _get_unicode_data() -> pl.DataFrame:
     """Build and cache the UnicodeData table matching Polars' Unicode version."""
-    chars = pl.Series(
-        "c",
-        [
-            chr(cp)
-            for start, stop in ((0x0080, 0xAC00), (0xE000, 0x110000))
-            for cp in range(start, stop)
-        ],
-        dtype=pl.String(),
-    )
+    if not POLARS_VERSION_LT_22:
+        chars = (
+            pl.concat(
+                [
+                    pl.int_range(0x0080, 0xAC00, dtype=pl.UInt32, eager=True),
+                    pl.int_range(0xE000, 0x110000, dtype=pl.UInt32, eager=True),
+                ],
+                rechunk=False,
+            )
+            .str.from_code_point()
+            .alias("c")
+        )
+    else:  # pragma: no cover; polars <2.2 only
+        chars = pl.Series(
+            "c",
+            [
+                chr(cp)
+                for start, stop in ((0x0080, 0xAC00), (0xE000, 0x110000))
+                for cp in range(start, stop)
+            ],
+            dtype=pl.String(),
+        )
     probe = pl.DataFrame({"c": chars}).select(
         pl.col("c"),
         nfd=pl.col("c").str.normalize("NFD"),

@@ -9,6 +9,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 from packaging import version
 
@@ -35,8 +36,6 @@ from cudf.utils.utils import is_na_like
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-
-    import pandas as pd
 
     from cudf._typing import (
         ColumnBinaryOperand,
@@ -71,6 +70,36 @@ class DecimalColumn(NumericalBaseColumn):
             return self.dtype.precision
         else:
             return cast("pd.ArrowDtype", self.dtype).pyarrow_dtype.precision
+
+    def _round(
+        self, decimals: int, plc_how: plc.round.RoundingMethod
+    ) -> NumericalBaseColumn:
+        if not isinstance(self.dtype, pd.ArrowDtype):
+            return super()._round(decimals, plc_how)
+
+        decimals = int(decimals)
+        if decimals >= self.scale or self.valid_count == 0:
+            return self.copy()
+        if self.scale - decimals >= self.precision:
+            raise pa.ArrowInvalid(
+                f"Rounding to {decimals} digits will not fit in precision "
+                f"of {self.dtype.pyarrow_dtype}"
+            )
+        # The intermediate scale can be below -38, outside the range
+        # supported by Decimal128Dtype. Keep it in libcudf until rescaled.
+        with self.access(mode="read", scope="internal"):
+            original_type = self.plc_column.type()
+            rounded = plc.round.round(self.plc_column, decimals, plc_how)
+        # Check the extrema before restoring the declared scale. Rescaling
+        # first can overflow the underlying integer before we see the carry.
+        for scalar in plc.reduce.minmax(rounded):
+            scalar.to_arrow().cast(self.dtype.pyarrow_dtype)
+        return cast(
+            "NumericalBaseColumn",
+            ColumnBase.create(
+                plc.unary.cast(rounded, original_type), self.dtype
+            ),
+        )
 
     def _adjust_reduce_result_dtype(
         self,

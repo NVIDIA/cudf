@@ -502,6 +502,7 @@ def to_csv(
                 f"{dtype} columns."
             )
 
+    writer_na_rep = na_rep
     # Native CSV uses libcudf's ISO timestamp format. Select the format
     # once for all fields, including categorical data and index levels.
     format_datetimes = False
@@ -514,6 +515,14 @@ def to_csv(
             )
             for col in output_columns
         )
+        if format_datetimes and quoting == csv.QUOTE_MINIMAL:
+            # libcudf inserts null replacements after quoting string fields.
+            if len(output_columns) == 1 and na_rep == "":
+                writer_na_rep = '""'
+            elif not {sep, '"', "\r", "\n", *lineterminator}.isdisjoint(
+                na_rep
+            ):
+                writer_na_rep = '"' + na_rep.replace('"', '""') + '"'
         if chunksize is None and format_datetimes:
             # pandas formats each chunk separately, choosing fractional
             # precision from the timestamps in that chunk.
@@ -536,21 +545,25 @@ def to_csv(
         or categorical_index
         or categorical_levels
     ):
+        categorical_values = partial(
+            _csv_categorical_values,
+            na_rep=na_rep,
+            format_datetimes=format_datetimes,
+        )
         df = df.copy(deep=False)
         for col_name, col in df._column_labels_and_values:
             if isinstance(col.dtype, CategoricalDtype):
-                df._data[col_name] = col.astype(col.dtype.categories.dtype)
+                df._data[col_name] = categorical_values(col)
 
         if categorical_index:
-            col = df.index._column
             df.index = Index._from_column(
-                col.astype(col.categories.dtype),
+                categorical_values(df.index._column),
                 name=df.index.name,
             )
         elif categorical_levels:
             df.index = df.index._from_columns_like_self(
                 [
-                    col.astype(col.categories.dtype)
+                    categorical_values(col, is_level=True)
                     if isinstance(col, CategoricalColumn)
                     else col
                     for col in df.index._columns
@@ -559,6 +572,10 @@ def to_csv(
 
     rows_per_chunk = chunksize if chunksize else len(df)
 
+    if format_datetimes and quoting == csv.QUOTE_NONE:
+        _validate_unquoted_datetimes(
+            df, index, rows_per_chunk, sep, lineterminator, na_rep
+        )
     chunks = _csv_column_chunks(df, index, rows_per_chunk, format_datetimes)
     # Prepare the first chunk before a local or remote writer can replace
     # its destination. Subsequent chunks reuse the same open sink.
@@ -567,7 +584,7 @@ def to_csv(
         _plc_write_csv,
         df,
         sep=sep,
-        na_rep=na_rep,
+        na_rep=writer_na_rep,
         lineterminator=lineterminator,
         rows_per_chunk=rows_per_chunk,
         index=index,
@@ -614,6 +631,42 @@ def to_csv(
         return path_or_buf.read()
 
 
+def _csv_categorical_values(col, *, na_rep, format_datetimes, is_level=False):
+    values = col.astype(col.categories.dtype)
+    if (
+        not format_datetimes
+        or not len(col)
+        or PANDAS_GE_31
+        or not isinstance(values, DatetimeColumn)
+    ):
+        return values
+
+    # pandas 3.0 promotes NumPy-backed datetimes to nanoseconds before
+    # applying the replacement. Arrow validates only actual missing codes.
+    dtype = values.dtype
+    if isinstance(dtype, pd.ArrowDtype):
+        if is_level or not col.has_nulls():
+            return values
+    elif not na_rep:
+        return values
+    elif isinstance(dtype, np.dtype):
+        dtype = np.dtype("datetime64[ns]")
+    try:
+        replacement = pd.array([], dtype=dtype).take(
+            [-1], allow_fill=True, fill_value=na_rep
+        )[0]
+    except (TypeError, pd.errors.OutOfBoundsDatetime):
+        if not isinstance(dtype, np.dtype):
+            raise
+        # Literal text makes pandas format naive timestamps as scalars.
+        # Leave the codes intact so we can format one chunk at a time.
+        return col
+    # MultiIndex missing codes use the literal na_rep after formatting.
+    if not is_level and col.has_nulls() and not pd.isna(replacement):
+        values = values.astype(dtype).fillna(replacement)
+    return values
+
+
 def _validate_csv_timezone_bounds(table, index, rows_per_chunk):
     """Check later chunks before writing to the destination."""
     columns = [*(table.index._columns if index else ()), *table._columns]
@@ -630,6 +683,36 @@ def _validate_csv_timezone_bounds(table, index, rows_per_chunk):
         for start in range(rows_per_chunk, len(col), rows_per_chunk):
             chunk = col.slice(start, min(start + rows_per_chunk, len(col)))
             chunk._local_time_from_offsets(chunk._utc_offsets())
+
+
+def _validate_unquoted_datetimes(
+    table, index, rows_per_chunk, sep, terminator, na_rep
+):
+    special = set(sep + str(terminator) + "\r\n")
+    # ISO timestamps contain only digits, date/clock punctuation and UTC offsets.
+    # Ordinary CSV delimiters never need a second formatting pass.
+    timestamp_chars = special.intersection("0123456789- :.+")
+    columns = [*(table.index._columns if index else ()), *table._columns]
+    if len(columns) == 1 and na_rep == "" and columns[0].null_count:
+        raise csv.Error("single empty field record must be quoted")
+    if special.intersection(na_rep) and any(col.null_count for col in columns):
+        raise csv.Error("need to escape, but no escapechar set")
+    if timestamp_chars:
+        positions = [
+            i
+            for i, col in enumerate(columns)
+            if isinstance(col, (DatetimeColumn, CategoricalColumn))
+        ]
+        # Use the same chunk/level precision as the writer. A collision in
+        # a later chunk must be detected before the destination is opened.
+        for chunk in _csv_column_chunks(table, index, rows_per_chunk, True):
+            if any(
+                chunk[i].str_contains(char).any()
+                for i in positions
+                for char in timestamp_chars
+            ):
+                raise csv.Error("need to escape, but no escapechar set")
+            del chunk
 
 
 def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):
@@ -665,7 +748,13 @@ def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):
                 if start == 0 and end == len(col)
                 else col.slice(start, end)
             )
-            if isinstance(current, DatetimeTZColumn):
+            if isinstance(current, CategoricalColumn):
+                # Only naive datetime categories with a literal replacement
+                # are still encoded here.
+                current = _csv_scalar_timestamp_strings(
+                    current.astype(current.categories.dtype)
+                )
+            elif isinstance(current, DatetimeTZColumn):
                 current = _csv_timezone_strings(current, level_formats.get(i))
             elif isinstance(current, DatetimeColumn):
                 if isinstance(current.dtype, pd.ArrowDtype):

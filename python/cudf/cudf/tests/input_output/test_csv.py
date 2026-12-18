@@ -1712,6 +1712,47 @@ def test_csv_datetime_write_prepares_one_chunk_at_a_time(
             assert data.decode() == frame.to_csv(chunksize=1)
 
 
+@pytest.mark.parametrize("options", [{"sep": ""}, {"na_rep": object()}])
+@pytest.mark.parametrize("remote", [False, True])
+def test_csv_writer_invalid_options_preserve_destination(
+    tmp_path, remote, options
+):
+    import fsspec
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "existing.csv")
+    fs.pipe(path, b"previous output")
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(
+            pd.DataFrame({"when": pd.date_range("2025-01-01", periods=2)})
+        )
+        with pytest.raises(TypeError):
+            frame.to_csv(path, filesystem=fs, chunksize=1, **options)
+    assert fs.cat(path) == b"previous output"
+
+
+@pytest.mark.parametrize(
+    "na_rep", ["not,recorded", 'say "missing"', "a\nb", "a\rb", "n/a", "x|y"]
+)
+@pytest.mark.parametrize("terminator", ["\n", "|"])
+def test_csv_timestamp_literal_null_replacement(na_rep, terminator):
+    if "\r" in na_rep or "\n" in na_rep:
+        stream = StringIO()
+        csv.writer(stream, lineterminator=terminator).writerow([na_rep])
+        if not stream.getvalue().startswith('"'):
+            pytest.skip(
+                "This Python csv.writer leaves the line break unquoted"
+            )
+    source = pd.DataFrame(
+        {"when": pd.Series([pd.NaT], dtype="datetime64[s]"), "id": [7]}
+    )
+    kwargs = {"index": False, "na_rep": na_rep, "lineterminator": terminator}
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert cudf.from_pandas(source).to_csv(**kwargs) == source.to_csv(
+            **kwargs
+        )
+
+
 @pytest.mark.parametrize("chunksize,rows", [(1, 3), (None, 50_001)])
 def test_csv_datetime_chunks_reuse_native_file_sink(tmp_path, chunksize, rows):
     import pylibcudf as plc
@@ -1780,6 +1821,24 @@ def test_csv_writer_timezone_offsets(
             DatetimeTZColumn, "to_pandas", unexpected_host_conversion
         )
         assert actual.to_csv(chunksize=chunksize, na_rep="missing") == expected
+
+
+@pytest.mark.parametrize("tz", ["Etc/UTC", "Africa/Monrovia", "Asia/Colombo"])
+@pytest.mark.parametrize("quoting", [csv.QUOTE_MINIMAL, csv.QUOTE_NONE])
+def test_csv_writer_timezone_single_field(tz, quoting):
+    times = pd.DatetimeIndex(["1890-01-01", None], tz="UTC").tz_convert(tz)
+    expected = pd.Series(times, name="time").to_frame()
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(expected)
+        if quoting == csv.QUOTE_NONE:
+            with pytest.raises(csv.Error, match="single empty field"):
+                expected.to_csv(index=False, quoting=quoting)
+            with pytest.raises(csv.Error, match="single empty field"):
+                frame.to_csv(index=False, quoting=quoting)
+        else:
+            assert frame.to_csv(
+                index=False, quoting=quoting
+            ) == expected.to_csv(index=False, quoting=quoting)
 
 
 @pytest.mark.parametrize(
@@ -1887,6 +1946,129 @@ def test_csv_datetime_chunk_size_before_open(tmp_path, chunksize):
             assert fs.cat(path) == frame.to_csv().encode()
 
 
+@pytest.mark.parametrize("chunksize", [1, None])
+@pytest.mark.parametrize("tz", [None, "America/New_York"])
+@pytest.mark.parametrize("na_rep", ["NaT", "missing", "2024-01-01"])
+def test_csv_categorical_datetime_multiindex(chunksize, tz, na_rep):
+    times = pd.Categorical(
+        pd.DatetimeIndex(["2025-01-01", None, "2025-01-03"], tz=tz)
+    )
+    frame = pd.DataFrame({"k": [3, 2, 1], "t": times, "v": range(3)})
+    frame = frame.set_index(["k", "t"])
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame)
+        kwargs = {"chunksize": chunksize, "na_rep": na_rep}
+        try:
+            expected = frame.to_csv(**kwargs)
+        except TypeError as err:
+            with pytest.raises(TypeError) as got:
+                actual.to_csv(**kwargs)
+            assert str(got.value) == str(err)
+        else:
+            assert actual.to_csv(**kwargs) == expected
+
+
+@pytest.mark.parametrize("terminator", [":", ":|", "|"])
+def test_csv_timestamp_terminator_minimal(terminator):
+    frame = pd.DataFrame({"t": [pd.Timestamp("2025-01-01 12:30:00")]})
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).to_csv(
+            index=False, lineterminator=terminator
+        )
+    assert actual == frame.to_csv(index=False, lineterminator=terminator)
+
+
+@pytest.mark.parametrize("as_index", [False, True])
+@pytest.mark.parametrize("na_rep", ["NaT", "2024-01-01", "missing"])
+@pytest.mark.parametrize("tz", [None, "America/New_York"])
+def test_csv_writer_timezone_categorical_replacement(as_index, na_rep, tz):
+    times = pd.DatetimeIndex(["2024-11-03 08:00", None], tz=tz)
+    source = pd.DataFrame({"when": pd.Categorical(times), "value": [1, 2]})
+    if as_index:
+        source = source.set_index("when")
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(source)
+        try:
+            expected = source.to_csv(na_rep=na_rep)
+        except TypeError as err:
+            with pytest.raises(TypeError) as got:
+                frame.to_csv(na_rep=na_rep)
+            assert str(got.value) == str(err)
+        else:
+            assert frame.to_csv(na_rep=na_rep) == expected
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize(
+    "placement, sep, terminator, na_rep",
+    [
+        ("column", " ", "\n", ""),
+        ("index", ",", ":|", ""),
+        ("multiindex", ".", "\n", ""),
+        ("arrow", " ", "\n", ""),
+        ("zoned", "+", "\n", ""),
+        ("category", " ", "\n", ""),
+        ("missing", ",", "\n", "NA,NA"),
+        ("other", ",", "\n", "NA,NA"),
+    ],
+)
+def test_csv_unquoted_datetime_fields_preserve_destination(
+    tmp_path, remote, placement, sep, terminator, na_rep
+):
+    import fsspec
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "timestamps.csv")
+    times = pd.to_datetime(
+        ["2025-01-01", "2025-01-02 12:30:00.123", None], format="mixed"
+    )
+    if placement == "arrow":
+        times = pd.array(times, dtype="timestamp[us][pyarrow]")
+    elif placement == "zoned":
+        times = times.tz_localize("Asia/Kathmandu")
+    elif placement == "category":
+        times = pd.Categorical(times)
+    pdf = pd.DataFrame({"t": times, "x": [1, 2, 3]})
+    if placement == "other":
+        pdf["t"] = times.fillna(pd.Timestamp("2025-01-03"))
+        pdf["x"] = pd.array([1, 2, None], dtype="Int64")
+    if placement in ("index", "multiindex"):
+        pdf = pdf.set_index(["t", "x"] if placement == "multiindex" else "t")
+    options = dict(
+        index=placement in ("index", "multiindex"),
+        header=False,
+        chunksize=1,
+        quoting=csv.QUOTE_NONE,
+        sep=sep,
+        lineterminator=terminator,
+        na_rep=na_rep,
+    )
+    with pytest.raises(csv.Error, match="need to escape"):
+        pdf.to_csv(**options)
+    fs.pipe(path, b"original")
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(csv.Error, match="need to escape"):
+            cudf.from_pandas(pdf).to_csv(path, filesystem=fs, **options)
+    assert fs.cat(path) == b"original"
+
+
+@pytest.mark.parametrize(
+    "sep, terminator", [(" ", "\n"), (",", ":|"), ("9", "\n")]
+)
+def test_csv_unquoted_datetime_fields_safe_dialect(sep, terminator):
+    pdf = pd.DataFrame({"when": pd.date_range("2025-01-01", periods=3)})
+    options = dict(
+        index=False,
+        sep=sep,
+        lineterminator=terminator,
+        na_rep=sep,
+        quoting=csv.QUOTE_NONE,
+        chunksize=1,
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert cudf.from_pandas(pdf).to_csv(**options) == pdf.to_csv(**options)
+
+
 def test_csv_writer_datetime_data(tmp_path):
     pdf_df_fname = tmp_path / "pdf_df_2.csv"
     gdf_df_fname = tmp_path / "gdf_df_2.csv"
@@ -1949,21 +2131,11 @@ def test_csv_writer_terminator_sep(lineterminator, sep, cudf_mixed_dataframe):
 @pytest.mark.parametrize(
     "lineterminator", ["\r\n", "ABC", "\t\t", np.str_("\r\n")]
 )
-def test_csv_writer_multichar_terminator(lineterminator, cudf_mixed_dataframe):
-    df = cudf_mixed_dataframe
-
-    default_terminator_csv = StringIO()
-    df.to_csv(default_terminator_csv)
-
-    # Need to check manually since readers don't support
-    # multicharacter line terminators
-    expected = default_terminator_csv.getvalue().replace("\n", lineterminator)
-
-    buffer = StringIO()
-    df.to_csv(buffer, lineterminator=lineterminator)
-    got = buffer.getvalue()
-
-    assert_eq(expected, got)
+def test_csv_writer_multichar_terminator(
+    lineterminator, cudf_mixed_dataframe, pd_mixed_dataframe
+):
+    result = cudf_mixed_dataframe.to_csv(lineterminator=lineterminator)
+    assert result == pd_mixed_dataframe.to_csv(lineterminator=lineterminator)
 
 
 @pytest.mark.parametrize(
@@ -2299,6 +2471,23 @@ def test_csv_reader_category(dtype):
     expected = pd.read_csv(StringIO(csv_buf), dtype=dtype)
 
     assert_eq(expected, actual, check_dtype=True)
+
+
+@pytest.mark.parametrize("categorical", [True, False])
+@pytest.mark.parametrize("compatible", [True, False])
+def test_csv_datetime_format_and_nulls(categorical, compatible):
+    values = pd.Series(pd.to_datetime(["2024-01-03", None]).as_unit("s"))
+    if categorical:
+        values = values.astype("category")
+    frame = values.to_frame(name="when")
+    kwargs = {"index": False, "na_rep": "NA"}
+    expected = (
+        frame.to_csv(**kwargs)
+        if compatible
+        else "when\n2024-01-03T00:00:00Z\nNA\n"
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        assert cudf.from_pandas(frame).to_csv(**kwargs) == expected
 
 
 def test_csv_writer_datetime_sep():
@@ -2760,3 +2949,164 @@ def test_to_csv_quoting_empty_dataframe(quoting):
     pandas_output = pdf.to_csv(quoting=quoting)
 
     assert cudf_output == pandas_output
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("chunksize", [None, 1])
+@pytest.mark.parametrize("placement", ["column", "index", "multiindex"])
+def test_csv_writer_arrow_timestamps_use_scalar_precision(
+    unit, chunksize, placement
+):
+    values = pd.to_datetime(
+        [
+            "2025-01-01",
+            "2025-01-02 12:00:01.123",
+            "2025-01-03 12:00:02.000001",
+            "2025-01-04 12:00:03.000000001",
+            None,
+        ],
+        format="mixed",
+    ).as_unit(unit)
+    frame = pd.DataFrame(
+        {
+            "arrow": pd.array(values, dtype=pd.ArrowDtype(pa.timestamp(unit))),
+            "numpy": values,
+        }
+    )
+    if placement == "index":
+        frame = frame.set_index("arrow")
+    elif placement == "multiindex":
+        frame = frame.set_index(["arrow", "numpy"])
+    kwargs = {"chunksize": chunksize, "na_rep": "missing"}
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).to_csv(**kwargs)
+    assert actual == frame.to_csv(**kwargs)
+
+
+@pytest.mark.parametrize("placement", ["column", "index", "multiindex"])
+@pytest.mark.parametrize("dtype", ["datetime64[s]", "timestamp[ns][pyarrow]"])
+@pytest.mark.parametrize("missing", [True, False])
+@pytest.mark.parametrize("na_rep", ["2024-01-01 00:00:00.1", "missing", ""])
+def test_categorical_timestamp_fill_precision(
+    placement, dtype, missing, na_rep
+):
+    values = pd.array(
+        [
+            pd.Timestamp("2025-01-01"),
+            None if missing else pd.Timestamp("2025-01-02"),
+        ],
+        dtype=dtype,
+    )
+    pdf = pd.DataFrame({"k": [1, 2], "t": pd.Categorical(values), "v": [3, 4]})
+    if placement == "index":
+        pdf = pdf.set_index("t")
+    elif placement == "multiindex":
+        pdf = pdf.set_index(["k", "t"])
+    with cudf.option_context("mode.pandas_compatible", True):
+        gdf = cudf.from_pandas(pdf)
+        try:
+            expected = pdf.to_csv(na_rep=na_rep)
+        except TypeError as error:
+            with pytest.raises(TypeError) as actual:
+                gdf.to_csv(na_rep=na_rep)
+            assert str(actual.value) == str(error)
+        else:
+            assert gdf.to_csv(na_rep=na_rep) == expected
+
+
+@pytest.mark.parametrize(
+    "dtype, na_rep, quoting",
+    [
+        ("timestamp[ns][pyarrow]", "", csv.QUOTE_NONE),
+        ("datetime64[s]", "2500-01-01", csv.QUOTE_MINIMAL),
+    ],
+)
+def test_csv_single_categorical_timestamp_replacement(dtype, na_rep, quoting):
+    values = pd.array([pd.Timestamp("2025-01-01"), None], dtype=dtype)
+    source = pd.DataFrame({"t": pd.Categorical(values)})
+    options = dict(index=False, quoting=quoting, na_rep=na_rep)
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(source)
+        try:
+            expected = source.to_csv(**options)
+        except (csv.Error, TypeError) as error:
+            with pytest.raises(type(error)) as caught:
+                frame.to_csv(**options)
+            assert str(caught.value) == str(error)
+        else:
+            assert frame.to_csv(**options) == expected
+
+
+def test_csv_ignored_arrow_categorical_index():
+    values = pd.array(
+        [pd.Timestamp("2024-01-01"), None], dtype="timestamp[ns][pyarrow]"
+    )
+    pdf = pd.DataFrame({"v": [1, 2]}, index=pd.CategoricalIndex(values))
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(pdf).to_csv(index=False)
+    assert actual == pdf.to_csv(index=False)
+
+
+@pytest.mark.parametrize("stream_type", [StringIO, BytesIO])
+def test_csv_late_overflow_preserves_stream(stream_type):
+    stream = stream_type()
+    dtype = pd.DatetimeTZDtype("ns", "Asia/Kathmandu")
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame(
+            {"when": cudf.Series([0, 2**63 - 1], dtype="int64").astype(dtype)}
+        )
+        with pytest.raises(pd.errors.OutOfBoundsDatetime):
+            frame.to_csv(stream, index=False, chunksize=1)
+    assert not stream.getvalue()
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us"])
+@pytest.mark.parametrize("chunksize", [None, 1])
+def test_csv_wide_timestamp_years(unit, chunksize):
+    values = np.array(
+        [
+            "10000-01-01T12:00:00",
+            "-10000-01-01",
+            "123456-02-29T01:02:03.123456",
+            "0001-01-01",
+            "NaT",
+        ],
+        dtype=f"datetime64[{unit}]",
+    )
+    frame = pd.DataFrame(
+        {
+            "numpy": values,
+            "arrow": pd.array(values, dtype=pd.ArrowDtype(pa.timestamp(unit))),
+        }
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).to_csv(
+            index=False, chunksize=chunksize
+        )
+    assert actual == frame.to_csv(index=False, chunksize=chunksize)
+
+
+@pytest.mark.parametrize("tz", ["+05:30", "-00:30", "+00:00"])
+def test_csv_arrow_fixed_offset(tz):
+    dtype = pd.ArrowDtype(pa.timestamp("s", tz))
+    ticks = [0, None, 123456]
+    expected = pd.DataFrame({"time": pd.array(ticks, dtype=dtype)})
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DataFrame(
+            {"time": cudf.Series(ticks, dtype="int64").astype(dtype)}
+        )
+        assert actual.to_csv(index=False, chunksize=1) == expected.to_csv(
+            index=False, chunksize=1
+        )
+
+
+def test_csv_arrow_fixed_offset_preflight():
+    dtype = pd.ArrowDtype(pa.timestamp("ns", "+05:30"))
+    sink = BytesIO()
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame(
+            {"time": cudf.Series([0, 2**63 - 1], dtype="int64").astype(dtype)}
+        )
+        with pytest.raises(pd.errors.OutOfBoundsDatetime):
+            frame.to_csv(sink, index=False, chunksize=1)
+    assert not sink.getvalue()

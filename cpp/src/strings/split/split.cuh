@@ -39,17 +39,15 @@
 namespace cudf::strings::detail {
 
 /**
- * @brief Returns `true` if the byte at `idx` is the start of the delimiter
+ * @brief Returns `true` if the remaining bytes start with the delimiter
  */
 struct string_delimiter_fn {
-  __device__ bool operator()(int64_t idx) const
+  __device__ bool operator()(char const* ptr, int64_t remaining) const
   {
-    if (idx + d_delimiter.size_bytes() > chars_end) { return false; }
-    return d_delimiter.compare(d_chars + idx, d_delimiter.size_bytes()) == 0;
+    auto const size = d_delimiter.size_bytes();
+    return size <= remaining && d_delimiter.compare(ptr, size) == 0;
   }
   cudf::string_view d_delimiter;
-  int64_t chars_end{};
-  char const* d_chars{};
 };
 
 // Keep one host entry point per fixed predicate so split_part.cu owns the count/select kernels
@@ -64,15 +62,13 @@ cuda::device_buffer<int64_t> find_whitespace_delimiter_positions(strings_column_
                                                                  cudf::memory_resources mr);
 
 /**
- * @brief Returns `true` if the byte at `idx` is a whitespace character
+ * @brief Returns `true` if the remaining bytes start with a whitespace character
  */
 struct whitespace_delimiter_fn {
-  __device__ bool operator()(int64_t idx) const
+  __device__ bool operator()(char const* ptr, int64_t remaining) const
   {
-    return idx < chars_end && static_cast<u_char>(d_chars[idx]) <= ' ';
+    return remaining > 0 && static_cast<u_char>(*ptr) <= ' ';
   }
-  int64_t chars_end{};
-  char const* d_chars{};
 };
 
 /**
@@ -524,8 +520,10 @@ cuda::device_buffer<int64_t> find_delimiter_positions(strings_column_view const&
     return cuda::device_buffer<int64_t>(stream, mr.get_output_mr(), 0, cuda::no_init);
   }
 
-  delimiter_fn.d_chars   = input.chars_begin(stream);
-  delimiter_fn.chars_end = last_offset;
+  auto const d_chars = input.chars_begin(stream);
+  auto is_delimiter  = [d_chars, end = last_offset, delimiter_fn] __device__(int64_t idx) -> bool {
+    return delimiter_fn(d_chars + idx, end - idx);
+  };
 
   cudf::detail::device_scalar<int64_t> d_count(0, stream, mr.get_temporary_mr());
   constexpr int64_t block_size         = 512;
@@ -533,9 +531,9 @@ cuda::device_buffer<int64_t> find_delimiter_positions(strings_column_view const&
   auto const num_blocks                = cudf::detail::div_rounding_up_safe(
     cudf::detail::div_rounding_up_safe(chars_bytes, static_cast<int64_t>(bytes_per_thread)),
     block_size);
-  count_delimiters_kernel<DelimiterFn, block_size, bytes_per_thread>
+  count_delimiters_kernel<decltype(is_delimiter), block_size, bytes_per_thread>
     <<<num_blocks, block_size, 0, stream.get()>>>(
-      delimiter_fn, first_offset, last_offset, d_count.data());
+      is_delimiter, first_offset, last_offset, d_count.data());
   CUDF_CUDA_TRY(cudaGetLastError());
 
   auto positions =
@@ -544,7 +542,7 @@ cuda::device_buffer<int64_t> find_delimiter_positions(strings_column_view const&
     cudf::detail::copy_if_async(cuda::counting_iterator<int64_t>{first_offset},
                                 cuda::counting_iterator<int64_t>{last_offset},
                                 positions.begin(),
-                                delimiter_fn,
+                                is_delimiter,
                                 stream,
                                 mr.as_temporary());
   }

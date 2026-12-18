@@ -3753,7 +3753,7 @@ class DatetimeIndex(Index):
     def std(self, *, skipna: bool = True, axis: int | None = 0, ddof: int = 1):
         return self._column.std(skipna=skipna, ddof=ddof)
 
-    def strftime(self, date_format: str) -> Index:
+    def strftime(self, date_format: str | None) -> Index:
         """
         Convert to Index using specified date_format.
 
@@ -3762,8 +3762,19 @@ class DatetimeIndex(Index):
 
         Parameters
         ----------
-        date_format : str
-            Date format string (e.g. "%Y-%m-%d").
+        date_format : str or None
+            Date format string (e.g. "%Y-%m-%d"). For timezone-naive
+            NumPy datetimes, ``None`` uses the same format as conversion
+            to strings. Arrow and timezone-aware datetimes require an
+            explicit format.
+
+        .. pandas-compat::
+            :meth:`pandas.DatetimeIndex.strftime`
+
+            For timezone-naive NumPy datetimes, pandas-compatible mode
+            follows pandas when formatting early years with ``%Y-%m-%d``.
+            January 1 of year 1 appears as ``1-01-01`` with pandas 3.0 and
+            ``0001-01-01`` with pandas 3.1. Native mode keeps four digits.
         """
         return Index._from_column(
             self._column.strftime(

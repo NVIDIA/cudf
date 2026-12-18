@@ -5115,7 +5115,7 @@ class DatetimeProperties(BaseDatelikeProperties):
         return self._return_result_like_self(self.series._column.round(freq))
 
     @_performance_tracking
-    def strftime(self, date_format: str, *args, **kwargs) -> Series:
+    def strftime(self, date_format: str | None, *args, **kwargs) -> Series:
         """
         Convert to Series using specified ``date_format``.
 
@@ -5126,8 +5126,11 @@ class DatetimeProperties(BaseDatelikeProperties):
 
         Parameters
         ----------
-        date_format : str
-            Date format string (e.g. "%Y-%m-%d").
+        date_format : str or None
+            Date format string (e.g. "%Y-%m-%d"). For timezone-naive
+            NumPy datetimes, ``None`` uses the same format as conversion
+            to strings. Arrow and timezone-aware datetimes require an
+            explicit format.
 
         Returns
         -------
@@ -5167,9 +5170,20 @@ class DatetimeProperties(BaseDatelikeProperties):
             The following date format identifiers are not yet
             supported: ``%c``, ``%x``, ``%X``.
 
-            Timezone-aware datetimes will always be represented as UTC
-            even if ``%z`` is not specified.
+            Timezone-aware values use local wall time.
+
+            For timezone-naive NumPy datetimes, pandas-compatible mode
+            follows pandas when formatting early years with ``%Y-%m-%d``.
+            January 1 of year 1 appears as ``1-01-01`` with pandas 3.0 and
+            ``0001-01-01`` with pandas 3.1. Native mode keeps four digits.
         """
+
+        if date_format is None and not isinstance(
+            self.series.dtype, pd.ArrowDtype
+        ):
+            return self._return_result_like_self(
+                self.series._column.strftime(None, dtype=DEFAULT_STRING_DTYPE)
+            )
 
         if not isinstance(date_format, str):
             raise TypeError(

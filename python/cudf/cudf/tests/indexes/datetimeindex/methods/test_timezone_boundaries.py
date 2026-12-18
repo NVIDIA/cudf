@@ -51,3 +51,18 @@ def test_utc_boundary_round_trip(ticks, zone, unit):
         assert localized.tz == pd.DatetimeTZDtype(unit, zone).tz
         actual = localized.tz_localize(None)
     np.testing.assert_array_equal(actual._column.to_numpy(), values)
+
+
+@pytest.mark.parametrize(
+    "ticks,zone",
+    [
+        (np.iinfo(np.int64).max, "Etc/GMT-9"),
+        (np.iinfo(np.int64).min + 1, "Etc/GMT+8"),
+    ],
+)
+@pytest.mark.parametrize("field", ["quarter", "month", "is_month_end"])
+def test_calendar_fields_reject_local_time_overflow(ticks, zone, field):
+    values = np.array([ticks], dtype="int64").view("M8[ns]")
+    actual = cudf.DatetimeIndex(values).tz_localize("UTC").tz_convert(zone)
+    with pytest.raises(pd.errors.OutOfBoundsDatetime):
+        getattr(actual, field)

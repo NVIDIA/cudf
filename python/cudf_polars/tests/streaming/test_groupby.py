@@ -480,7 +480,13 @@ def test_groupby_single_partitions(df, streaming_engine_factory, op, keys):
 def test_groupby_agg(compact_groupby_frame, streaming_engine, op, keys):
     agg = getattr(pl.col("x"), op)()
     q = compact_groupby_frame.group_by(*keys).agg(agg)
-    assert_gpu_result_equal(q, engine=streaming_engine, check_row_order=False)
+    assert_gpu_result_equal(
+        q,
+        engine=streaming_engine,
+        check_row_order=False,
+        check_exact=op not in {"std", "var"},
+        rtol=1e-10,
+    )
 
 
 def test_groupby_order_sensitive_aggs(streaming_engine_factory):

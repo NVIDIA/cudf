@@ -74,6 +74,17 @@ constexpr char const* nz_map_env_var = "LIBCUDF_PARQUET_NZ_MAP";
 // Strings per batch in `decode_delta_byte_array_kernel_with_nz_map`; keep the two equal.
 constexpr int nz_map_dba_batch_size = 576;
 
+void expect_column_encoding(cudf::io::parquet::FileMetaData const& metadata,
+                            size_t column_index,
+                            cudf::io::parquet::Encoding encoding)
+{
+  SCOPED_TRACE(column_index);
+  for (auto const& row_group : metadata.row_groups) {
+    auto const& encodings = row_group.columns.at(column_index).meta_data.encodings;
+    EXPECT_NE(std::ranges::find(encodings, encoding), encodings.end());
+  }
+}
+
 auto page_boundary_slices(cudf::size_type const num_rows)
 {
   return std::array<std::pair<cudf::size_type, cudf::size_type>, 5>{
@@ -5677,6 +5688,15 @@ TEST_F(ParquetReaderTest, DeltaSkipRowsWithNulls)
       .build();
   cudf::io::write_parquet(out_opts);
 
+  cudf::io::parquet::FileMetaData footer;
+  read_footer(cudf::io::datasource::create(filepath), &footer);
+  for (int i = 12; i <= 27; ++i) {
+    expect_column_encoding(footer,
+                           i,
+                           i <= 19 ? cudf::io::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY
+                                   : cudf::io::parquet::Encoding::DELTA_BYTE_ARRAY);
+  }
+
   // skip_rows / num_rows
   // clang-format off
   std::vector<std::pair<int, int>> params{
@@ -5833,6 +5853,12 @@ TEST_F(ParquetReaderTest, DeltaByteArrayFirstValueOutsideRowBounds)
       auto const source = cudf::io::source_info{
         cudf::host_span{reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
 
+      cudf::io::parquet::FileMetaData footer;
+      read_footer(cudf::io::datasource::create(cudf::host_span{
+                    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}),
+                  &footer);
+      expect_column_encoding(footer, 0, cudf::io::parquet::Encoding::DELTA_BYTE_ARRAY);
+
       for (auto const* const nz_map : {"0", "1"}) {
         SCOPED_TRACE(std::string{is_v2 ? "V2" : "V1"} +
                      (stats == cudf::io::statistics_freq::STATISTICS_COLUMN ? ", page index" : "") +
@@ -5859,6 +5885,11 @@ TEST_F(ParquetReaderTest, DeltaByteArrayFirstValueOutsideRowBounds)
     cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected_lists)
       .metadata(lists_metadata)
       .build());
+  cudf::io::parquet::FileMetaData footer;
+  read_footer(cudf::io::datasource::create(
+                cudf::host_span{reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}),
+              &footer);
+  expect_column_encoding(footer, 0, cudf::io::parquet::Encoding::DELTA_BYTE_ARRAY);
   auto const result =
     cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(
                              cudf::io::source_info{cudf::host_span{

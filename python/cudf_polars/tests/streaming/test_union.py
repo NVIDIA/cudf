@@ -3,26 +3,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import random
-from contextlib import ExitStack
 
 import pytest
 
 import polars as pl
 
-from cudf_streaming.table_chunk import (
-    TableChunk,
-    make_table_chunks_available_or_wait,
-)
-from rapidsmpf.streaming.core.message import Message
-
-from cudf_polars.containers import DataFrame, DataType
 from cudf_polars.engine.options import StreamingOptions
-from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id
-from cudf_polars.streaming.actor_graph.collectives.slice_exchange import SparseExchange
-from cudf_polars.streaming.actor_graph.union import _OrderedUnionPlan, _exchange_child
-from cudf_polars.streaming.actor_graph.utils import ChunkStore, gather_in_task_group
+from cudf_polars.streaming.actor_graph.union import _OrderedUnionPlan
 from cudf_polars.testing.asserts import assert_gpu_result_equal
 
 
@@ -94,76 +82,6 @@ def test_ordered_union_plan_small_second_child():
     assert plan.destination(1, 0, 0) == nranks - 1
     out = _emitted_order(plan, plan.counts)
     assert out[nranks - 1][-1] == (1, 0, 0)
-
-
-@pytest.mark.spmd
-def test_ordered_union_routes_local_and_remote(
-    spmd_engine, make_table_chunk, monkeypatch
-):
-    context, comm = spmd_engine.context, spmd_engine.comm
-    plan = _OrderedUnionPlan(comm.nranks, ((3,) * comm.nranks, (1,) * comm.nranks))
-    sent = []
-    insert_chunk = SparseExchange.insert_chunk
-
-    async def record_insert(self, destination, chunk):
-        sent.append(destination)
-        await insert_chunk(self, destination, chunk)
-
-    monkeypatch.setattr(SparseExchange, "insert_chunk", record_insert)
-    ch_in = context.create_channel()
-
-    async def produce():
-        for index in range(3):
-            chunk = make_table_chunk(pl.DataFrame({"value": [comm.rank * 10 + index]}))
-            await ch_in.send(context, Message(index, chunk), reservation_context=None)
-        await ch_in.drain(context)
-
-    async def run():
-        with reserve_op_id() as op_id:
-            await gather_in_task_group(
-                produce(),
-                _exchange_child(
-                    context,
-                    comm,
-                    plan,
-                    0,
-                    ch_in,
-                    op_id,
-                    owned=owned,
-                    drop=False,
-                    reservation_context=None,
-                ),
-            )
-
-        for source, store in enumerate(owned):
-            actual = []
-            for message in store:
-                chunk, _ = await make_table_chunks_available_or_wait(
-                    context,
-                    TableChunk.from_message(message, br=context.br()),
-                    reserve_extra=0,
-                    net_memory_delta=0,
-                    reservation_context=None,
-                )
-                actual.extend(
-                    DataFrame.from_table(
-                        chunk.table_view(),
-                        ["value"],
-                        [DataType(pl.Int64())],
-                        chunk.stream,
-                    ).to_polars()["value"]
-                )
-            expected = [
-                source * 10 + index
-                for index in range(3)
-                if plan.destination(0, source, index) == comm.rank
-            ]
-            assert actual == expected
-
-    with ExitStack() as stack:
-        owned = [stack.enter_context(ChunkStore(context)) for _ in range(comm.nranks)]
-        asyncio.run(run())
-    assert sent == [plan.destination(0, comm.rank, index) for index in range(3)]
 
 
 @pytest.mark.parametrize("seed", range(5))

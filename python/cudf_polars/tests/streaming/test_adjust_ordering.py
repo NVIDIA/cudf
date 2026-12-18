@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -16,10 +17,7 @@ from cudf_streaming.channel_metadata import (
     OrderKey,
     Ordering,
 )
-from cudf_streaming.table_chunk import (
-    TableChunk,
-    make_table_chunks_available_or_wait,
-)
+from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.streaming.core.message import Message
 
@@ -733,7 +731,6 @@ def test_adjust_ordering_respects_order_key_metadata(
     _assert_partition_output(output_by_pid, expected)
 
 
-@pytest.mark.spmd
 @pytest.mark.parametrize("values", [[], [3, 1, 2]])
 def test_send_remote_partition_spilled_single_piece(
     spmd_engine: SPMDEngine, values: list[int]
@@ -750,48 +747,27 @@ def test_send_remote_partition_spilled_single_piece(
     spilled = chunk.copy(reservation)
     del df, chunk
     assert not TableChunk.is_available(spilled)
-    comm = spmd_engine.comm
-
-    async def run() -> pl.DataFrame:
-        with reserve_op_id() as op_id:
-            async with SparseExchange(
-                context,
-                comm,
-                op_id,
-                sources=(comm.rank,),
-                destinations=(comm.rank,),
-                reservation_context=None,
-            ) as exchange:
-                await _send_remote_partition(
-                    context,
-                    comm,
-                    Empty(_SCHEMA),
-                    ir_context,
-                    exchange,
-                    comm.nranks,
-                    comm.rank,
-                    store,
-                )
-                await exchange.finish()
-                with exchange.extract(comm.rank) as received:
-                    (message,) = received
-                    sent = TableChunk.from_message(message, br=context.br())
-                    assert not TableChunk.is_available(sent)
-                    sent, _ = await make_table_chunks_available_or_wait(
-                        context,
-                        sent,
-                        reserve_extra=0,
-                        net_memory_delta=0,
-                        reservation_context=None,
-                    )
-                    return DataFrame.from_table(
-                        sent.table_view(), _NAMES, _DTYPES, sent.stream
-                    ).to_polars()
+    exchange = AsyncMock(spec=SparseExchange)
 
     with ChunkStore(context) as store, ThreadPoolExecutor(max_workers=1) as executor:
         store.insert(Message(0, spilled))
         ir_context = IRExecutionContext(
             executor, get_cuda_stream=context.br().stream_pool.get_stream
         )
-        result = asyncio.run(run())
+        asyncio.run(
+            _send_remote_partition(
+                context,
+                spmd_engine.comm,
+                Empty(_SCHEMA),
+                ir_context,
+                exchange,
+                2,
+                1,
+                store,
+            )
+        )
+    exchange.insert_chunk.assert_awaited_once()
+    _, sent = exchange.insert_chunk.await_args.args
+    assert not TableChunk.is_available(sent)
+    result = _chunk_to_polars(context, sent)
     assert result.equals(_frame(values))

@@ -667,7 +667,7 @@ Notes on `nosync`:
   go out of scope (whose lifetime could expire before stream-ordered access) may require an explicit
   synchronization before returning or exiting that scope.
 - All new code should use `cudf::detail::exec_policy_nosync(stream, mr)` rather than
-  `rmm::exec_policy(stream)`.
+  `rmm::exec_policy(stream)` or `rmm::exec_policy_nosync(stream)`.
   If a stream sync is needed, call `stream.synchronize()` explicitly.
 
 ### Device lambdas

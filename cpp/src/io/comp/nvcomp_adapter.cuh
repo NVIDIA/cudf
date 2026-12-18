@@ -73,4 +73,11 @@ void skip_unsupported_inputs(device_span<size_t> input_sizes,
                              cuda::stream_ref stream,
                              cudf::memory_resources mr);
 
+/**
+ * @brief Returns the size of the largest input chunk and the total input size.
+ */
+std::pair<size_t, size_t> max_chunk_and_total_input_size(device_span<size_t const> input_sizes,
+                                                         cuda::stream_ref stream,
+                                                         cudf::memory_resources mr);
+
 }  // namespace cudf::io::detail::nvcomp

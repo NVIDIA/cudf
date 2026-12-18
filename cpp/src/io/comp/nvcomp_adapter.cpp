@@ -27,7 +27,6 @@
 #include <nvcomp/zstd.h>
 
 #include <algorithm>
-#include <limits>
 #include <mutex>
 #include <numeric>
 #include <ranges>
@@ -403,18 +402,6 @@ bool is_aligned(void const* ptr, std::uintptr_t alignment) noexcept
   return (reinterpret_cast<std::uintptr_t>(ptr) % alignment) == 0;
 }
 
-// GZIP and DEFLATE scratch is proportional to the number of chunks times the largest chunk, so a
-// single launch over a whole file can need many times the input size. Splitting slows down
-// compression, and an eighth of the device memory keeps the slowdown small on GPUs of all sizes.
-// Scratch of other codecs is proportional to the input size, so they are not split.
-[[nodiscard]] size_t max_compress_scratch_bytes(compression_type compression)
-{
-  if (compression != compression_type::GZIP and compression != compression_type::DEFLATE) {
-    return std::numeric_limits<size_t>::max();
-  }
-  return rmm::available_device_memory().second / 8;
-}
-
 struct compress_sub_batch {
   size_t begin;
   size_t num_chunks;
@@ -422,13 +409,16 @@ struct compress_sub_batch {
   size_t temp_size;
 };
 
-// Splits the batch into consecutive sub-batches whose scratch fits `max_compress_scratch_bytes`,
-// except for single chunks that exceed it on their own
+// GZIP and DEFLATE scratch is proportional to the number of chunks times the largest chunk, so a
+// single launch over a whole file can need many times the input size. Splitting slows down
+// compression, and an eighth of the device memory keeps the slowdown small on GPUs of all sizes.
+// Fits consecutive sub-batches under the scratch cap, except for a chunk that exceeds
+// the cap on its own.
 std::vector<compress_sub_batch> plan_compress_sub_batches(compression_type compression,
                                                           host_span<size_t const> input_sizes,
                                                           cuda::stream_ref stream)
 {
-  auto const max_scratch_bytes = max_compress_scratch_bytes(compression);
+  auto const max_scratch_bytes = rmm::available_device_memory().second / 8;
   auto const num_chunks        = input_sizes.size();
   std::vector<compress_sub_batch> sub_batches;
   std::vector<size_t> max_sizes(num_chunks);
@@ -793,34 +783,49 @@ void batched_compress(compression_type compression,
                           stream,
                           mr);
 
-  auto const sub_batches = plan_compress_sub_batches(
-    compression, cudf::detail::make_host_vector(nvcomp_args.input_data_sizes, stream), stream);
-  auto const temp_size =
-    std::ranges::max(sub_batches | std::views::transform(&compress_sub_batch::temp_size));
+  auto const compress_batches = [&](host_span<compress_sub_batch const> sub_batches) {
+    auto const temp_size =
+      std::ranges::max(sub_batches | std::views::transform(&compress_sub_batch::temp_size));
 
-  cuda::device_buffer<std::byte> scratch(stream, temp_mr, temp_size, cuda::no_init);
-  CUDF_EXPECTS(is_aligned(scratch.data(), 8), "Compression failed, misaligned scratch buffer");
+    cuda::device_buffer<std::byte> scratch(stream, temp_mr, temp_size, cuda::no_init);
+    CUDF_EXPECTS(is_aligned(scratch.data(), 8), "Compression failed, misaligned scratch buffer");
 
-  cuda::device_buffer<size_t> actual_compressed_data_sizes(
-    stream, temp_mr, num_chunks, cuda::no_init);
-  cuda::device_buffer<nvcompStatus_t> nvcomp_statuses(stream, temp_mr, num_chunks, cuda::no_init);
+    cuda::device_buffer<size_t> actual_compressed_data_sizes(
+      stream, temp_mr, num_chunks, cuda::no_init);
+    cuda::device_buffer<nvcompStatus_t> nvcomp_statuses(stream, temp_mr, num_chunks, cuda::no_init);
 
-  for (auto const& sub_batch : sub_batches) {
-    auto const begin = sub_batch.begin;
-    batched_compress_async(compression,
-                           nvcomp_args.input_data_ptrs.data() + begin,
-                           nvcomp_args.input_data_sizes.data() + begin,
-                           sub_batch.max_chunk_size,
-                           sub_batch.num_chunks,
-                           scratch.data(),
-                           scratch.size(),
-                           nvcomp_args.output_data_ptrs.data() + begin,
-                           actual_compressed_data_sizes.data() + begin,
-                           nvcomp_statuses.data() + begin,
-                           stream.get());
+    for (auto const& sub_batch : sub_batches) {
+      auto const begin = sub_batch.begin;
+      batched_compress_async(compression,
+                             nvcomp_args.input_data_ptrs.data() + begin,
+                             nvcomp_args.input_data_sizes.data() + begin,
+                             sub_batch.max_chunk_size,
+                             sub_batch.num_chunks,
+                             scratch.data(),
+                             scratch.size(),
+                             nvcomp_args.output_data_ptrs.data() + begin,
+                             actual_compressed_data_sizes.data() + begin,
+                             nvcomp_statuses.data() + begin,
+                             stream.get());
+    }
+
+    update_compression_results(nvcomp_statuses, actual_compressed_data_sizes, results, stream, mr);
+  };
+
+  if (compression == compression_type::GZIP or compression == compression_type::DEFLATE) {
+    auto const sub_batches = plan_compress_sub_batches(
+      compression, cudf::detail::make_host_vector(nvcomp_args.input_data_sizes, stream), stream);
+    compress_batches(sub_batches);
+  } else {
+    auto const [largest, total] =
+      max_chunk_and_total_input_size(nvcomp_args.input_data_sizes, stream, mr);
+    auto const batch = compress_sub_batch{
+      0,
+      num_chunks,
+      largest,
+      batched_compress_temp_size(compression, num_chunks, largest, total, stream)};
+    compress_batches({&batch, 1});
   }
-
-  update_compression_results(nvcomp_statuses, actual_compressed_data_sizes, results, stream, mr);
 }
 
 feature_status_parameters::feature_status_parameters()

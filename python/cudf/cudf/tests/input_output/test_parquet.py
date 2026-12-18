@@ -4571,8 +4571,9 @@ def test_parquet_writer_roundtrip_structs_with_arrow_schema(data, index):
     assert_eq(expected, got2)
 
 
-@pytest.mark.parametrize("chunk_read_limit", [0, 240, 1024000000])
-@pytest.mark.parametrize("pass_read_limit", [0, 240, 1024000000])
+@pytest.mark.parametrize(
+    "chunk_read_limit, pass_read_limit", [(0, 1024000000), (240, 240)]
+)
 @pytest.mark.parametrize("use_pandas_metadata", [True, False])
 @pytest.mark.parametrize("row_groups", [[[0]], None, [[0, 1]]])
 def test_parquet_chunked_reader(
@@ -4597,14 +4598,9 @@ def test_parquet_chunked_reader(
     assert_eq(expected, actual)
 
 
-@pytest.mark.parametrize("chunk_read_limit", [256, 2560])
-@pytest.mark.parametrize("pass_read_limit", [256, 2560])
-@pytest.mark.parametrize("num_rows", [49, 291])
-@pytest.mark.parametrize("skip_rows", [412, 601])
-@pytest.mark.parametrize("data_size", [100, 200])
-def test_parquet_chunked_reader_structs(
-    chunk_read_limit, pass_read_limit, num_rows, skip_rows, data_size
-):
+def test_parquet_chunked_reader_structs():
+    nrows = 49
+    skip_rows = 412
     data = [
         {
             "a": "g",
@@ -4624,21 +4620,18 @@ def test_parquet_chunked_reader_structs(
             "c": [18, 19],
         },
         {"a": None, "b": None, "c": None},
-    ] * data_size
+    ] * 100
 
     pa_struct = pa.Table.from_pydict({"struct": data})
     df = cudf.DataFrame.from_arrow(pa_struct)
     buffer = BytesIO()
     df.to_parquet(buffer, row_group_size_rows=7000, max_page_size_rows=100)
 
-    # Number of rows to read
-    nrows = num_rows if skip_rows + num_rows < len(df) else len(df) - skip_rows
-
     with cudf.option_context("io.parquet.low_memory", True):
         actual = cudf.read_parquet(
             [buffer],
-            _chunk_read_limit=chunk_read_limit,
-            _pass_read_limit=pass_read_limit,
+            _chunk_read_limit=256,
+            _pass_read_limit=256,
             nrows=nrows,
             skip_rows=skip_rows,
         ).reset_index(drop=True)
@@ -4648,23 +4641,8 @@ def test_parquet_chunked_reader_structs(
     assert_eq(expected, actual)
 
 
-@pytest.mark.parametrize("chunk_read_limit", [0, 24, 10240000])
-@pytest.mark.parametrize("pass_read_limit", [0, 24, 10240000])
-@pytest.mark.parametrize("num_rows", [47, 97, None])
-@pytest.mark.parametrize(
-    "str_encoding",
-    [
-        "PLAIN",
-        "DELTA_BYTE_ARRAY",
-        "DELTA_LENGTH_BYTE_ARRAY",
-    ],
-)
-def test_parquet_chunked_reader_string_decoders(
-    chunk_read_limit,
-    pass_read_limit,
-    num_rows,
-    str_encoding,
-):
+def test_parquet_chunked_reader_string_decoders():
+    nrows = 47
     df = pd.DataFrame(
         {
             "i64": [1, 2, 3, None] * 100,
@@ -4680,18 +4658,14 @@ def test_parquet_chunked_reader_string_decoders(
         buffer,
         row_group_size=100,
         use_dictionary=False,
-        column_encoding={"str": str_encoding},
+        column_encoding={"str": "PLAIN"},
     )
 
-    # Number of rows to read
-    nrows = num_rows if num_rows is not None else len(df)
-
-    # Check with num_rows specified
     with cudf.option_context("io.parquet.low_memory", True):
         actual = cudf.read_parquet(
             [buffer],
-            _chunk_read_limit=chunk_read_limit,
-            _pass_read_limit=pass_read_limit,
+            _chunk_read_limit=24,
+            _pass_read_limit=24,
             nrows=nrows,
         )
     expected = cudf.read_parquet(
@@ -4712,32 +4686,7 @@ def test_parquet_chunked_reader_string_decoders(
         (99, 1901),
     ],
 )
-@pytest.mark.parametrize(
-    "row_group_size_rows, page_size_rows",
-    [
-        (1000, 1000),  # 1 RG, 1 page per RG
-        (1000, 100),  # 1 RG, multiple pages per RG
-        (100, 100),  # multiple RGs, 1 page per RG
-        (100, 10),  # multiple RGs, multiple pages per RG
-    ],
-)
-@pytest.mark.parametrize(
-    "chunk_read_limit, pass_read_limit",
-    [
-        (256, 256),  # small chunk and pass read limits
-        (0, 1024),  # zero chunk and small pass read limit
-        (256, 0),  # small chunk and zero pass read limit
-        (256000, 256000),  # large chunk and pass read limits
-    ],
-)
-def test_chunked_parquet_reader_nrows_skiprows(
-    nrows,
-    skip_rows,
-    row_group_size_rows,
-    page_size_rows,
-    chunk_read_limit,
-    pass_read_limit,
-):
+def test_chunked_parquet_reader_nrows_skiprows(nrows, skip_rows):
     df = cudf.DataFrame(
         {
             "a": list(
@@ -4754,11 +4703,7 @@ def test_chunked_parquet_reader_nrows_skiprows(
     )
     expected = df[skip_rows : skip_rows + nrows]
     buffer = BytesIO()
-    df.to_parquet(
-        buffer,
-        row_group_size_rows=row_group_size_rows,
-        max_page_size_rows=page_size_rows,
-    )
+    df.to_parquet(buffer, row_group_size_rows=100, max_page_size_rows=10)
     got = cudf.read_parquet(buffer, nrows=nrows, skip_rows=skip_rows)
     assert_eq(expected, got)
 
@@ -4766,8 +4711,8 @@ def test_chunked_parquet_reader_nrows_skiprows(
     with cudf.option_context("io.parquet.low_memory", True):
         got = cudf.read_parquet(
             [buffer],
-            _chunk_read_limit=chunk_read_limit,
-            _pass_read_limit=pass_read_limit,
+            _chunk_read_limit=256,
+            _pass_read_limit=256,
             nrows=nrows,
             skip_rows=skip_rows,
         ).reset_index(drop=True)

@@ -1,7 +1,8 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -139,3 +140,136 @@ def test_datetime_index_string_input_us_default(values):
     actual = cudf.DatetimeIndex(values)
     assert actual.dtype == expected.dtype
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("tz", [None, "Etc/UTC", "Europe/Paris"])
+def test_from_pandas_frame_preserves_datetimeindex_frequency(tz):
+    index = pd.date_range(
+        "2024-03-30", periods=4, freq="D", tz=tz, name="date"
+    )
+    expected = pd.DataFrame({"value": range(len(index))}, index=index)
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(expected)
+    assert result.index.freq == index.freq
+    assert result.index.name == index.name
+    assert str(result.index.dtype) == str(index.dtype)
+    assert result.index._column.to_arrow().to_pylist() == index.tolist()
+
+
+@pytest.mark.parametrize(
+    "source_freq,requested_freq", [("D", "2D"), ("ME", "ME"), ("D", "D")]
+)
+def test_pandas_datetimeindex_explicit_frequency(source_freq, requested_freq):
+    source = pd.date_range(
+        "2024-03-30", periods=4, freq=source_freq, tz="Europe/Paris"
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        if source_freq != requested_freq:
+            for cls in (pd.DatetimeIndex, cudf.DatetimeIndex):
+                with pytest.raises(ValueError, match="frequency"):
+                    cls(source, freq=requested_freq)
+        else:
+            result = cudf.DatetimeIndex(source, freq=requested_freq)
+            assert result.freq == source.freq
+            assert result._column.to_arrow().to_pylist() == source.tolist()
+
+
+@pytest.mark.parametrize(
+    "dtype,error",
+    [
+        ("datetime64[ms, Europe/Paris]", None),
+        ("datetime64[ms, US/Eastern]", TypeError),
+        ("datetime64[ms]", ValueError),
+    ],
+)
+def test_pandas_datetimeindex_explicit_timezone_dtype(dtype, error):
+    source = pd.date_range(
+        "2024-03-30", periods=4, freq="D", tz="Europe/Paris", name="t"
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        if error is not None:
+            for cls in (pd.DatetimeIndex, cudf.DatetimeIndex):
+                with pytest.raises(error):
+                    cls(source, dtype=dtype)
+        else:
+            expected = pd.DatetimeIndex(source, dtype=dtype)
+            actual = cudf.DatetimeIndex(source, dtype=dtype)
+            assert actual.freq == expected.freq
+            assert actual.dtype == expected.dtype
+            assert actual.name == expected.name
+            assert actual._column.to_arrow().to_pylist() == expected.tolist()
+
+
+@pytest.mark.parametrize("gpu_input", [False, True])
+@pytest.mark.parametrize("kwargs", [{}, {"freq": None}, {"copy": True}])
+@pytest.mark.parametrize("freq", ["h", "ME"])
+def test_constructor_inherits_only_omitted_frequency(gpu_input, kwargs, freq):
+    data = pd.date_range("2025-01-31", periods=3, freq=freq, name="dates")
+    source = cudf.from_pandas(data) if gpu_input else data
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DatetimeIndex(source, **kwargs)
+    expected = pd.DatetimeIndex(data, **kwargs)
+    assert actual.freq == expected.freq
+    pd.testing.assert_index_equal(actual.to_pandas(), expected)
+
+
+def test_gpu_calendar_frequency_override():
+    data = pd.date_range("2025-01-31", periods=3, freq="ME")
+    with cudf.option_context("mode.pandas_compatible", True):
+        index = cudf.from_pandas(data)
+        assert cudf.DatetimeIndex(index, freq="ME").freq == data.freq
+        with pytest.raises(ValueError):
+            cudf.DatetimeIndex(index, freq="h")
+
+
+@pytest.mark.parametrize("tz", [None, "Etc/UTC", "US/Eastern"])
+@pytest.mark.parametrize("freq", ["D", "24h", "ME"])
+def test_imported_frequency_after_scalar_shift(tz, freq):
+    source = pd.date_range("2024-03-08", periods=4, freq=freq, tz=tz)
+    shift = np.timedelta64(2, "h")
+    with cudf.option_context("mode.pandas_compatible", True):
+        index = cudf.from_pandas(source)
+        for actual, expected in (
+            (index + shift, source + shift),
+            (index - shift, source - shift),
+        ):
+            assert actual.freq == expected.freq
+            pd.testing.assert_index_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize(
+    "positions", [[0, 2, 3], [0, 2], [2, 1], [0, 0], [0, -1]]
+)
+def test_datetime_index_after_take(positions):
+    frame = pd.DataFrame(
+        {"v": range(4)}, index=pd.date_range("2024", periods=4, freq="h")
+    )
+    result = cudf.from_pandas(frame).take(positions)
+    expected = frame.take(positions)
+    assert result.index.freq == expected.index.freq
+    assert cudf.DatetimeIndex(result.index).freq == expected.index.freq
+    assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("tz", [None, "America/New_York"])
+def test_explicit_datetime_frequency_imports(tz):
+    labels = pd.date_range("2024", periods=4, freq="h", tz=tz, name="when")
+    with cudf.option_context("mode.pandas_compatible", False):
+        native = cudf.Index(labels)
+    with cudf.option_context("mode.pandas_compatible", True):
+        for result in (
+            native,
+            cudf.DatetimeIndex(labels),
+            cudf.from_pandas(labels),
+            cudf.from_pandas(pd.Series(range(4), index=labels)).index,
+        ):
+            assert result.freq == labels.freq
+            pd.testing.assert_index_equal(result.to_pandas(), labels)
+
+
+def test_calendar_shift_clears_datetime_frequency():
+    labels = pd.date_range("2024-01-28", periods=5, freq="D")
+    index = cudf.from_pandas(labels)
+    offset = cudf.DateOffset(months=1)
+    for result in (index + offset, index - offset):
+        assert result.freq is None

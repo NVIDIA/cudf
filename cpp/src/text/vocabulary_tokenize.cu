@@ -37,7 +37,6 @@
 #include <cuda/std/functional>
 #include <cuda/stream>
 #include <thrust/execution_policy.h>
-#include <thrust/fill.h>
 #include <thrust/logical.h>
 #include <thrust/transform.h>
 
@@ -196,6 +195,9 @@ __device__ bool is_delimiter(cudf::string_view const& d_delimiters, cudf::char_u
 
 enum class byte_type : int8_t { TOKEN, DELIMITER, TOKEN_AT_ROW_END };
 
+// Short-circuit evaluation guarantees mark[1] is never read past a row boundary or chars_size:
+// token_counts_fn sets the last byte of every row to DELIMITER or TOKEN_AT_ROW_END (never TOKEN)
+// before is_token_end is evaluated.
 __device__ bool is_token_end(byte_type const* mark)
 {
   return *mark == byte_type::TOKEN_AT_ROW_END ||
@@ -349,7 +351,11 @@ std::unique_ptr<cudf::column> tokenize_with_vocabulary(cudf::strings_column_view
   auto const d_delimiter = delimiter.value(stream);
   auto map_ref           = vocabulary._impl->get_map_ref();
 
-  if ((input.chars_size(stream) / (input.size() - input.null_count())) < AVG_CHAR_BYTES_THRESHOLD) {
+  auto const [first_offset, last_offset] =
+    cudf::strings::detail::get_first_and_last_offset(input, stream);
+  auto const chars_size = last_offset - first_offset;
+
+  if ((chars_size / (input.size() - input.null_count())) < AVG_CHAR_BYTES_THRESHOLD) {
     auto const zero_itr = cuda::counting_iterator<cudf::size_type>{0};
     auto d_sizes =
       cuda::device_buffer<cudf::size_type>(stream, temp_mr, input.size(), cuda::no_init);
@@ -379,40 +385,24 @@ std::unique_ptr<cudf::column> tokenize_with_vocabulary(cudf::strings_column_view
 
   // longer strings perform better with warp-parallel approach
 
-  auto const first_offset  = (input.offset() == 0) ? 0
-                                                   : cudf::strings::detail::get_offset_value(
-                                                      input.offsets(), input.offset(), stream);
-  auto const last_offset   = (input.offset() == 0 && input.size() == input.offsets().size() - 1)
-                               ? input.chars_size(stream)
-                               : cudf::strings::detail::get_offset_value(
-                                 input.offsets(), input.size() + input.offset(), stream);
-  auto const chars_size    = last_offset - first_offset;
   auto const d_input_chars = input.chars_begin(stream) + first_offset;
 
   cuda::device_buffer<cudf::size_type> d_token_counts(stream, temp_mr, input.size(), cuda::no_init);
   cuda::device_buffer<byte_type> d_marks(stream, temp_mr, chars_size, cuda::no_init);
 
-  if (chars_size > 0) {
-    // mark position of all delimiters
-    auto grid_chars = cudf::detail::grid_1d{chars_size, block_size};
-    mark_delimiters_fn<<<grid_chars.num_blocks,
-                         grid_chars.num_threads_per_block,
-                         0,
-                         stream.get()>>>(d_input_chars, chars_size, d_delimiter, d_marks.data());
-    CUDF_CUDA_TRY(cudaGetLastError());
+  // mark position of all delimiters
+  auto grid_chars = cudf::detail::grid_1d{chars_size, block_size};
+  mark_delimiters_fn<<<grid_chars.num_blocks, grid_chars.num_threads_per_block, 0, stream.get()>>>(
+    d_input_chars, chars_size, d_delimiter, d_marks.data());
+  CUDF_CUDA_TRY(cudaGetLastError());
 
-    // launch warp per string to compute token counts
-    constexpr cudf::thread_index_type warp_size = cudf::detail::warp_size;
-    cudf::detail::grid_1d grid{input.size() * warp_size, block_size};
-    token_counts_fn<<<grid.num_blocks, grid.num_threads_per_block, 0, stream.get()>>>(
-      *d_strings, d_token_counts.data(), d_marks.data());
-    CUDF_CUDA_TRY(cudaGetLastError());
-  } else {
-    thrust::fill(cudf::detail::exec_policy_nosync(stream, mr),
-                 d_token_counts.begin(),
-                 d_token_counts.end(),
-                 cudf::size_type{0});
-  }
+  // launch warp per string to compute token counts
+  constexpr cudf::thread_index_type warp_size = cudf::detail::warp_size;
+  cudf::detail::grid_1d grid{input.size() * warp_size, block_size};
+  token_counts_fn<<<grid.num_blocks, grid.num_threads_per_block, 0, stream.get()>>>(
+    *d_strings, d_token_counts.data(), d_marks.data());
+  CUDF_CUDA_TRY(cudaGetLastError());
+
   auto [token_offsets, total_count] = cudf::detail::make_offsets_child_column(
     d_token_counts.begin(), d_token_counts.end(), stream, mr);
 
@@ -422,15 +412,13 @@ std::unique_ptr<cudf::column> tokenize_with_vocabulary(cudf::strings_column_view
   if (total_count > 0) {
     auto d_token_ends = cuda::device_buffer<int64_t>(
       stream, temp_mr, static_cast<std::size_t>(total_count) + 1, cuda::no_init);
-    // Each span ends at a token boundary. The lookup skips any leading delimiters.
-    thrust::fill_n(
-      cudf::detail::exec_policy_nosync(stream, mr), d_token_ends.begin(), 1, int64_t{0});
+    // Each span ends at a token boundary; idx == 0 sets the leading offset.
     cudf::detail::copy_if_async(
-      cuda::counting_iterator<int64_t>{1},
+      cuda::counting_iterator<int64_t>{0},
       cuda::counting_iterator<int64_t>{chars_size + 1},
-      d_token_ends.begin() + 1,
+      d_token_ends.begin(),
       [d_marks = d_marks.data()] __device__(int64_t idx) -> bool {
-        return is_token_end(d_marks + (idx - 1));
+        return idx == 0 || is_token_end(d_marks + (idx - 1));
       },
       stream,
       mr.as_temporary());

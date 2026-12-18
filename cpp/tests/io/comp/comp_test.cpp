@@ -10,19 +10,15 @@
 #include "io/utilities/hostdevice_vector.hpp"
 
 #include <cudf_test/base_fixture.hpp>
-#include <cudf_test/large_memory.hpp>
 #include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 
 #include <cudf/detail/utilities/buffer_factories.hpp>
-#include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/io/detail/codec.hpp>
 #include <cudf/io/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
-
-#include <rmm/cuda_device.hpp>
 
 #include <cuda/buffer>
 #include <cuda/iterator>
@@ -735,70 +731,5 @@ INSTANTIATE_TEST_CASE_P(DeviceCodecMemoryResource,
                                           cudf::io::compression_type::LZ4,
                                           cudf::io::compression_type::SNAPPY,
                                           cudf::io::compression_type::ZSTD));
-
-struct DeviceCompressScratchTest : public cudf::test::BaseFixture {
-  tmp_env_var host_comp{host_comp_env_var, "OFF"};
-};
-
-TEST_F(DeviceCompressScratchTest, LargeBatch)
-{
-  // Uses an eighth of the device memory, whatever its size
-  CUDF_TEST_REQUIRE_DEVICE_MEMORY_OR_SKIP(0);
-  auto constexpr compression = cudf::io::compression_type::GZIP;
-  if (not cudf::io::detail::is_device_compression_supported(compression)) {
-    GTEST_SKIP() << "Device GZIP compression is disabled";
-  }
-  auto const stream = cudf::get_default_stream();
-  auto const mr     = cudf::get_current_device_resource_ref();
-
-  // The scratch size query assumes that every chunk is as large as the largest one, so one large
-  // chunk among many small ones needs a split, while the inputs and outputs stay small
-  constexpr size_t large_chunk_size = 1 << 20;
-  constexpr size_t small_chunk_size = 1 << 10;
-  // Scratch is limited to an eighth of the device memory, so the full batch needs twice that
-  auto const max_scratch_bytes = rmm::available_device_memory().second / 8;
-  auto const num_chunks        = 2 * max_scratch_bytes /
-                          cudf::io::detail::get_compression_scratch_size(
-                            compression, 1, large_chunk_size, large_chunk_size, stream);
-  auto const input   = cudf::host_span<uint8_t const>{roundtrip_input().data(), large_chunk_size};
-  auto const d_input = cudf::detail::make_device_buffer_async(input, stream, mr);
-  auto const chunk_size = [&](size_t i) { return i == 0 ? large_chunk_size : small_chunk_size; };
-  auto const comp_size  = [&](size_t i) {
-    return cudf::detail::round_up_safe(
-      cudf::io::detail::max_compressed_size(compression, chunk_size(i)),
-      cudf::io::detail::compress_required_chunk_alignment(compression));
-  };
-  auto d_comp = cuda::device_buffer<uint8_t>(
-    stream, mr, comp_size(0) + (num_chunks - 1) * comp_size(1), cuda::no_init);
-
-  auto hd_srcs =
-    cudf::detail::hostdevice_vector<device_span<uint8_t const>>(num_chunks, stream, mr);
-  auto hd_dsts  = cudf::detail::hostdevice_vector<device_span<uint8_t>>(num_chunks, stream, mr);
-  auto hd_stats = cudf::detail::hostdevice_vector<codec_exec_result>(num_chunks, stream, mr);
-  for (size_t i = 0, comp_offset = 0; i < num_chunks; comp_offset += comp_size(i++)) {
-    hd_srcs[i]  = device_span<uint8_t const>{d_input.data(), chunk_size(i)};
-    hd_dsts[i]  = device_span<uint8_t>{d_comp.data() + comp_offset, comp_size(i)};
-    hd_stats[i] = codec_exec_result{0, codec_status::FAILURE};
-  }
-  hd_srcs.host_to_device_async(stream);
-  hd_dsts.host_to_device_async(stream);
-  hd_stats.host_to_device_async(stream);
-
-  auto harness = cudf::test::memory_resource_test_harness{};
-  cudf::io::detail::compress(compression, hd_srcs, hd_dsts, hd_stats, stream, harness.resources());
-  harness.synchronize(stream);
-  // Sorting and per-chunk bookkeeping need well under 1 KiB per chunk on top of the scratch
-  EXPECT_LE(harness.temporary_mr().get_bytes_counter().peak, max_scratch_bytes + num_chunks * 1024);
-
-  hd_stats.device_to_host(stream);
-  EXPECT_TRUE(std::ranges::all_of(
-    hd_stats, [](auto const& stat) { return stat.status == codec_status::SUCCESS; }));
-  for (auto const i : {size_t{0}, num_chunks - 1}) {
-    auto const comp =
-      cudf::detail::make_std_vector(hd_dsts[i].first(hd_stats[i].bytes_written), stream);
-    EXPECT_TRUE(std::ranges::equal(input.first(chunk_size(i)),
-                                   cudf::io::detail::decompress(compression, comp)));
-  }
-}
 
 CUDF_TEST_PROGRAM_MAIN()

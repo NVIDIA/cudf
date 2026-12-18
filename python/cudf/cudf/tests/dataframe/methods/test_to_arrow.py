@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import numpy as np
@@ -230,3 +230,60 @@ def test_dataframe_roundtrip_arrow_list_dtype(data):
     expected = cudf.DataFrame.from_arrow(table)
 
     assert_eq(gdf, expected)
+
+
+@pytest.mark.parametrize("offset,size", [(0, 3), (1, 2), (0, 0)])
+def test_from_arrow_zero_column_projection(offset, size):
+    table = pa.table({"a": [1, 2, 3]}).select([]).slice(offset, size)
+    result = cudf.DataFrame.from_arrow(table)
+    pd.testing.assert_frame_equal(result.to_pandas(), table.to_pandas())
+    for exported in (result.to_arrow(), pa.table(result)):
+        assert exported.shape == (size, 0)
+        assert_eq(cudf.DataFrame.from_arrow(exported), result)
+
+
+@pytest.mark.parametrize("source", ["data", "empty", "projection"])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_from_arrow_metadata_only_range(source, offset):
+    index = pd.RangeIndex(5, 9, 2, name="__index_level_0__")
+    frame = pd.DataFrame(
+        None if source == "empty" else {"a": [1, 2]}, index=index
+    )
+    table = pa.Table.from_pandas(frame)
+    if source == "projection":
+        table = table.select([])
+    # Slicing leaves the original range in the schema metadata.
+    table = table.slice(offset, len(frame) - offset)
+    result = cudf.DataFrame.from_arrow(table)
+    assert type(result.index) is cudf.RangeIndex
+    assert_eq(result, table.to_pandas())
+    exported = result.to_arrow()
+    assert exported.shape == table.shape
+    assert (
+        exported.schema.pandas_metadata["index_columns"][0]["kind"] == "range"
+    )
+
+
+@pytest.mark.parametrize("rows", [0, 2])
+@pytest.mark.parametrize("label", ["a", 7])
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_from_arrow_empty_integer_columns(rows, label, dtype):
+    frame = pd.DataFrame(
+        index=pd.RangeIndex(rows), columns=pd.Index([], dtype=dtype)
+    )
+    table = pa.Table.from_pandas(frame)
+    expected = table.to_pandas()
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.DataFrame.from_arrow(table)
+        exported = result.to_arrow(preserve_index=True)
+        reference = pa.Table.from_pandas(expected, preserve_index=True)
+        assert exported.equals(reference)
+        pd.testing.assert_index_equal(
+            result.columns, expected.columns, exact=True
+        )
+        for key in (label, 7 if label == "a" else "a"):
+            result[key] = expected[key] = list(range(rows))
+            pd.testing.assert_index_equal(
+                result.columns, expected.columns, exact=True
+            )
+            assert_eq(expected, result)

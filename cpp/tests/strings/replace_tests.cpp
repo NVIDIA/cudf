@@ -10,6 +10,7 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/strings/combine.hpp>
 #include <cudf/strings/replace.hpp>
 #include <cudf/strings/strings_column_view.hpp>
@@ -551,6 +552,19 @@ TEST_F(StringsReplaceTest, ReplaceMultiLongSliced)
     auto const sliced  = cudf::slice(input, {4, 6}).front();
     auto const results = cudf::strings::replace_multiple(cudf::strings_column_view(sliced), tv, rv);
     auto const expected = cudf::test::strings_column_wrapper({"a dog", "tail the"});
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  }
+  {
+    // null row that still spans bytes containing targets
+    auto col = cudf::test::strings_column_wrapper({"hello", "the cat", "the hidden cat", long_row})
+                 .release();
+    auto mask = cudf::create_null_mask(col->size(), cudf::mask_state::ALL_VALID);
+    cudf::set_null_mask(mask.data(), 2, 3, false);
+    col->set_null_mask(std::move(mask), 1);
+    auto const sliced  = cudf::slice(col->view(), {1, 4}).front();
+    auto const results = cudf::strings::replace_multiple(cudf::strings_column_view(sliced), tv, rv);
+    auto const expected = cudf::test::strings_column_wrapper(
+      {"a dog", "", std::string(2000, 'x') + " a end"}, cudf::test::iterators::null_at(1));
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
   }
 }

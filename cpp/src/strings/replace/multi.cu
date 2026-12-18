@@ -111,7 +111,9 @@ struct replace_multi_parallel_fn {
           auto const idx_itr =
             thrust::upper_bound(thrust::seq, d_offsets, d_offsets + d_strings.size(), position);
           str_idx = cuda::std::distance(d_offsets, idx_itr) - 1;
-          d_str   = get_string(str_idx);
+          // null rows may still span bytes; skip them since they are not replaced
+          if (!is_valid(str_idx)) { return -1; }
+          d_str = get_string(str_idx);
         }
         if ((d_chars + d_tgt.size_bytes()) <= (d_str.data() + d_str.size_bytes())) { return t; }
       }

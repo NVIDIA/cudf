@@ -97,3 +97,21 @@ def test_float32_category_compares_integer_keys_without_rounding():
     assert cudf.Index(left["k"]).get_indexer(
         cudf.CategoricalIndex(right["k"])
     ).tolist() == [1]
+
+
+@pytest.mark.parametrize(
+    "dtype, expected_dtype",
+    [
+        ("float64", "int64"),
+        ("Float64", "Int64"),
+        ("float64[pyarrow]", "int64[pyarrow]"),
+    ],
+)
+def test_outer_merge_integer_category_and_integral_float(
+    dtype, expected_dtype
+):
+    left = cudf.DataFrame({"key": pd.Categorical([2**53 + 1])})
+    right = cudf.DataFrame({"key": pd.Series([float(2**53)], dtype=dtype)})
+    result = left.merge(right, on="key", how="outer", sort=True)
+    assert result["key"].dtype == expected_dtype
+    assert result["key"].to_arrow().to_pylist() == [2**53, 2**53 + 1]

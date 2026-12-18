@@ -75,6 +75,17 @@ constexpr char const* nz_map_env_var = "LIBCUDF_PARQUET_NZ_MAP";
 // Strings per batch in `decode_delta_byte_array_kernel_with_nz_map`; keep the two equal.
 constexpr int nz_map_dba_batch_size = 576;
 
+void expect_column_encoding(cudf::io::parquet::FileMetaData const& metadata,
+                            size_t column_index,
+                            cudf::io::parquet::Encoding encoding)
+{
+  SCOPED_TRACE(column_index);
+  for (auto const& row_group : metadata.row_groups) {
+    auto const& encodings = row_group.columns.at(column_index).meta_data.encodings;
+    EXPECT_NE(std::ranges::find(encodings, encoding), encodings.end());
+  }
+}
+
 auto page_boundary_slices(cudf::size_type const num_rows)
 {
   return std::array<std::pair<cudf::size_type, cudf::size_type>, 5>{
@@ -5913,8 +5924,14 @@ TEST_F(ParquetReaderTest, DeltaSkipRowsWithNulls)
   auto const filepath = temp_env->get_temp_filepath("DeltaSkipRowsWithNulls.parquet");
   auto input_metadata = cudf::io::table_input_metadata{tbl};
   for (int i = 12; i <= 27; ++i) {
-    input_metadata.column_metadata[i].set_encoding(
-      i <= 19 ? column_encoding::DELTA_LENGTH_BYTE_ARRAY : column_encoding::DELTA_BYTE_ARRAY);
+    auto const encoding =
+      i <= 19 ? column_encoding::DELTA_LENGTH_BYTE_ARRAY : column_encoding::DELTA_BYTE_ARRAY;
+    // The writer reads the encoding of a list column from its leaf
+    if (tbl.column(i).type().id() == cudf::type_id::LIST) {
+      input_metadata.column_metadata[i].child(1).set_encoding(encoding);
+    } else {
+      input_metadata.column_metadata[i].set_encoding(encoding);
+    }
   }
 
   auto const out_opts =
@@ -5927,6 +5944,15 @@ TEST_F(ParquetReaderTest, DeltaSkipRowsWithNulls)
       .write_v2_headers(true)
       .build();
   cudf::io::write_parquet(out_opts);
+
+  cudf::io::parquet::FileMetaData footer;
+  read_footer(cudf::io::datasource::create(filepath), &footer);
+  for (int i = 12; i <= 27; ++i) {
+    expect_column_encoding(footer,
+                           i,
+                           i <= 19 ? cudf::io::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY
+                                   : cudf::io::parquet::Encoding::DELTA_BYTE_ARRAY);
+  }
 
   // skip_rows / num_rows
   // clang-format off
@@ -6059,6 +6085,75 @@ TEST_F(ParquetReaderTest, DeltaByteArraySkipAllValid)
   auto result = cudf::io::read_parquet(in_opts);
   CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {num_valid + 1, num_rows}),
                                 result.tbl->view());
+}
+
+TEST_F(ParquetReaderTest, DeltaByteArrayFirstValueOutsideRowBounds)
+{
+  // The read has no value of the page, whose first value comes right after it
+  constexpr cudf::size_type num_rows = 3;
+  auto const col      = cudf::test::strings_column_wrapper({"", "", "", "abc", "", "de"},
+                                                           {false, false, false, true, false, true});
+  auto const expected = table_view({col});
+  cudf::io::table_input_metadata metadata(expected);
+  metadata.column_metadata[0].set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+
+  for (auto const is_v2 : {false, true}) {
+    for (auto const stats : {cudf::io::statistics_freq::STATISTICS_ROWGROUP,
+                             cudf::io::statistics_freq::STATISTICS_COLUMN}) {
+      std::vector<char> buffer;
+      cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+          .metadata(metadata)
+          .write_v2_headers(is_v2)
+          .stats_level(stats)
+          .build());
+      auto const source = cudf::io::source_info{
+        cudf::host_span{reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+
+      cudf::io::parquet::FileMetaData footer;
+      read_footer(cudf::io::datasource::create(cudf::host_span{
+                    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}),
+                  &footer);
+      expect_column_encoding(footer, 0, cudf::io::parquet::Encoding::DELTA_BYTE_ARRAY);
+
+      for (auto const* const nz_map : {"0", "1"}) {
+        SCOPED_TRACE(std::string{is_v2 ? "V2" : "V1"} +
+                     (stats == cudf::io::statistics_freq::STATISTICS_COLUMN ? ", page index" : "") +
+                     ", nz map " + nz_map);
+        tmp_env_var const env{nz_map_env_var, nz_map};
+        auto const result = cudf::io::read_parquet(
+          cudf::io::parquet_reader_options::builder(source).num_rows(num_rows).build());
+        auto const result_col = result.tbl->view().column(0);
+        EXPECT_FALSE(cudf::has_nonempty_nulls(result_col));
+        CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::slice(col, {0, num_rows})[0], result_col);
+      }
+    }
+  }
+
+  // A list leaf skips a long first string on another decode path
+  auto const lists =
+    cudf::test::lists_column_wrapper<cudf::string_view>{{std::string(300, 'a')}, {"b"}, {"c", "d"}};
+  auto const expected_lists = table_view({lists});
+  cudf::io::table_input_metadata lists_metadata(expected_lists);
+  lists_metadata.column_metadata[0].child(1).set_encoding(
+    cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  std::vector<char> buffer;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected_lists)
+      .metadata(lists_metadata)
+      .build());
+  cudf::io::parquet::FileMetaData footer;
+  read_footer(cudf::io::datasource::create(
+                cudf::host_span{reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}),
+              &footer);
+  expect_column_encoding(footer, 0, cudf::io::parquet::Encoding::DELTA_BYTE_ARRAY);
+  auto const result =
+    cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(
+                             cudf::io::source_info{cudf::host_span{
+                               reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}})
+                             .skip_rows(1)
+                             .build());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::slice(lists, {1, 3})[0], result.tbl->view().column(0));
 }
 
 TEST_F(ParquetReaderTest, DeltaByteArrayAllNull)

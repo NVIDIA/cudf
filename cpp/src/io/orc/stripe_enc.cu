@@ -595,13 +595,13 @@ static __device__ uint32_t store_string_data(
   while (long_strings != 0) {
     auto const source    = __ffs(long_strings) - 1;
     auto const out_start = static_cast<int64_t>(copy_group.shfl(pos, source));
-    cudf::strings::detail::copy_string_warp<copy_group_size>(
-      strenc->str_data[t - copy_group.thread_rank() + source],
-      out_chars,
-      out_start,
-      out_start + copy_group.shfl(len, source),
-      alignment_offset,
-      copy_group.thread_rank());
+    cudf::strings::detail::copy_string_warp(strenc->str_data[t - copy_group.thread_rank() + source],
+                                            out_chars,
+                                            out_start,
+                                            out_start + copy_group.shfl(len, source),
+                                            alignment_offset,
+                                            copy_group.thread_rank(),
+                                            copy_group_size);
     long_strings &= long_strings - 1;
   }
   return char_count;

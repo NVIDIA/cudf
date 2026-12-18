@@ -63,21 +63,21 @@ __forceinline__ __device__ uint4 load_uint4(char const* ptr)
  * The byte copies at either end keep unaligned loads within the input string. All lanes of the
  * group participate, including when the string is too short for vectorized copies.
  *
- * @tparam group_size Number of lanes copying the string, a full warp by default
  * @param in_start First character of the input string
  * @param out_chars Output character buffer
  * @param out_start First output byte for this string
  * @param out_end One past the last output byte for this string
  * @param alignment_offset Output buffer address modulo `sizeof(uint4)`
  * @param lane Lane within the group
+ * @param group_size Number of lanes copying the string
  */
-template <int group_size = cudf::detail::warp_size>
 __forceinline__ __device__ void copy_string_warp(char const* in_start,
                                                  char* out_chars,
                                                  int64_t out_start,
                                                  int64_t out_end,
                                                  std::size_t alignment_offset,
-                                                 std::size_t lane)
+                                                 std::size_t lane,
+                                                 std::size_t group_size = cudf::detail::warp_size)
 {
   constexpr size_t out_datatype_size = sizeof(uint4);
   constexpr size_t in_datatype_size  = sizeof(uint);

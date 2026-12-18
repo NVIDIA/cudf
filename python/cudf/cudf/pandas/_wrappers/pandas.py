@@ -8,7 +8,9 @@ import functools
 import inspect
 import os
 import pickle
+from functools import cached_property
 
+import numpy as np
 import pandas as pd
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
@@ -39,6 +41,7 @@ from pandas.tseries.holiday import (
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.options import _env_get_bool
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -49,6 +52,7 @@ from ..fast_slow_proxy import (
     _FastSlowAttribute,
     _FunctionProxy,
     _maybe_wrap_result,
+    _raise_fallback_error,
     _setattr_fsproxy_no_mirror,
     _State,
     _Unusable,
@@ -662,6 +666,78 @@ CategoricalDtype = make_final_proxy_type(
     },
 )
 
+
+def _is_consecutive_month_end(index, offset):
+    if not isinstance(offset, pd.offsets.MonthEnd) or abs(offset.n) != 1:
+        return False
+    col = index._column
+    if not col.is_month_end.all() or not (
+        col.is_monotonic_increasing
+        if offset.n > 0
+        else col.is_monotonic_decreasing
+    ):
+        return False
+    # Adjacent calendar month ends at the same time are 28 to 31 whole
+    # days apart, including around a leap day.
+    ticks = col.astype(np.dtype("int64"))
+    step = ticks.slice(1, len(col)) - ticks.slice(0, len(col) - 1)
+    day = (
+        int(np.timedelta64(1, "D") // np.timedelta64(1, col.time_unit))
+        * offset.n
+    )
+    return (
+        (step % day == 0) & (step // day >= 28) & (step // day <= 31)
+    ).all()
+
+
+def _inferred_freq(self):
+    index = self._fsproxy_wrapped
+    if self._fsproxy_state is _State.FAST:
+        if len(index) < 3 or index._column.null_count:
+            return None
+        try:
+            if (
+                not isinstance(index, cudf.DatetimeIndex)
+                or index.tz is not None
+            ):
+                raise NotImplementedError(
+                    "Frequency inference requires pandas"
+                )
+            if not (
+                index.is_monotonic_increasing or index.is_monotonic_decreasing
+            ):
+                return None
+            inferred = index.inferred_freq
+            month_end = _is_consecutive_month_end(index, inferred)
+            if not month_end and not isinstance(
+                inferred, (pd.offsets.Tick, pd.offsets.Day)
+            ):
+                raise NotImplementedError("Cannot infer a fixed interval")
+            sample = pd.DatetimeIndex(
+                index[:3]._column.to_arrow().to_pandas(), freq="infer"
+            )
+            # Uniform ticks determine daily and weekly aliases. A calendar
+            # alias in the prefix can change (e.g. month starts versus 31D).
+            if (
+                len(index) > len(sample)
+                and not month_end
+                and not isinstance(
+                    sample.freq,
+                    (pd.offsets.Tick, pd.offsets.Day, pd.offsets.Week),
+                )
+            ):
+                raise NotImplementedError(
+                    "Calendar frequency requires the complete index"
+                )
+            index = sample
+        except NotImplementedError as err:
+            if _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False):
+                _raise_fallback_error(err, "inferred_freq")
+            # A warning promoted to an error must leave the receiver fast.
+            index = self._fsproxy_fast_to_slow()
+    return _maybe_wrap_result(index.inferred_freq, None)
+
+
 DatetimeIndex = make_final_proxy_type(
     "DatetimeIndex",
     cudf.DatetimeIndex,
@@ -670,6 +746,9 @@ DatetimeIndex = make_final_proxy_type(
     slow_to_fast=cudf.from_pandas,
     bases=(Index,),
     additional_attributes={
+        "inferred_freq": cached_property(_inferred_freq)
+        if PANDAS_GE_31
+        else _FastSlowAttribute("inferred_freq"),
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "_data": _FastSlowAttribute("_data", private=True),
@@ -719,6 +798,9 @@ TimedeltaIndex = make_final_proxy_type(
     slow_to_fast=cudf.from_pandas,
     bases=(Index,),
     additional_attributes={
+        "inferred_freq": cached_property(_inferred_freq)
+        if PANDAS_GE_31
+        else _FastSlowAttribute("inferred_freq"),
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "_data": _FastSlowAttribute("_data", private=True),

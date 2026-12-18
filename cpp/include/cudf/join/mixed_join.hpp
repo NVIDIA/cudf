@@ -177,8 +177,6 @@ mixed_left_join(table_view const& left_equality,
  * responsibility to choose a suitable compare_nulls value AND use appropriate
  * null-safe operators in the expression.
  *
- * If the provided output size or per-row counts are incorrect, behavior is undefined.
- *
  * @code{.pseudo}
  * left_equality: {{0, 1, 2}}
  * right_equality: {{1, 2, 3}}
@@ -200,9 +198,7 @@ mixed_left_join(table_view const& left_equality,
  * @param right_conditional The right table used for the conditional join
  * @param binary_predicate The condition on which to join
  * @param compare_nulls Whether or not null values join to each other or not
- * @param output_size_data An optional pair of values indicating the exact output size and the
- * number of matches for each row in the larger of the two input tables, left or right (may be
- * precomputed using the corresponding mixed_full_join_size API).
+ * @param output_size_data Unused. There is no size API for mixed full joins.
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *

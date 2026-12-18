@@ -99,8 +99,6 @@ std::unique_ptr<cuda::device_buffer<size_type>> mixed_join_semi(
   auto& left         = left_equality;
   auto& right        = right_equality;
   auto const temp_mr = mr.get_temporary_mr();
-  auto left_view     = table_device_view::create(left, stream, mr.as_temporary());
-  auto right_view    = table_device_view::create(right, stream, mr.as_temporary());
   auto left_conditional_view =
     table_device_view::create(left_conditional, stream, mr.as_temporary());
   auto right_conditional_view =
@@ -187,8 +185,6 @@ std::unique_ptr<cuda::device_buffer<size_type>> mixed_join_semi(
   launch_mixed_join_semi(has_nulls,
                          *left_conditional_view,
                          *right_conditional_view,
-                         *left_view,
-                         *right_view,
                          equality_left,
                          row_set_ref,
                          cudf::device_span<bool>(left_table_keep_mask),

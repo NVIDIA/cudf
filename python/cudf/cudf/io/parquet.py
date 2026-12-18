@@ -24,7 +24,7 @@ import pandas as pd
 import pylibcudf as plc
 from pylibcudf import expressions as plc_expr
 
-from cudf.api.types import is_list_like
+from cudf.api.types import is_dtype_equal, is_list_like
 from cudf.core._compat import PYARROW_GE_26
 from cudf.core.column import (
     ColumnBase,
@@ -33,6 +33,7 @@ from cudf.core.column import (
     column_empty,
 )
 from cudf.core.dataframe import DataFrame
+from cudf.core.dtype.validators import is_dtype_obj_numeric
 from cudf.core.dtypes import (
     CategoricalDtype,
     DecimalDtype,
@@ -44,6 +45,7 @@ from cudf.core.multiindex import MultiIndex
 from cudf.core.reshape import concat
 from cudf.options import get_option
 from cudf.utils import ioutils
+from cudf.utils.dtypes import find_common_type
 from cudf.utils.performance_tracking import _performance_tracking
 
 if TYPE_CHECKING:
@@ -1409,10 +1411,53 @@ def _parquet_to_frame(
                     col = col.astype(partition_meta[name].dtype)
             dfs[-1][name] = col
 
-    if len(dfs) > 1:
-        return concat(dfs)
-    else:
+    if len(dfs) == 1:
         return dfs[0]
+
+    indexes = [df.index for df in dfs]
+    if all(isinstance(idx, RangeIndex) for idx in indexes):
+        # Apply the same int64 step checks across partitions as across files.
+        result = concat(dfs, ignore_index=True)
+        parts = [idx._range for idx in indexes if len(idx)]
+        names = {idx.name for idx in indexes if not parts or len(idx)}
+        name = names.pop() if len(names) == 1 else None
+        result.index = (
+            _join_parquet_ranges(parts, name)
+            if parts
+            else RangeIndex(0, name=name)
+        )
+        return result
+    return concat(dfs, ignore_index=not _compatible_partition_indexes(indexes))
+
+
+def _compatible_partition_indexes(indexes):
+    # Match DataFrame._concat's type promotion for each index level.
+    if len({idx.nlevels for idx in indexes}) != 1:
+        return False
+    for level in zip(*(idx._columns for idx in indexes), strict=True):
+        columns = [col for col in level if col.valid_count]
+        dtypes = [col.dtype for col in columns]
+        if all(isinstance(dtype, CategoricalDtype) for dtype in dtypes) or all(
+            is_dtype_equal(dtype, dtypes[0]) for dtype in dtypes
+        ):
+            continue
+        if not all(is_dtype_obj_numeric(dtype) for dtype in dtypes):
+            return False
+        kinds = {dtype.kind for dtype in dtypes}
+        if len(kinds) == 1:
+            continue
+        if "b" in kinds and get_option("mode.pandas_compatible"):
+            return False
+        if find_common_type(dtypes).kind != "f":
+            continue
+        # Mixed signed and unsigned integers can also promote to float64.
+        # Only 64-bit integers can exceed its exact integer range.
+        for col in columns:
+            if col.dtype.kind in "iu" and col.dtype.itemsize == 8:
+                low, high = col.minmax()
+                if low < -(2**53) or high > 2**53:
+                    return False
+    return True
 
 
 @_performance_tracking
@@ -1429,7 +1474,7 @@ def _read_parquet(
     case_sensitive_names: bool = True,
     filters: plc_expr.Expression | None = None,
     filtered_row_groups: bool = False,
-    partition_offset: int = 0,
+    partition_offset: int | None = None,
     *args,
     **kwargs,
 ) -> DataFrame:
@@ -1452,7 +1497,6 @@ def _read_parquet(
             nrows = -1
         if skip_rows is None:
             skip_rows = 0
-        empty_columns = columns is not None and len(columns) == 0
         low_memory = get_option("io.parquet.low_memory")
         # A projected read may match no columns, and chunks report partial
         # counts. Collect the unsliced counts from the reader's own footers.
@@ -1507,11 +1551,11 @@ def _read_parquet(
                 del tbl_w_meta
 
                 while reader.has_next():
-                    columns = reader.read_chunk().tbl.release()
+                    chunk_columns = reader.read_chunk().tbl.release()
                     # Iterate in reverse to avoid O(n²) cost from popping
                     for i in range(len(concatenated_columns) - 1, -1, -1):
                         concatenated_columns[i] = plc.concatenate.concatenate(
-                            [concatenated_columns[i], columns.pop()]
+                            [concatenated_columns[i], chunk_columns.pop()]
                         )
             finally:
                 # A retained exception must not keep the reader's files open.
@@ -1533,9 +1577,11 @@ def _read_parquet(
             if not isinstance(source, plc.io.parquet._ParquetSourceInfo):
                 rows_per_file = tbl_w_meta.num_rows_per_source
 
+        fieldless_files = None
         if isinstance(source, plc.io.parquet._ParquetSourceInfo):
             rows_per_file = source.rows_per_file
             rows_per_group = source.rows_per_group
+            fieldless_files = source.fieldless_files
         return _process_metadata(
             df,
             column_names,
@@ -1546,7 +1592,9 @@ def _read_parquet(
             use_pandas_metadata,
             filtered=filters is not None,
             filtered_row_groups=filtered_row_groups,
-            empty_columns=empty_columns,
+            columns=columns,
+            case_sensitive_names=case_sensitive_names,
+            fieldless_files=fieldless_files,
             partition_offset=partition_offset,
             nrows=nrows,
             skip_rows=skip_rows,
@@ -2662,19 +2710,23 @@ def _join_parquet_ranges(parts: list[range], name: Hashable) -> Index:
     return Index._from_column(ColumnBase.from_pylibcudf(labels), name=name)
 
 
-def _parquet_file_range(descriptor, size, offset):
-    # A fragment can inherit the range of a larger, unsliced Arrow table.
-    # Trust labels only when the stored range matches the file's row count.
-    if descriptor is not None:
+def _parquet_file_range(descriptor):
+    # A malformed pandas range must not make a readable fragment unusable.
+    try:
         labels = range(
             descriptor["start"], descriptor["stop"], descriptor["step"]
         )
         name = _range_name(descriptor["name"])
-        if len(labels) == size and (
-            labels.start != 0 or labels.step != 1 or name is not None
-        ):
-            return labels, name
-    return range(offset, offset + size), None
+        hash(name)
+        if len(labels):
+            limits = np.iinfo(np.int64)
+            if not all(
+                limits.min <= x <= limits.max for x in (labels[0], labels[-1])
+            ):
+                return None, None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None, None
+    return labels, name
 
 
 def _parquet_range_index(
@@ -2689,46 +2741,60 @@ def _parquet_range_index(
 ):
     selected = []
     names = set()
-    # Only files contributing rows can force mixed metadata to fall back
-    # to positions. Keep descriptor keys aligned with the input files.
+    # Only windows fall back to positions across all contributing files.
+    # Explicit groups can recover each file's labels independently.
     positional = not use_pandas_metadata and (
         len(rows_per_file) > 1 or row_groups is not None
     )
-    if not positional and len(descriptors) < len(rows_per_file):
+    if (
+        row_groups is None
+        and (skip_rows > 0 or nrows >= 0)
+        and not positional
+        and len(descriptors) < len(rows_per_file)
+    ):
         offset = 0
         for i, size in enumerate(rows_per_file):
-            if i not in descriptors and size:
-                if row_groups is not None:
-                    positional = any(
-                        rows_per_group[i][g] for g in row_groups[i]
-                    )
-                else:
-                    positional = offset + size > skip_rows and (
-                        nrows < 0 or offset < skip_rows + nrows
-                    )
-                if positional:
-                    break
+            if (
+                i not in descriptors
+                and size
+                and offset + size > skip_rows
+                and (nrows < 0 or offset < skip_rows + nrows)
+            ):
+                positional = True
+                break
             offset += size
 
     # Apply dataset offsets to synthetic labels only. A selected portion
     # of a stored range can itself look like a default RangeIndex.
-    offset = partition_offset
+    offset = partition_offset or 0
     for i, size in enumerate(rows_per_file):
-        labels, name = _parquet_file_range(
-            None if positional else descriptors.get(i),
-            size,
-            offset if row_groups is None else 0,
+        labels, name = descriptors.get(i, (None, None))
+        # A fragment can inherit the range of a larger, unsliced Arrow table.
+        synthetic = (
+            positional
+            or labels is None
+            or len(labels) != size
+            or (labels.start == 0 and labels.step == 1 and name is None)
         )
-        offset += size
+        if synthetic:
+            name = None
+            start = offset if row_groups is None else 0
+            labels = range(start, start + size)
 
         if row_groups is not None:
             bounds = list(itertools.accumulate(rows_per_group[i], initial=0))
             for group in row_groups[i]:
                 part = labels[bounds[group] : bounds[group + 1]]
                 if part:
+                    # In Hive datasets, count selected rows across partitions.
+                    # Otherwise explicit groups use file-local row positions.
+                    if synthetic and partition_offset is not None:
+                        part = range(offset, offset + len(part))
+                    offset += len(part)
                     selected.append(part)
                     names.add(name)
         else:
+            offset += size
             start = min(skip_rows, size)
             skip_rows -= start
             part = labels[start : start + nrows if nrows >= 0 else None]
@@ -2746,9 +2812,7 @@ def _parquet_range_index(
         if len(rows_per_file) == 1:
             return RangeIndex(labels[:0], name=name)
         names = (
-            set()
-            if positional
-            else {_range_name(d["name"]) for d in descriptors.values()}
+            set() if positional else {name for _, name in descriptors.values()}
         )
         return RangeIndex(0, name=names.pop() if len(names) == 1 else None)
     return _join_parquet_ranges(
@@ -2758,7 +2822,7 @@ def _parquet_range_index(
 
 def _process_metadata(
     df: DataFrame,
-    names: Sequence[Hashable],
+    names: Sequence[str],
     per_file_user_data: list,
     rows_per_file: list[int],
     row_groups,
@@ -2767,8 +2831,10 @@ def _process_metadata(
     *,
     filtered: bool,
     filtered_row_groups: bool,
-    empty_columns: bool,
-    partition_offset: int = 0,
+    columns: Sequence[str] | None,
+    case_sensitive_names: bool,
+    fieldless_files: set[int] | None,
+    partition_offset: int | None = None,
     nrows: int = -1,
     skip_rows: int = 0,
 ) -> DataFrame:
@@ -2777,22 +2843,50 @@ def _process_metadata(
     column_index_type = None
     index_col_names = None
     meta = None
+    file_start = 0
+    skipped_first_index = False
     for i, single_file in enumerate(per_file_user_data):
+        if i and rows_per_file:
+            file_start += rows_per_file[i - 1]
         if b"pandas" not in single_file:
             continue
         json_str = single_file[b"pandas"].decode("utf-8")
         meta = json.loads(json_str)
-        file_is_range_index, index_col, column_index_type = _parse_metadata(
-            meta
+        file_is_range_index, file_index_col, column_index_type = (
+            _parse_metadata(meta)
         )
         if file_is_range_index:
-            range_descriptors[i] = index_col[0]
-
-        if (
-            not file_is_range_index
-            and index_col is not None
-            and index_col_names is None
-        ):
+            labels, name = _parquet_file_range(file_index_col[0])
+            range_descriptors[i] = labels, name
+            # In full reads, no decoded fields means the file is fieldless.
+            # A projection can hide fields, so check the original footer.
+            if (
+                not filtered
+                and not names
+                and not meta["columns"]
+                and labels is not None
+                and not rows_per_file[i]
+                and (fieldless_files is None or i in fieldless_files)
+            ):
+                rows_per_file[i] = len(labels)
+        elif file_index_col is not None and index_col_names is None:
+            # Keep the index schema on empty reads. Otherwise only a file
+            # contributing rows can turn a data column into an index.
+            if row_groups is not None:
+                selected = any(
+                    not rows_per_group or rows_per_group[i][g]
+                    for g in row_groups[i]
+                )
+            else:
+                selected = not rows_per_file or (
+                    rows_per_file[i] > 0
+                    and file_start + rows_per_file[i] > skip_rows
+                    and (nrows < 0 or file_start < skip_rows + nrows)
+                )
+            if len(df) and not selected:
+                skipped_first_index |= i == 0
+                continue
+            index_col = file_index_col
             index_col_names = {}
             for idx_col in index_col:
                 for c in meta["columns"]:
@@ -2821,20 +2915,34 @@ def _process_metadata(
             ):
                 df._data[col] = df._data[col].astype(np.dtype("object"))
 
+    # An available index field takes precedence over another file's range.
+    has_index = index_col is not None and set(index_col).issubset(names)
+    if (
+        skipped_first_index
+        and use_pandas_metadata
+        and not has_index
+        and columns is not None
+    ):
+        # libcudf prepends the first file's index fields to the projection.
+        # Restore the requested data columns in their original order.
+        key = str if case_sensitive_names else str.lower
+        available = {key(col): col for col in names}
+        requested = dict.fromkeys(
+            col if col in available else col.partition(".")[0]
+            for col in map(key, columns)
+        )
+        names = [available[col] for col in requested if col in available]
+        df = df[names] if names else DataFrame()
+
+    empty_columns = columns is not None and len(columns) == 0
     recover_empty_rows = (
         (empty_columns or not names) and not filtered and PYARROW_GE_26
     )
     if partition_offset:
         df.index = RangeIndex(partition_offset, partition_offset + len(df))
-    if range_descriptors and index_col_names is None:
+    if range_descriptors and not has_index:
         if filtered or (empty_columns and not recover_empty_rows):
             return df
-        if len(per_file_user_data) == 1 and not meta["columns"]:
-            # Older files without fields store row counts only in metadata.
-            desc = range_descriptors[0]
-            rows_per_file = [
-                len(range(desc["start"], desc["stop"], desc["step"]))
-            ]
         df.index = _parquet_range_index(
             range_descriptors,
             rows_per_file,
@@ -2846,15 +2954,9 @@ def _process_metadata(
             use_pandas_metadata and not filtered_row_groups,
             partition_offset,
         )
-        if (
-            filtered_row_groups
-            and partition_offset
-            and _is_default_range(df.index)
-        ):
-            df.index = RangeIndex(partition_offset, partition_offset + len(df))
         recover_empty_rows = False
     elif index_col:
-        if set(index_col).issubset(names):
+        if has_index:
             index_data = df[index_col]
             actual_index_names = iter(index_col_names.values())
             if index_data._num_columns == 1:
@@ -2881,7 +2983,8 @@ def _process_metadata(
             count = max(sum(rows_per_file) - skip_rows, 0)
             if nrows >= 0:
                 count = min(count, nrows)
-        df.index = RangeIndex(partition_offset, partition_offset + count)
+        start = partition_offset or 0
+        df.index = RangeIndex(start, start + count)
 
     if df._num_columns == 0 and column_index_type is not None:
         df._data.label_dtype = column_index_type

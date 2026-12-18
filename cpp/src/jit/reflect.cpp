@@ -121,7 +121,8 @@ struct reflect_output_value_fn {
     return type_to_name(use_physical_type ? jit::physical_type_of(type) : type);
   }
 
-  /// @brief Reflects mutable string values for preallocated offsets, otherwise string views.
+  /// @brief Returns `cudf::mutable_string_view` for preallocated string offsets, otherwise
+  /// `cudf::string_view`. `use_physical_type` is unused: strings have no physical-type variant.
   template <cudf::concepts::string_view T>
   std::string operator()(transform_output_spec const& spec,
                          [[maybe_unused]] bool use_physical_type) const

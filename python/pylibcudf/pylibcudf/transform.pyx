@@ -260,10 +260,8 @@ cdef vector[cpp_transform.lto_fragment] _to_lto_fragments(fragments, list fragme
     cdef vector[cpp_transform.lto_fragment] result
     cdef cpp_transform.lto_fragment fragment
     cdef bytes data
-    cdef uint8_t binary_type
     for source in fragments:
-        binary_type = source.type
-        fragment.type = <cpp_transform.lto_binary_type>binary_type
+        fragment.type = <cpp_transform.lto_binary_type>source.type
         data = source.data
         fragment_bytes.append(data)
         fragment.data = span[const_uint8_t](

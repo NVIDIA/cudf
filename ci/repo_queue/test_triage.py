@@ -315,6 +315,30 @@ class ComponentEvidenceTests(unittest.TestCase):
         issue["labels"] = [{"name": "cudf-polars"}]
         self.assertEqual(classify(issue, owners)[0], ["cudf-polars"])
 
+    def test_native_failure_beats_mentions_of_python_error_mapping(self):
+        owners = {
+            "libcudf": "cpp",
+            "cudf-polars": "polars",
+            "pylibcudf": "plc",
+        }
+        issue = {
+            "labels": [],
+            "title": "Regex compiler fails during expansion",
+            "body": (
+                "`cudf::strings::regex_program::create` can exhaust host memory. "
+                "The failure occurs in cpp/src/strings/regex/regcomp.cpp. "
+                "std::bad_alloc maps to MemoryError in Python for pylibcudf "
+                "and cudf-polars callers."
+            ),
+        }
+        self.assertEqual(classify(issue, owners)[0], ["libcudf"])
+        issue["body"] = issue["body"].replace(
+            "maps to MemoryError in Python", "is handled"
+        )
+        self.assertEqual(
+            classify(issue, owners)[0], ["cudf-polars", "libcudf", "pylibcudf"]
+        )
+
     def test_standalone_libcudf_reproduction_disambiguates_binding_report(
         self,
     ):
@@ -497,6 +521,45 @@ class RoutingEvidenceTests(unittest.TestCase):
                 self.assertEqual(
                     "Routing decision: vyasr" in message["text"],
                     expected is None,
+                )
+
+    def test_native_followup_outranks_python_import_but_requires_native_changes(
+        self,
+    ):
+        issue = {
+            "number": 42,
+            "state": "open",
+            "title": "ORC timestamp values are incorrect",
+            "body": (
+                "## Describe the bug\n"
+                f"This follows up on [the review](https://github.com/{REPOSITORY}/pull/10#discussion_r100).\n"
+                "## Steps to reproduce\n"
+                "```python\nimport cudf\n```"
+            ),
+            "labels": [],
+            "user": {"login": "reporter"},
+            "html_url": f"https://github.com/{REPOSITORY}/issues/42",
+        }
+        owners = {"Python": "python", "libcudf": "cpp"}
+        for extra_path, expected in (
+            ("python/cudf/cudf/tests/test_orc.py", "libcudf"),
+            ("python/cudf/cudf/io/orc.py", "Python"),
+        ):
+            with self.subTest(extra_path=extra_path):
+                github = Mock()
+                github.get.return_value = [
+                    {"filename": "cpp/src/io/orc/stripe_data.cu"},
+                    {"filename": extra_path},
+                ]
+                proposal = propose(
+                    issue,
+                    owners,
+                    lambda team: [],
+                    routing_evidence=RoutingEvidence(github, REPOSITORY),
+                )
+                self.assertEqual(proposal["component"], expected)
+                github.get.assert_called_once_with(
+                    f"repos/{REPOSITORY}/pulls/10/files?per_page=30", timeout=6
                 )
 
     def test_unknown_component_requires_agreement_across_matching_prs(self):

@@ -9,7 +9,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/buffer>
-#include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/tuple>
 #include <thrust/transform.h>
@@ -131,19 +130,6 @@ void skip_unsupported_inputs(device_span<size_t> input_sizes,
         return input_size > max_size;
       });
   }
-}
-std::pair<size_t, size_t> max_chunk_and_total_input_size(device_span<size_t const> input_sizes,
-                                                         cuda::stream_ref stream,
-                                                         cudf::memory_resources mr)
-{
-  auto const max = thrust::reduce(cudf::detail::exec_policy_nosync(stream, mr),
-                                  input_sizes.begin(),
-                                  input_sizes.end(),
-                                  0ul,
-                                  cuda::maximum<size_t>());
-  auto const sum = thrust::reduce(
-    cudf::detail::exec_policy_nosync(stream, mr), input_sizes.begin(), input_sizes.end());
-  return {max, sum};
 }
 
 }  // namespace cudf::io::detail::nvcomp

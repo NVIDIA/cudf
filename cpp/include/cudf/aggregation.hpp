@@ -232,7 +232,7 @@ std::unique_ptr<Base> make_product_aggregation();
  * NaN result are not specified and may differ from those of the input NaNs.
  *
  * @param semantics How floating-point NaN values are ordered. Ignored for non-floating-point
- *        inputs by reductions and scans. Groupby, streaming groupby, and rolling do not yet
+ *        inputs by reductions, scans, and rolling. Groupby and streaming groupby do not yet
  *        support `nan_semantics::TOTALLY_ORDERED` and throw `std::invalid_argument` for it with
  *        any input type.
  * @return A MIN aggregation object
@@ -250,7 +250,7 @@ std::unique_ptr<Base> make_min_aggregation(nan_semantics semantics = nan_semanti
  * differ from those of the input NaNs.
  *
  * @param semantics How floating-point NaN values are ordered. Ignored for non-floating-point
- *        inputs by reductions and scans. Groupby, streaming groupby, and rolling do not yet
+ *        inputs by reductions, scans, and rolling. Groupby and streaming groupby do not yet
  *        support `nan_semantics::TOTALLY_ORDERED` and throw `std::invalid_argument` for it with
  *        any input type.
  * @return A MAX aggregation object
@@ -357,7 +357,7 @@ std::unique_ptr<Base> make_quantile_aggregation(std::vector<double> const& quant
  * and a +0.0 rather than a -0.0.
  *
  * @param semantics How floating-point NaN values are ordered. Ignored for non-floating-point
- *        inputs by reductions and scans. Groupby, streaming groupby, and rolling do not yet
+ *        inputs by reductions, scans, and rolling. Groupby and streaming groupby do not yet
  *        support `nan_semantics::TOTALLY_ORDERED` and throw `std::invalid_argument` for it with
  *        any input type.
  * @return A ARGMAX aggregation object
@@ -376,7 +376,7 @@ std::unique_ptr<Base> make_argmax_aggregation(nan_semantics semantics = nan_sema
  * selected only when every value is NaN.
  *
  * @param semantics How floating-point NaN values are ordered. Ignored for non-floating-point
- *        inputs by reductions and scans. Groupby, streaming groupby, and rolling do not yet
+ *        inputs by reductions, scans, and rolling. Groupby and streaming groupby do not yet
  *        support `nan_semantics::TOTALLY_ORDERED` and throw `std::invalid_argument` for it with
  *        any input type.
  * @return A ARGMIN aggregation object

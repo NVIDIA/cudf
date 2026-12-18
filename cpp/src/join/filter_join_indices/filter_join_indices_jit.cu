@@ -85,10 +85,8 @@ kernel build_join_filter_kernel(transform_udf const& udf,
                                             input_table_sources,
                                             input_table_indices);
   auto const& physical = specs.physical;
-  auto name            = rtcx::reflect_template("join::jit::filter_join_kernel",
-                                     rtcx::reflect(is_null_aware),
-                                     type_to_name(data_type{physical.outputs.front().type}),
-                                     physical.input_accessors);
+  auto name            = rtcx::reflect_template(
+    "join::jit::filter_join_kernel", rtcx::reflect(is_null_aware), physical.input_accessors);
   auto kernel_fragment = jit::get_udf_kernel_fragment(
     "cudf/cpp/src/join/jit/filter_join_kernel.cu", name, physical.udf_signature, udf.indexed);
   auto const fragment_name =

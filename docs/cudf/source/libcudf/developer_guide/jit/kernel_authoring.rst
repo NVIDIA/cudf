@@ -102,7 +102,7 @@ First, provide a reflection function mapping runtime types to the kernel's templ
    :start-at: std::string reflect_ternary_op_kernel(
    :end-before: cudf::kernel get_kernel(
 
-For the UDF signature, use `cudf::jit::reflect_udf_signature <https://github.com/NVIDIA/cudf/blob/06447e1ee9c67d71c354248e67588c1d2f54449a/cpp/src/jit/reflect.cpp#L357>`__. Pass input/output specifications and the requested index count. This example uses logical types (``use_physical_types = false``) to match its typed column accessors. The caller must supply supported arithmetic types and a UDF with the matching signature.
+Use ``cudf::jit::kernel_reflection::make`` in ``cpp/src/jit/reflect.hpp`` to derive logical and physical specifications, accessor types, UDF parameters, and signatures in one call. Pass the input/output specifications, null awareness, and requested index count. This example uses the logical reflection to match its typed column accessors. The caller must supply supported arithmetic types and a UDF with the matching signature.
 
 .. _jit-authoring-get-kernel:
 

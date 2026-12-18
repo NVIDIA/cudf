@@ -28,7 +28,7 @@ namespace cudf::join::jit {
 // This must match the definition in cudf/join/join.hpp
 constexpr cudf::size_type JoinNoMatch = cuda::std::numeric_limits<cudf::size_type>::min();
 
-template <bool is_null_aware, typename OutputType, typename Accessors, typename RowOperation>
+template <bool is_null_aware, typename Accessors, typename RowOperation>
 __device__ void filter_join_kernel(cudf::thread_index_type num_pairs,
                                    cudf::size_type const* __restrict__ left_indices,
                                    cudf::size_type const* __restrict__ right_indices,
@@ -63,7 +63,7 @@ __device__ void filter_join_kernel(cudf::thread_index_type num_pairs,
       }
     }
 
-    cudf::jit::predication<is_null_aware, OutputType> result;
+    cudf::jit::predication<is_null_aware, uint8_t> result;
     auto row_status = Accessors::map([&]<typename... A>() {
       return operation(left_row,
                        right_row,

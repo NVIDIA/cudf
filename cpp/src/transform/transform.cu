@@ -405,11 +405,11 @@ void perform_checks(null_aware is_null_aware,
   };
   static constexpr auto is_supported_input_type = [&](auto const& input) {
     return std::visit(
-      [&](auto const& value) {
-        if constexpr (cudf::concepts::user_data<std::decay_t<decltype(value)>>) {
+      [&](auto const& c) {
+        if constexpr (cudf::concepts::user_data<std::decay_t<decltype(c)>>) {
           return true;
         } else {
-          auto col = jit::as_column_view(value);
+          auto col = jit::as_column_view(c);
           return is_input_value_supported(col) ||
                  (is_dictionary(col.type()) &&
                   is_input_value_supported(col.child(dictionary_keys_column_index)));

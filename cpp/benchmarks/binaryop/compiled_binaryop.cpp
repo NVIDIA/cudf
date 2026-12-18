@@ -125,12 +125,13 @@ void BM_jit_binaryop(nvbench::state& state, cudf::binary_operator binop)
   auto lhs = cudf::column_view(source_table->get_column(0));
   auto rhs = cudf::column_view(source_table->get_column(1));
 
-  char const* symbol = nullptr;
-  switch (binop) {
-    case cudf::binary_operator::ADD: symbol = "add_f32"; break;
-    case cudf::binary_operator::MUL: symbol = "mul_f32"; break;
-    default: throw std::runtime_error("Unsupported binary operator for JIT benchmark");
-  }
+  auto const symbol = [binop] {
+    switch (binop) {
+      case cudf::binary_operator::ADD: return "add_f32";
+      case cudf::binary_operator::MUL: return "mul_f32";
+      default: throw std::runtime_error("Unsupported binary operator for JIT benchmark");
+    }
+  }();
 
   // Call once for hot cache.
   cudf::transform_input inputs[]   = {lhs, rhs};

@@ -12,6 +12,7 @@
 
 #include <cudf_cuda_embed.hpp>
 #include <jit/cache.hpp>
+#include <jit/helpers.hpp>
 #include <rtcx/rtcx.hpp>
 #include <runtime/context.hpp>
 
@@ -605,7 +606,7 @@ std::tuple<rtcx::library, rtcx::blob> link_library_uncached(
   std::vector<std::string> options;
 
   options.emplace_back("-lto");
-  options.emplace_back("-kernels-used=__cudf_kernel");
+  options.emplace_back(std::format("-kernels-used={}", jit::kernel_entry_point));
   options.emplace_back("-optimize-unused-variables");
   options.emplace_back(std::format("-arch=sm_{}", sm));
 
@@ -625,7 +626,7 @@ std::tuple<rtcx::library, rtcx::blob> link_library_uncached(
                                                     memory_fragments.end());
   std::vector<std::vector<uint8_t>> ptx_buffers;
   for (auto& fragment : link_fragments) {
-    // nvJitLink requires null-terminated PTX
+    // nvJitLink requires null-terminated PTX strings
     if (fragment.type == rtcx::binary_type::PTX &&
         (fragment.data.empty() || fragment.data.back() != 0)) {
       auto& ptx = ptx_buffers.emplace_back(fragment.data.begin(), fragment.data.end());
@@ -695,7 +696,7 @@ bundle={}
   auto fut = cache.get_or_add_library(key, rtcx::library_compile_func::from_functor(compile));
 
   auto lib = fut.get();
-  return kernel{lib, lib->get_kernel("__cudf_kernel")};
+  return kernel{lib, lib->get_kernel(jit::kernel_entry_point.data())};
 }
 
 }  // namespace CUDF_EXPORT cudf

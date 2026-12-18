@@ -1046,7 +1046,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard_id: [0, 1, 2]
+        shard_id: [0, 1]
     permissions:
       actions: read
       contents: read
@@ -1066,7 +1066,7 @@ jobs:
       sha: ${{ inputs.sha }}
       node_type: "gpu-rtxpro6000-latest-1"
       container_image: "rapidsai/citestwheel:27.02-latest"
-      script: "ci/cudf_pandas_scripts/pandas-tests/run.sh pr ${{ matrix.shard_id }} 3"
+      script: "ci/cudf_pandas_scripts/pandas-tests/run.sh pr ${{ matrix.shard_id }} 2"
       file_to_upload: ./pr-results.json
       artifact-name: "pandas-test-pr-results-${{ matrix.shard_id }}"
   pandas-tests-summary:
@@ -1092,7 +1092,7 @@ jobs:
       node_type: "cpu8"
       continue-on-error: true
       container_image: "rapidsai/citestwheel:27.02-latest"
-      script: "ci/cudf_pandas_scripts/pandas-tests/summary.sh 3"
+      script: "ci/cudf_pandas_scripts/pandas-tests/summary.sh 2"
   cudf-spark-jni:
     needs: changed-files
     permissions:

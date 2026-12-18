@@ -2134,3 +2134,45 @@ def test_empty_dataframe_data_none_with_columns():
     expected = pd.DataFrame(data=None, columns=["x", "y"])
     got = cudf.DataFrame(data=None, columns=["x", "y"])
     assert_eq(got, expected)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_datetime_frequency_after_dict_alignment(reverse):
+    full = pd.Series(range(5), index=pd.date_range("2024", periods=5))
+    items = [full, full[2:]]
+    if reverse:
+        items.reverse()
+    expected = pd.DataFrame(dict(enumerate(items)))
+    actual = cudf.DataFrame(
+        {i: cudf.from_pandas(value) for i, value in enumerate(items)}
+    )
+    assert actual.index.freq == expected.index.freq
+    assert_eq(actual, expected, check_dtype=False)
+
+
+def test_datetime_explicit_index_without_frequency():
+    labels = pd.date_range("2024", periods=4, freq="h")
+    index = pd.DatetimeIndex(labels.values, freq=None)
+    data = pd.Series(range(4), index=labels)
+    actual = cudf.DataFrame({"v": cudf.from_pandas(data)}, index=index)
+    assert actual.index.freq is None
+
+
+def test_datetime_index_dataframe_in_pandas_mode():
+    source = pd.DataFrame(
+        {"v": [1, 2]}, index=pd.date_range("2024", periods=2, freq="h")
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.DataFrame(source)
+    assert_eq(result, source)
+    assert result.index.freq == source.index.freq
+
+
+def test_datetime_dict_alignment_preserves_input_frequency():
+    labels = pd.date_range("2024", periods=3, freq="h", name="when")
+    a = cudf.Series(range(3), index=labels)
+    b = cudf.Series(range(3), index=pd.DatetimeIndex(labels, freq=None))
+    result = cudf.DataFrame({"a": a, "b": b})
+    assert result.index.freq == labels.freq
+    assert result.index.name == labels.name
+    assert b.index.freq is None

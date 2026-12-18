@@ -1720,15 +1720,20 @@ class Index(SingleColumnFrame):
             other_name = getattr(other, "name", self.name)
 
         ret.name = self.name if _is_same_name(self.name, other_name) else None
-        # pandas preserves the freq on a DatetimeIndex when shifting it by a
-        # constant timedelta / Tick offset (vector shifts drop the freq).
+        # A scalar shift preserves fixed ticks. A calendar day also has
+        # fixed duration for timezone-naive timestamps.
         if (
             isinstance(self, DatetimeIndex)
-            and self.freq is not None
+            and (
+                isinstance(self.freq, pd.offsets.Tick)
+                or (self.tz is None and isinstance(self.freq, pd.offsets.Day))
+            )
             and op in {"__add__", "__sub__"}
             and isinstance(ret, DatetimeIndex)
-            and is_scalar(other)
+            and isinstance(other, (datetime.timedelta, np.timedelta64))
+            and not pd.isna(other)
         ):
+            # Translating every label by the same duration preserves spacing.
             ret._freq = self._freq
 
         # pandas returns numpy arrays when the outputs are boolean. We
@@ -3555,7 +3560,7 @@ class DatetimeIndex(Index):
     def __init__(
         self,
         data=None,
-        freq=None,
+        freq=no_default,
         tz=None,
         ambiguous: Literal["raise"] = "raise",
         dayfirst: bool = False,
@@ -3572,6 +3577,14 @@ class DatetimeIndex(Index):
         # just make sure we handle np.datetime64 arrays
         # and then just dispatch upstream
         was_pd_index = isinstance(data, pd.DatetimeIndex)
+        # An existing index already validated its calendar offset. Its
+        # unequal month lengths cannot be checked as fixed nanosecond steps.
+        source_freq = (
+            data.freq
+            if isinstance(data, type(self))
+            and (dtype is None or dtype == data.dtype)
+            else no_default
+        )
 
         if tz is not None:
             raise NotImplementedError("tz is not yet supported")
@@ -3582,11 +3595,22 @@ class DatetimeIndex(Index):
         if yearfirst is not False:
             raise NotImplementedError("yearfirst == True is not yet supported")
 
-        if freq is None and isinstance(data, (type(self), pd.DatetimeIndex)):
-            freq = data.freq
+        if freq is no_default:
+            freq = (
+                data.freq
+                if isinstance(data, (type(self), pd.DatetimeIndex))
+                else None
+            )
 
         name = _getdefault_name(data, name=name)
 
+        if was_pd_index:
+            freq = _validate_freq(freq)
+            # Validate overrides on the host index before separating its
+            # values from its timezone and calendar frequency metadata.
+            if dtype is not None or freq != data.freq:
+                data = pd.DatetimeIndex(data, dtype=dtype, freq=freq)
+            data = data.array
         data = as_column(data)
         if data.dtype.kind == "b":
             raise ValueError(
@@ -3629,10 +3653,12 @@ class DatetimeIndex(Index):
         SingleColumnFrame.__init__(
             self, ColumnAccessor({name: data}, verify=False)
         )
-        self._freq = _validate_freq(freq)
-        # existing pandas index needs no additional validation
-        if not was_pd_index:
-            self._validate_freq_against_data(self._freq)
+        if was_pd_index:
+            self._freq = freq
+        else:
+            self._freq = _validate_freq(freq)
+            if self._freq != source_freq:
+                self._validate_freq_against_data(self._freq)
 
     @_performance_tracking
     def serialize(self):
@@ -3700,6 +3726,8 @@ class DatetimeIndex(Index):
 
     def __getitem__(self, index):
         value = super().__getitem__(index)
+        if isinstance(index, slice) and self._freq is not None:
+            value._freq = self._freq * (index.step or 1)
         if isinstance(value, np.datetime64):
             return pd.Timestamp(value)
         return value
@@ -4557,20 +4585,21 @@ class DatetimeIndex(Index):
     ) -> pd.DatetimeIndex:
         result = super().to_pandas(nullable=nullable, arrow_type=arrow_type)
         if not arrow_type and self._freq is not None:
-            # Prefer pandas's inferred_freq because the cached self._freq may
-            # not conform (e.g. after deserialization or external assignment)
-            # and pandas validates the assignment against the index values.
-            # Fall back to the cached freq when inference is impossible
-            # (empty / single-element indexes), so resample round-trips
-            # preserve `freq` to match pandas.
-            inferred = result.inferred_freq
-            if inferred is None:
-                try:
-                    result.freq = self._freq
-                except ValueError:
-                    pass
-            else:
-                result.freq = inferred
+            # Keep the declared frequency when pandas validates it. Several
+            # offsets can describe the same dates (e.g. 144h and 6D).
+            try:
+                freq = _validate_freq(self._freq)
+                if (
+                    isinstance(freq, pd.offsets.Week)
+                    and freq.weekday is None
+                    and len(result)
+                ):
+                    # A relative week has no anchor until applied to dates.
+                    freq = pd.offsets.Week(freq.n, weekday=result[0].weekday())
+                result.freq = freq
+            except (TypeError, ValueError):
+                if len(result) >= 3:
+                    result.freq = pd.DatetimeIndex(result, freq="infer").freq
         return result
 
     @_performance_tracking
@@ -5902,10 +5931,12 @@ def _as_index(
             name=name,
         )
     elif isinstance(data, pd.DatetimeIndex):
+        # Keep the generic constructor's compatibility guard. Explicit
+        # datetime imports validate frequency separately in DatetimeIndex.
         return cudf.DatetimeIndex._from_data(
             {None: as_column(data, nan_as_null=nan_as_null)},
-            name=data.name,
-            freq=data.freq.freqstr if data.freq else None,
+            name=name,
+            freq=data.freq,
         )
     elif isinstance(data, pd.MultiIndex):
         if dtype is not None:

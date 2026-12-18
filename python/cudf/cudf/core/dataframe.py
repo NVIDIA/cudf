@@ -953,6 +953,25 @@ def _mapping_to_column_accessor(
                 aligned_series = aligned_series.reindex(index=index)
             data[key] = aligned_series
         index_from_data = aligned_series.index
+        if (
+            index is None
+            and isinstance(index_from_data, DatetimeIndex)
+            and index_from_data.freq is None
+        ):
+            # Alignment can pad a shorter Series without changing the
+            # labels or frequency of another Series in the same dict.
+            for value in values_as_series.values():
+                if (
+                    isinstance(value.index, DatetimeIndex)
+                    and value.index.freq is not None
+                    and value.index.equals(index_from_data)
+                ):
+                    index_from_data = DatetimeIndex._from_column(
+                        index_from_data._column,
+                        name=index_from_data.name,
+                        freq=value.index.freq,
+                    )
+                    break
     else:
         index_from_data = None
 
@@ -2628,6 +2647,26 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             new_lhs, new_rhs = _align_indices(self, other)
             index = new_lhs.index
+            if (
+                isinstance(index, DatetimeIndex)
+                and isinstance(other.index, DatetimeIndex)
+                and index.tz is not None
+                and other.index.tz is not None
+                and index.tz != other.index.tz
+            ):
+                # Equal instants in different timezones still need a UTC axis.
+                with index._column.access(mode="read", scope="internal"):
+                    utc = ColumnBase.create(
+                        index._column.plc_column,
+                        pd.DatetimeTZDtype(index.unit, "UTC"),
+                    )
+                index = DatetimeIndex._from_column(
+                    utc,
+                    name=index.name,
+                    freq=index.freq
+                    if isinstance(index.freq, pd.offsets.Tick)
+                    else None,
+                )
             lhs, rhs = new_lhs._data, new_rhs._data
             fill_requires_key = True
             # For DataFrame-DataFrame ops, always default to operating against
@@ -9568,6 +9607,17 @@ def from_pandas(obj, nan_as_null=no_default):
     if isinstance(obj, pd.DataFrame):
         return DataFrame(obj, nan_as_null=nan_as_null)
     elif isinstance(obj, pd.Series):
+        if (
+            isinstance(obj.index, pd.DatetimeIndex)
+            and obj.index.freq is not None
+        ):
+            # An explicit transfer can import the validated offset separately.
+            index = DatetimeIndex(obj.index, nan_as_null=nan_as_null)
+            result = Series(
+                obj.reset_index(drop=True), nan_as_null=nan_as_null
+            )
+            result.index = index
+            return result
         return Series(obj, nan_as_null=nan_as_null)
     # This carveout for cudf.pandas is undesirable, but fixes crucial issues
     # for core RAPIDS projects like cuML and cuGraph that rely on
@@ -9642,6 +9692,10 @@ def _align_indices(lhs, rhs):
             suffixes=("_x", "_y"),
         )
         df = df.sort_index()
+        if isinstance(df.index, DatetimeIndex) and isinstance(
+            lhs.index, DatetimeIndex
+        ):
+            df.index._freq = lhs.index._union_frequency(rhs.index, len(df))
         lhs_out = DataFrame(index=df.index)
         rhs_out = DataFrame(index=df.index)
         common = set(lhs._column_names) & set(rhs._column_names)

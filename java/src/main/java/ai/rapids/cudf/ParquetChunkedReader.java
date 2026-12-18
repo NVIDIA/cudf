@@ -53,7 +53,7 @@ public class ParquetChunkedReader implements AutoCloseable {
   public ParquetChunkedReader(long chunkSizeByteLimit, long passReadLimit, ParquetOptions opts, File filePath) {
     long[] handles = create(chunkSizeByteLimit, passReadLimit, opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
         filePath.getAbsolutePath(), null, opts.timeUnit().typeId.getNativeId(),
-        opts.timestampOverflowPolicy());
+        opts.timestampOverflowPolicy(), opts.getDict32EncodedColumns());
     handle = handles[0];
     if (handle == 0) {
       throw new IllegalStateException("Cannot create native chunked Parquet reader object.");
@@ -93,7 +93,8 @@ public class ParquetChunkedReader implements AutoCloseable {
                               long offset, long len) {
     long[] addrsSizes = new long[]{ buffer.getAddress() + offset, len };
     long[] handles = create(chunkSizeByteLimit,passReadLimit,  opts.getIncludeColumnNames(), opts.getReadBinaryAsString(), null,
-        addrsSizes, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy());
+        addrsSizes, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy(),
+        opts.getDict32EncodedColumns());
     handle = handles[0];
     if (handle == 0) {
       throw new IllegalStateException("Cannot create native chunked Parquet reader object.");
@@ -120,7 +121,8 @@ public class ParquetChunkedReader implements AutoCloseable {
       addrsSizes[(i * 2) + 1] = buffers[i].getLength();
     }
     long[] handles = create(chunkSizeByteLimit,passReadLimit,  opts.getIncludeColumnNames(), opts.getReadBinaryAsString(), null,
-        addrsSizes, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy());
+        addrsSizes, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy(),
+        opts.getDict32EncodedColumns());
     handle = handles[0];
     if (handle == 0) {
       throw new IllegalStateException("Cannot create native chunked Parquet reader object.");
@@ -145,7 +147,7 @@ public class ParquetChunkedReader implements AutoCloseable {
     try {
       handle = createWithDataSource(chunkSizeByteLimit, opts.getIncludeColumnNames(),
               opts.getReadBinaryAsString(), opts.timeUnit().typeId.getNativeId(),
-              opts.timestampOverflowPolicy(), dataSourceHandle);
+              opts.timestampOverflowPolicy(), dataSourceHandle, opts.getDict32EncodedColumns());
       passed = true;
     } finally {
       if (!passed) {
@@ -235,15 +237,17 @@ public class ParquetChunkedReader implements AutoCloseable {
    * @param bufferAddrsSizes The address and size pairs of buffers to read from, or null if we are not using buffers.
    * @param timeUnit Return type of time unit for timestamps.
    * @param overflowPolicy Native id of the policy for timestamps that overflow the output type.
+   * @param dict32EncodedColumns Names of top-level STRING columns to return as DICTIONARY32;
+   *                             empty for all of them, null for none.
    */
   private static native long[] create(long chunkSizeByteLimit, long passReadLimit,
                                       String[] filterColumnNames, boolean[] binaryToString,
                                       String filePath, long[] bufferAddrsSizes, int timeUnit,
-                                      int overflowPolicy);
+                                      int overflowPolicy, String[] dict32EncodedColumns);
 
   private static native long createWithDataSource(long chunkedSizeByteLimit,
       String[] filterColumnNames, boolean[] binaryToString, int timeUnit, int overflowPolicy,
-      long dataSourceHandle);
+      long dataSourceHandle, String[] dict32EncodedColumns);
 
   private static native boolean hasNext(long handle);
 

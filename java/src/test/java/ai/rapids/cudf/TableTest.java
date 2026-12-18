@@ -1998,6 +1998,145 @@ public class TableTest extends CudfTestBase {
     }
   }
 
+  /**
+   * Writes a parquet file with nullable STRING columns "s" and "t" (with repeated values) and a
+   * nullable INT32 column "i", in the order "s", "i", "t".
+   */
+  private static void writeDict32EncodedColumnsTestFile(File file) {
+    int numRows = 5000;
+    String[] strs = new String[numRows];
+    Integer[] ints = new Integer[numRows];
+    String[] others = new String[numRows];
+    for (int i = 0; i < numRows; i++) {
+      strs[i] = (i % 7 == 0) ? null : "value_" + (i % 13);
+      ints[i] = i;
+      others[i] = (i % 11 == 0) ? null : "other_" + (i % 5);
+    }
+    ParquetWriterOptions options = ParquetWriterOptions.builder()
+        .withColumns(true, "s", "i", "t")
+        .build();
+    try (Table table = new Table.TestBuilder().column(strs).column(ints).column(others).build();
+         TableWriter writer = Table.writeParquetChunked(options, file)) {
+      writer.write(table);
+    }
+  }
+
+  @Test
+  void testReadParquetAllDict32EncodedColumns() throws IOException {
+    ParquetOptions dictOpts = ParquetOptions.builder().withDict32EncodedColumns().build();
+    try (TempFile tempFile = TempFile.create("test-output-dict", ".parquet")) {
+      File file = tempFile.getFile();
+      writeDict32EncodedColumnsTestFile(file);
+      try (Table expected = Table.readParquet(file);
+           Table actual = Table.readParquet(dictOpts, file)) {
+        assertEquals(DType.STRING, expected.getColumn(0).getType());
+        assertEquals(DType.DICTIONARY32, actual.getColumn(0).getType());
+        assertEquals(DType.INT32, actual.getColumn(1).getType());
+        assertEquals(DType.DICTIONARY32, actual.getColumn(2).getType());
+        assertColumnsAreEqual(expected.getColumn(1), actual.getColumn(1));
+        try (ColumnVector decodedS = actual.getColumn(0).dictionaryDecode();
+             ColumnVector decodedT = actual.getColumn(2).dictionaryDecode()) {
+          assertColumnsAreEqual(expected.getColumn(0), decodedS);
+          assertColumnsAreEqual(expected.getColumn(2), decodedT);
+        }
+      }
+    }
+  }
+
+  @Test
+  void testReadParquetNamedDict32EncodedColumns() throws IOException {
+    ParquetOptions dictOpts = ParquetOptions.builder().withDict32EncodedColumns("t").build();
+    try (TempFile tempFile = TempFile.create("test-output-dict-named", ".parquet")) {
+      File file = tempFile.getFile();
+      writeDict32EncodedColumnsTestFile(file);
+      try (Table expected = Table.readParquet(file);
+           Table actual = Table.readParquet(dictOpts, file)) {
+        assertEquals(DType.STRING, actual.getColumn(0).getType());
+        assertEquals(DType.DICTIONARY32, actual.getColumn(2).getType());
+        assertColumnsAreEqual(expected.getColumn(0), actual.getColumn(0));
+        assertColumnsAreEqual(expected.getColumn(1), actual.getColumn(1));
+        try (ColumnVector decoded = actual.getColumn(2).dictionaryDecode()) {
+          assertColumnsAreEqual(expected.getColumn(2), decoded);
+        }
+      }
+    }
+  }
+
+  @Test
+  void testReadParquetDict32EncodedColumnsIgnoresUnmatchedNames() throws IOException {
+    // "T" differs from "t" in case, "missing" is not in the file, and "t" is not read.
+    ParquetOptions dictOpts = ParquetOptions.builder()
+        .includeColumn("s", "i")
+        .withDict32EncodedColumns("T", "missing", "t")
+        .build();
+    try (TempFile tempFile = TempFile.create("test-output-dict-unmatched", ".parquet")) {
+      File file = tempFile.getFile();
+      writeDict32EncodedColumnsTestFile(file);
+      ParquetOptions plainOpts = ParquetOptions.builder().includeColumn("s", "i").build();
+      try (Table expected = Table.readParquet(plainOpts, file);
+           Table actual = Table.readParquet(dictOpts, file)) {
+        assertTablesAreEqual(expected, actual);
+      }
+    }
+  }
+
+  @Test
+  void testReadParquetDict32EncodedNonStringColumnThrows() throws IOException {
+    ParquetOptions dictOpts = ParquetOptions.builder().withDict32EncodedColumns("s", "i").build();
+    try (TempFile tempFile = TempFile.create("test-output-dict-non-string", ".parquet")) {
+      File file = tempFile.getFile();
+      writeDict32EncodedColumnsTestFile(file);
+      assertThrows(CudfException.class, () -> Table.readParquet(dictOpts, file).close());
+    }
+  }
+
+  @Test
+  void testDict32EncodedColumnsRejectsNullNames() {
+    ParquetOptions.Builder builder = ParquetOptions.builder();
+    assertThrows(IllegalArgumentException.class,
+        () -> builder.withDict32EncodedColumns((String[]) null));
+    assertThrows(IllegalArgumentException.class,
+        () -> builder.withDict32EncodedColumns("s", null));
+    assertThrows(IllegalArgumentException.class,
+        () -> builder.withDict32EncodedColumns((Collection<String>) null));
+  }
+
+  @Test
+  void testChunkedReadParquetDict32EncodedColumns() throws IOException {
+    ParquetOptions dictOpts = ParquetOptions.builder().withDict32EncodedColumns("s").build();
+    try (TempFile tempFile = TempFile.create("test-chunked-output-dict", ".parquet")) {
+      File file = tempFile.getFile();
+      writeDict32EncodedColumnsTestFile(file);
+      List<ColumnVector> decodedChunks = new ArrayList<>();
+      List<ColumnVector> intChunks = new ArrayList<>();
+      try (Table expected = Table.readParquet(file);
+           ParquetChunkedReader reader = new ParquetChunkedReader(4096, dictOpts, file)) {
+        while (reader.hasNext()) {
+          try (Table chunk = reader.readChunk()) {
+            assertEquals(DType.DICTIONARY32, chunk.getColumn(0).getType());
+            assertEquals(DType.INT32, chunk.getColumn(1).getType());
+            assertEquals(DType.STRING, chunk.getColumn(2).getType());
+            decodedChunks.add(chunk.getColumn(0).dictionaryDecode());
+            intChunks.add(chunk.getColumn(1).incRefCount());
+          }
+        }
+        assertTrue(!decodedChunks.isEmpty());
+        try (ColumnVector decoded = decodedChunks.size() == 1 ?
+                 decodedChunks.get(0).incRefCount() :
+                 ColumnVector.concatenate(decodedChunks.toArray(new ColumnVector[0]));
+             ColumnVector ints = intChunks.size() == 1 ?
+                 intChunks.get(0).incRefCount() :
+                 ColumnVector.concatenate(intChunks.toArray(new ColumnVector[0]))) {
+          assertColumnsAreEqual(expected.getColumn(0), decoded);
+          assertColumnsAreEqual(expected.getColumn(1), ints);
+        }
+      } finally {
+        decodedChunks.forEach(ColumnVector::close);
+        intChunks.forEach(ColumnVector::close);
+      }
+    }
+  }
+
   @Test
   void testReadAvro() {
     AvroOptions opts = AvroOptions.builder()
@@ -10609,7 +10748,7 @@ public class TableTest extends CudfTestBase {
 
   ColumnView replaceValidity(ColumnView cv, DeviceMemoryBuffer validity, long nullCount) {
     assert (validity.length >= BitVectorHelper.getValidityAllocationSizeInBytes(cv.rows));
-    if (cv.type.isNestedType()) {
+    if (cv.type.hasChildren()) {
       ColumnView[] children = cv.getChildColumnViews();
       try {
         return new ColumnView(cv.type,

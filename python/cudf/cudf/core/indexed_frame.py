@@ -285,20 +285,31 @@ class _FrameIndexer:
         # Normalize key for tuple/list or int
         key_val = key[0] if isinstance(key, (tuple, list)) else key
 
-        if isinstance(idx, RangeIndex):
-            if isinstance(key_val, int) and (key_val == idx[-1] + idx.step):
-                idx_copy = cudf.RangeIndex(
-                    start=idx.start,
-                    stop=idx.stop + idx.step,
-                    step=idx.step,
-                    name=idx.name,
+        if (
+            isinstance(idx, RangeIndex)
+            and isinstance(key_val, int)
+            and len(idx) > 0
+            and key_val == idx[-1] + idx.step
+        ):
+            limits = np.iinfo(np.int64)
+            if not limits.min <= key_val <= limits.max:
+                raise OverflowError(
+                    "RangeIndex cannot be represented as int64"
                 )
-            else:
-                int_idx = idx._as_int_index()
-                new_index_col = _append_new_row(int_idx._column, key_val)
-                idx_copy = cudf.Index._from_column(
-                    new_index_col, name=int_idx.name
+            idx_copy = cudf.RangeIndex(
+                start=idx.start,
+                stop=idx.stop + idx.step,
+                step=idx.step,
+                name=idx.name,
+            )
+            if idx._materialized_dtype is not None:
+                limits = np.iinfo(idx.dtype)
+                idx_copy._materialized_dtype = (
+                    idx.dtype
+                    if limits.min <= key_val <= limits.max
+                    else np.dtype(np.int64)
                 )
+                idx_copy._is_inferred = idx._is_inferred
         else:
             new_index_col = _append_new_row(idx._column, key_val)
             idx_copy = cudf.Index._from_column(new_index_col, name=idx.name)
@@ -3223,12 +3234,7 @@ class IndexedFrame(Frame):
                 keep_index=keep_index and not has_range_index
             )
             if keep_index and has_range_index:
-                lo = index.start + start * index.step
-                hi = index.start + stop * index.step
-                step = index.step * stride
-                result.index = RangeIndex(
-                    start=lo, stop=hi, step=step, name=index.name
-                )
+                result.index = index[arg]
             return result
         if start < 0:
             start = start + num_rows

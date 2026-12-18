@@ -361,31 +361,13 @@ def test_dataframe_construction_from_cp_arrays():
 
     assert_eq(df, gdf)
 
+    for key in (0, 1):
+        result = gdf.set_index(key, drop=False)
+        assert isinstance(result.index, cudf.RangeIndex)
+        assert_eq(df.set_index(key, drop=False), result, check_index_type=True)
+
     gdf = cudf.DataFrame(d_ary, index=["a", "b"])
     df = pd.DataFrame(h_ary, index=["a", "b"])
-    assert isinstance(gdf, cudf.DataFrame)
-
-    assert_eq(df, gdf)
-
-    gdf = cudf.DataFrame(d_ary)
-    gdf = gdf.set_index(keys=0, drop=False)
-    df = pd.DataFrame(h_ary)
-    df = df.set_index(keys=0, drop=False)
-    assert isinstance(gdf, cudf.DataFrame)
-    assert gdf.index.dtype == np.dtype("int32")
-    # pandas retuns a RangeIndex
-    assert not isinstance(gdf.index, cudf.RangeIndex)
-    gdf.index = gdf.index.astype(np.int64)
-    assert_eq(df, gdf)
-
-    gdf = cudf.DataFrame(d_ary)
-    gdf = gdf.set_index(keys=1, drop=False)
-    df = pd.DataFrame(h_ary)
-    df = df.set_index(keys=1, drop=False)
-    assert gdf.index.dtype == np.dtype("int32")
-    # pandas retuns a RangeIndex
-    assert not isinstance(gdf.index, cudf.RangeIndex)
-    gdf.index = gdf.index.astype(np.int64)
     assert isinstance(gdf, cudf.DataFrame)
 
     assert_eq(df, gdf)

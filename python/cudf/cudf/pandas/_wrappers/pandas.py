@@ -533,6 +533,14 @@ Index = make_final_proxy_type(
     },
 )
 
+
+@functools.wraps(pd.RangeIndex.to_numpy)
+def _RangeIndex_to_numpy(self, dtype=None, *args, **kwargs):
+    return _FastSlowAttribute("to_numpy").__get__(self, type(self))(
+        self.dtype if dtype is None else dtype, *args, **kwargs
+    )
+
+
 RangeIndex = make_final_proxy_type(
     "RangeIndex",
     cudf.RangeIndex,
@@ -541,6 +549,12 @@ RangeIndex = make_final_proxy_type(
     slow_to_fast=cudf.from_pandas,
     bases=(Index,),
     additional_attributes={
+        # Pandas ranges always expose int64, even for narrow set_index keys.
+        "dtype": pd.RangeIndex(0).dtype,
+        "to_numpy": _RangeIndex_to_numpy,
+        "values": property(
+            lambda self: _Index_values(self).astype(self.dtype, copy=False)
+        ),
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "name": _FastSlowAttribute("name"),

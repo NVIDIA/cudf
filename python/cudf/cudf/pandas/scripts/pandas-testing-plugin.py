@@ -14,6 +14,7 @@ from statistics import median
 
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -1607,7 +1608,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/test_timezones.py::TestDatetimeIndexTimezones::test_date_range_localize2[ns]": "assert nan == 3",
     "tests/indexes/datetimes/test_timezones.py::TestDatetimeIndexTimezones::test_date_range_localize2[s]": "assert nan == 3",
     "tests/indexes/datetimes/test_timezones.py::TestDatetimeIndexTimezones::test_date_range_localize2[us]": "assert nan == 3",
-    "tests/indexes/datetimes/test_timezones.py::TestDatetimeIndexTimezones::test_dti_convert_tz_aware_datetime_datetime[tz0]": "AssertionError: assert zoneinfo.ZoneInfo(key='US/Eastern') is datetime.timezone.utc",
     "tests/indexes/interval/test_astype.py::TestDatetimelikeSubtype::test_subtype_integer[index0-int64]": "TODO: Add a reason for failure",
     "tests/indexes/interval/test_astype.py::TestDatetimelikeSubtype::test_subtype_integer[index0-uint64]": "TODO: Add a reason for failure",
     "tests/indexes/interval/test_astype.py::TestDatetimelikeSubtype::test_subtype_integer[index1-int64]": "TODO: Add a reason for failure",
@@ -3021,7 +3021,6 @@ NODEIDS_THAT_FAIL = {
     "tests/test_expressions.py::TestExpressions::test_bool_ops_raise_on_arithmetic[//-floordiv]": "TODO: Add a reason for failure",
     "tests/test_multilevel.py::TestMultiLevel::test_multiindex_dt_with_nan": "AssertionError: Attributes of Series are different",
     "tests/test_multilevel.py::TestMultiLevel::test_reindex_preserve_levels": "TODO: Add a reason for failure",
-    "tests/tools/test_to_datetime.py::TestOrigin::test_julian": "AssertionError: Attributes of Series are different",
     "tests/tools/test_to_datetime.py::TestOrigin::test_to_datetime_out_of_bounds_with_format_arg[%Y-%d-%m %H:%M:%S-None]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestOrigin::test_to_datetime_out_of_bounds_with_format_arg[%Y-%m-%d %H:%M:%S-None]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetime::test_mixed_offsets_with_native_datetime_utc_false_raises": "assert False",
@@ -3031,22 +3030,17 @@ NODEIDS_THAT_FAIL = {
     "tests/tools/test_to_datetime.py::TestToDatetime::test_to_datetime_dtarr[US/Central]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeDataFrame::test_dataframe_str_dtype[False]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeDataFrame::test_dataframe_str_dtype[True]": "TODO: Add a reason for failure",
-    "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_barely_out_of_bounds": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_iso8601_exact_fails[2012-01-01 10-%Y-%m-%d]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_iso8601_exact_fails[2012-01-01 10:00-%Y-%m-%d %H]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_iso8601_exact_fails[2012-01-01 10:00:00-%Y-%m-%d %H:%M]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_iso8601_exact_fails[2012-01-01-%Y-%m]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_float_to_datetime_raise_near_bounds": "TODO: Add a reason for failure",
-    "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_to_datetime_unit[float]": "AssertionError: Attributes of Series are different",
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_to_datetime_unit_fractional_seconds": "TODO: Add a reason for failure",
-    "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_to_datetime_unit_invalid[111111111111111]": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_unit_rounding[False]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_unit_rounding[True]": "TODO: Add a reason for failure",
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz['Asia/Tokyo'-ms-YS-JAN-dates0]": "AssertionError: assert <DateOffset: days=365> == 'YS-JAN'",
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz['Asia/Tokyo'-ns-YS-JAN-dates0]": "AssertionError: assert <DateOffset: days=365> == 'YS-JAN'",
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz['Asia/Tokyo'-s-YS-JAN-dates0]": "AssertionError: assert <DateOffset: days=365> == 'YS-JAN'",
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz['Asia/Tokyo'-us-YS-JAN-dates0]": "AssertionError: assert <DateOffset: days=365> == 'YS-JAN'",
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition_custom": "AssertionError: assert <DateOffset: hours=3> is None",
+    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition_custom": "AssertionError: assert <DateOffset: hours=3> is None"
+    if not PANDAS_GE_31
+    else None,
     "tests/tseries/holiday/test_calendar.py::test_calendar_2031": "TODO: Add a reason for failure",
     "tests/tseries/holiday/test_federal.py::test_memorial_day": "TODO: Add a reason for failure",
     "tests/tseries/holiday/test_federal.py::test_no_mlk_before_1986": "TODO: Add a reason for failure",

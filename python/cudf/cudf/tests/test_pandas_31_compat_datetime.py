@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import cupy as cp
+import numpy as np
 import pandas as pd
 import pytest
 
 import cudf
+from cudf.testing import assert_eq
 
 
 @pytest.mark.parametrize("tz", ["Asia/Tokyo", "America/New_York"])
@@ -32,3 +34,21 @@ def test_timezone_calendar_uses_wall_time(tz, attribute):
         else cp.asnumpy(result)
     )
     assert result.tolist() == getattr(index, attribute).tolist()
+
+
+@pytest.mark.parametrize("unit", ["D", "h", "m", "s", "ms", "us", "ns"])
+@pytest.mark.parametrize("dtype", ["int64", "float64", "Int64", "Float64"])
+def test_numeric_to_datetime_resolution(unit, dtype):
+    source = pd.Series([1, 2], dtype=dtype)
+    expected = pd.to_datetime(source, unit=unit)
+    result = cudf.to_datetime(cudf.from_pandas(source), unit=unit)
+    assert_eq(expected, result)
+
+
+@pytest.mark.parametrize("unit", ["D", "h", "m", "s", "ms", "us", "ns"])
+@pytest.mark.parametrize("dtype", ["float64", "Float64"])
+def test_fractional_to_datetime_resolution(unit, dtype):
+    source = pd.Series([1.5, 2.5, np.nan], dtype=dtype)
+    expected = pd.to_datetime(source, unit=unit)
+    result = cudf.to_datetime(cudf.from_pandas(source), unit=unit)
+    assert_eq(expected, result)

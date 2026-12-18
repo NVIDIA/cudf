@@ -2104,28 +2104,16 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ) and isinstance(obj.index, cudf.RangeIndex)
 
         if join == "inner":
-            sets_of_column_names = [set(obj._column_names) for obj in objs]
+            intersecting_columns = set(objs[0]._column_names)
+            for obj in objs[1:]:
+                intersecting_columns.intersection_update(obj._column_names)
 
-            intersecting_columns = functools.reduce(
-                set.intersection, sets_of_column_names
-            )
-            union_of_columns = functools.reduce(
-                set.union, sets_of_column_names
-            )
-            non_intersecting_columns = union_of_columns.symmetric_difference(
-                intersecting_columns
-            )
-
-            # Get an ordered list of the intersecting columns to preserve input
-            # order, which is promised by pandas for inner joins.
-            ordered_intersecting_columns = [
+            # Every common column is in the first frame, in the desired order.
+            names = [
                 name
-                for obj in objs
-                for name in obj._column_names
+                for name in objs[0]._column_names
                 if name in intersecting_columns
             ]
-
-            names = dict.fromkeys(ordered_intersecting_columns).keys()
 
             if axis == 0:
                 if ignore_index and (
@@ -2142,11 +2130,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
                 # remove columns not present in all objs
                 for obj in objs:
-                    obj.drop(
-                        columns=non_intersecting_columns,
-                        inplace=True,
-                        errors="ignore",
-                    )
+                    for name in obj._column_names:
+                        if name not in intersecting_columns:
+                            obj._drop_column(name)
         elif join == "outer":
             # Get a list of the unique table column names
             names = [name for f in objs for name in f._column_names]
@@ -4958,10 +4944,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         value_vars : tuple, list, or ndarray, optional
             Column(s) to unpivot.
             default: all columns that are not set as `id_vars`.
-        var_name : scalar
-            Name to use for the `variable` column.
-            default: frame.columns.name or 'variable'
-        value_name : str
+        var_name : scalar, optional
+            Name for the column containing the unpivoted labels.
+            Defaults to the column axis name or ``"variable"`` if unnamed.
+            Native cuDF also uses ``"variable"`` if the inferred name matches
+            an ``id_vars`` label or ``value_name``. In pandas-compatible mode,
+            cuDF keeps the inferred name and rejects duplicate output labels.
+        value_name : hashable
             Name to use for the `value` column.
             default: 'value'
 
@@ -4970,7 +4959,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         out : DataFrame
             Melted result
         """
-        return reshape.melt(
+        result = reshape.melt(
             self,
             id_vars=id_vars,
             value_vars=value_vars,
@@ -4979,6 +4968,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             col_level=col_level,
             ignore_index=ignore_index,
         )
+        result.flags.allows_duplicate_labels = (
+            self.flags.allows_duplicate_labels
+        )
+        return result
 
     @_performance_tracking
     def merge(
@@ -8252,6 +8245,36 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             f"levels, not {lv + 1}"
                         )
                     level_indices.append(lv)
+
+        if (PANDAS_GE_31 or not future_stack) and len(
+            set(level_indices)
+        ) != len(level_indices):
+            if future_stack:
+                raise ValueError(
+                    "level should not contain duplicate values, "
+                    f"got level numbers {level_indices}"
+                )
+            # Legacy stack consumes one level at a time. Repeating a position
+            # selects the next remaining level at that position.
+            remaining = list(range(self._data.nlevels))
+            names = list(self._data.level_names)
+            by_name = all(lv in names for lv in level)
+            pending = list(level if by_name else level_indices)
+            level_indices = []
+            while pending:
+                request = pending.pop(0)
+                # Each stack resolves even a normalized position as a name
+                # first, against the levels that are still present.
+                if request in names:
+                    pos = names.index(request)
+                elif isinstance(request, int):
+                    pos = request
+                else:
+                    raise KeyError(f"Level {request} not found")
+                level_indices.append(remaining.pop(pos))
+                names.pop(pos)
+                if not by_name:
+                    pending = [i - (i > request) for i in pending]
 
         unnamed_levels_indices = [
             i for i in range(self._data.nlevels) if i not in level_indices

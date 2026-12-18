@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import itertools
+from collections import Counter
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -12,6 +13,7 @@ import pandas as pd
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import is_integer, is_list_like, is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column import (
     ColumnBase,
     as_column,
@@ -28,6 +30,7 @@ from cudf.utils.dtypes import (
     is_pandas_nullable_extension_dtype,
     min_unsigned_type,
 )
+from cudf.utils.utils import _is_same_name
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
@@ -216,6 +219,12 @@ def concat(
     Returns
     -------
     A new object of like type with rows from each object in ``objs``.
+
+    Notes
+    -----
+    With pandas 3.1 or later, concatenating timezone-aware Series and
+    all-null timezone-naive datetime Series preserves the shared timezone
+    in cuDF. pandas returns an object Series for these mixed inputs.
 
     Examples
     --------
@@ -588,7 +597,11 @@ def _concat_impl(
     elif typ is cudf.Series:
         new_objs = [obj for obj in objs if len(obj)]
         if len(new_objs) == 1 and not ignore_index:
-            result = new_objs[0]
+            # Finalization sets attrs and flags on the result only.
+            obj = new_objs[0]
+            result = cudf.Series._from_data(
+                obj._data.copy(deep=False), index=obj.index.copy(deep=False)
+            )
             # Promote dtype for empty series with explicit dtypes,
             # e.g. int64 + empty float64 should yield float64.
             all_promote_dtypes = {obj.dtype for obj in objs if len(obj) == 0}
@@ -605,6 +618,12 @@ def _concat_impl(
         return cudf.Index._concat(objs)
     else:
         raise TypeError(f"cannot concatenate object of type {typ}")
+
+
+def _contains_numpy_temporal(name: Hashable) -> bool:
+    if isinstance(name, tuple):
+        return any(_contains_numpy_temporal(item) for item in name)
+    return isinstance(name, (np.datetime64, np.timedelta64))
 
 
 def melt(
@@ -628,10 +647,13 @@ def melt(
     value_vars : tuple, list, or ndarray, optional
         Column(s) to unpivot.
         default: all columns that are not set as `id_vars`.
-    var_name : scalar
-        Name to use for the `variable` column.
-        default: frame.columns.name or 'variable'
-    value_name : str
+    var_name : scalar, optional
+        Name for the column containing the unpivoted labels.
+        Defaults to the column axis name or ``"variable"`` if unnamed.
+        Native cuDF also uses ``"variable"`` if the inferred name matches
+        an ``id_vars`` label or ``value_name``. In pandas-compatible mode,
+        cuDF keeps the inferred name and rejects duplicate output labels.
+    value_name : hashable
         Name to use for the `value` column.
         default: 'value'
 
@@ -641,7 +663,11 @@ def melt(
         Melted result
 
     Difference from pandas:
-     * Does not support 'col_level' because cuDF does not have multi-index
+     * ``col_level`` is unsupported.
+     * Native cuDF substitutes ``"variable"`` for an inferred name that
+       conflicts with ``id_vars`` or ``value_name``. Pandas-compatible mode
+       rejects duplicate output names with ``ValueError`` for pandas 3.1 or
+       later and ``NotImplementedError`` for pandas 3.0.
 
     Examples
     --------
@@ -677,6 +703,11 @@ def melt(
     1  b         B          3
     2  c         B          5
     """
+    if value_name in frame._data.to_pandas_index:
+        raise ValueError(
+            f"value_name ({value_name}) cannot match an element in "
+            "the DataFrame columns."
+        )
     if col_level is not None:
         raise NotImplementedError("col_level != None is not supported yet.")
 
@@ -737,6 +768,44 @@ def melt(
             f" in 'id_vars': {list(overlap)}"
         )
 
+    if var_name is None:
+        var_name = (
+            frame._data.level_names[0]
+            if frame._data.level_names[0] is not None
+            else "variable"
+        )
+
+        if not cudf.get_option("mode.pandas_compatible") and any(
+            _is_same_name(var_name, label) for label in (*id_vars, value_name)
+        ):
+            # Keep the original distinct variable column in native cuDF.
+            var_name = "variable"
+
+    output_names = [*id_vars, var_name, value_name]
+    # Equal NumPy temporal scalars can hash differently across units,
+    # including when nested in tuple labels.
+    counts = Counter(output_names)
+    duplicate_names = [
+        name
+        for name, count in counts.items()
+        if count > 1
+        or (
+            _contains_numpy_temporal(name)
+            and sum(_is_same_name(name, label) for label in output_names) > 1
+        )
+    ]
+    if duplicate_names:
+        if not PANDAS_GE_31:
+            # pandas 3.0 can return duplicate labels, which cuDF cannot store.
+            raise NotImplementedError(
+                "melt output columns must be unique. Use distinct names "
+                "for id_vars, var_name and value_name."
+            )
+        raise ValueError(
+            "melt output columns cannot contain duplicate names: "
+            f"{duplicate_names}"
+        )
+
     N = len(frame)
     K = len(value_vars)
 
@@ -752,9 +821,6 @@ def melt(
     # Step 2: add variable
     nval = len(value_vars)
     dtype = min_unsigned_type(nval)
-
-    if var_name is None:
-        var_name = "variable"
 
     if not value_vars:
         # TODO: Use frame._data.label_dtype when it's more consistently set
@@ -777,7 +843,6 @@ def melt(
     if not ignore_index:
         taker = np.tile(np.arange(len(frame)), frame.shape[1] - len(id_vars))
         result.index = frame.index.take(taker)
-
     return result
 
 

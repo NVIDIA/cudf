@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import operator
 import warnings
 
 import numpy as np
@@ -9,6 +10,7 @@ import pytest
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.errors import MixedTypeError
 from cudf.pandas import LOADED
 from cudf.testing import assert_eq
 
@@ -47,6 +49,38 @@ def test_loc_row_expansion_backing_for_temporal_missing_value(dtype, missing):
     actual, actual_warnings = expand(xpd)
     assert_eq(expected, actual._fsproxy_slow)
     assert actual_warnings == expected_warnings
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31,
+    reason="pandas 3.1 supports partial boolean column expansion",
+)
+@pytest.mark.parametrize(
+    "rows,values", [(0, True), ([0, 1, 2], [True, False, True])]
+)
+def test_loc_partial_boolean_expansion_keeps_object_nan(
+    monkeypatch, rows, values
+):
+    expected = pd.DataFrame(index=range(4))
+    actual = xpd.DataFrame(index=range(4))
+    expected.loc[rows, "data"] = values
+    with monkeypatch.context() as m:
+        m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.loc[rows, "data"] = values
+        assert isinstance(actual._fsproxy_wrapped, cudf.DataFrame)
+        assert np.isnan(actual["data"].iloc[3])
+        assert actual["data"].dtypes == expected["data"].dtypes
+        for comparison in ("eq", "ne"):
+            result = getattr(actual["data"], comparison)(True)
+            assert_eq(
+                result._fsproxy_wrapped,
+                getattr(expected["data"], comparison)(True),
+            )
+    assert actual["data"].dtype == expected["data"].dtype
+    assert actual.dtypes.iloc[0] == expected.dtypes.iloc[0]
+    result = actual._fsproxy_slow
+    assert_eq(expected, result)
+    assert result["data"].iloc[3] is np.nan
 
 
 @pytest.mark.parametrize(
@@ -228,6 +262,121 @@ def test_loc_empty_unassigned_boolean(monkeypatch):
     pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
 
 
+@pytest.mark.parametrize("op", [operator.and_, operator.or_, operator.xor])
+@pytest.mark.parametrize("dtype", [None, "bool", "boolean", "bool[pyarrow]"])
+def test_loc_expanded_boolean_logical_ops(monkeypatch, op, dtype):
+    expected, actual = _expand_boolean_row(monkeypatch)
+    if dtype is None:
+        right = other = True
+    else:
+        right = pd.Series([True, False, True], dtype=dtype)
+        other = xpd.Series(right)
+    forward = op(actual["y"], other)
+    reverse = op(other, actual["y"])
+    pd.testing.assert_series_equal(
+        forward._fsproxy_slow, op(expected["y"], right)
+    )
+    pd.testing.assert_series_equal(
+        reverse._fsproxy_slow, op(right, expected["y"])
+    )
+
+
+@pytest.mark.parametrize("value", [np.nan, np.float32(np.nan)])
+def test_loc_expanded_boolean_missing_assignment(monkeypatch, value):
+    expected, actual = _expand_boolean_row(monkeypatch)
+    assert np.isnan(actual.y.where(actual.x > 1).iloc[0])
+    assert np.isnan(actual[["y"]].mask(actual.x < 2).iloc[0, 0])
+    for frame in (expected, actual):
+        frame.loc[1, "y"] = value
+    masked = actual.y.where(actual.x > 1, value)
+    pd.testing.assert_series_equal(
+        masked._fsproxy_slow, expected.y.where(expected.x > 1, value)
+    )
+    pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+
+
+def test_loc_expanded_boolean_inplace_where_integer(monkeypatch):
+    with monkeypatch.context() as context:
+        _, frame = _expand_boolean_row(context)
+        series = frame["y"].copy()
+    series.where([False, True, True], [7, 8, 9], inplace=True)
+    expected = pd.Series([7, False, np.nan], dtype=object, name="y")
+    pd.testing.assert_series_equal(series._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("other", [None, pd.NA, pd.NaT])
+def test_loc_expanded_boolean_no_replacement(monkeypatch, other):
+    expected, actual = _expand_boolean_row(monkeypatch)
+    kept = actual.y.where(actual.x > 0, other)
+    masked = actual.y.mask(actual.x < 0, other)
+    pd.testing.assert_series_equal(kept._fsproxy_slow, expected.y)
+    pd.testing.assert_series_equal(masked._fsproxy_slow, expected.y)
+
+
+@pytest.mark.parametrize("value", [None, pd.NA, pd.NaT])
+@pytest.mark.parametrize("operation", ["where", "mask", "loc"])
+def test_loc_expanded_boolean_explicit_missing(monkeypatch, value, operation):
+    with monkeypatch.context() as context:
+        _, actual = _expand_boolean_row(context)
+
+    def replace(frame):
+        if operation == "loc":
+            frame.loc[0, "y"] = value
+            return frame["y"]
+        if operation == "mask":
+            return frame[["y"]].mask(frame.x < 2, value)["y"]
+        return frame.y.where(frame.x > 1, value)
+
+    with pytest.raises(MixedTypeError, match="requires object storage"):
+        replace(actual._fsproxy_wrapped)
+    result = replace(actual)
+    assert result.iloc[0] is value
+    assert result._fsproxy_slow.iloc[0] is value
+    assert np.isnan(result.iloc[2])
+
+
+@pytest.mark.parametrize("value", [None, pd.NA])
+@pytest.mark.parametrize("operation", ["loc", "where", "inplace", "append"])
+def test_loc_expanded_boolean_missing_elements(monkeypatch, value, operation):
+    with monkeypatch.context() as context:
+        _, actual = _expand_boolean_row(context)
+        series = actual["y"]
+    if operation == "loc":
+        series.loc[[0, 1]] = [value, True]
+    elif operation == "append":
+        series.loc[3] = value
+    else:
+        result = series.where(
+            [False, False, True],
+            [value, True, True],
+            inplace=operation == "inplace",
+        )
+        if operation == "where":
+            series = result
+    assert series.iloc[3 if operation == "append" else 0] is value
+    assert np.isnan(series.iloc[2])
+
+
+@pytest.mark.parametrize("filled", [False, True])
+@pytest.mark.parametrize("side", ["left", "right", "both"])
+def test_loc_expanded_boolean_arithmetic(filled, side):
+    def add(module):
+        frame = module.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        if filled:
+            frame.loc[1, "flag"] = False
+        if side == "both":
+            return frame["flag"] + frame["flag"]
+        other = module.Series([True, False])
+        if side == "left":
+            return frame["flag"] + other
+        return other + frame["flag"]
+
+    expected = add(pd)
+    actual = add(xpd)
+    pd.testing.assert_series_equal(actual._fsproxy_slow, expected)
+
+
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
 @pytest.mark.parametrize("dtype", ["bool", "boolean"])
 @pytest.mark.parametrize(
@@ -280,3 +429,18 @@ def test_loc_assignment_fallback_logging(monkeypatch, tmp_path):
         m.setenv("LOG_FAST_FALLBACK", "1")
         frame.loc[("a", "b"), "v"] = 2
     assert frame._fsproxy_slow.loc[("a", "b"), "v"] == 2
+
+
+def test_loc_expanded_boolean_isin(monkeypatch):
+    expected = pd.DataFrame({"a": [1, 2]})
+    actual = xpd.DataFrame({"a": [1, 2]})
+    expected.loc[0, "flag"] = True
+    with monkeypatch.context() as m:
+        m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.loc[0, "flag"] = True
+        for rows in (slice(1, None), slice(None, 1)):
+            result = actual["flag"].iloc[rows].isin([True])
+            assert_eq(
+                result._fsproxy_wrapped,
+                expected["flag"].iloc[rows].isin([True]),
+            )

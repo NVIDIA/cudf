@@ -19,6 +19,7 @@ import pyarrow as pa
 import pylibcudf as plc
 
 from cudf.api.types import is_list_like, is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import aggregation, copying, sorting
 from cudf.core.abc import Serializable
 from cudf.core.column import access_columns
@@ -860,6 +861,8 @@ class GroupBy(Serializable, Reducible, Scannable):
                 )
         if not self._as_index:
             result = result.rename("size").reset_index()
+        if self._selection is not None:
+            return self.grouping._complete_reduction(result, "size")
         return result
 
     @_performance_tracking
@@ -1263,8 +1266,8 @@ class GroupBy(Serializable, Reducible, Scannable):
             raise NotImplementedError(
                 "Passing args to func is currently not supported."
             )
-        from cudf.core import resample
         from cudf.core.dataframe import DataFrame
+        from cudf.core.resample import _ResampleGrouping, _Resampler
 
         column_names, columns, normalized_aggs = self._normalize_aggs(
             func, **kwargs
@@ -1289,16 +1292,16 @@ class GroupBy(Serializable, Reducible, Scannable):
         multilevel = _is_multi_agg(func)
         # Only results reindexed to all bins need promotion. The internal
         # min/max for all/any must stay boolean until empty groups are filled.
-        has_empty_bins = (
+        resample_reduction = (
             not is_scan
-            and isinstance(self.grouping, resample._ResampleGrouping)
-            and (
-                isinstance(self, resample._Resampler)
-                or self._selection is not None
-            )
-            and len(self.grouping.bin_labels) > len(result_index)
+            and isinstance(self.grouping, _ResampleGrouping)
+            and (isinstance(self, _Resampler) or self._selection is not None)
         )
+        has_empty_bins = resample_reduction and len(
+            self.grouping.bin_labels
+        ) > len(result_index)
         data = {}
+        output_kinds = {} if resample_reduction else None
         for col_name, aggs, cols, orig_dtype in zip(
             column_names,
             included_aggregations,
@@ -1313,6 +1316,8 @@ class GroupBy(Serializable, Reducible, Scannable):
                     key = (col_name, agg_name)
                 else:
                     key = col_name
+                if output_kinds is not None:
+                    output_kinds[key] = agg_kind
 
                 create_dtype = dtype_from_pylibcudf_column(plc_result)
                 cast_dtype = None
@@ -1416,6 +1421,23 @@ class GroupBy(Serializable, Reducible, Scannable):
                         )
 
                 result_col = ColumnBase.create(plc_result, create_dtype)
+                if resample_reduction and agg_kind in {"SUM", "PRODUCT"}:
+                    # libcudf marks an all-null reduction null but leaves
+                    # arithmetic NaNs valid. Apply the identity before pandas
+                    # dtype conversion can turn those NaNs into missing values.
+                    if result_col.null_count:
+                        result_col = self.grouping._fill_reduction_identity(
+                            result_col, agg_kind, result_col.is_valid()
+                        )
+                    if (
+                        isinstance(orig_dtype, pd.ArrowDtype)
+                        and orig_dtype.kind == "f"
+                        and (
+                            not PANDAS_GE_31
+                            or not pd.options.future.distinguish_nan_and_na
+                        )
+                    ):
+                        result_col = result_col.nans_to_nulls()
                 if agg == "cumcount":
                     # pandas 0-indexes cumulative count, see
                     # https://github.com/NVIDIA/cudf/issues/10237
@@ -1443,6 +1465,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
         elif (
             not multilevel
+            and func is not None
             and self.obj.ndim == 2
             and self.obj._data.level_names != (None,)
         ):
@@ -1480,7 +1503,12 @@ class GroupBy(Serializable, Reducible, Scannable):
         if self._sort and not is_scan:
             result = result.sort_index()
         else:
-            if get_option("mode.pandas_compatible") and not is_scan:
+            # Resample reductions already order their results by time bin.
+            if (
+                output_kinds is None
+                and not is_scan
+                and get_option("mode.pandas_compatible")
+            ):
                 # Even with `sort=False`, pandas guarantees that
                 # groupby preserves the order of rows within each group.
                 left_cols = self.grouping.keys.drop_duplicates()._columns
@@ -1557,6 +1585,10 @@ class GroupBy(Serializable, Reducible, Scannable):
             # the output, regardless of ``as_index``.
             return self._mimic_pandas_order(result)
 
+        if output_kinds is not None:
+            return self.grouping._complete_reduction(
+                result, output_kinds.values()
+            )
         return result
 
     def _select_numeric_columns(self):
@@ -1601,8 +1633,11 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
 
         if op == "sum" and self._has_string_value_column():
-            return self._string_sum(
+            result = self._string_sum(
                 skipna=kwargs.get("skipna", True), min_count=min_count
+            )
+            return self.grouping._complete_reduction(
+                result, "string_sum", min_count=min_count
             )
 
         skipna = kwargs.get("skipna", True)
@@ -1759,7 +1794,8 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
         return DataFrame._from_data(out_data, index=index)
 
-    aggregate = agg
+    def aggregate(self, *args, **kwargs):
+        return self.agg(*args, **kwargs)
 
     def _head_tail(self, n, *, take_head: bool, preserve_order: bool):
         """Return the head or tail of each group
@@ -3974,6 +4010,8 @@ class GroupBy(Serializable, Reducible, Scannable):
                     result[col_name].fillna(fill_value).astype(target)
                 )
 
+        if self._selection is not None:
+            result = self.grouping._complete_reduction(result, op)
         if min_count and min_count > 0:
             counts = self.agg("count")
             result = result.where(counts >= min_count, None)
@@ -4430,8 +4468,6 @@ class SeriesGroupBy(GroupBy):
             ]
 
         return result
-
-    aggregate = agg
 
     def apply(self, func, *args, **kwargs):
         result = super().apply(func, *args, **kwargs)

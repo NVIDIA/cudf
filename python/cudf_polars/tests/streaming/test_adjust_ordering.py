@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -16,7 +17,6 @@ from cudf_streaming.channel_metadata import (
     OrderKey,
     Ordering,
 )
-from cudf_streaming.partition_utils import unpack_and_concat
 from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.streaming.core.message import Message
@@ -28,11 +28,11 @@ from cudf_polars.streaming.actor_graph.collectives.ordering import (
     _send_remote_partition,
     adjust_ordering,
 )
+from cudf_polars.streaming.actor_graph.collectives.slice_exchange import SparseExchange
 from cudf_polars.streaming.actor_graph.utils import ChunkStore, gather_in_task_group
 
 if TYPE_CHECKING:
     from rapidsmpf.communicator.communicator import Communicator
-    from rapidsmpf.memory.packed_data import PackedData
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
     from rmm.pylibrmm.stream import Stream
@@ -731,16 +731,6 @@ def test_adjust_ordering_respects_order_key_metadata(
     _assert_partition_output(output_by_pid, expected)
 
 
-class _RecordingExchange:
-    """Stand-in for ``SparseAlltoall`` that records inserted payloads."""
-
-    def __init__(self) -> None:
-        self.inserted: list[tuple[int, PackedData]] = []
-
-    def insert(self, destination: int, packed: PackedData) -> None:
-        self.inserted.append((destination, packed))
-
-
 @pytest.mark.parametrize("values", [[], [3, 1, 2]])
 def test_send_remote_partition_spilled_single_piece(
     spmd_engine: SPMDEngine, values: list[int]
@@ -757,11 +747,13 @@ def test_send_remote_partition_spilled_single_piece(
     spilled = chunk.copy(reservation)
     del df, chunk
     assert not TableChunk.is_available(spilled)
-    store = ChunkStore(context, reservation_context=None)
-    store.insert(Message(0, spilled))
-    exchange = _RecordingExchange()
+    exchange = AsyncMock(spec=SparseExchange)
 
-    with ThreadPoolExecutor(max_workers=1) as executor:
+    with (
+        ChunkStore(context, reservation_context=None) as store,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        store.insert(Message(0, spilled))
         ir_context = IRExecutionContext(
             executor, get_cuda_stream=context.br().stream_pool.get_stream
         )
@@ -775,11 +767,10 @@ def test_send_remote_partition_spilled_single_piece(
                 2,
                 1,
                 store,
-                reservation_context=None,
             )
         )
-
-    ((_, packed),) = exchange.inserted
-    table = unpack_and_concat([packed], stream, context.br())
-    result = DataFrame.from_table(table, _NAMES, _DTYPES, stream).to_polars()
+    exchange.insert_chunk.assert_awaited_once()
+    _, sent = exchange.insert_chunk.await_args.args
+    assert not TableChunk.is_available(sent)
+    result = _chunk_to_polars(context, sent)
     assert result.equals(_frame(values))

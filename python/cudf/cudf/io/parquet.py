@@ -2168,6 +2168,13 @@ class ParquetDatasetWriter:
         "gcs://") the key-value pairs are forwarded to ``fsspec.open``.
         Please see ``fsspec`` and ``urllib`` for more details.
 
+    Notes
+    -----
+    Remote files are staged locally until ``close()``. If an exception
+    leaves the writer context, staged files are discarded without upload.
+    Local writes and uploads already in progress cannot be rolled back.
+    Write to a separate location and publish it only after success.
+    Discard or rebuild incomplete datasets.
 
     Examples
     --------
@@ -2441,13 +2448,7 @@ class ParquetDatasetWriter:
                 )
                 self._chunked_writers[cw_idx] = None
 
-    @_performance_tracking
-    def close(self, return_metadata=False):
-        """
-        Close all open files and optionally return footer metadata as a binary
-        blob
-        """
-
+    def _close_writers(self, return_metadata):
         metadata = []
         for idx, entry in enumerate(self._chunked_writers):
             if entry is None:
@@ -2465,6 +2466,16 @@ class ParquetDatasetWriter:
         self._live_paths = []
         self.path_cw_map = {}
 
+        return metadata
+
+    @_performance_tracking
+    def close(self, return_metadata=False):
+        """
+        Close all open files and upload staged remote output. Optionally
+        return footer metadata as a binary blob.
+        """
+
+        metadata = self._close_writers(return_metadata)
         if self.fs_meta.get("is_remote", False):
             local_path = self.path
             remote_path = self.fs_meta["actual_path"]
@@ -2488,8 +2499,12 @@ class ParquetDatasetWriter:
     def __enter__(self):
         return self
 
-    def __exit__(self, *args):
-        self.close()
+    def __exit__(self, exc_type, *args):
+        if exc_type is not None and self.dir_ is not None:
+            with self.dir_:
+                self._close_writers(return_metadata=False)
+        else:
+            self.close()
 
 
 def _hive_dirname(name, val):

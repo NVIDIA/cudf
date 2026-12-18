@@ -22,7 +22,7 @@ set +e
 
 if [[ "${RUN_DASK_CUDF_TESTS}" == "true" ]]; then
   rapids-logger "pytest dask_cudf"
-  timeout 30m ./ci/run_dask_cudf_pytests.sh \
+  timeout 10m ./ci/run_dask_cudf_pytests.sh \
     --junitxml="${RAPIDS_TESTS_DIR}/junit-dask-cudf.xml" \
     --numprocesses=8 \
     --dist=worksteal \
@@ -35,7 +35,7 @@ fi
 
 if [[ "${RUN_CUDF_STREAMING_TESTS}" == "true" ]]; then
   rapids-logger "pytest cudf_streaming"
-  timeout 30m ./ci/run_cudf_streaming_pytests.sh \
+  timeout 5m ./ci/run_cudf_streaming_pytests.sh \
     --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-streaming.xml" \
     --durations=50 --durations-min=1
 fi

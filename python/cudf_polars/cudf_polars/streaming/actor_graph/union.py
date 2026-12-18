@@ -14,11 +14,11 @@ from cudf_streaming.table_chunk import (
     TableChunk,
     make_table_chunks_available_or_wait,
 )
-from rapidsmpf.streaming.coll.sparse_alltoall import SparseAlltoall
 from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.dsl.ir import Union
 from cudf_polars.quent._reservation_sites import ReservationSite
+from cudf_polars.streaming.actor_graph.collectives.slice_exchange import SparseExchange
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
@@ -280,15 +280,15 @@ async def _exchange_child(
     this child that this rank must emit, each in source order.
     """
     rank = comm.rank
-    # Every rank exchanges with every other rank (possibly sending nothing),
+    # Every rank exchanges with every rank (possibly sending nothing),
     # which keeps the set of peers independent of the routing plan.
-    peers = [r for r in range(comm.nranks) if r != rank]
-    async with SparseAlltoall(
+    peers = tuple(range(comm.nranks))
+    async with SparseExchange(
         context,
         comm,
         collective_id,
-        srcs=peers,
-        dsts=peers,
+        sources=peers,
+        destinations=peers,
         reservation_context=reservation_context,
     ) as exchange:
         index = 0
@@ -299,25 +299,14 @@ async def _exchange_child(
                 continue
             dst = plan.destination(child, rank, index)
             chunk = TableChunk.from_message(msg, br=context.br())
-            if dst == rank:
-                owned[rank].insert(Message(index, chunk))
-            else:
-                chunk, extra = await make_table_chunks_available_or_wait(
-                    context,
-                    chunk,
-                    reserve_extra=chunk.into_packed_data_cost(),
-                    net_memory_delta=0,
-                    reservation_context=reservation_context,
-                )
-                exchange.insert(dst, chunk.into_packed_data(extra))
+            await exchange.insert_chunk(dst, chunk)
             index += 1
-        await exchange.insert_finished()
+        await exchange.finish()
 
         for src in peers:
-            for i, packed in enumerate(exchange.extract(src)):
-                owned[src].insert(
-                    Message(i, TableChunk.from_packed_data(packed, context.br()))
-                )
+            with exchange.extract(src) as chunks:
+                for message in chunks:
+                    owned[src].insert(message)
 
 
 async def _ordered_union(

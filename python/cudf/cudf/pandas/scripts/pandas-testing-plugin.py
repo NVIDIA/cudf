@@ -14,6 +14,7 @@ from statistics import median
 
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -314,6 +315,78 @@ NODEIDS_THAT_FAIL = {
     "tests/arithmetic/test_bool.py::test_divmod_bool_raises[Index]": "Failed: DID NOT RAISE <class 'NotImplementedError'>",
     "tests/arithmetic/test_bool.py::test_divmod_bool_raises[Series]": "Failed: DID NOT RAISE <class 'NotImplementedError'>",
     "tests/arithmetic/test_categorical.py::TestCategoricalComparisons::test_categorical_tuple_equality": "TODO: Add a reason for failure",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-DataFrame-datetime64[us]-0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-DataFrame-datetime64[us]-1.0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-DataFrame-datetime64[us]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-DataFrame-datetime64[us]-foo]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-DataFrame-float64-0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-DataFrame-float64-1.0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-DataFrame-float64-True]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-DataFrame-float64-foo]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-DataFrame-timedelta64[us]-0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-DataFrame-timedelta64[us]-1.0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-DataFrame-timedelta64[us]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-DataFrame-timedelta64[us]-foo]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-Series-datetime64[us]-0]": "TODO: Fails starting with pandas version 3.1.1 (existing Interval Series equality with unrelated scalars preserves missing intervals as null instead of False, also on unchanged main with pandas 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-Series-datetime64[us]-1.0]": "TODO: Fails starting with pandas version 3.1.1 (existing Interval Series equality with unrelated scalars preserves missing intervals as null instead of False, also on unchanged main with pandas 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-Series-datetime64[us]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing Interval Series equality with unrelated scalars preserves missing intervals as null instead of False, also on unchanged main with pandas 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-Series-datetime64[us]-foo]": "TODO: Fails starting with pandas version 3.1.1 (existing Interval Series equality with unrelated scalars preserves missing intervals as null instead of False, also on unchanged main with pandas 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-Series-float64-0]": "TODO: Fails starting with pandas version 3.1.1 (existing Interval Series equality with unrelated scalars preserves missing intervals as null instead of False, also on unchanged main with pandas 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-Series-float64-1.0]": "TODO: Fails starting with pandas version 3.1.1 (existing Interval Series equality with unrelated scalars preserves missing intervals as null instead of False, also on unchanged main with pandas 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-Series-float64-True]": "TODO: Fails starting with pandas version 3.1.1 (existing Interval Series equality with unrelated scalars preserves missing intervals as null instead of False, also on unchanged main with pandas 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-Series-float64-foo]": "TODO: Fails starting with pandas version 3.1.1 (existing Interval Series equality with unrelated scalars preserves missing intervals as null instead of False, also on unchanged main with pandas 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-Series-timedelta64[us]-0]": "TODO: Fails starting with pandas version 3.1.1 (existing Interval Series equality with unrelated scalars preserves missing intervals as null instead of False, also on unchanged main with pandas 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-Series-timedelta64[us]-1.0]": "TODO: Fails starting with pandas version 3.1.1 (existing Interval Series equality with unrelated scalars preserves missing intervals as null instead of False, also on unchanged main with pandas 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-Series-timedelta64[us]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing Interval Series equality with unrelated scalars preserves missing intervals as null instead of False, also on unchanged main with pandas 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[eq-Series-timedelta64[us]-foo]": "TODO: Fails starting with pandas version 3.1.1 (existing Interval Series equality with unrelated scalars preserves missing intervals as null instead of False, also on unchanged main with pandas 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-DataFrame-datetime64[us]-0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-DataFrame-datetime64[us]-1.0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-DataFrame-datetime64[us]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-DataFrame-datetime64[us]-foo]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-DataFrame-float64-0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-DataFrame-float64-1.0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-DataFrame-float64-True]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-DataFrame-float64-foo]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-DataFrame-timedelta64[us]-0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-DataFrame-timedelta64[us]-1.0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-DataFrame-timedelta64[us]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-DataFrame-timedelta64[us]-foo]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-Series-datetime64[us]-0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-Series-datetime64[us]-1.0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-Series-datetime64[us]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-Series-datetime64[us]-foo]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-Series-float64-0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-Series-float64-1.0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-Series-float64-True]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-Series-float64-foo]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-Series-timedelta64[us]-0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-Series-timedelta64[us]-1.0]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-Series-timedelta64[us]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
+    "tests/arithmetic/test_interval.py::TestComparison::test_compare_scalar_other[ne-Series-timedelta64[us]-foo]": "TODO: Fails starting with pandas version 3.1.1 (existing interval comparison null-mask limitation, also in 3.0.6)",
     "tests/arithmetic/test_numeric.py::TestDivisionByZero::test_df_mod_zero_df[numexpr]": "pandas BlockManager consolidation upcasts the whole 2D int block to float64 when any column in the block has a zero divisor; cudf computes column-wise and cannot represent block layout",
     "tests/arithmetic/test_numeric.py::TestDivisionByZero::test_df_mod_zero_df[python]": "pandas BlockManager consolidation upcasts the whole 2D int block to float64 when any column in the block has a zero divisor; cudf computes column-wise and cannot represent block layout",
     "tests/arithmetic/test_numeric.py::TestDivisionByZero::test_ser_div_ser[numexpr-float32-int64]": "pandas' numexpr backend casts int64/float32 division to float32 (size-dependent); cudf follows numpy/pandas-python-engine promotion to float64",
@@ -328,6 +401,29 @@ NODEIDS_THAT_FAIL = {
     "tests/arithmetic/test_timedelta64.py::TestTimedeltaArraylikeMulDivOps::test_td64arr_mul_masked[DataFrame-int64[pyarrow]]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='0') are different",
     "tests/arithmetic/test_timedelta64.py::TestTimedeltaArraylikeMulDivOps::test_td64arr_mul_masked[Index-int64[pyarrow]]": "AssertionError: Index are different",
     "tests/arithmetic/test_timedelta64.py::TestTimedeltaArraylikeMulDivOps::test_td64arr_mul_masked[Series-int64[pyarrow]]": "AssertionError: Attributes of Series are different",
+    "tests/arrays/arrow/test_conversion.py::test_astype_errors_ignore": 'Casting int32[pyarrow] to float[pyarrow] with errors="ignore" changes the dtype when pandas preserves int32.',
+    "tests/arrays/arrow/test_conversion.py::test_decimal_parse_raises": 'Casting "1.2345" to decimal128(1, 0) silently loses precision instead of raising ArrowInvalid.',
+    "tests/arrays/arrow/test_conversion.py::test_from_arrow_respecting_given_dtype": "Converting date32 with a date64 types_mapper does not preserve the expected date64[ms][pyarrow] extension array.",
+    "tests/arrays/arrow/test_datetimelike.py::test_dt_tz_localize_nonexistent[shift_backward-exp_date1]": "TODO: Fails starting with pandas version 3.1.1 (existing proxy Timestamp nanosecond loss in the expected PyArrow scalar conversion, also in 3.0.6)",
+    "tests/arrays/arrow/test_function.py::test_fillna_temporal_into_string_self_accepted": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
+    "tests/arrays/arrow/test_function.py::test_interpolate_linear[float64[pyarrow]]": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
+    "tests/arrays/arrow/test_function.py::test_interpolate_linear[int64[pyarrow]]": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
+    "tests/arrays/arrow/test_function.py::test_interpolate_linear_int_fractional": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
+    "tests/arrays/arrow/test_function.py::test_interpolate_not_numeric[bool]": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
+    "tests/arrays/arrow/test_groupby.py::TestGroupbyAggPyArrowNative::test_groupby_dataframe_decimal_and_string": "TODO: Fails starting with pandas version 3.1.1 (existing grouped Arrow decimal precision widening, also in 3.0.6)",
+    "tests/arrays/arrow/test_indexing.py::test_setitem_float_nan_is_na[False]": "TODO: Fails starting with pandas version 3.1.1 (existing integer Arrow NaN assignment conversion to missing instead of raising, also in 3.0.6)",
+    "tests/arrays/arrow/test_ops.py::test_arrow_floordiv_floating_0_divisor[float[pyarrow]]": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
+    "tests/arrays/arrow/test_ops.py::test_arrow_floordiv_integral_invalid[pa_type0]": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
+    "tests/arrays/arrow/test_ops.py::test_arrow_floordiv_integral_invalid[pa_type1]": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
+    "tests/arrays/arrow/test_ops.py::test_arrow_floordiv_integral_invalid[pa_type2]": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
+    "tests/arrays/arrow/test_ops.py::test_arrow_floordiv_integral_invalid[pa_type3]": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
+    "tests/arrays/arrow/test_ops.py::test_comparison_not_propagating_arrow_error": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
+    "tests/arrays/arrow/test_ops.py::test_mul_numpy_nullable_with_pyarrow_float": "TODO: Fails starting with pandas version 3.1.1 (existing nullable NumPy versus Arrow float comparison returns pandas boolean instead of Arrow bool, also on unchanged main with pandas 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/arrays/arrow/test_ops.py::test_pow_missing_operand": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
+    "tests/arrays/arrow/test_string.py::test_arrow_string_addition_mixed_string_types": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
+    "tests/arrays/arrow/test_string.py::test_str_repeat_unsupported": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
     "tests/arrays/boolean/test_construction.py::test_to_numpy_copy": "TODO: Add a reason for failure",
     "tests/arrays/boolean/test_reduction.py::test_reductions_return_types[False-count]": "AssertionError: <class 'int'> vs <class 'numpy.integer'>",
     "tests/arrays/boolean/test_reduction.py::test_reductions_return_types[True-count]": "AssertionError: <class 'int'> vs <class 'numpy.integer'>",
@@ -375,6 +471,26 @@ NODEIDS_THAT_FAIL = {
     "tests/arrays/numpy_/test_numpy.py::test_np_max_nested_tuples": "TODO: Add a reason for failure",
     "tests/arrays/sparse/test_accessor.py::TestFrameAccessor::test_from_spmatrix_columns[columns1]": "TODO: Add a reason for failure",
     "tests/arrays/sparse/test_accessor.py::TestFrameAccessor::test_subclassing": "AttributeError: 'SparseArray' object has no attribute 'reshape'. Did you mean: 'shape'?",
+    "tests/arrays/sparse/test_arithmetics.py::test_logical_op_masked_other_uneven_length_series[10-11-or_]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series boolean alignment dtype limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_logical_op_masked_other_uneven_length_series[10-11-xor]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series boolean alignment dtype limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_logical_op_masked_other_uneven_length_series[11-10-xor]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series boolean alignment dtype limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_logical_op_uneven_length_series[and_]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series boolean alignment dtype limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_logical_op_uneven_length_series[or_]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series boolean alignment dtype limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_logical_op_uneven_length_series[xor]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series boolean alignment dtype limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_op_na_scalar[values0-and_]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series comparison with NA limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_op_na_scalar[values0-eq]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series comparison with NA limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_op_na_scalar[values0-ge]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series comparison with NA limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_op_na_scalar[values0-lt]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series comparison with NA limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_op_na_scalar[values0-ne]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series comparison with NA limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_op_na_scalar[values0-or_]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series comparison with NA limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_op_na_scalar[values0-xor]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series comparison with NA limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_op_na_scalar[values1-and_]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series comparison with NA limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_op_na_scalar[values1-or_]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series comparison with NA limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_op_na_scalar[values1-xor]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series comparison with NA limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_ordering_na_scalar_datetimelike_raises[M8[ns]-ge]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series datetimelike ordering with NA limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_ordering_na_scalar_datetimelike_raises[M8[ns]-lt]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series datetimelike ordering with NA limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_ordering_na_scalar_datetimelike_raises[m8[ns]-ge]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series datetimelike ordering with NA limitation, also in 3.0.6)",
+    "tests/arrays/sparse/test_arithmetics.py::test_ordering_na_scalar_datetimelike_raises[m8[ns]-lt]": "TODO: Fails starting with pandas version 3.1.1 (existing dense Series datetimelike ordering with NA limitation, also in 3.0.6)",
     "tests/arrays/sparse/test_constructors.py::TestConstructors::test_constructor_copy": "TODO: Add a reason for failure",
     "tests/arrays/string_/test_string_arrow.py::test_pickle_roundtrip[na_value0]": "https://github.com/NVIDIA/cudf/issues/18659#issuecomment-3710985854",
     "tests/arrays/string_/test_string_arrow.py::test_pickle_roundtrip[nan]": "https://github.com/NVIDIA/cudf/issues/18659#issuecomment-3710985854",
@@ -386,7 +502,9 @@ NODEIDS_THAT_FAIL = {
     "tests/base/test_conversion.py::test_array[series-arr4-_sparse_values]": "TODO: Add a reason for failure",
     "tests/base/test_conversion.py::test_to_numpy_copy[arr0-False]": "TODO: Add a reason for failure",
     "tests/base/test_conversion.py::test_to_numpy_copy[arr0-True]": "TODO: Add a reason for failure",
-    "tests/base/test_fillna.py::test_fillna[datetime]": "TODO: Add a reason for failure",
+    "tests/base/test_fillna.py::test_fillna[datetime]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
     "tests/base/test_fillna.py::test_fillna[multi]": "TODO: Add a reason for failure",
     "tests/base/test_fillna.py::test_fillna[tuples]": "TODO: Add a reason for failure",
     "tests/base/test_misc.py::test_memory_usage[series-with-object-index]": "assert 204 > 204",
@@ -718,31 +836,105 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_arrow.py::TestArrowArray::test_accumulate_series[cummax-bool-True]": "TODO: Add a reason for failure",
     "tests/extension/test_arrow.py::TestArrowArray::test_accumulate_series[cummin-bool-True]": "TODO: Add a reason for failure",
     "tests/extension/test_arrow.py::TestArrowArray::test_accumulate_series[cumprod-bool-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[eq-string]": "TODO: Fails starting with pandas version 3.1.1 (existing empty Arrow-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[ge-string]": "TODO: Fails starting with pandas version 3.1.1 (existing empty Arrow-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[gt-string]": "TODO: Fails starting with pandas version 3.1.1 (existing empty Arrow-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[le-string]": "TODO: Fails starting with pandas version 3.1.1 (existing empty Arrow-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[lt-string]": "TODO: Fails starting with pandas version 3.1.1 (existing empty Arrow-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[ne-string]": "TODO: Fails starting with pandas version 3.1.1 (existing empty Arrow-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_compare_scalar[eq-string]": "TODO: Fails starting with pandas version 3.1.1 (existing empty Arrow-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_compare_scalar[ge-string]": "TODO: Fails starting with pandas version 3.1.1 (existing empty Arrow-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_compare_scalar[gt-string]": "TODO: Fails starting with pandas version 3.1.1 (existing empty Arrow-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_compare_scalar[le-string]": "TODO: Fails starting with pandas version 3.1.1 (existing empty Arrow-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_compare_scalar[lt-string]": "TODO: Fails starting with pandas version 3.1.1 (existing empty Arrow-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_compare_scalar[ne-string]": "TODO: Fails starting with pandas version 3.1.1 (existing empty Arrow-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
     "tests/extension/test_arrow.py::TestArrowArray::test_groupby_agg_extension[decimal128(7, 3)]": "TODO: Add a reason for failure",
     "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[mean-decimal128(7, 3)-False]": "TODO: Add a reason for failure",
     "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[mean-decimal128(7, 3)-True]": "cudf returns float to match duckdb/Polars",
     "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[median-decimal128(7, 3)-True]": "TODO: Add a reason for failure",
     "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[prod-decimal128(7, 3)-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-double-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-float-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-int16-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-int32-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-int64-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-int8-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-uint16-True]": "cudf skew differs from pandas bias-corrected skew",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-uint32-True]": "cudf skew differs from pandas bias-corrected skew",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-uint64-True]": "cudf skew differs from pandas bias-corrected skew",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-uint8-True]": "cudf skew differs from pandas bias-corrected skew",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-double-True]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-float-True]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-int16-True]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-int32-True]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-int64-True]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-int8-True]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-uint16-True]": "cudf skew differs from pandas bias-corrected skew"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-uint32-True]": "cudf skew differs from pandas bias-corrected skew"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-uint64-True]": "cudf skew differs from pandas bias-corrected skew"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-uint8-True]": "cudf skew differs from pandas bias-corrected skew"
+    if not PANDAS_GE_31
+    else None,
     "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[sum-decimal128(7, 3)-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-float-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int16-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int32-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int64-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int8-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint16-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint32-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint64-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint8-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-float-True]": "Failed: DID NOT RAISE <class 'TypeError'>"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int16-True]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int32-True]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int64-True]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int8-True]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint16-True]": "Failed: DID NOT RAISE <class 'TypeError'>"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint32-True]": "Failed: DID NOT RAISE <class 'TypeError'>"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint64-True]": "Failed: DID NOT RAISE <class 'TypeError'>"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint8-True]": "Failed: DID NOT RAISE <class 'TypeError'>"
+    if not PANDAS_GE_31
+    else None,
     "tests/extension/test_arrow.py::TestArrowArray::test_setitem_with_expansion_row[string]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-frame-index1]": "AssertionError: DataFrame.iloc[:, 1] (column name='('A', 'B')') are different",
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-frame-index2]": "AssertionError: DataFrame.iloc[:, 1] (column name='('A', 'B')') are different",
@@ -750,30 +942,74 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-series-index1]": "AssertionError: DataFrame.iloc[:, 1] (column name='B') are different",
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-series-index2]": "AssertionError: DataFrame.iloc[:, 1] (column name='B') are different",
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-series-index3]": "AssertionError: DataFrame.iloc[:, 0] (column name='A') are different",
-    "tests/extension/test_arrow.py::test_arrow_floordiv_floating_0_divisor[float[pyarrow]]": "AssertionError: Attributes of Series are different",
-    "tests/extension/test_arrow.py::test_arrow_floordiv_integral_invalid[pa_type0]": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>",
-    "tests/extension/test_arrow.py::test_arrow_floordiv_integral_invalid[pa_type1]": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>",
-    "tests/extension/test_arrow.py::test_arrow_floordiv_integral_invalid[pa_type2]": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>",
-    "tests/extension/test_arrow.py::test_arrow_floordiv_integral_invalid[pa_type3]": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>",
-    "tests/extension/test_arrow.py::test_arrow_string_addition_mixed_string_types": "AssertionError: ColumnBase are different",
-    "tests/extension/test_arrow.py::test_astype_errors_ignore": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::test_comparison_not_propagating_arrow_error": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::test_decimal_parse_raises": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>",
-    "tests/extension/test_arrow.py::test_dt_tz_localize_nonexistent[shift_backward-exp_date1]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::test_from_arrow_respecting_given_dtype": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::test_interpolate_linear[float64[pyarrow]]": "AssertionError: Attributes of Series are different",
-    "tests/extension/test_arrow.py::test_interpolate_linear[int64[pyarrow]]": "AssertionError: Attributes of Series are different",
-    "tests/extension/test_arrow.py::test_interpolate_linear_int_fractional": "AssertionError: Attributes of Series are different",
-    "tests/extension/test_arrow.py::test_interpolate_not_numeric[bool]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::test_mul_numpy_nullable_with_pyarrow_float": "AssertionError: Attributes of Series are different",
-    "tests/extension/test_arrow.py::test_ops_with_nan_is_na[False]": "assert not np.True_",
+    "tests/extension/test_arrow.py::test_arrow_floordiv_floating_0_divisor[float[pyarrow]]": "AssertionError: Attributes of Series are different"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_arrow_floordiv_integral_invalid[pa_type0]": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_arrow_floordiv_integral_invalid[pa_type1]": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_arrow_floordiv_integral_invalid[pa_type2]": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_arrow_floordiv_integral_invalid[pa_type3]": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_arrow_string_addition_mixed_string_types": "AssertionError: ColumnBase are different"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_astype_errors_ignore": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_comparison_not_propagating_arrow_error": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_decimal_parse_raises": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_dt_tz_localize_nonexistent[shift_backward-exp_date1]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_from_arrow_respecting_given_dtype": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_interpolate_linear[float64[pyarrow]]": "AssertionError: Attributes of Series are different"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_interpolate_linear[int64[pyarrow]]": "AssertionError: Attributes of Series are different"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_interpolate_linear_int_fractional": "AssertionError: Attributes of Series are different"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_interpolate_not_numeric[bool]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_mul_numpy_nullable_with_pyarrow_float": "AssertionError: Attributes of Series are different"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_ops_with_nan_is_na[False]": "assert not np.True_"
+    if not PANDAS_GE_31
+    else None,
     "tests/extension/test_arrow.py::test_pickle_roundtrip[string]": "https://github.com/NVIDIA/cudf/issues/18659#issuecomment-3710985854",
-    "tests/extension/test_arrow.py::test_pow_missing_operand": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::test_pow_missing_operand": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
     "tests/extension/test_arrow.py::test_round": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::test_setitem_float_nan_is_na[False]": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>",
-    "tests/extension/test_arrow.py::test_str_extract_non_symbolic": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::test_str_repeat_unsupported": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::test_str_replace_unsupported[pat-b]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::test_setitem_float_nan_is_na[False]": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_str_extract_non_symbolic": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_str_repeat_unsupported": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_arrow.py::test_str_replace_unsupported[pat-b]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
     "tests/extension/test_categorical.py::Test2DCompat::test_copy_order": "TODO: Add a reason for failure",
     "tests/extension/test_categorical.py::TestCategorical::test_astype_own_type[False]": "TODO: Add a reason for failure",
     "tests/extension/test_categorical.py::TestCategorical::test_memory_usage": "AssertionError",
@@ -866,18 +1102,40 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cummin-object-True]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumprod-float-False]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumprod-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-complex-False]": "Series.cumsum accepts complex extension arrays instead of raising"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-complex-True]": "Series.cumsum accepts complex extension arrays instead of raising"
+    if PANDAS_GE_31
+    else None,
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-float-False]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-float-True]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-object-False]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-object-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-argmax-False--1]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-argmax-True-0]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-argmin-False--1]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-argmin-True-2]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-idxmax-False--1]": "TypeError: '>' not supported between instances of 'float' and 'tuple'",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-idxmax-True-0]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-idxmin-False--1]": "TypeError: '<' not supported between instances of 'float' and 'tuple'",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-idxmin-True-2]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-argmax-False--1]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-argmax-True-0]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-argmin-False--1]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-argmin-True-2]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-idxmax-False--1]": "TypeError: '>' not supported between instances of 'float' and 'tuple'"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-idxmax-True-0]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-idxmin-False--1]": "TypeError: '<' not supported between instances of 'float' and 'tuple'"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-idxmin-True-2]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__add__-object]": "ValueError: ((10,), (1,))",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__floordiv__-object]": "ValueError: ((10,), (1,))",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__mod__-object]": "ValueError: ((10,), (1,))",
@@ -892,6 +1150,24 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__truediv__-object]": "ValueError: ((10,), (1,))",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_astype_object_frame[data-object]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_astype_object_frame[data_missing-object]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_compare_scalar[eq-object]": "TODO: Fails starting with pandas version 3.1.1 (existing object tuple-to-list conversion limitation, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_compare_scalar[ge-object]": "TODO: Fails starting with pandas version 3.1.1 (existing object tuple-to-list conversion limitation, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_compare_scalar[gt-object]": "TODO: Fails starting with pandas version 3.1.1 (existing object tuple-to-list conversion limitation, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_compare_scalar[le-object]": "TODO: Fails starting with pandas version 3.1.1 (existing object tuple-to-list conversion limitation, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_compare_scalar[lt-object]": "TODO: Fails starting with pandas version 3.1.1 (existing object tuple-to-list conversion limitation, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_compare_scalar[ne-object]": "TODO: Fails starting with pandas version 3.1.1 (existing object tuple-to-list conversion limitation, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_concat[float-False]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_concat[float-True]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_concat[object-False]": "TODO: Add a reason for failure",
@@ -929,6 +1205,7 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_index_from_array[float]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_index_from_array[object]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_is_extension_array_dtype[float]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_loc_setitem_with_expansion_retains_ea_dtype[object]": "TODO: Fails starting with pandas version 3.1.1 (existing object tuple-to-list conversion limitation, also in 3.0.6)",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_merge[object]": "AssertionError: DataFrame.iloc[:, 0] (column name='ext') are different",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[all-float-False]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[all-float-True]": "TODO: Add a reason for failure",
@@ -1006,6 +1283,126 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_string.py::TestStringArray::test_astype_own_type[string=string[pyarrow]-True-False]": "TODO: Add a reason for failure",
     "tests/extension/test_string.py::TestStringArray::test_astype_own_type[string=string[python]-False-False]": "TODO: Add a reason for failure",
     "tests/extension/test_string.py::TestStringArray::test_astype_own_type[string=string[python]-True-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[ge-string=string[pyarrow]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[ge-string=string[pyarrow]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[ge-string=string[python]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[ge-string=string[python]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[gt-string=string[pyarrow]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[gt-string=string[pyarrow]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[gt-string=string[python]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[gt-string=string[python]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[le-string=string[pyarrow]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[le-string=string[pyarrow]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[le-string=string[python]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[le-string=string[python]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[lt-string=string[pyarrow]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[lt-string=string[pyarrow]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[lt-string=string[python]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[lt-string=string[python]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[ne-string=string[pyarrow]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[ne-string=string[pyarrow]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[ne-string=string[python]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[ne-string=string[python]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[ge-string=string[pyarrow]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[ge-string=string[pyarrow]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[ge-string=string[python]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[ge-string=string[python]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[gt-string=string[pyarrow]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[gt-string=string[pyarrow]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[gt-string=string[python]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[gt-string=string[python]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[le-string=string[pyarrow]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[le-string=string[pyarrow]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[le-string=string[python]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[le-string=string[python]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[lt-string=string[pyarrow]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[lt-string=string[pyarrow]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[lt-string=string[python]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[lt-string=string[python]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[ne-string=string[pyarrow]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[ne-string=string[pyarrow]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[ne-string=string[python]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[ne-string=string[python]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
+    if PANDAS_GE_31
+    else None,
     "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=str[python]-False]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
     "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=str[python]-True]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
     "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=string[python]-False]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
@@ -12480,6 +12877,30 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
 
 # Keep keys in alphabetical order
 NODEIDS_THAT_MAY_FAIL = {
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[eq-string=string[pyarrow]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison dtype loss; outcome depends on execution order)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[eq-string=string[pyarrow]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison dtype loss; outcome depends on execution order)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[eq-string=string[python]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison dtype loss; outcome depends on execution order)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_array[eq-string=string[python]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison dtype loss; outcome depends on execution order)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[eq-string=string[pyarrow]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison dtype loss; outcome depends on execution order)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[eq-string=string[pyarrow]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison dtype loss; outcome depends on execution order)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[eq-string=string[python]-False]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison dtype loss; outcome depends on execution order)"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_compare_scalar[eq-string=string[python]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison dtype loss; outcome depends on execution order)"
+    if PANDAS_GE_31
+    else None,
     "tests/groupby/test_numeric_only.py::TestNumericOnly::test_extrema[max]": "Environment-sensitive TypeError expectation",
     "tests/groupby/test_numeric_only.py::TestNumericOnly::test_extrema[min]": "Environment-sensitive TypeError expectation",
     "tests/io/test_spss.py::test_spss_metadata": "pandas 3.0.3 metadata expectation is incompatible with pyreadstat 1.3.6",

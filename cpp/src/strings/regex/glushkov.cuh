@@ -138,15 +138,11 @@ struct gkprog_device {
    */
   [[nodiscard]] bool has_anchors() const { return (first_bol_set | accept_eol_mask) != 0; }
 
-  uint32_t num_states{};               ///< Number of Glushkov positions (≤ 64)
-  uint32_t shift_count{};              ///< Number of shift slots (≤ GLUSHKOV_MAX_SHIFTS_DEV)
-  glushkov_state_t first_set{};        ///< Initial active positions (before first character)
-  glushkov_state_t accept_mask{};      ///< Positions whose match completes the pattern
-  glushkov_state_t first_bol_set{};    ///< Initial positions allowed only at a line start (`^`)
-  glushkov_state_t accept_eol_mask{};  ///< Positions that complete the pattern only at a line end
-  char bol_type{};                     ///< Variant of the pattern's `^` (see regex.inl BOL)
-  char eol_type{};                     ///< Variant of the pattern's `$` (see regex.inl EOL)
-  glushkov_state_t exception_mask{};   ///< Positions with non-shift follow transitions
+  uint32_t num_states{};                      ///< Number of Glushkov positions (≤ 64)
+  uint32_t shift_count{};                     ///< Number of shift slots (≤ GLUSHKOV_MAX_SHIFTS_DEV)
+  glushkov_state_t first_set{};               ///< Initial active positions (before first character)
+  glushkov_state_t accept_mask{};             ///< Positions whose match completes the pattern
+  glushkov_state_t exception_mask{};          ///< Positions with non-shift follow transitions
   cuda::std::optional<char32_t> startchar{};  ///< First literal
 
   uint8_t const* _codepoint_flags{};       ///< Character-type lookup table (shared with Thompson)
@@ -159,6 +155,12 @@ struct gkprog_device {
 
   std::size_t _prog_size{};  ///< Total buffer size (for potential shmem loading)
   int32_t _thread_count{};   ///< Used for strided kernel loops
+
+  // Anchors; kept after the members the search loops use for every pattern
+  glushkov_state_t first_bol_set{};    ///< Initial positions allowed only at a line start (`^`)
+  glushkov_state_t accept_eol_mask{};  ///< Positions that complete the pattern only at a line end
+  char bol_type{};                     ///< Variant of the pattern's `^` (see regex.inl BOL)
+  char eol_type{};                     ///< Variant of the pattern's `$` (see regex.inl EOL)
 
   [[nodiscard]] __device__ glushkov_state_t priority_kill(glushkov_state_t const state,
                                                           glushkov_state_t const accept_mask) const;

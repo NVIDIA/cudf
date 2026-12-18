@@ -10,6 +10,23 @@ import cudf
 from cudf.testing import assert_eq
 
 
+@pytest.mark.parametrize("dtype", ["int64", "datetime64[ns]"])
+@pytest.mark.parametrize("rows", [[2, 0], slice(None, None, -1)])
+@pytest.mark.parametrize(
+    "columns",
+    [slice(None, None, -1), slice(None, None, -2), slice(1, None, -1)],
+)
+def test_frame_iloc_reverse_columns_assignment(dtype, rows, columns):
+    values = np.arange(12, dtype="int64").reshape(4, 3).astype(dtype)
+    expected = values.copy()
+    width = expected[:, columns].shape[1]
+    replacement = np.arange(100, 100 + width, dtype="int64").astype(dtype)
+    expected[rows, columns] = replacement
+    actual = cudf.DataFrame(values)
+    actual.iloc[rows, columns] = replacement
+    assert_eq(pd.DataFrame(expected), actual)
+
+
 @pytest.fixture(scope="module")
 def multiindex_iloc_frames():
     rng = np.random.default_rng(seed=0)

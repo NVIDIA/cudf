@@ -122,7 +122,7 @@ class utility_class {
  private:
   int _rating{};
   std::unique_ptr<cudf::column> _column{};
-}
+};
 
 TYPED_TEST_SUITE(RepeatTypedTestFixture, cudf::test::FixedWidthTypes);
 
@@ -746,8 +746,9 @@ object, pass `mr` through instead. Thrust execution policies built with
 ```c++
 std::unique_ptr<column> foo(..., cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  auto output  = make_numeric_column(..., stream, mr);
-  auto scratch = rmm::device_buffer{scratch_size, stream, mr.get_temporary_mr()};
+  auto output = make_numeric_column(..., stream, mr);
+  auto scratch =
+    cuda::device_buffer<std::byte>(stream, mr.get_temporary_mr(), scratch_size, cuda::no_init);
 
   auto intermediate = bar(..., stream, mr.as_temporary());
   thrust::transform(cudf::detail::exec_policy_nosync(stream, mr), ...);
@@ -1421,7 +1422,7 @@ user-defined trait for the `IdTypeMap`. For example, to always dispatch `int32_t
 template <cudf::type_id t>
 struct always_int {
   using type = int32_t;
-}
+};
 
 // This will always invoke `operator()<int32_t>`
 cudf::type_dispatcher<always_int>(data_type, f);
@@ -1742,7 +1743,7 @@ column, do not call `element()` on a row that is null.
 
 ```c++
 cudf::strings_column_view scv;
-auto d_strings = cudf::column_device_view::create(scv.parent(), stream);
+auto d_strings = cudf::column_device_view::create(scv.parent(), stream, mr.as_temporary());
 // ...
 if (d_strings.is_valid(row_index)) {
   string_view d_str = d_strings.element<string_view>(row_index);

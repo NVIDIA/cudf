@@ -430,7 +430,11 @@ cudf::test::fixed_width_column_wrapper<int32_t> actual({1, 2, 3}, stream, resour
 CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, actual, stream, resources);
 ```
 
-Utilities that adopt existing child columns preserve those children's resource provenance; the output resource applies only to allocations the utility creates for the returned object. Comparison, host-conversion, and debug utilities return no device-owned memory, so they use only the temporary resource. Metadata-only utilities that do not touch device memory do not accept resources.
+Utilities that adopt existing child columns preserve those children in the resource that allocated
+them. The output resource applies only to allocations the utility itself makes for the returned
+object. Comparison, host-conversion, and debug utilities return no device-owned memory, so they use
+only the temporary resource. Metadata-only utilities that do not touch device memory do not accept
+resources.
 
 A test utility can route resources only through parameters exposed by the production APIs it calls. Hidden temporaries in production operations that do not yet accept a temporary resource continue to use the current device resource. Keep an allocation-failing current-resource guard scoped to the migrated API call rather than test setup, generic comparisons, or diagnostic formatting until those transitive dependencies are migrated.
 

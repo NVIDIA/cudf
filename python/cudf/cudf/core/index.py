@@ -1043,7 +1043,12 @@ class Index(SingleColumnFrame):
             if not len(other):
                 lhs, rhs = rhs, lhs
 
-            return lhs._get_reconciled_name_object(rhs).astype(common_dtype)
+            result = lhs._get_reconciled_name_object(rhs)
+            return (
+                result
+                if result.dtype == common_dtype
+                else result.astype(common_dtype)
+            )
 
         res_name = _get_result_name(self.name, other.name)
 
@@ -3739,6 +3744,8 @@ class DatetimeIndex(Index):
 
     def __getitem__(self, index):
         value = super().__getitem__(index)
+        if isinstance(index, slice) and self._freq is not None:
+            value._freq = self._freq * (index.step or 1)
         if isinstance(value, np.datetime64):
             return pd.Timestamp(value)
         return value
@@ -4585,11 +4592,11 @@ class DatetimeIndex(Index):
         Examples
         --------
         >>> import cudf
-        >>> datetime_index = cudf.date_range("2017-12-30", periods=6, freq='W')
+        >>> datetime_index = cudf.date_range("2017-12-30", periods=6, freq='7D')
         >>> datetime_index
         DatetimeIndex(['2017-12-30', '2018-01-06', '2018-01-13', '2018-01-20',
                     '2018-01-27', '2018-02-03'],
-                      dtype='datetime64[us]', freq='W')
+                      dtype='datetime64[us]', freq='7D')
         >>> datetime_index.month_name()
         Index(['December', 'January', 'January', 'January', 'January', 'February'], dtype='str')
         """
@@ -4829,10 +4836,15 @@ class DatetimeIndex(Index):
         DatetimeIndex(['2018-03-01 14:00:00+00:00',
                        '2018-03-02 14:00:00+00:00',
                        '2018-03-03 14:00:00+00:00'],
-                      dtype='datetime64[us, Europe/London]')
+                      dtype='datetime64[us, Europe/London]', freq='24h')
         """
         result_col = self._column.tz_convert(tz)
-        return DatetimeIndex._from_column(result_col, name=self.name)
+        # Conversion preserves the UTC spacing of ticks. Calendar offsets
+        # depend on wall time in the source timezone.
+        freq = self._freq if isinstance(self._freq, pd.offsets.Tick) else None
+        return DatetimeIndex._from_column(
+            result_col, name=self.name, freq=freq
+        )
 
 
 class TimedeltaIndex(Index):

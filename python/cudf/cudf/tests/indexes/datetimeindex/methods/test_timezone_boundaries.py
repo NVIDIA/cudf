@@ -40,6 +40,23 @@ def test_timezone_localization_normal_range_stays_supported(unit):
     assert_eq(expected.tz_localize("Europe/Berlin"), result)
 
 
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 anchored frequency preservation"
+)
+@pytest.mark.parametrize(
+    "freq,start", [("W-SUN", "2020-03-01"), ("2W-MON", "2020-03-02")]
+)
+def test_weekly_frequency_retains_anchor(freq, start):
+    index = cudf.date_range(start, periods=8, freq=freq)
+    expected = pd.date_range(start, periods=8, freq=freq)
+    expected_freq = pd.tseries.frequencies.to_offset(freq)
+    assert_eq(expected, index)
+    assert index.freq == expected_freq
+    result = index.tz_localize("Europe/London")
+    assert_eq(expected.tz_localize("Europe/London"), result)
+    assert result.freq == expected_freq
+
+
 @pytest.mark.parametrize(
     "ticks", [np.iinfo(np.int64).min + 1, np.iinfo(np.int64).max]
 )
@@ -78,6 +95,23 @@ def test_datetimeindex_explicit_timezone_none():
     pd.testing.assert_index_equal(
         cudf.DatetimeIndex(source).to_pandas(), source
     )
+
+
+@pytest.mark.parametrize("empty_first", [False, True])
+def test_empty_intersection_retains_empty_frequency(empty_first):
+    index = pd.date_range("2024-01-01", periods=4, freq="min", tz="UTC")
+    empty = index[::2][:0]
+    left, right = (empty, index) if empty_first else (index, empty)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.date_range("2024-01-01", periods=4, freq="min", tz="UTC")
+        empty_actual = actual[::2][:0]
+        result = (
+            empty_actual.intersection(actual)
+            if empty_first
+            else actual.intersection(empty_actual)
+        )
+    assert_eq(left.intersection(right), result)
+    assert result.freq == empty.freq
 
 
 def test_datetimeindex_explicit_timezone_none_arrow():

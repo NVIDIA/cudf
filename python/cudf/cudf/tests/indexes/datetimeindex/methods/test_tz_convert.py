@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import zoneinfo
 
@@ -16,6 +16,24 @@ def test_tz_convert():
     pidx = pidx.tz_localize("UTC")
     idx = idx.tz_localize("UTC")
     assert_eq(pidx.tz_convert(tz), idx.tz_convert(tz))
+
+
+@pytest.mark.parametrize("target", ["UTC", "Europe/Paris", None])
+@pytest.mark.parametrize(
+    "periods, freq", [(0, "h"), (1, "min"), (4, "12h"), (4, "ME")]
+)
+def test_tz_convert_frequency(target, periods, freq):
+    source = pd.date_range(
+        "2024-03-09",
+        periods=periods,
+        freq=freq,
+        tz="America/New_York",
+        name="when",
+    )
+    expected = source.tz_convert(target)
+    result = cudf.DatetimeIndex(source).tz_convert(target)
+    assert result.freq == expected.freq
+    assert_eq(expected, result)
 
 
 def test_tz_convert_naive_typeerror():

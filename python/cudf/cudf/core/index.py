@@ -59,7 +59,11 @@ from cudf.core.dtypes import (
     CategoricalDtype,
     IntervalDtype,
 )
-from cudf.core.join._join_helpers import _match_join_keys
+from cudf.core.join._join_helpers import (
+    _categorical_precision_keys,
+    _decode_categorical_key,
+    _match_join_keys,
+)
 from cudf.core.single_column_frame import SingleColumnFrame
 from cudf.errors import MixedTypeError
 from cudf.utils.docutils import copy_docstring
@@ -1924,20 +1928,25 @@ class Index(SingleColumnFrame):
             return self._return_get_indexer_result(result.values)
 
         haystack = self._column
-        if isinstance(haystack.dtype, CategoricalDtype):
-            haystack = haystack._get_decategorized_column()
+        # Let _match_join_keys align interval endpoints before decoding.
+        if isinstance(haystack, CategoricalColumn) and not isinstance(
+            needle, IntervalColumn
+        ):
+            haystack = _decode_categorical_key(haystack)
         try:
             lcol, rcol = _match_join_keys(needle, haystack, "inner")
         except ValueError:
             return self._return_get_indexer_result(result.values)
 
-        with access_columns(lcol, rcol, mode="read", scope="internal") as (
-            lcol,
-            rcol,
-        ):
+        keys = [(lcol, rcol)]
+        if lcol.dtype.kind == "f" or isinstance(lcol, IntervalColumn):
+            extra = _categorical_precision_keys(needle, self._column)
+            if extra is not None:
+                keys.append(extra)
+        with access_columns(keys, mode="read", scope="internal"):
             left_plc, right_plc = plc.join.inner_join(
-                plc.Table([lcol.plc_column]),
-                plc.Table([rcol.plc_column]),
+                plc.Table([left.plc_column for left, _ in keys]),
+                plc.Table([right.plc_column for _, right in keys]),
                 plc.types.NullEquality.EQUAL,
             )
             scatter_map = ColumnBase.create(

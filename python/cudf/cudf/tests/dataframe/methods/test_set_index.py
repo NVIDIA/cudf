@@ -202,6 +202,14 @@ def test_set_index_preserves_large_labels(key):
         assert_eq(frame.set_index(key).reset_index(), result.reset_index())
 
 
+def test_set_index_boolean_target():
+    frame = pd.DataFrame({"key": [0, 1]})
+    target = [True, False]
+    expected = frame.set_index("key").index.get_indexer(target)
+    actual = cudf.from_pandas(frame).set_index("key").index.get_indexer(target)
+    assert_eq(expected, actual)
+
+
 def test_set_index_range_preserves_width():
     frame = cudf.DataFrame(
         {"key": np.arange(3, dtype="int32"), "v": [2, 0, 1]}

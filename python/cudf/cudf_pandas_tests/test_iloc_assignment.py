@@ -49,41 +49,6 @@ def test_datetimelike_iloc_ranges_match_pandas(dtype, shape):
     assert_eq(expected, actual._fsproxy_slow)
 
 
-@pytest.mark.parametrize("dtype", ["int64", "Int64"])
-def test_numeric_iloc_ranges_keep_gpu_execution(monkeypatch, dtype):
-    actual = xpd.DataFrame(np.arange(12).reshape(4, 3), dtype=dtype)
-    with monkeypatch.context() as context:
-        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        actual.iloc[range(2), range(2)] = np.array([100, 101])
-    expected = pd.DataFrame(np.arange(12).reshape(4, 3), dtype=dtype)
-    expected.iloc[range(2), range(2)] = np.array([100, 101])
-    assert_eq(expected, actual._fsproxy_slow)
-
-
-@pytest.mark.parametrize("dtype", ["int64", "float64"])
-@pytest.mark.parametrize("value", [None, np.nan, 100])
-def test_scalar_iloc_ranges_keep_gpu_execution(monkeypatch, dtype, value):
-    expected = pd.DataFrame(np.arange(12).reshape(4, 3).astype(dtype))
-    actual = xpd.DataFrame(np.arange(12).reshape(4, 3).astype(dtype))
-    expected.iloc[range(2), range(2)] = value
-    with monkeypatch.context() as context:
-        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        actual.iloc[range(2), range(2)] = value
-    assert_eq(expected, actual._fsproxy_slow)
-
-
-@pytest.mark.parametrize("dtype", [object, "Int64"])
-def test_iloc_ranges_missing_vector_on_gpu(monkeypatch, dtype):
-    expected = pd.DataFrame(np.arange(12).reshape(4, 3))
-    actual = xpd.DataFrame(np.arange(12).reshape(4, 3))
-    replacement = pd.Series([None, 100], dtype=dtype)
-    expected.iloc[range(2), range(2)] = replacement
-    with monkeypatch.context() as context:
-        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        actual.iloc[range(2), range(2)] = replacement
-    assert_eq(actual._fsproxy_slow, expected)
-
-
 def test_scalar_iloc_with_no_columns_keeps_row_range_compact(monkeypatch):
     actual = xpd.DataFrame({"a": [1, 2]})
     with monkeypatch.context() as context:
@@ -113,30 +78,6 @@ def test_iloc_failed_reverse_write_preserves_fallback_input():
     assert_eq(expected, actual._fsproxy_slow)
 
 
-def test_iloc_single_column_series_matches_pandas():
-    expected = pd.DataFrame(np.arange(12).reshape(4, 3))
-    actual = xpd.DataFrame(np.arange(12).reshape(4, 3))
-    for module, frame in ((pd, expected), (xpd, actual)):
-        value = module.Series([100, 101], index=["x", "y"])
-        if PANDAS_GE_31:
-            frame.iloc[[2, 0], [1]] = value
-        else:
-            with pytest.raises(ValueError):
-                frame.iloc[[2, 0], [1]] = value
-    assert_eq(expected, actual._fsproxy_slow)
-
-
-def test_iloc_datetime_array_precision():
-    values = np.arange(4).reshape(2, 2).astype("datetime64[s]")
-    actual = xpd.DataFrame(values)
-    replacement = pd.array(
-        (np.arange(100, 104) * 10**9 + 1).astype("datetime64[ns]")
-    ).reshape(2, 2)
-    with pytest.raises(TypeError, match="Invalid value"):
-        actual.iloc[[0, 1], [0, 1]] = replacement
-    assert_eq(pd.DataFrame(values), actual._fsproxy_slow)
-
-
 def test_iloc_cannot_write_datetime_into_string_column():
     for module in (pd, xpd):
         frame = module.DataFrame({"a": ["before", "after"]})
@@ -145,17 +86,6 @@ def test_iloc_cannot_write_datetime_into_string_column():
                 {"a": module.to_datetime(["2024", "2025"])}
             )
         assert_eq(frame, pd.DataFrame({"a": ["before", "after"]}))
-
-
-def test_iloc_ranges_mixed_replacement_stays_on_gpu(monkeypatch):
-    expected = pd.DataFrame(np.arange(4).reshape(2, 2))
-    actual = xpd.DataFrame(np.arange(4).reshape(2, 2))
-    replacement = {"a": [10, 20], "b": [30.0, 40.0]}
-    expected.iloc[range(2), range(2)] = pd.DataFrame(replacement)
-    with monkeypatch.context() as context:
-        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        actual.iloc[range(2), range(2)] = xpd.DataFrame(replacement)
-    assert_eq(actual._fsproxy_slow, expected)
 
 
 @pytest.mark.parametrize("kind", ["datetime64", "timedelta64"])

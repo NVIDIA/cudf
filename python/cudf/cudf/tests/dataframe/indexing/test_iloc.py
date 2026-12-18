@@ -122,6 +122,7 @@ def test_iloc_split_assignment(kind, key):
 @pytest.mark.parametrize(
     "key",
     [
+        (range(2), range(2)),
         (range(2), [0, 1]),
         ([1, 0], range(2)),
         (range(2), np.array([1, 0])),
@@ -140,9 +141,19 @@ def test_iloc_range_with_position_vector(key, dtype):
     assert_eq(actual, expected)
 
 
-@pytest.mark.parametrize("nrows", [2, 3])
 @pytest.mark.parametrize("dtype", ["int64", "float64"])
-@pytest.mark.parametrize("value", [None, pd.NA, 100])
+@pytest.mark.parametrize(
+    "nrows,value",
+    [
+        (2, None),
+        (2, pd.NA),
+        (2, np.nan),
+        (2, 100),
+        (3, None),
+        (3, pd.NA),
+        (3, 100),
+    ],
+)
 def test_iloc_scalar_ranges(nrows, dtype, value):
     expected = pd.DataFrame(np.arange(12).reshape(4, 3).astype(dtype))
     actual = cudf.from_pandas(expected)

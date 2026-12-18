@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from functools import singledispatch
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import polars as pl
 from polars.testing import assert_frame_equal
@@ -13,7 +14,7 @@ import pylibcudf as plc
 
 from cudf_polars import Translator
 from cudf_polars.containers import DataType
-from cudf_polars.dsl import expr, ir
+from cudf_polars.dsl import expr, ir, translate
 from cudf_polars.dsl.ir import IRExecutionContext
 from cudf_polars.dsl.to_ast import ExprTransformer
 from cudf_polars.dsl.traversal import (
@@ -25,6 +26,9 @@ from cudf_polars.dsl.traversal import (
     traversal,
 )
 from cudf_polars.typing import GenericTransformer
+
+if TYPE_CHECKING:
+    import pytest
 
 
 class State(TypedDict):
@@ -307,3 +311,24 @@ def test_rewrite_names_and_ops():
     ).to_polars()
 
     assert_frame_equal(expect, got)
+
+
+def test_translate_expr_checks_each_node_once(monkeypatch: pytest.MonkeyPatch):
+    original = translate._has_null_column_input
+    visited: list[expr.Expr] = []
+
+    def counting_check(
+        node: expr.Expr, rec: GenericTransformer[expr.Expr, bool, None]
+    ) -> bool:
+        visited.append(node)
+        return original(node, rec)
+
+    monkeypatch.setattr(translate, "_has_null_column_input", counting_check)
+    e = pl.col("a")
+    for i in range(100):
+        e = e + i
+    q = pl.LazyFrame({"a": [1]}).select(e)
+
+    Translator(q._ldf.visit(), pl.GPUEngine()).translate_ir()
+
+    assert set(Counter(visited).values()) == {1}

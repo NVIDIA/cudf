@@ -8,7 +8,8 @@ import pandas as pd
 
 import cudf
 from cudf.core.abc import Serializable
-from cudf.core.column.column import deserialize_columns
+from cudf.core.column.column import ColumnBase, deserialize_columns
+from cudf.core.copy_types import GatherMap
 from cudf.core.groupby.groupby import (
     DataFrameGroupBy,
     GroupBy,
@@ -91,29 +92,34 @@ class _Resampler(GroupBy):
     def _scan_fill(
         self, method: plc.replace.ReplacePolicy, limit: int | None
     ) -> DataFrameOrSeries:
-        # TODO: can this be more efficient?
-
-        # first, compute the outer join between `self.obj` and the `bin_labels`
-        # to get the sampling "gaps":
-        upsampled = self.obj._align_to_index(
+        # Fill row positions so existing null values remain unchanged.
+        positions = cudf.Series._from_column(
+            ColumnBase.from_range(range(len(self.obj))), index=self.obj.index
+        )
+        upsampled = positions._align_to_index(
             self.grouping.bin_labels,
             how="outer",
             sort=True,
             allow_non_unique=True,
         )
-
-        filled = upsampled._fillna(method=method, limit=limit)
-
-        # filter the result to only include the values corresponding
-        # to the bin labels:
-        return self._restore_freq(
-            filled._align_to_index(
-                self.grouping.bin_labels,
-                how="right",
-                sort=False,
-                allow_non_unique=True,
-            )
+        selected = upsampled._fillna(
+            method=method, limit=limit
+        )._align_to_index(
+            self.grouping.bin_labels,
+            how="right",
+            sort=False,
+            allow_non_unique=True,
         )
+        result = self.obj._gather(
+            GatherMap(
+                selected.fillna(len(self.obj))._column,
+                len(self.obj),
+                nullify=True,
+            ),
+            keep_index=False,
+        )
+        result.index = selected.index
+        return self._restore_freq(result)
 
     def serialize(self):
         header, frames = super().serialize()

@@ -12,6 +12,8 @@
 #include <cudf/strings/detail/utilities.cuh>
 #include <cudf/strings/string_view.cuh>
 
+#include <cuda/std/algorithm>
+#include <cuda/std/limits>
 #include <cuda/std/utility>
 #include <cuda/stream>
 #include <thrust/execution_policy.h>
@@ -45,11 +47,14 @@ struct backrefs_fn {
       if (!d_chars) { d_sizes[idx] = 0; }
       return;
     }
+    auto out_ptr = d_chars ? (d_chars + d_offsets[idx]) : nullptr;
+    // nothing to write for an empty output row (which includes an oversized row)
+    if (out_ptr && d_offsets[idx + 1] == d_offsets[idx]) { return; }
+
     auto const d_str  = d_strings.element<string_view>(idx);
     auto const in_ptr = d_str.data();
     auto const nchars = d_str.length();      // number of characters in input string
     auto nbytes       = d_str.size_bytes();  // number of bytes for the output string
-    auto out_ptr      = d_chars ? (d_chars + d_offsets[idx]) : nullptr;
     auto itr          = d_str.begin();
     auto last_pos     = itr;
 
@@ -60,7 +65,13 @@ struct backrefs_fn {
       if (!match) { break; }
 
       auto const [start_pos, end_pos] = match_positions_to_bytes(*match, d_str, itr);
-      nbytes += d_repl.size_bytes() - (end_pos - start_pos);  // compute the output size
+      // compute the output size
+      auto const delta = d_repl.size_bytes() - (end_pos - start_pos);
+      if (delta > cuda::std::numeric_limits<size_type>::max() - nbytes) {
+        nbytes = -1;  // the output row is too large
+        break;
+      }
+      nbytes += delta;
 
       // copy the string data before the matched section
       if (out_ptr) {
@@ -84,9 +95,14 @@ struct backrefs_fn {
             return;  // no value for this backref number; that is ok
           }
           auto const d_str_ex = string_from_match(*extracted, d_str, itr);
-          nbytes += d_str_ex.size_bytes();
+          auto const size     = d_str_ex.size_bytes();
+          if (nbytes >= 0) {
+            nbytes =
+              (size > cuda::std::numeric_limits<size_type>::max() - nbytes) ? -1 : nbytes + size;
+          }
           if (out_ptr) { out_ptr = copy_string(out_ptr, d_str_ex); }
         });
+      if (nbytes < 0) { break; }  // the output row is too large
 
       // copy remainder of template
       if (out_ptr && (lpos_template < d_repl.size_bytes())) {
@@ -106,7 +122,7 @@ struct backrefs_fn {
                      d_str.size_bytes() - last_pos.byte_offset(),
                      out_ptr);
     } else {
-      d_sizes[idx] = nbytes;
+      d_sizes[idx] = cuda::std::max(nbytes, 0);  // an oversized output row is empty
     }
   }
 };

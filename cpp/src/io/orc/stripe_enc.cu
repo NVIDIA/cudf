@@ -580,6 +580,8 @@ static __device__ uint32_t store_string_data(
   uint32_t pos;
   uint32_t char_count;
   cub::BlockScan<uint32_t, block_size>(scan_storage).ExclusiveSum(len, pos, char_count);
+  // Tuned with the ORC writer benchmark on A100: per-thread copies are faster for strings under 16
+  // bytes; larger groups were slower for strings up to 128 bytes and barely faster above that.
   constexpr uint32_t cooperative_min_bytes = 16;
   constexpr uint32_t copy_group_size       = 8;
   if (len != 0 && len < cooperative_min_bytes) { memcpy(dst + pos, strenc->str_data[t], len); }

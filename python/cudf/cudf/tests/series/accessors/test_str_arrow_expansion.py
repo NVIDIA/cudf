@@ -47,12 +47,11 @@ def test_extract_mixed_capture_group_labels(dtype, expand):
 )
 @pytest.mark.parametrize("pattern", [r"([ab])(\d)", r"(?P<letter>[ab])(\d)"])
 @pytest.mark.parametrize("compatible", [False, True])
-def test_arrow_case_insensitive_extract(pattern, compatible):
+@pytest.mark.parametrize("flags", [0, re.IGNORECASE])
+def test_arrow_extract_with_flags(pattern, compatible, flags):
     source = pd.Series(
         ["A1", "b2", "c3", None], dtype=pd.ArrowDtype(pa.string())
     )
     with cudf.option_context("mode.pandas_compatible", compatible):
-        actual = cudf.from_pandas(source).str.extract(
-            pattern, flags=re.IGNORECASE
-        )
-    assert_eq(actual, source.str.extract(pattern, flags=re.IGNORECASE))
+        actual = cudf.from_pandas(source).str.extract(pattern, flags=flags)
+    assert_eq(actual, source.str.extract(pattern, flags=flags))

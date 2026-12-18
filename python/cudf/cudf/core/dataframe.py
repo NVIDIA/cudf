@@ -108,6 +108,7 @@ from cudf.core.udf.mlir_backend.row_function import DataFrameApplyKernel
 from cudf.errors import MixedTypeError
 from cudf.options import get_option
 from cudf.utils import docutils, ioutils, queryutils
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
@@ -1928,6 +1929,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         name=arg,
                         value=value,
                         ignore_index=False,
+                        check_key=True,
                     )
 
         elif can_convert_to_column(arg):
@@ -2165,10 +2167,15 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         1  1  4
         2  2  5
         """
-        new_df = self.copy(deep=False)
-        for k, v in kwargs.items():
-            new_df[k] = v(new_df) if callable(v) else v
-        return new_df
+        return self._assign_columns(self.copy(deep=False), kwargs)
+
+    def _assign_columns(self, result, kwargs):
+        # Keyword names are unique. Reuse the original groups across
+        # insertions instead of rebuilding the growing column index.
+        for name, value in kwargs.items():
+            key = self._new_column_key(name, assign=True)
+            result[key] = value(result) if callable(value) else value
+        return result
 
     @classmethod
     @_performance_tracking
@@ -4096,6 +4103,45 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         self._propagate_metadata(out)
         return self._mimic_inplace(out, inplace=inplace)
 
+    def _normalize_temporal_padding(self, key):
+        if self._data.level_dtypes is None:
+            return key
+        return tuple(
+            pd.NaT
+            if i > 0
+            and isinstance(label, str)
+            and not label
+            and (dtype.kind in "Mm" or isinstance(dtype, pd.PeriodDtype))
+            else label
+            for i, (label, dtype) in enumerate(
+                zip(key, self._data.level_dtypes, strict=True)
+            )
+        )
+
+    def _new_column_key(self, key: Hashable, *, assign: bool) -> Hashable:
+        if not self._data.multiindex:
+            return key
+        if isinstance(key, tuple):
+            if len(key) != self._data.nlevels:
+                raise ValueError(
+                    "Item must have length equal to number of levels."
+                )
+            return key
+        if key in self._data._grouped_data:
+            if not assign:
+                raise ValueError(f"Cannot insert '{key}', already exists")
+            return key
+        hint = "Use a full-length tuple key instead."
+        if assign:
+            key = self._data._pad_key(key)
+            hint = f"DataFrame.assign cannot take a tuple key; use df[{key}] = ... instead."
+        _warn_pandas_31_deprecation(
+            "Setting a new column on a DataFrame with a MultiIndex using a "
+            "key that is not a full-length tuple is deprecated and will raise "
+            f"in a future version. {hint}"
+        )
+        return self._normalize_temporal_padding(key) if assign else key
+
     @_external_only_api(
         "Use ._insert with ignore_index=True to avoid expensive index "
         "equality checking and reindexing when the data is already aligned."
@@ -4142,10 +4188,20 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             value=value,
             nan_as_null=nan_as_null,
             ignore_index=False,
+            check_key=True,
         )
 
     @_performance_tracking
-    def _insert(self, loc, name, value, nan_as_null=None, ignore_index=True):
+    def _insert(
+        self,
+        loc,
+        name,
+        value,
+        nan_as_null=None,
+        ignore_index=True,
+        *,
+        check_key=False,
+    ):
         """
         Same as `insert`, with additional `ignore_index` param.
 
@@ -4211,6 +4267,27 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         # Convert unsupported Series before warning or changing the row axis.
         if isinstance(value, pd.Series):
             value = Series(value, nan_as_null=nan_as_null)
+
+        if check_key and self._data.multiindex:
+            # Check the value before warning so fallback only warns once.
+            if not isinstance(value, (Series, ColumnBase)) and not (
+                isinstance(value, (list, tuple)) and not value
+            ):
+                value = as_column(value, nan_as_null=nan_as_null)
+            if (
+                len(self)
+                and not isinstance(value, Series)
+                and len(value) != len(self)
+            ):
+                raise ValueError("All columns must be of equal length")
+            explicit = isinstance(name, tuple)
+            name = self._data._pad_key(
+                self._new_column_key(name, assign=False)
+            )
+            if not explicit:
+                name = self._normalize_temporal_padding(name)
+            if name in self._data:
+                raise ValueError(f"Cannot insert '{name}', already exists")
 
         if len(self) == 0:
             if (
@@ -9319,6 +9396,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         name = "proportion" if normalize else "count"
 
         df = self[columns].copy()
+        if df._data.multiindex:
+            # Keep the tuple labels for grouping without expanding a
+            # MultiIndex when adding internal bookkeeping columns.
+            df.columns = pd.Index(df._column_names, tupleize_cols=False)
         taken = set(df._column_names)
 
         def _free_name(base: str) -> str:

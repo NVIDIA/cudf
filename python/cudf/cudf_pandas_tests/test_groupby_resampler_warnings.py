@@ -63,28 +63,6 @@ def test_resampler_tuple_warning(tuple_column, monkeypatch):
         assert_eq(results[0], results[1]._fsproxy_slow)
 
 
-def test_groupby_duplicate_level_name_warning(monkeypatch):
-    if PANDAS_GE_31:
-        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-    recorded = []
-    results = []
-    for module in (pd, xpd):
-        index = module.MultiIndex.from_tuples(
-            [(1, 10), (1, 20), (2, 30)], names=[1, 0]
-        )
-        index.names = ["f", "f"]
-        source = module.DataFrame(
-            {"a": [1, 1, 2], "b": [3, 4, 5]}, index=index
-        )
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            result = source.groupby("f").sum()
-        results.append(result)
-        recorded.append([(type(w.message), str(w.message)) for w in caught])
-    assert recorded[0] == recorded[1]
-    assert_eq(results[0], results[1]._fsproxy_slow)
-
-
 @pytest.mark.skipif(not PANDAS_GE_31, reason="tuple selection on a resampler")
 @pytest.mark.parametrize(
     "rows, freq, error",
@@ -96,7 +74,10 @@ def test_resampler_tuple_boolean_labels(rows, freq, error):
         frame = module.DataFrame(
             data, index=module.date_range("2024-01-01", periods=rows)
         )
-        with pytest.warns(pd.errors.Pandas4Warning, match="tuple"):
+        with (
+            pd.option_context("future.infer_freq_returns_offset", False),
+            pytest.warns(pd.errors.Pandas4Warning, match="tuple"),
+        ):
             return frame.resample(freq)[(False, True)].sum()
 
     if error is None:

@@ -331,13 +331,32 @@ def test_resample_size_matches_pandas_with_empty_buckets():
     not PANDAS_GE_31,
     reason="pandas 3.1 supports empty dict resampling aggregation",
 )
-def test_series_resample_empty_aggregation_column_metadata():
+@pytest.mark.parametrize("func", [[], {}])
+def test_series_resample_empty_aggregation_column_metadata(func):
     index = pd.date_range("2000", periods=3)
     source = pd.Series([1, 2, 3], index=index, name="a")
     with pd.option_context("future.infer_freq_returns_offset", True):
         assert_eq(
-            source.resample("D").agg({}),
-            cudf.from_pandas(source).resample("D").agg({}),
+            source.resample("D").agg(func),
+            cudf.from_pandas(source).resample("D").agg(func),
+        )
+
+
+@pytest.mark.parametrize("as_series", [False, True])
+def test_resampler_sum_empty_bin(as_series):
+    source = pd.DataFrame(
+        {"x": [1, 3]}, index=pd.date_range("2024-01-01", periods=2, freq="2D")
+    )
+    if as_series:
+        source = source["x"]
+    with (
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext()
+    ):
+        assert_eq(
+            cudf.from_pandas(source).resample("D").sum(),
+            source.resample("D").sum(),
         )
 
 

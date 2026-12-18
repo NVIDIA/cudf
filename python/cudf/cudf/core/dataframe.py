@@ -8,6 +8,7 @@ import inspect
 import itertools
 import json
 import numbers
+import operator
 import os
 import re
 import sys
@@ -157,6 +158,34 @@ _cupy_nan_methods_map = {
     "var": "nanvar",
     "median": "nanmedian",
 }
+
+
+def _check_arrow_integer_broadcast(col, value, fn, reflect, fill_value):
+    # A scalar broadcast reaches its largest magnitude at an endpoint,
+    # including even powers. Check both extrema before the fixed-width kernel.
+    scalar = fill_value if value is pd.NA else value
+    if scalar is None:
+        return
+    bounds = list(col.minmax()) if col.valid_count else []
+    if value is not pd.NA and fill_value is not None and col.has_nulls():
+        # A fill on both sides is a shared null and cannot overflow.
+        bounds.append(fill_value)
+    limits = np.iinfo(col.dtype.numpy_dtype)
+    op = getattr(operator, fn)
+    for bound in bounds:
+        left, right = int(bound), int(scalar)
+        if reflect:
+            left, right = right, left
+        if fn == "__pow__":
+            if right < 0:
+                raise pa.ArrowInvalid(
+                    "integers to negative integer powers are not allowed"
+                )
+            # Bound the Python power even for very large exponents.
+            if abs(left) > 1 and right >= limits.bits:
+                raise pa.ArrowInvalid("overflow")
+        if not limits.min <= op(left, right) <= limits.max:
+            raise pa.ArrowInvalid("overflow")
 
 
 def _shape_mismatch_error(x, y):
@@ -2911,6 +2940,54 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             ):
                                 # Avoid Arrow inferring int64 for a Python int.
                                 value = np.uint64(value)
+                        if dtype.kind in "iu" and fn in {
+                            "__add__",
+                            "__sub__",
+                            "__mul__",
+                            "__pow__",
+                        }:
+                            _check_arrow_integer_broadcast(
+                                lhs[name], value, fn, reflect, fill_value
+                            )
+                        if fn == "__floordiv__" and dtype.kind in "iu":
+                            left = self._data[name].dtype
+                            if left.kind == other.dtype.kind:
+                                if left.kind == "i":
+                                    # The sole overflowing signed quotient
+                                    # is the dividend's minimum divided by -1.
+                                    dividend = other.dtype if reflect else left
+                                    minimum = np.iinfo(
+                                        getattr(
+                                            dividend, "numpy_dtype", dividend
+                                        )
+                                    ).min
+                                    scalar, needle = (
+                                        (minimum, -1)
+                                        if reflect
+                                        else (-1, minimum)
+                                    )
+                                    missing = value is pd.NA
+                                    effective = (
+                                        fill_value if missing else value
+                                    )
+                                    if effective == scalar and (
+                                        needle in lhs[name]
+                                        or not missing
+                                        and lhs[name].has_nulls()
+                                        and fill_value == needle
+                                    ):
+                                        raise pa.ArrowInvalid("overflow")
+                                dtype = get_dtype_of_same_kind(
+                                    dtype, other.dtype.numpy_dtype
+                                )
+                            else:
+                                # Mixed signs require a common signed input type.
+                                # Restore the dividend width after the division.
+                                dividend = other.dtype if reflect else left
+                                result_dtype = get_dtype_of_same_kind(
+                                    dtype,
+                                    getattr(dividend, "numpy_dtype", dividend),
+                                )
                     return _BroadcastScalar(value, dtype, result_dtype)
 
                 rhs_values = (

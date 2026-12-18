@@ -289,6 +289,65 @@ def test_float_narrowing_checks_finite_values_with_valid_nan(finite, expected):
 
 
 @pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 extension broadcasting"
+)
+@pytest.mark.parametrize("op", ["floordiv", "rfloordiv", "add"])
+@pytest.mark.parametrize("divisor", [2, 200])
+def test_arrow_integer_broadcast_width(op, divisor):
+    frame = pd.DataFrame({"a": [7], "b": [5]}, dtype="int8[pyarrow]")
+    series = pd.Series(
+        [divisor, None], index=frame.columns, dtype="int64[pyarrow]"
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = getattr(cudf.from_pandas(frame), op)(cudf.from_pandas(series))
+    assert_eq(actual, getattr(frame, op)(series))
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 extension broadcasting"
+)
+@pytest.mark.parametrize(
+    "op", [operator.add, operator.floordiv, operator.eq, operator.truediv]
+)
+@pytest.mark.parametrize("unsigned", ["uint64", "uint64[pyarrow]", "series"])
+def test_arrow_integer_broadcast_out_of_range(op, unsigned):
+    if unsigned == "series":
+        frame = pd.DataFrame({"a": [1]}, dtype="int64[pyarrow]")
+        series = pd.Series(
+            [2**63], index=frame.columns, dtype="uint64[pyarrow]"
+        )
+    else:
+        frame = pd.DataFrame({"a": [2**63]}, dtype=unsigned)
+        series = pd.Series([1], index=frame.columns, dtype="int64[pyarrow]")
+    with cudf.option_context("mode.pandas_compatible", True):
+        left = cudf.from_pandas(frame)
+        right = cudf.from_pandas(series)
+        if op is operator.truediv:
+            assert_eq(op(left, right), op(frame, series))
+        else:
+            with pytest.raises(pa.ArrowInvalid):
+                op(frame, series)
+            with pytest.raises(pa.ArrowInvalid):
+                op(left, right)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 extension broadcasting"
+)
+def test_arrow_mixed_sign_broadcast_floor_division():
+    frame = pd.DataFrame({"a": [7, None]}, dtype="uint64[pyarrow]")
+    series = pd.Series([-2], index=frame.columns, dtype="int64[pyarrow]")
+    with cudf.option_context("mode.pandas_compatible", True):
+        left = cudf.from_pandas(frame)
+        right = cudf.from_pandas(series)
+        assert_eq(left.rfloordiv(right), frame.rfloordiv(series))
+        with pytest.raises(pa.ArrowInvalid):
+            frame.floordiv(series)
+        with pytest.raises(pa.ArrowInvalid):
+            left.floordiv(right)
+
+
+@pytest.mark.skipif(
     not PANDAS_GE_31, reason="cuDF uses masked float validity with pandas 3.1"
 )
 @pytest.mark.parametrize("skipna", [True, False])

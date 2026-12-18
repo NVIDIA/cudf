@@ -15,6 +15,7 @@
 #include <cudf/strings/attributes.hpp>
 #include <cudf/strings/detail/attributes.hpp>
 #include <cudf/strings/detail/utf8.hpp>
+#include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -161,9 +162,7 @@ std::unique_ptr<column> count_characters(strings_column_view const& input,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr)
 {
-  if ((input.size() == input.null_count()) ||
-      ((input.chars_size(stream) / (input.size() - input.null_count())) <
-       AVG_CHAR_BYTES_THRESHOLD)) {
+  if (get_strings_column_sizes(input, stream).avg_bytes < AVG_CHAR_BYTES_THRESHOLD) {
     auto ufn = cuda::proclaim_return_type<size_type>(
       [] __device__(string_view const& d_str) { return d_str.length(); });
     return counts_fn(input, ufn, stream, mr);

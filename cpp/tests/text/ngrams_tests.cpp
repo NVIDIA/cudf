@@ -10,6 +10,7 @@
 #include <cudf_test/testing_main.hpp>
 
 #include <cudf/column/column.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
@@ -160,6 +161,30 @@ TEST_F(TextGenerateNgramsTest, NgramsHashErrors)
   EXPECT_THROW(nvtext::hash_character_ngrams(view, 1), std::invalid_argument);
   // strings not long enough to generate ngrams
   EXPECT_THROW(nvtext::hash_character_ngrams(view), cudf::logic_error);
+}
+
+TEST_F(TextGenerateNgramsTest, CharacterNgramsSlicedWidthHeuristic)
+{
+  constexpr cudf::size_type slice_rows = 32;
+  auto const wide_row                  = std::string(slice_rows * 200, 'x');
+
+  std::vector<std::string> front_rows(slice_rows, "abécd");
+  front_rows.push_back(wide_row);
+  auto const front_col = cudf::test::strings_column_wrapper(
+    front_rows.begin(), front_rows.end(), cudf::test::iterators::null_at(3));
+
+  std::vector<std::string> tail_rows{wide_row};
+  tail_rows.insert(tail_rows.end(), slice_rows, "abécd");
+  auto const tail_col = cudf::test::strings_column_wrapper(
+    tail_rows.begin(), tail_rows.end(), cudf::test::iterators::null_at(4));
+
+  for (auto const& sliced : {cudf::slice(front_col, {0, slice_rows}).front(),
+                             cudf::slice(tail_col, {1, 1 + slice_rows}).front()}) {
+    auto const mat = cudf::column(sliced);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      nvtext::generate_character_ngrams(cudf::strings_column_view(sliced), 3)->view(),
+      nvtext::generate_character_ngrams(cudf::strings_column_view(mat.view()), 3)->view());
+  }
 }
 
 CUDF_TEST_PROGRAM_MAIN()

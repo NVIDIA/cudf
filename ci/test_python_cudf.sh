@@ -7,6 +7,8 @@ set -euo pipefail
 RUN_PYLIBCUDF_TESTS="${RUN_PYLIBCUDF_TESTS:-true}"
 RUN_CUDF_TESTS="${RUN_CUDF_TESTS:-true}"
 RUN_CUDF_BENCHMARK_TESTS="${RUN_CUDF_BENCHMARK_TESTS:-true}"
+RUN_DASK_CUDF_TESTS="${RUN_DASK_CUDF_TESTS:-false}"
+RUN_CUDF_STREAMING_TESTS="${RUN_CUDF_STREAMING_TESTS:-false}"
 
 pylibcudf_timeout=10m
 cudf_timeout=20m
@@ -19,7 +21,14 @@ fi
 cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../
 
 # Common setup steps shared by Python test jobs
-source ./ci/test_python_common.sh test_python_pylibcudf test_python_cudf
+DEP_KEYS=()
+if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" || "${RUN_CUDF_BENCHMARK_TESTS}" == "true" ]]; then
+  DEP_KEYS+=(test_python_pylibcudf test_python_cudf)
+fi
+if [[ "${RUN_DASK_CUDF_TESTS}" == "true" || "${RUN_CUDF_STREAMING_TESTS}" == "true" ]]; then
+  DEP_KEYS+=(test_python_other)
+fi
+source ./ci/test_python_common.sh "${DEP_KEYS[@]}"
 
 rapids-logger "Check GPU usage"
 nvidia-smi
@@ -84,6 +93,26 @@ if [[ "${RUN_CUDF_BENCHMARK_TESTS}" == "true" ]]; then
     --cov=cudf \
     --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-benchmark-pandas-coverage.xml" \
     --cov-report=term \
+    --durations=50 --durations-min=1
+fi
+
+if [[ "${RUN_DASK_CUDF_TESTS}" == "true" ]]; then
+  rapids-logger "pytest dask_cudf"
+  timeout 30m ./ci/run_dask_cudf_pytests.sh \
+    --junitxml="${RAPIDS_TESTS_DIR}/junit-dask-cudf.xml" \
+    --numprocesses=8 \
+    --dist=worksteal \
+    --cov-config=../.coveragerc \
+    --cov=dask_cudf \
+    --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/dask-cudf-coverage.xml" \
+    --cov-report=term \
+    --durations=50 --durations-min=1
+fi
+
+if [[ "${RUN_CUDF_STREAMING_TESTS}" == "true" ]]; then
+  rapids-logger "pytest cudf_streaming"
+  timeout 30m ./ci/run_cudf_streaming_pytests.sh \
+    --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-streaming.xml" \
     --durations=50 --durations-min=1
 fi
 

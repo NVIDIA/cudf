@@ -17,7 +17,8 @@ from cudf.api.types import (
     is_integer,
     is_list_like,
 )
-from cudf.core.column.column import as_column
+from cudf.core._compat import PANDAS_GE_31
+from cudf.core.column import access_columns, as_column
 from cudf.core.copy_types import BooleanMask, GatherMap
 from cudf.core.dtypes import CategoricalDtype, IntervalDtype
 from cudf.core.index import (
@@ -519,7 +520,9 @@ def destructure_series_loc_indexer(key: Any, frame: Series) -> Any:
     return rows
 
 
-def ordered_find(needles: ColumnBase, haystack: ColumnBase) -> GatherMap:
+def ordered_find(
+    needles: ColumnBase, haystack: ColumnBase, *, scalar_key: bool = False
+) -> GatherMap:
     """Find locations of needles in a haystack preserving order
 
     Parameters
@@ -558,7 +561,15 @@ def ordered_find(needles: ColumnBase, haystack: ColumnBase) -> GatherMap:
         haystack_kind,
         needle_kind,
     }.issubset({"i", "u", "f"}):
-        needles = needles.astype(haystack.dtype)
+        if (
+            PANDAS_GE_31
+            and not scalar_key
+            and needle_kind == haystack_kind == "f"
+            and needles.dtype.itemsize > haystack.dtype.itemsize
+        ):
+            haystack = haystack.astype(needles.dtype)
+        else:
+            needles = needles.astype(haystack.dtype)
     elif needles.dtype != haystack.dtype:
         # Pandas raise KeyError here
         raise KeyError("Dtype mismatch in label lookup")
@@ -566,11 +577,12 @@ def ordered_find(needles: ColumnBase, haystack: ColumnBase) -> GatherMap:
     # had missing keys (can't check the length because the entries in
     # the needle might appear multiple times in the haystack).
 
-    left_rows, right_rows = plc.join.left_join(
-        plc.Table([needles.plc_column]),
-        plc.Table([haystack.plc_column]),
-        plc.types.NullEquality.EQUAL,
-    )
+    with access_columns(needles, haystack, mode="read", scope="internal"):
+        left_rows, right_rows = plc.join.left_join(
+            plc.Table([needles.plc_column]),
+            plc.Table([haystack.plc_column]),
+            plc.types.NullEquality.EQUAL,
+        )
     right_order = plc.copying.gather(
         plc.Table(
             [
@@ -706,7 +718,24 @@ def parse_single_row_loc_key(
                 )
             key = key.reindex(index)._column
         else:
-            key = _as_indexer_column(index, key)
+            labels = key
+            key = _as_indexer_column(index, labels)
+            if (
+                index.dtype.kind == "f"
+                and key.dtype.kind == "O"
+                and isinstance(labels, (list, tuple))
+                and labels
+                and all(
+                    isinstance(label, (float, np.floating)) for label in labels
+                )
+            ):
+                # An all-NaN list otherwise infers object. Preserve float
+                # label semantics without treating None as a numeric label.
+                key = as_column(
+                    labels,
+                    dtype=index.dtype,
+                    nan_as_null=index._column.has_nulls(),
+                )
         if (
             isinstance(key.dtype, CategoricalDtype)
             and index.dtype != key.dtype
@@ -737,7 +766,7 @@ def parse_single_row_loc_key(
                         raise KeyError(key.element_indexing(0))
                     raise
             haystack = index._column
-            gather_map = ordered_find(key, haystack)
+            gather_map = ordered_find(key, haystack, scalar_key=is_scalar)
             if index.dtype.kind == "M":
                 _warn_pandas_31_date_indexer(original_key, infer=True)
             if is_scalar and len(gather_map.column) == 1:

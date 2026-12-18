@@ -10,6 +10,7 @@
 #include <cuda/std/algorithm.min.h>
 #include <cuda/std/cstdint>
 #include <cuda/std/cstring>
+#include <cuda/warp>
 
 namespace cudf {
 namespace io {
@@ -17,13 +18,13 @@ namespace io {
 template <typename T>
 inline __device__ T shuffle(T var, int lane = 0)
 {
-  return __shfl_sync(~0, var, lane);
+  return cuda::device::warp_shuffle_idx(var, lane);
 }
 
 template <typename T>
 inline __device__ T shuffle_xor(T var, uint32_t delta)
 {
-  return __shfl_xor_sync(~0, var, delta);
+  return cuda::device::warp_shuffle_xor(var, static_cast<int>(delta));
 }
 
 inline __device__ uint32_t ballot(int pred) { return __ballot_sync(~0, pred); }

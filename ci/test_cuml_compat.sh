@@ -29,6 +29,7 @@ rapids-logger "pytest cuml cuDF-compat subset"
 timeout 15m python -m pytest \
   -W "ignore:The inplace keyword in Series.sort_index is deprecated:pandas.errors.Pandas4Warning:cuml.feature_extraction.text" \
   --cache-clear \
+  --durations=50 --durations-min=1 \
   "${CUML_TESTS_DIR}/test_compose.py" \
   "${CUML_TESTS_DIR}/test_kneighbors_classifier.py" \
   "${CUML_TESTS_DIR}/test_kneighbors_regressor.py" \

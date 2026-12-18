@@ -37,4 +37,5 @@ cd python/cudf_polars
 
 python -m pytest tests/streaming/test_tpch.py tests/streaming/test_tpcds.py \
     --iterations 2 \
+    --durations=50 --durations-min=1 \
     -v

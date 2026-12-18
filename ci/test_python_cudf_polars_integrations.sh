@@ -21,4 +21,5 @@ rapids-logger "pytest cudf-polars PyTorch integration"
 cd python/cudf_polars
 python -m pytest --cache-clear -p no:benchmark \
   --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-polars-integrations.xml" \
+  --durations=50 --durations-min=1 \
   tests/streaming/test_torch_interop.py

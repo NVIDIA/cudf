@@ -53,6 +53,7 @@ python -m pytest -p cudf.pandas \
     --cov=cudf \
     --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-pandas-coverage.xml" \
     --cov-report=term \
+    --durations=50 --durations-min=1 \
     ./python/cudf/cudf_pandas_tests/
 
 
@@ -67,6 +68,7 @@ python -m pytest -p cudf.pandas \
     --cov=cudf \
     --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-pandas-coverage-serial.xml" \
     --cov-report=term \
+    --durations=50 --durations-min=1 \
     ./python/cudf/cudf_pandas_tests/
 
 # pytest-xdist and pytest-cov prevent our profiler's trace function from running,
@@ -79,6 +81,7 @@ python -m pytest -p cudf.pandas \
     --config-file=./python/cudf/pyproject.toml \
     --numprocesses=0 \
     -k "profiler" \
+    --durations=50 --durations-min=1 \
     ./python/cudf/cudf_pandas_tests/
 
 read -r -a versions <<< "$(python ci/utils/get_matrix_values.py dependencies.yaml test_cudf_pandas_compat pandas_compat_version)"
@@ -126,6 +129,7 @@ for version in "${versions[@]}"; do
         --cov=cudf \
         --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-pandas-coverage.xml" \
         --cov-report=term \
+        --durations=50 --durations-min=1 \
         ./python/cudf/cudf_pandas_tests/
 
     # NOTE: We don't currently run serial tests (only 1 as of 2025-07-25)
@@ -135,6 +139,7 @@ for version in "${versions[@]}"; do
         --ignore=./python/cudf/cudf_pandas_tests/third_party_integration_tests/ \
         --numprocesses=0 \
         -k "profiler" \
+        --durations=50 --durations-min=1 \
         ./python/cudf/cudf_pandas_tests/
 
     deactivate

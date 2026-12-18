@@ -1909,6 +1909,13 @@ class ParquetWriter:
     store_schema : bool, default False
         If ``True``, enable computing and writing arrow schema to Parquet
         file footer's key-value metadata section for faithful round-tripping.
+    utc_timestamps : bool, default True
+        Value of ``isAdjustedToUTC`` in the Parquet logical type of
+        timestamp columns and duration columns written as ``TIME``.
+        With ``store_schema=True``, timestamps in the stored Arrow schema
+        have timezone ``"UTC"`` if ``True`` and no timezone if ``False``;
+        durations other than days are written as unannotated ``INT64`` and
+        are unaffected. The values themselves are not shifted.
 
     See Also
     --------
@@ -1928,6 +1935,7 @@ class ParquetWriter:
         max_dictionary_size: int = 1048576,
         use_dictionary: bool = True,
         store_schema: bool = False,
+        utc_timestamps: bool = True,
     ):
         filepaths_or_buffers = (
             list(filepath_or_buffer)
@@ -1946,6 +1954,7 @@ class ParquetWriter:
         self.max_dictionary_size = max_dictionary_size
         self.use_dictionary = use_dictionary
         self.write_arrow_schema = store_schema
+        self.utc_timestamps = utc_timestamps
 
     def write_table(self, table, partitions_info=None) -> None:
         """Writes a single table to the file"""
@@ -2052,6 +2061,7 @@ class ParquetWriter:
             .max_page_size_rows(self.max_page_size_rows)
             .max_dictionary_size(self.max_dictionary_size)
             .write_arrow_schema(self.write_arrow_schema)
+            .utc_timestamps(self.utc_timestamps)
             .build()
         )
         options.set_dictionary_policy(dict_policy)
@@ -2158,6 +2168,13 @@ class ParquetDatasetWriter:
         "gcs://") the key-value pairs are forwarded to ``fsspec.open``.
         Please see ``fsspec`` and ``urllib`` for more details.
 
+    Notes
+    -----
+    Remote files are staged locally until ``close()``. If an exception
+    leaves the writer context, staged files are discarded without upload.
+    Local writes and uploads already in progress cannot be rolled back.
+    Write to a separate location and publish it only after success.
+    Discard or rebuild incomplete datasets.
 
     Examples
     --------
@@ -2431,13 +2448,7 @@ class ParquetDatasetWriter:
                 )
                 self._chunked_writers[cw_idx] = None
 
-    @_performance_tracking
-    def close(self, return_metadata=False):
-        """
-        Close all open files and optionally return footer metadata as a binary
-        blob
-        """
-
+    def _close_writers(self, return_metadata):
         metadata = []
         for idx, entry in enumerate(self._chunked_writers):
             if entry is None:
@@ -2455,6 +2466,16 @@ class ParquetDatasetWriter:
         self._live_paths = []
         self.path_cw_map = {}
 
+        return metadata
+
+    @_performance_tracking
+    def close(self, return_metadata=False):
+        """
+        Close all open files and upload staged remote output. Optionally
+        return footer metadata as a binary blob.
+        """
+
+        metadata = self._close_writers(return_metadata)
         if self.fs_meta.get("is_remote", False):
             local_path = self.path
             remote_path = self.fs_meta["actual_path"]
@@ -2478,8 +2499,12 @@ class ParquetDatasetWriter:
     def __enter__(self):
         return self
 
-    def __exit__(self, *args):
-        self.close()
+    def __exit__(self, exc_type, *args):
+        if exc_type is not None and self.dir_ is not None:
+            with self.dir_:
+                self._close_writers(return_metadata=False)
+        else:
+            self.close()
 
 
 def _hive_dirname(name, val):

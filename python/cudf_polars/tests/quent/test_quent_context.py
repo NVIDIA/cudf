@@ -12,21 +12,23 @@ execution.
 from __future__ import annotations
 
 import dataclasses
+import re
 import uuid
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 
 import pytest
 
-import cudf_polars.quent._runtime
+import cudf_polars.quent._runtime as quent_runtime
+from cudf_polars.dsl.ir import IRExecutionContext
 from cudf_polars.engine.spmd import synchronize_quent_reset_contexts
 from cudf_polars.quent._context import (
     ActorBoundQuentIRExecutionState,
     QuentConfig,
     QuentQueryConfig,
+    QuentQueryWorkerState,
     UnboundQuentIRExecutionState,
-    WorkerResources,
 )
-from cudf_polars.quent._runtime import QuentWorkerRuntime
+from cudf_polars.quent._reservation_sites import ReservationSite
 
 
 def test_context_serialization_roundtrip(tmp_path) -> None:
@@ -88,7 +90,9 @@ def test_synchronize_quent_reset_contexts(
 def test_ir_execution_state_bind_actor() -> None:
     actor_id = uuid.uuid4()
     state = UnboundQuentIRExecutionState(
-        query_worker_state=MagicMock(),
+        query_worker_state=QuentQueryWorkerState(
+            runtime=MagicMock(), query_id=uuid.uuid4()
+        ),
         operator_id=uuid.uuid4(),
     )
 
@@ -99,72 +103,35 @@ def test_ir_execution_state_bind_actor() -> None:
     assert actor_state.query_worker_state is state.query_worker_state
     assert actor_state.operator_id == state.operator_id
 
+    ir_context = IRExecutionContext(actor_bound_quent_ir_execution_state=actor_state)
+    token = ir_context.maybe_reservation_context(ReservationSite.EVALUATE_MAIN)
+    assert token is not None
+    assert ir_context.maybe_reservation_context(ReservationSite.EVALUATE_MAIN) == token
+    other_token = ir_context.maybe_reservation_context(ReservationSite.DATA_FORWARD)
 
-def test_worker_resources_declares_inter_rank_channel() -> None:
-    engine_id = uuid.uuid4()
-    worker_id = uuid.uuid4()
-    resources = WorkerResources.build(
-        instance_suffix="rank-0",
-        engine_id=engine_id,
-        worker_id=worker_id,
-        rank=0,
-        nranks=2,
-    )
+    assert other_token is not None
+    assert other_token != token
+    for context, site in (
+        (token, ReservationSite.EVALUATE_MAIN),
+        (other_token, ReservationSite.DATA_FORWARD),
+    ):
+        attribution = state.query_worker_state.resolve_reservation_context(context)
+        assert attribution is not None
+        assert attribution[0] == actor_id
+        assert attribution[1] is site
 
-    session = MagicMock()
-    resources.declare(session)
 
-    data_channel_observer = session.binding_context.data_channel_observer.return_value
-    link_channel_id = resources.link_channel_ids[1]
-    assert data_channel_observer.handle.call_args_list == [
-        call(resources.disk_to_device_channel_id),
-        call(link_channel_id),
-    ]
-    data_channel_observer.handle.return_value.declared.assert_has_calls(
-        [
-            call(
-                instance_name="rank-0 disk -> device",
-                channel_type="disk-to-device",
-                worker=worker_id,
-                source=resources.filesystem_id,
-                target=resources.device_memory_id,
-            ),
-            call(
-                instance_name="rank-0 -> rank-1",
-                channel_type="inter-rank",
-                worker=worker_id,
-                source=resources.device_memory_id,
-                target=uuid.uuid5(
-                    uuid.uuid5(engine_id, "worker:1"),
-                    "device-memory",
-                ),
-            ),
-        ]
+def test_unattributed_reservation_context() -> None:
+    assert (
+        IRExecutionContext().maybe_reservation_context(ReservationSite.EVALUATE_MAIN)
+        is None
     )
 
 
-def test_emit_evaluate_failure() -> None:
-    evaluate_id = uuid.uuid4()
-    running_evaluation = MagicMock()
-    runtime = QuentWorkerRuntime(
-        config=QuentConfig(),
-        session=MagicMock(),
-        worker_resources=MagicMock(),
-        _worker_handle=MagicMock(),
-    )
-    runtime.session._evaluations = {
-        evaluate_id: running_evaluation,
-    }
-    error = RuntimeError("evaluation failed")
-
-    runtime.emit_evaluate_end(
-        evaluate_id,
-        result=None,
-        error=error,
-    )
-
-    running_evaluation.failed.assert_called_once_with(error=str(error))
-    assert evaluate_id not in runtime.session._evaluations
+def test_reservation_site_values_are_unique_lowercase_dotted() -> None:
+    values = [site.value for site in ReservationSite.__members__.values()]
+    assert len(values) == len(set(values))
+    assert all(re.fullmatch(r"[a-z]+(?:\.[a-z]+)*", value) for value in values)
 
 
 def test_quent_controller_create_closes_collector_on_failure(
@@ -173,18 +140,18 @@ def test_quent_controller_create_closes_collector_on_failure(
 ) -> None:
     collector = MagicMock(address="127.0.0.1:1234")
     monkeypatch.setattr(
-        cudf_polars.quent._runtime,
+        quent_runtime,
         "start_collector",
         MagicMock(return_value=collector),
     )
     monkeypatch.setattr(
-        cudf_polars.quent._runtime,
+        quent_runtime,
         "QuentSession",
         MagicMock(side_effect=RuntimeError("session creation failed")),
     )
 
     with pytest.raises(RuntimeError, match="session creation failed"):
-        cudf_polars.quent._runtime.QuentControllerRuntime.create(
+        quent_runtime.QuentControllerRuntime.create(
             quent_context,
             backend="test",
         )

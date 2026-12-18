@@ -21,6 +21,7 @@ from contextlib import ExitStack, suppress
 from functools import partial, reduce
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 import numpy as np
 import pandas as pd
@@ -1898,6 +1899,13 @@ def _index_only_parquet_table(df, index, partition_fields, flavor):
     )
 
 
+# Pending fragments are invisible to discovery. Keep only their schema
+# signatures, scoped to the lifetime of the caller's fsspec transaction.
+_PENDING_PARQUET_INDEXES: WeakKeyDictionary[Any, dict[str, tuple]] = (
+    WeakKeyDictionary()
+)
+
+
 def _parquet_index_table(
     df,
     index,
@@ -1905,6 +1913,8 @@ def _parquet_index_table(
     directory,
     filesystem,
     options,
+    *,
+    transactional_dataset,
 ):
     import pyarrow.dataset as ds
 
@@ -1952,6 +1962,7 @@ def _parquet_index_table(
         )
     # pandas and cuDF can use different physical names for the same index.
     row_index = df.index
+    # Preserve Arrow's common field for a pending RangeIndex seed and batch.
     target = names
     if surviving is not None:
         target, previous = surviving
@@ -1960,8 +1971,9 @@ def _parquet_index_table(
             for a, b in zip(names, target, strict=True)
         ):
             raise _UnsafeWriteError("Cannot rename a Parquet partition field")
-    elif isinstance(row_index, RangeIndex) or (
-        not isinstance(row_index, MultiIndex) and row_index.name is None
+    elif (not transactional_dataset or schema is not None) and (
+        isinstance(row_index, RangeIndex)
+        or (not isinstance(row_index, MultiIndex) and row_index.name is None)
     ):
         if isinstance(row_index, RangeIndex):
             native = names[0] if df._num_columns else "__index_level_0__"
@@ -2004,7 +2016,7 @@ def _parquet_index_table(
             table.schema.metadata
             | {b"pandas": json.dumps(metadata, ensure_ascii=False)}
         )
-    if surviving is not None:
+    if surviving is not None or transactional_dataset:
         # Compare the encoded schema, including nested timestamp coercions.
         import pyarrow.parquet as pq
 
@@ -2056,6 +2068,39 @@ def _parquet_index_table(
         if schema.types != table.schema.types:
             raise _UnsafeWriteError(
                 "The supplied schema must preserve the data column types"
+            )
+    if transactional_dataset:
+        transaction, path = transactional_dataset
+        try:
+            pending = _PENDING_PARQUET_INDEXES.setdefault(transaction, {})
+        except TypeError as err:
+            raise _UnsafeWriteError(
+                "Cannot track index schemas for this fsspec transaction"
+            ) from err
+        # Different logical labels can map to the same generated field.
+        labels = [c["name"] for c in metadata["columns"]]
+        declared = schema.pandas_metadata if schema is not None else None
+        if (
+            declared
+            and declared.get("index_columns")
+            and (
+                declared["index_columns"] != schema.names
+                or [c["name"] for c in declared["columns"]] != labels
+            )
+        ):
+            raise _UnsafeWriteError(
+                "The transaction schema must preserve the logical index"
+            )
+        signature = (labels, physical.names, physical.types, tuple(fields))
+        previous_signature = pending.setdefault(path, signature)
+        if previous_signature[0] != labels:
+            raise _UnsafeWriteError(
+                "Cannot append an incompatible logical index in a transaction"
+            )
+        if previous_signature != signature:
+            raise _UnsafeWriteError(
+                "Cannot append an incompatible physical Parquet index type "
+                "or field in a transaction"
             )
     return table
 
@@ -2401,10 +2446,17 @@ def to_parquet(
                     raise _UnsafeWriteError(
                         "metadata_collector cannot track fsspec transaction commits"
                     )
-                if not single_file or new_dataset:
+                if (
+                    len(df)
+                    and kwargs.get("existing_data_behavior")
+                    == "delete_matching"
+                    and kwargs.get("create_dir", True)
+                ):
                     raise _UnsafeWriteError(
-                        "Index-only Parquet dataset writes require a filesystem outside an fsspec transaction"
+                        "An fsspec transaction cannot roll back delete_matching"
                     )
+                if not single_file:
+                    filesystem = _parquet_arrow_filesystem(filesystem)
             pa_table = _parquet_index_table(
                 df,
                 index,
@@ -2412,6 +2464,9 @@ def to_parquet(
                 path if directory else None,
                 filesystem,
                 kwargs,
+                transactional_dataset=(backend.transaction, target)
+                if in_transaction and not file and (len(df) or new_dataset)
+                else None,
             )
             schema = kwargs.pop("schema", None)
             if schema is not None:

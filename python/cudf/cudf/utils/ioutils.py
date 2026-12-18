@@ -416,6 +416,17 @@ externally. The final permission check and atomic rename are separate
 operations. Atomic replacement refuses files with multiple hard links.
 Pass an open file to write in place through all links.
 
+Within an fsspec transaction, use one schema with the same index labels,
+field names and types for all batches. cuDF checks pending index-only
+writes made sequentially in one process through the same transaction
+and dataset path. An attempted write can reserve the index schema
+before the filesystem opens a stream. A later error can leave fragments
+pending. Let the exception abort the entire transaction and retry in
+a new one. Transactions cannot track
+``metadata_collector`` or roll back partition deletion with
+``existing_data_behavior="delete_matching"``. These options raise before
+writing.
+
 See Also
 --------
 cudf.read_parquet

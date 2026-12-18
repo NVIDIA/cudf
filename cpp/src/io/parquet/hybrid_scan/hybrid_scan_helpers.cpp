@@ -145,9 +145,7 @@ std::vector<text::byte_range_info> aggregate_reader_metadata::page_index_byte_ra
   std::vector<text::byte_range_info> page_index_byte_ranges;
   std::ranges::transform(per_file_metadata,
                          std::back_inserter(page_index_byte_ranges),
-                         [](auto const& file_metadata) -> text::byte_range_info {
-                           return file_metadata->page_index_byte_range();
-                         });
+                         &parquet::detail::metadata::page_index_byte_range);
 
   return page_index_byte_ranges;
 }
@@ -331,11 +329,10 @@ aggregate_reader_metadata::select_payload_columns(
 
   std::vector<std::string> valid_payload_columns;
 
-  // Helper lambda to construct a set of normalized column names for O(1) lookup
-  auto construct_filter_columns_set = [](auto const& names, bool case_sensitive_names) {
-    auto filter_columns_set = cudf::io::parquet::detail::make_column_path_set(case_sensitive_names);
-    filter_columns_set.insert(names.begin(), names.end());
-    return filter_columns_set;
+  // Helper lambda to construct a set of column names for O(1) lookup. Column names are the names
+  // in the schema, so they are matched case-sensitively.
+  auto construct_filter_columns_set = [](auto const& names) {
+    return std::unordered_set<std::string>(names.begin(), names.end());
   };
 
   // If payload columns are specified, only select payload columns that do not appear in the
@@ -344,8 +341,7 @@ aggregate_reader_metadata::select_payload_columns(
     valid_payload_columns = *payload_column_names;
     // Remove filter columns from the provided payload column names
     if (filter_column_names.has_value() and not filter_column_names->empty()) {
-      auto const filter_columns_set =
-        construct_filter_columns_set(*filter_column_names, selection_options.case_sensitive_names);
+      auto const filter_columns_set = construct_filter_columns_set(*filter_column_names);
       // Remove a payload column name if it is also present in the hash set
       auto const filtered = std::ranges::remove_if(
         valid_payload_columns, [&](auto const& col) { return filter_columns_set.count(col) > 0; });
@@ -357,8 +353,7 @@ aggregate_reader_metadata::select_payload_columns(
 
   // Else if only filter columns are specified, select all columns that do not appear in the
   // filter expression
-  auto const filter_columns_set =
-    construct_filter_columns_set(*filter_column_names, selection_options.case_sensitive_names);
+  auto const filter_columns_set = construct_filter_columns_set(*filter_column_names);
 
   std::function<void(std::string, int)> add_column_path = [&](std::string path_till_now,
                                                               int schema_idx) {
@@ -454,30 +449,26 @@ aggregate_reader_metadata::bloom_filters_byte_ranges(
   auto have_bloom_filters = false;
 
   // For all sources
-  std::for_each(
-    cuda::counting_iterator<std::size_t>{0},
-    cuda::counting_iterator{row_group_indices.size()},
-    [&](auto const src_index) {
-      // Get all row group indices in the data source
-      auto const& rg_indices = row_group_indices[src_index];
-      // For all row groups
-      std::for_each(rg_indices.cbegin(), rg_indices.cend(), [&](auto const rg_index) {
-        // For all column chunks
-        std::for_each(
-          bloom_filter_col_schemas.begin(),
-          bloom_filter_col_schemas.end(),
-          [&](auto const schema_idx) {
-            auto& col_meta = get_column_metadata(rg_index, src_index, schema_idx);
-            // Get bloom filter offsets and sizes
-            bloom_filter_bytes.emplace_back(col_meta.bloom_filter_offset.value_or(0),
-                                            col_meta.bloom_filter_length.value_or(0));
-            bloom_filter_source_map.emplace_back(static_cast<cudf::size_type>(src_index));
+  std::for_each(cuda::counting_iterator<std::size_t>{0},
+                cuda::counting_iterator{row_group_indices.size()},
+                [&](auto const src_index) {
+                  // Get all row group indices in the data source
+                  auto const& rg_indices = row_group_indices[src_index];
+                  // For all row groups
+                  std::ranges::for_each(rg_indices, [&](auto const rg_index) {
+                    // For all column chunks
+                    std::ranges::for_each(bloom_filter_col_schemas, [&](auto const schema_idx) {
+                      auto& col_meta = get_column_metadata(rg_index, src_index, schema_idx);
+                      // Get bloom filter offsets and sizes
+                      bloom_filter_bytes.emplace_back(col_meta.bloom_filter_offset.value_or(0),
+                                                      col_meta.bloom_filter_length.value_or(0));
+                      bloom_filter_source_map.emplace_back(static_cast<cudf::size_type>(src_index));
 
-            // Set `have_bloom_filters` if `bloom_filter_offset` is valid
-            if (col_meta.bloom_filter_offset.has_value()) { have_bloom_filters = true; }
-          });
-      });
-    });
+                      // Set `have_bloom_filters` if `bloom_filter_offset` is valid
+                      if (col_meta.bloom_filter_offset.has_value()) { have_bloom_filters = true; }
+                    });
+                  });
+                });
 
   if (not have_bloom_filters) { return {}; }
 
@@ -537,7 +528,7 @@ aggregate_reader_metadata::dictionary_pages_byte_ranges(
       // Get all row group indices in the data source
       auto const& rg_indices = row_group_indices[src_index];
       // For all row groups
-      std::for_each(rg_indices.cbegin(), rg_indices.cend(), [&](auto const rg_index) {
+      std::ranges::for_each(rg_indices, [&](auto const rg_index) {
         auto const& row_group = per_file_metadata[src_index]->row_groups[rg_index];
         // For all dictionary column chunks
         std::for_each(
@@ -729,19 +720,17 @@ parquet_filter_normalizer::parquet_filter_normalizer(
   table_metadata const& metadata,
   std::vector<SchemaElement> const& schema_tree,
   cudf::io::parquet_reader_options const& options,
-  bool case_sensitive_names)
+  parquet::detail::column_path_resolver const& resolver)
 {
   if (!expr.has_value()) { return; }
 
-  _column_indices_to_names = cudf::io::parquet::detail::map_column_indices_to_names(
-    options, schema_tree, case_sensitive_names);
-
-  // Map column names to their indices
-  _column_name_to_index =
-    cudf::io::parquet::detail::make_column_path_map<cudf::size_type>(case_sensitive_names);
+  _column_indices_to_names =
+    cudf::io::parquet::detail::map_column_indices_to_names(options, schema_tree, resolver);
+  // Selected column names are the names in the schema
   for (cudf::size_type index = 0; auto const& sch : metadata.schema_info) {
-    _column_name_to_index.insert({sch.name, index++});
+    _column_name_to_index.try_emplace(sch.name, index++);
   }
+  _resolver = &resolver;
 
   expr.value().get().accept(*this);
 }

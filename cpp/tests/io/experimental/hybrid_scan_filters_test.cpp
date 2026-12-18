@@ -4,6 +4,7 @@
  */
 
 #include "hybrid_scan_common.hpp"
+#include "hybrid_scan_composer.hpp"
 #include "tests/io/parquet_common.hpp"
 
 #include <cudf_test/base_fixture.hpp>
@@ -718,6 +719,43 @@ TEST_F(HybridScanFiltersTest, FilterColumnSelection)
                 .build();
     test_filter_column_selection(options);
   }
+}
+
+TEST_F(HybridScanFiltersTest, CaseInsensitiveFilterByColumnIndex)
+{
+  auto col0        = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3, 4, 5};
+  auto col1        = cudf::test::strings_column_wrapper{"v", "w", "x", "y", "z"};
+  auto const table = cudf::table_view{{col0, col1}};
+
+  std::vector<char> buffer;
+  cudf::io::table_input_metadata metadata(table);
+  metadata.column_metadata[0].set_name("a");
+  metadata.column_metadata[1].set_name("A");
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, table)
+      .metadata(std::move(metadata))
+      .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
+      .build());
+
+  // Filter on column 1 (`A`) by index
+  auto literal_value = cudf::string_scalar("y");
+  auto literal       = cudf::ast::literal(literal_value);
+  auto col_ref       = cudf::ast::column_reference(1);
+  auto filter        = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, literal);
+
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  auto datasource   = cudf::io::datasource::create(cudf::host_span<std::byte const>(
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()));
+
+  auto const predicate = cudf::test::fixed_width_column_wrapper<bool>{0, 0, 0, 1, 0}.release();
+  auto const expected  = cudf::apply_retention_mask(table, predicate->view());
+
+  // `A` is the filter column and `a` the payload column
+  auto const [filter_table, payload_table] =
+    hybrid_scan(*datasource, filter, {}, false, false, stream, mr);
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(filter_table->view(), expected->select({1}));
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(payload_table->view(), expected->select({0}));
 }
 
 template <typename T>
@@ -2158,8 +2196,8 @@ TEST_F(HybridScanFiltersTest, FilterRowGroupsWithDictionaryInt96AndBool)
 {
   // Two row groups of INT96 timestamps (as written by Spark) on both sides of the epoch, with a
   // bool column. Row group 0 holds 10 timestamps at multiples of `step`, and row group 1 the same
-  // values shifted by one microsecond, so only the dictionaries can tell them apart. The writer
-  // stores INT96 with microsecond precision, so all values are whole microseconds.
+  // values shifted by one microsecond, so only the dictionaries can tell them apart. Spark writes
+  // INT96 with microsecond precision, so all values are whole microseconds.
   auto constexpr rows_per_row_group = 5000;
   auto constexpr step               = int64_t{1'000'007'000};
   auto const timestamps             = cudf::detail::make_counting_transform_iterator(0, [](auto i) {
@@ -2224,6 +2262,71 @@ TEST_F(HybridScanFiltersTest, FilterRowGroupsWithDictionaryInt96AndBool)
     EXPECT_EQ(filter_row_groups_with_dictionaries(datasource_ref, reader_ref, options, stream, mr),
               expected_row_groups);
   }
+}
+
+TEST_F(HybridScanFiltersTest, TimestampOverflowNotPruned)
+{
+  // INT64 ms column, shaped as two row groups with two pages each. RG0 holds in-range values and
+  // may be pruned. RG1 holds overflow values and must not be pruned.
+  auto constexpr max_ms = std::numeric_limits<int64_t>::max() / 1000;
+
+  // Repeat values for dictionary encoding
+  auto const ts_col = cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>{
+    int64_t{1}, int64_t{2}, int64_t{1}, int64_t{2}, max_ms + 1, max_ms + 2, max_ms + 1, max_ms + 2};
+
+  auto const table    = cudf::table_view{{ts_col}};
+  auto table_metadata = cudf::io::table_input_metadata{table};
+  std::vector<char> buffer;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, table)
+      .metadata(std::move(table_metadata))
+      .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
+      .dictionary_policy(cudf::io::dictionary_policy::ALWAYS)
+      .row_group_size_rows(4)
+      .max_page_size_rows(2)
+      .max_page_fragment_size(2)
+      .build());
+
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+
+  auto const ts_ref  = cudf::ast::column_reference(0);
+  auto literal_value = cudf::timestamp_scalar<cudf::timestamp_us>(
+    cudf::timestamp_us{cudf::duration_us{5}}, true, stream);
+  auto const literal = cudf::ast::literal(literal_value);
+  auto const filter  = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, ts_ref, literal);
+  auto const options = cudf::io::parquet_reader_options::builder()
+                         .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS})
+                         .filter(filter)
+                         .build();
+
+  auto const datasource = cudf::io::datasource::create(cudf::host_span<std::byte const>(
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()));
+  auto const footer     = cudf::io::parquet::fetch_footer_to_host(*datasource);
+  auto const reader =
+    std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(*footer, options);
+  auto const all_row_groups = reader->all_row_groups(options);
+
+  // Only the overflowing row group is kept by the statistics
+  EXPECT_EQ(reader->filter_row_groups_with_stats(all_row_groups, options, stream),
+            std::vector<cudf::size_type>{1});
+
+  // Only the overflowing row group is kept by dictionaries
+  EXPECT_EQ(filter_row_groups_with_dictionaries(
+              std::ref(*datasource), std::ref(*reader), options, stream, mr),
+            std::vector<cudf::size_type>{1});
+
+  auto const page_index =
+    cudf::io::parquet::fetch_page_index_to_host(*datasource, reader->page_index_byte_range());
+  reader->setup_page_index(*page_index);
+
+  // Only the overflowing pages are kept by the column index stats
+  auto const row_mask =
+    reader->build_row_mask_with_page_index_stats(all_row_groups, options, stream, mr);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    cudf::test::fixed_width_column_wrapper<bool>{
+      false, false, false, false, true, true, true, true},
+    row_mask->view());
 }
 
 TEST_F(HybridScanFiltersTest, RowGroupPasses)

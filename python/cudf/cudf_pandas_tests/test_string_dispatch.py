@@ -21,6 +21,19 @@ def test_non_null_inferred_strings_stay_on_gpu(method, args):
     pd.testing.assert_series_equal(result.as_cpu_object(), expected)
 
 
+@pytest.mark.parametrize(
+    "dtype", ["Float32", "Float64", "float64", "double[pyarrow]"]
+)
+@pytest.mark.parametrize("target", ["string", "str"])
+def test_float_to_string_preserves_missing_mask(dtype, target, monkeypatch):
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        source = pd.Series([1.5, float("nan"), None], dtype=dtype)
+        expected = source.astype(target)
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = xpd.Series(source).astype(target)
+    pd.testing.assert_series_equal(result.as_cpu_object(), expected)
+
+
 def test_object_string_fillna_preserves_pandas_na():
     values = ["1", None]
     result = xpd.Series(values, dtype=object).fillna(pd.NA)

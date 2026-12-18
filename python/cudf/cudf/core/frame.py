@@ -1290,7 +1290,10 @@ class Frame(BinaryOperand, Scannable, Serializable):
         ``False`` values. ``<NA>`` values include:
 
         * Values where null mask is set.
-        * ``NaN`` in float dtype.
+        * Floating-point ``NaN`` values by default. With pandas 3.1 or later,
+          Arrow floats use only the validity mask. The same applies to
+          pandas nullable floats in pandas-compatible mode. In these
+          columns, a valid ``NaN`` maps to ``False``.
         * ``NaT`` in datetime64 and timedelta64 types.
 
         Characters such as empty strings ``''`` or
@@ -1371,7 +1374,10 @@ class Frame(BinaryOperand, Scannable, Serializable):
         ``False`` values. ``<NA>`` values include:
 
         * Values where null mask is set.
-        * ``NaN`` in float dtype.
+        * Floating-point ``NaN`` values by default. With pandas 3.1 or later,
+          Arrow floats use only the validity mask. The same applies to
+          pandas nullable floats in pandas-compatible mode. In these
+          columns, a valid ``NaN`` maps to ``True``.
         * ``NaT`` in datetime64 and timedelta64 types.
 
         Characters such as empty strings ``''`` or

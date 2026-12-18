@@ -441,6 +441,25 @@ def test_date_range_repeated_hour_after_reading_local_time():
     assert_eq(source, expected)
 
 
+@pytest.mark.parametrize("freq", ["W", "2W-SAT", "h", "D"])
+@pytest.mark.parametrize("zone", [None, "US/Eastern"])
+@pytest.mark.parametrize("subtract", [False, True])
+def test_date_range_scalar_shift_frequency(freq, zone, subtract):
+    kwargs = {"start": "2024-01-07", "periods": 3, "freq": freq, "tz": zone}
+    source = cudf.date_range(**kwargs)
+    reference = pd.date_range(**kwargs)
+    delta = pd.Timedelta(days=1)
+    actual = source - delta if subtract else source + delta
+    expected = reference - delta if subtract else reference + delta
+    assert actual.freq == expected.freq
+    assert actual.to_arrow().equals(pa.Array.from_pandas(expected))
+    if isinstance(source.freq, pd.offsets.Week):
+        assert (
+            actual.inferred_freq
+            == pd.DatetimeIndex(expected, freq="infer").freq
+        )
+
+
 @pytest.mark.parametrize("weekday", [None, 3, 6])
 def test_index_from_pandas_week_offset(weekday):
     source = pd.date_range(
@@ -463,3 +482,103 @@ def test_date_range_invalid_naive_endpoint(start, reason, bounds):
     for make_range in (pd.date_range, cudf.date_range):
         with pytest.raises(ValueError, match=reason):
             make_range(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "start,freq,periods",
+    [
+        ("2024-03-30", "D", 3),
+        ("2024-10-26", "2D", 3),
+        ("2024-04-02", "-1D", 3),
+        ("2024-03-31", "D", 2),
+        ("2024-03-24", "W", 3),
+        ("2024-03-24", "2W", 3),
+    ],
+)
+@pytest.mark.parametrize("hours", [0, 24])
+def test_shifted_calendar_frequency_across_dst(start, freq, periods, hours):
+    kwargs = {
+        "start": start,
+        "periods": periods,
+        "freq": freq,
+        "tz": "Europe/London",
+    }
+    delta = pd.Timedelta(hours=hours)
+    expected = pd.date_range(**kwargs) + delta
+    actual = cudf.date_range(**kwargs) + delta
+    assert actual.freq == expected.freq
+    assert (
+        actual.inferred_freq == pd.DatetimeIndex(expected, freq="infer").freq
+    )
+
+
+@pytest.mark.parametrize("start", ["2024-03-30 23:30", "2024-10-26 00:30"])
+@pytest.mark.parametrize("freq", ["24h", "48h", "168h", "336h"])
+def test_elapsed_intervals_crossing_dst(start, freq):
+    dates = pd.date_range(start, periods=3, freq=freq, tz="Europe/London")
+    # Discard the source rule so inference only sees the timestamp values.
+    values = pd.DatetimeIndex(dates.tolist())
+    actual = cudf.from_pandas(values)
+    assert actual.inferred_freq == pd.DatetimeIndex(values, freq="infer").freq
+
+
+@pytest.mark.parametrize(
+    "freq, tz, start, end",
+    [
+        ("D", "Europe/Moscow", "1916-01-01", "1919-01-01"),
+        ("W-MON", "Europe/Moscow", "1916-01-01", "1919-01-01"),
+        ("ME", "Europe/London", "2024-01-31", "2024-12-31"),
+        ("YE", "Europe/Moscow", "1914-12-31", "1933-12-31"),
+    ],
+)
+@pytest.mark.parametrize("case", ["regular", "missing", "gap"])
+def test_calendar_frequency_many_utc_intervals(freq, tz, start, end, case):
+    # Offset changes give more than four distinct UTC intervals.
+    index = pd.date_range(f"{start} 12:00", f"{end} 12:00", freq=freq, tz=tz)
+    if case == "missing":
+        index = index.insert(1, pd.NaT)
+    elif case == "gap":
+        index = index.delete(len(index) // 2)
+    actual = cudf.Index(index) + pd.Timedelta(0)
+    expected = index + pd.Timedelta(0)
+    assert (
+        actual.inferred_freq == pd.DatetimeIndex(expected, freq="infer").freq
+    )
+
+
+@pytest.mark.parametrize(
+    "start,freq",
+    [
+        ("2023-11-30", "ME"),
+        ("2024-01-31", "-1ME"),
+        ("2020-12-31", "YE"),
+        ("2022-03-31", "-1YE-MAR"),
+        ("2023-11-29", "31D"),
+        ("2020-12-15", "365D"),
+    ],
+)
+@pytest.mark.parametrize("tz", ["Europe/London", "Asia/Kathmandu"])
+def test_calendar_frequency_equal_intervals(start, freq, tz):
+    # A shift clears the calendar rule, leaving two equal local intervals.
+    index = pd.date_range(start, periods=3, freq=freq, tz=tz)
+    actual = cudf.Index(index) + pd.Timedelta(0)
+    expected = index + pd.Timedelta(0)
+    assert actual.freq == expected.freq
+    assert (
+        actual.inferred_freq == pd.DatetimeIndex(expected, freq="infer").freq
+    )
+
+
+@pytest.mark.parametrize(
+    "start,freq",
+    [
+        ("2023-12-01", "MS"),
+        ("2024-02-01", "-1MS"),
+        ("2009-01-01", "YS"),
+        ("2023-04-01", "-1YS-APR"),
+    ],
+)
+def test_infer_calendar_start_equal_intervals(start, freq):
+    index = pd.date_range(start, periods=3, freq=freq, tz="Asia/Tokyo")
+    actual = cudf.Index(pd.DatetimeIndex(index, freq=None))
+    assert actual.inferred_freq == index.freq

@@ -9,6 +9,7 @@
 
 #include <cudf/contiguous_split.hpp>
 #include <cudf/join/join.hpp>
+#include <cudf/round.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
@@ -24,6 +25,16 @@ static_assert(static_cast<int32_t>(cudf::join_kind::INNER_JOIN) == 0 &&
                 static_cast<int32_t>(cudf::join_kind::LEFT_JOIN) == 1 &&
                 static_cast<int32_t>(cudf::join_kind::FULL_JOIN) == 2,
               "cudf::join_kind values must match ai.rapids.cudf.JoinKind");
+
+// The JNI code casts ai.rapids.cudf.ErrorPolicy.nativeId directly to cudf::error_policy.
+static_assert(static_cast<int32_t>(cudf::error_policy::PROPAGATE) == 0 &&
+                static_cast<int32_t>(cudf::error_policy::NULLIFY) == 1,
+              "cudf::error_policy values must match ai.rapids.cudf.ErrorPolicy");
+
+// The JNI code casts ai.rapids.cudf.RoundMode.nativeId directly to cudf::rounding_method.
+static_assert(static_cast<int32_t>(cudf::rounding_method::HALF_UP) == 0 &&
+                static_cast<int32_t>(cudf::rounding_method::HALF_EVEN) == 1,
+              "cudf::rounding_method values must match ai.rapids.cudf.RoundMode");
 
 /**
  * @brief Build a table view over the column views whose handles are in a Java array.

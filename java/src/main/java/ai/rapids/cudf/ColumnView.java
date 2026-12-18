@@ -1435,6 +1435,78 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
         op.nativeId, outputType.typeId.getNativeId(), outputType.getScale());
   }
 
+  /**
+   * Divides this decimal column by a decimal column, element-wise. Each quotient is rounded to
+   * the scale of {@code outType} using {@code mode}, unlike {@code div}, which truncates. This
+   * column, {@code rhs} and {@code outType} may each be any decimal type, with any scale.
+   *
+   * An output element is null if either input element is null. A row fails if the divisor is zero
+   * or the rounded quotient does not fit in {@code outType}. With {@link ErrorPolicy#PROPAGATE},
+   * any failing row throws; with {@link ErrorPolicy#NULLIFY}, failing rows are null.
+   *
+   * If the dividend, rescaled to give a quotient at the scale of {@code outType}, doesn't fit in
+   * 128 bits, it is held in 256 bits, which is always enough for any quotient that fits in
+   * {@code outType}. Rows that need this are slower than other rows.
+   *
+   * @param rhs     the divisor column, with the same number of rows as this column
+   * @param outType the decimal type and scale of the output
+   * @param policy  how failing rows are handled
+   * @param mode    the rounding mode to use
+   * @return a new column of type {@code outType} containing the quotients
+   * @throws CudfException if either input or {@code outType} is not a decimal type, if
+   *                       {@code rhs} has a different number of rows than this column, or if
+   *                       {@code policy} is {@link ErrorPolicy#PROPAGATE} and any row fails
+   */
+  public final ColumnVector divideDecimal(ColumnView rhs, DType outType, ErrorPolicy policy,
+                                          RoundMode mode) {
+    assert rows == rhs.getRowCount();
+    return new ColumnVector(divideDecimalVV(getNativeView(), rhs.getNativeView(),
+        outType.typeId.getNativeId(), outType.getScale(), policy.nativeId, mode.nativeId));
+  }
+
+  /**
+   * Divides this decimal column by a decimal column, element-wise, rounding HALF_UP.
+   * See {@link #divideDecimal(ColumnView, DType, ErrorPolicy, RoundMode)}.
+   */
+  public final ColumnVector divideDecimal(ColumnView rhs, DType outType, ErrorPolicy policy) {
+    return divideDecimal(rhs, outType, policy, RoundMode.HALF_UP);
+  }
+
+  /**
+   * Divides each element of this decimal column by a decimal scalar. Each quotient is rounded to
+   * the scale of {@code outType} using {@code mode}, unlike {@code div}, which truncates. This
+   * column, {@code rhs} and {@code outType} may each be any decimal type, with any scale.
+   *
+   * An output element is null if the input element is null or {@code rhs} is null. A row fails if
+   * {@code rhs} is zero or the rounded quotient does not fit in {@code outType}. With
+   * {@link ErrorPolicy#PROPAGATE}, any failing row throws; with {@link ErrorPolicy#NULLIFY},
+   * failing rows are null.
+   *
+   * Dividends are rescaled as described in
+   * {@link #divideDecimal(ColumnView, DType, ErrorPolicy, RoundMode)}.
+   *
+   * @param rhs     the divisor scalar
+   * @param outType the decimal type and scale of the output
+   * @param policy  how failing rows are handled
+   * @param mode    the rounding mode to use
+   * @return a new column of type {@code outType} containing the quotients
+   * @throws CudfException if either input or {@code outType} is not a decimal type, or if
+   *                       {@code policy} is {@link ErrorPolicy#PROPAGATE} and any row fails
+   */
+  public final ColumnVector divideDecimal(Scalar rhs, DType outType, ErrorPolicy policy,
+                                          RoundMode mode) {
+    return new ColumnVector(divideDecimalVS(getNativeView(), rhs.getScalarHandle(),
+        outType.typeId.getNativeId(), outType.getScale(), policy.nativeId, mode.nativeId));
+  }
+
+  /**
+   * Divides each element of this decimal column by a decimal scalar, rounding HALF_UP.
+   * See {@link #divideDecimal(Scalar, DType, ErrorPolicy, RoundMode)}.
+   */
+  public final ColumnVector divideDecimal(Scalar rhs, DType outType, ErrorPolicy policy) {
+    return divideDecimal(rhs, outType, policy, RoundMode.HALF_UP);
+  }
+
   /////////////////////////////////////////////////////////////////////////////
   // AGGREGATION
   /////////////////////////////////////////////////////////////////////////////
@@ -5082,6 +5154,14 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   private static native long binaryOpVS(long lhs, long rhs, int op, int dtype, int scale);
 
   private static native long binaryOpVV(long lhs, long rhs, int op, int dtype, int scale);
+
+  private static native long divideDecimalVS(long lhs, long rhs, int dtype, int scale,
+                                             int policy, int roundMode)
+      throws CudfException;
+
+  private static native long divideDecimalVV(long lhs, long rhs, int dtype, int scale,
+                                             int policy, int roundMode)
+      throws CudfException;
 
   private static native long countElements(long viewHandle);
 

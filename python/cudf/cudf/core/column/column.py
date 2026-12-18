@@ -2307,6 +2307,10 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         """
         lhs = self
         rhs = as_column(values, nan_as_null=False)
+        # Membership compares physical values. An explicit cast from an
+        # object-backed bool to bool would fill missing entries with True.
+        if lhs.dtype == rhs.dtype:
+            return lhs, rhs
         # Keep an all-null NaN-backed ``str`` column as is, so that its
         # missing values can still match NaN in the other column.
         if lhs.is_all_null and not _nan_is_missing_against(rhs, lhs):
@@ -3208,6 +3212,8 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         other_is_scalar = is_scalar(other)
 
         if other_is_scalar:
+            if self._is_pandas_object:
+                other = self._normalize_pandas_object_scalar(other)
             if isinstance(other, (float, np.floating)) and not np.isnan(other):
                 try:
                     is_safe = self.dtype.type(other) == other
@@ -3239,6 +3245,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                     cudf.get_option("mode.pandas_compatible")
                     and not is_pandas_nullable_extension_dtype(self.dtype)
                     and self.dtype.kind not in {"i", "f", "u"}
+                    and not self._is_pandas_object
                 ):
                     raise MixedTypeError(
                         "Cannot use None or np.nan with non-Pandas nullable dtypes."
@@ -3326,6 +3333,26 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def where(
         self, cond: ColumnBase, other: ScalarLike | ColumnBase, inplace: bool
     ) -> ColumnBase:
+        if self._is_pandas_object:
+            if isinstance(other, ColumnBase):
+                self._check_pandas_object_replacement(other, cond)
+                compatible = other.dtype.kind == "b"
+            else:
+                compatible = isinstance(other, (bool, np.bool_)) or (
+                    isinstance(other, (float, np.floating)) and np.isnan(other)
+                )
+            if not compatible:
+                # A null condition selects the replacement, but all() skips it.
+                if (
+                    cond.dtype.kind == "b"
+                    and not cond.has_nulls()
+                    and cond.all()
+                ):
+                    return self.copy()
+                # In-place casts would silently turn integers into booleans.
+                raise MixedTypeError(
+                    "Preserving non-boolean values requires object storage"
+                )
         casted_col, casted_other = self._cast_self_and_other_for_where(
             other, inplace
         )

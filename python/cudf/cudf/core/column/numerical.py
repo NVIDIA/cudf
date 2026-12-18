@@ -428,7 +428,36 @@ class NumericalColumn(NumericalBaseColumn):
             "__eq__",
             "__ne__",
         }
-        out_dtype = None
+        logical_ops = {"__and__", "__or__", "__xor__"}
+        object_logical = False
+        if (
+            op not in cmp_ops
+            and op not in {"NULL_EQUALS", "NULL_NOT_EQUALS"}
+            and (
+                self._is_pandas_object
+                or isinstance(other, ColumnBase)
+                and other._is_pandas_object
+            )
+        ):
+            peer = other if self._is_pandas_object else self
+            if self._check_reflected_op(op)[1] not in logical_ops or (
+                isinstance(peer, ColumnBase)
+                and peer.dtype.kind != "b"
+                and is_pandas_nullable_extension_dtype(peer.dtype)
+            ):
+                # Python object arithmetic (e.g. True + True == 2) cannot
+                # use a boolean result buffer.
+                raise NotImplementedError("Arithmetic requires object storage")
+            object_logical = True
+            if isinstance(other, (float, np.floating)) and np.isnan(other):
+                other = None
+            elif isinstance(other, np.bool_) or (
+                isinstance(other, (int, np.integer)) and self.has_nulls()
+            ):
+                # With a missing element pandas retries scalar operations
+                # using the truth value of the scalar.
+                other = bool(other)
+        out_dtype = np.dtype(np.bool_) if object_logical else None
         if op in {"__truediv__", "__rtruediv__"}:
             # Division with integer types results in a suitable float.
             if truediv_type := int_float_dtype_mapping.get(
@@ -440,7 +469,34 @@ class NumericalColumn(NumericalBaseColumn):
                     get_dtype_of_same_kind(self.dtype, np.dtype(truediv_type))
                 )._binaryop(other, op)
         elif op in cmp_ops:
-            out_dtype = get_dtype_of_same_kind(self.dtype, np.dtype(np.bool_))
+            comparison_dtype = self.dtype
+            if isinstance(other, NumericalColumn) and (
+                self._is_pandas_object or other._is_pandas_object
+            ):
+                # The numeric operand determines nullable comparison output.
+                expanded, numeric = (
+                    (self, other) if self._is_pandas_object else (other, self)
+                )
+                comparison_dtype = numeric.dtype
+                if (
+                    isinstance(comparison_dtype, pd.ArrowDtype)
+                    and comparison_dtype.kind in "iuf"
+                    and expanded.valid_count
+                ):
+                    # Arrow cannot compare numbers with booleans. An all-null
+                    # object operand instead infers Arrow's null type.
+                    if op not in {"__eq__", "__ne__"}:
+                        raise TypeError(
+                            f"Invalid comparison between dtype={comparison_dtype} and ndarray"
+                        )
+                    return as_column(
+                        op == "__ne__",
+                        dtype=pd.ArrowDtype(pa.bool_()),
+                        length=len(self),
+                    )
+            out_dtype = get_dtype_of_same_kind(
+                comparison_dtype, np.dtype(np.bool_)
+            )
 
             # If `other` is a Python integer and it is out-of-bounds
             # promotion could fail but we can trivially define the result
@@ -601,7 +657,7 @@ class NumericalColumn(NumericalBaseColumn):
             ):
                 out_dtype = pd.ArrowDtype(pa.int64())
 
-        if op in {"__and__", "__or__", "__xor__"}:
+        if op in logical_ops:
             if self.dtype.kind == "f" or other_cudf_dtype.kind == "f":
                 raise TypeError(
                     f"Operation 'bitwise {op[2:-2]}' not supported between "
@@ -612,7 +668,7 @@ class NumericalColumn(NumericalBaseColumn):
                 # Retain nullable Boolean dtype regardless of operand order.
                 bool_dtype = self.dtype
                 if (
-                    op in {"__and__", "__or__"}
+                    (object_logical or op in {"__and__", "__or__"})
                     and not is_pandas_nullable_extension_dtype(self.dtype)
                     and is_pandas_nullable_extension_dtype(other_cudf_dtype)
                 ):
@@ -671,6 +727,20 @@ class NumericalColumn(NumericalBaseColumn):
                 lhs = lhs.nans_to_nulls()
             if rhs_dtype.kind == "f" and isinstance(rhs, NumericalColumn):
                 rhs = rhs.nans_to_nulls()
+        if (
+            object_logical
+            and isinstance(lhs, ColumnBase)
+            and isinstance(rhs, ColumnBase)
+        ):
+            # BooleanArray converts object NaN to bool(NaN). Arrow keeps
+            # the mask. NumPy fills missing right operands before the op.
+            if isinstance(out_dtype, pd.BooleanDtype):
+                if lhs._is_pandas_object:
+                    lhs = lhs.fillna(True)
+                else:
+                    rhs = rhs.fillna(True)
+            elif isinstance(out_dtype, np.dtype) and rhs._is_pandas_object:
+                rhs = rhs.fillna(False)
         lhs_binaryop: plc.Scalar | ColumnBase = (
             pa_scalar_to_plc_scalar(lhs) if isinstance(lhs, pa.Scalar) else lhs
         )
@@ -679,6 +749,8 @@ class NumericalColumn(NumericalBaseColumn):
         )
 
         res = binaryop.binaryop(lhs_binaryop, rhs_binaryop, op, out_dtype)
+        if object_logical and isinstance(out_dtype, np.dtype):
+            return res.fillna(False)
         if (
             is_pandas_nullable_extension_dtype(out_dtype)
             and out_dtype.kind == "f"
@@ -769,15 +841,18 @@ class NumericalColumn(NumericalBaseColumn):
         elif (
             cudf.get_option("mode.pandas_compatible")
             and op in cmp_ops
-            and not is_pandas_nullable_extension_dtype(self.dtype)
-            and self.dtype.kind != "b"
+            and not is_pandas_nullable_extension_dtype(out_dtype)
+            and (
+                self._pandas_dtype.kind != "b"
+                or isinstance(other, ColumnBase)
+                and other._is_pandas_object
+            )
         ):
             # For numeric dtypes, pandas converts nulls to NaN and the
             # comparison follows NumPy semantics (NaN == anything is False,
-            # NaN != anything is True). Fill so we match that. Bool dtype
-            # is excluded: a nullable cudf bool column maps to pandas'
-            # ``boolean`` extension dtype, which preserves nulls in
-            # comparisons.
+            # NaN != anything is True). An expanded object column follows
+            # this rule even with boolean storage. Ordinary and nullable
+            # boolean columns retain their masks.
             res = res.fillna(op == "__ne__")
         return res
 

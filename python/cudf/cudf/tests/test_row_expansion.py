@@ -10,6 +10,7 @@ import pytest
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.errors import MixedTypeError
 from cudf.testing import assert_eq
 from cudf.testing._utils import expect_warning_if
 
@@ -133,6 +134,56 @@ def test_partial_boolean_column_expansion(indexer, compatible):
             assert restored.to_pandas()["flag"].iloc[1] is np.nan
     assert actual["flag"].dtype == np.dtype("bool")
     assert actual["flag"].to_arrow().to_pylist() == [True, None]
+
+
+@pytest.mark.parametrize("value", [None, pd.NA])
+@pytest.mark.parametrize("operation", ["loc", "append", "where", "inplace"])
+def test_expanded_boolean_missing_replacement(value, operation):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"x": [1, 2]})
+        frame.loc[0, "flag"] = True
+        series = frame["flag"]
+        with pytest.raises(MixedTypeError, match="requires object storage"):
+            if operation == "loc":
+                series.loc[[0, 1]] = [value, True]
+            elif operation == "append":
+                series.loc[2] = value
+            else:
+                series.where(
+                    [False, False],
+                    [value, True],
+                    inplace=operation == "inplace",
+                )
+        assert series.to_arrow().to_pylist() == [True, None]
+
+
+@pytest.mark.parametrize("other", [7, [7, 8]])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_expanded_boolean_integer_replacement(other, inplace):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"x": [1, 2]})
+        frame.loc[0, "flag"] = True
+        series = frame["flag"]
+        with pytest.raises(MixedTypeError, match="requires object storage"):
+            series.where([False, True], other, inplace=inplace)
+        assert series.to_arrow().to_pylist() == [True, None]
+
+
+def test_expanded_boolean_nan_replacement():
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"x": [1, 2]})
+        frame.loc[0, "flag"] = True
+        series = frame["flag"]
+        kept = series.where([True, False], [None, True])
+        assert kept.to_arrow().to_pylist() == [True, True]
+        series.loc[[0, 1]] = series.iloc[::-1].reset_index(drop=True)
+        assert series.to_arrow().to_pylist() == [None, True]
+        series.loc[[0, 1]] = [False, np.nan]
+        other = series.iloc[::-1].reset_index(drop=True)
+        replaced = series.where([False, False], other)
+        assert replaced.to_arrow().to_pylist() == [None, False]
+        series.loc[2] = np.nan
+        assert series.to_arrow().to_pylist() == [False, None, None]
 
 
 @pytest.mark.parametrize(
@@ -506,6 +557,25 @@ def test_loc_expanded_boolean_cast(copy, filled):
         assert result.dtypes["flag"] == np.dtype("bool")
         assert actual.copy(deep=copy).dtypes["flag"] == np.dtype("object")
         assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    ["bool", "boolean", "Int64", "Float64", "int64[pyarrow]", "bool[pyarrow]"],
+)
+@pytest.mark.parametrize("op", ["eq", "ne"])
+def test_loc_expanded_boolean_comparison(dtype, op):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        values = [True, False] if dtype.startswith("bool") else [1, None]
+        plain = cudf.Series(values, name="flag", dtype=dtype)
+        expanded = frame["flag"]
+        for lhs, rhs in ((plain, expanded), (expanded, plain)):
+            expected = getattr(lhs.to_pandas(), op)(rhs.to_pandas())
+            actual = getattr(lhs, op)(rhs)
+            assert_eq(actual, expected)
+        assert expanded.isna().sum() == 1
 
 
 def test_loc_empty_interval_row():

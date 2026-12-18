@@ -40,6 +40,8 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
     -p narwhals_cudf_test_plugin \
     --numprocesses=8 \
     --dist=worksteal \
+    --durations=50 \
+    --durations-min=1 \
     --constructors=cudf
 
 rapids-logger "Run narwhals tests for cuDF Polars"
@@ -57,6 +59,8 @@ NARWHALS_POLARS_GPU=1 \
     -p narwhals_cudf_polars_test_plugin \
     --numprocesses=8 \
     --dist=worksteal \
+    --durations=50 \
+    --durations-min=1 \
     --constructors=polars[lazy]
 
 rapids-logger "Run narwhals tests for cuDF Pandas"
@@ -72,7 +76,9 @@ NARWHALS_DEFAULT_CONSTRUCTORS=pandas \
     -p env \
     -p narwhals_cudf_pandas_test_plugin \
     --numprocesses=8 \
-    --dist=worksteal
+    --dist=worksteal \
+    --durations=50 \
+    --durations-min=1
 
 popd
 

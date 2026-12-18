@@ -42,6 +42,7 @@ from pandas.tseries.holiday import (
 import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.options import _env_get_bool
+from cudf.utils._warnings import _reindex_promotion_warning
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -239,6 +240,27 @@ _CategoricalAccessor = make_intermediate_proxy_type(
 )
 
 
+def _fast_reindex(obj, *args, **kwargs):
+    if (
+        not PANDAS_GE_31
+        or not isinstance(kwargs.get("fill_value"), str)
+        or _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
+    ):
+        return obj.reindex(*args, **kwargs)
+    # pandas emits promotion warnings itself on fallback. Delay only these
+    # warnings until the GPU operation succeeds.
+    messages = []
+    token = _reindex_promotion_warning.set(messages.append)
+    try:
+        result = obj.reindex(*args, **kwargs)
+    finally:
+        _reindex_promotion_warning.reset(token)
+    warn_promotion = _reindex_promotion_warning.get()
+    for message in messages:
+        warn_promotion(message)
+    return result
+
+
 def _DataFrame__dir__(self):
     # Column names that are string identifiers are added to the dir of the
     # DataFrame
@@ -333,6 +355,7 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
+        "reindex": _FastSlowAttribute("reindex", fast=_fast_reindex),
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
         ),
@@ -440,6 +463,7 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
+        "reindex": _FastSlowAttribute("reindex", fast=_fast_reindex),
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
         ),

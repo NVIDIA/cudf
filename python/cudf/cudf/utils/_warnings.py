@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sys
 import warnings
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 import pandas as pd
@@ -29,3 +30,8 @@ def _warn_pandas_31_deprecation(message: str) -> None:
             stacklevel += 1
             frame = frame.f_back
         warnings.warn(message, pd.errors.Pandas4Warning, stacklevel=stacklevel)
+
+
+_reindex_promotion_warning = ContextVar(
+    "_reindex_promotion_warning", default=_warn_pandas_31_deprecation
+)

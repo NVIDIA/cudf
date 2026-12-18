@@ -16,7 +16,7 @@ from polars import (
     String as pl_String,
     Struct as pl_Struct,  # noqa: TC002 (used in runtime cast())
 )
-from polars.exceptions import InvalidOperationError
+from polars.exceptions import InvalidOperationError, ShapeError
 
 import pylibcudf as plc
 
@@ -459,17 +459,19 @@ class StringFunction(Expr):
                 ).astype(self.dtype, stream=df.stream)
                 for child in self.children
             ]
+            check_output_size = len(self.options) == 3 and self.options[2]
+            non_unit_sizes = [c.size for c in columns if c.size != 1]
+            if check_output_size and len(set(non_unit_sizes)) > 1:
+                raise ShapeError("format operands have mismatched lengths")
             if len(columns) == 1:
                 return columns[0]
-
-            non_unit_sizes = [c.size for c in columns if c.size != 1]
             broadcasted = broadcast(
                 *columns,
                 target_length=max(non_unit_sizes) if non_unit_sizes else None,
                 stream=df.stream,
             )
 
-            delimiter, ignore_nulls = self.options
+            delimiter, ignore_nulls = self.options[:2]
 
             return Column(
                 plc.strings.combine.concatenate(

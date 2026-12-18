@@ -1749,6 +1749,8 @@ public final class ColumnVector extends ColumnView {
       }
       return columns;
     } catch (Throwable t) {
+      // The pending-state and raw-handle cleanups stay inline: wrapping them as AutoCloseable
+      // lambdas would add an allocation of our own on this failure path.
       if (pending != null) {
         // A no-op if the constructor already cleaned it.
         try {
@@ -1760,17 +1762,7 @@ public final class ColumnVector extends ColumnView {
         }
       }
       if (columns != null) {
-        for (ColumnVector columnVector : columns) {
-          if (columnVector != null) {
-            try {
-              columnVector.close();
-            } catch (Throwable s) {
-              if (s != t) {
-                t.addSuppressed(s);
-              }
-            }
-          }
-        }
+        CleanupHelpers.closeAllAndSuppress(columns, t);
       }
       for (int i = 0; i < nativeHandles.length; i++) {
         long nativeHandle = nativeHandles[i];

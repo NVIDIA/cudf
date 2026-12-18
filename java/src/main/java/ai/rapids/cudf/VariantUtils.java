@@ -38,6 +38,10 @@ public class VariantUtils {
     }
   }
 
+  /**
+   * Calls native code on {@code priorStatus}'s view, so callers must run it inside the {@code try}
+   * whose {@code finally} fences {@code priorStatus}.
+   */
   private static void validatePriorStatus(ColumnView values, ColumnView priorStatus) {
     Objects.requireNonNull(priorStatus, "priorStatus");
     if (!DType.UINT8.equals(priorStatus.getType())) {
@@ -57,57 +61,58 @@ public class VariantUtils {
   private static void validatePaths(String[] paths) {
     Objects.requireNonNull(paths, "paths");
     for (int i = 0; i < paths.length; i++) {
-      Objects.requireNonNull(paths[i], "paths[" + i + "]");
+      // Not requireNonNull: that would build the message for every element.
+      if (paths[i] == null) {
+        throw new NullPointerException("paths[" + i + "]");
+      }
     }
   }
 
-  /** Validate {@code targetTypes} and write each type's native id and scale. */
-  private static void validateTargetTypes(
-      DType[] targetTypes, int numPaths, int[] typeIds, int[] scales) {
+  /** Native type ids and scales of validated target types, parallel to the paths. */
+  private static final class NativeTypes {
+    final int[] typeIds;
+    final int[] scales;
+
+    NativeTypes(int count) {
+      typeIds = new int[count];
+      scales = new int[count];
+    }
+  }
+
+  /** Validate {@code targetTypes} and return each type's native id and scale. */
+  private static NativeTypes validateTargetTypes(DType[] targetTypes, int numPaths) {
     Objects.requireNonNull(targetTypes, "targetTypes");
     if (targetTypes.length != numPaths) {
       throw new IllegalArgumentException("targetTypes length " + targetTypes.length +
           " does not match paths length " + numPaths);
     }
+    NativeTypes types = new NativeTypes(numPaths);
     for (int i = 0; i < targetTypes.length; i++) {
       DType targetType = targetTypes[i];
-      Objects.requireNonNull(targetType, "targetTypes[" + i + "]");
-      validateTargetType(targetType);
-      typeIds[i] = targetType.getTypeId().getNativeId();
-      scales[i] = targetType.getScale();
-    }
-  }
-
-  /**
-   * Attempt to close every non-null column, even if an earlier close fails. Failures other than
-   * {@code error} itself are added to {@code error} as suppressed exceptions.
-   * Package-private for {@link VariantOperationResult} and tests.
-   */
-  static void closeAll(ColumnVector[] columns, Throwable error) {
-    for (ColumnVector column : columns) {
-      if (column != null) {
-        try {
-          column.close();
-        } catch (Throwable failure) {
-          if (failure != error) {
-            error.addSuppressed(failure);
-          }
-        }
+      // Not requireNonNull: that would build the message for every element.
+      if (targetType == null) {
+        throw new NullPointerException("targetTypes[" + i + "]");
       }
+      validateTargetType(targetType);
+      types.typeIds[i] = targetType.getTypeId().getNativeId();
+      types.scales[i] = targetType.getScale();
     }
+    return types;
   }
 
   /**
-   * Wrap {@code columnHandles} into owning columns. If the count is not {@code expectedCount},
-   * every column is closed (see {@link #closeAll}) before the exception propagates.
-   * Package-private for tests.
+   * Wrap {@code columnHandles} into owning columns, freeing every handle if wrapping fails or the
+   * count is not {@code expectedCount}. Package-private for {@link VariantOperationResult} and
+   * tests.
+   *
+   * @throws IllegalStateException if libcudf returned a different number of columns
    */
-  static ColumnVector[] toColumns(long[] columnHandles, int expectedCount) {
+  static ColumnVector[] toColumns(long[] columnHandles, long expectedCount) {
     ColumnVector[] columns = ColumnVector.getColumnVectorsFromPointers(columnHandles);
     if (columns.length != expectedCount) {
       IllegalStateException error = new IllegalStateException("expected " + expectedCount +
           " Variant result columns, found " + columns.length);
-      closeAll(columns, error);
+      CleanupHelpers.closeAllAndSuppress(columns, error);
       throw error;
     }
     return columns;
@@ -115,11 +120,13 @@ public class VariantUtils {
 
   /**
    * Wrap {@code numPaths} value handles followed by {@code numPaths} status handles into one
-   * result per path. On failure every column is closed exactly once (see {@link #closeAll})
-   * before the exception propagates. Package-private for tests.
+   * result per path. On failure every handle is freed exactly once before the exception
+   * propagates. Package-private for tests.
+   *
+   * @throws IllegalStateException if libcudf returned other than {@code 2 * numPaths} columns
    */
   static VariantOperationResult[] toResults(long[] columnHandles, int numPaths) {
-    ColumnVector[] columns = toColumns(columnHandles, 2 * numPaths);
+    ColumnVector[] columns = toColumns(columnHandles, 2L * numPaths);
     try {
       VariantOperationResult[] results = new VariantOperationResult[numPaths];
       for (int i = 0; i < numPaths; i++) {
@@ -128,7 +135,7 @@ public class VariantUtils {
       return results;
     } catch (Throwable t) {
       // The results share these columns, so close the columns rather than the results.
-      closeAll(columns, t);
+      CleanupHelpers.closeAllAndSuppress(columns, t);
       throw t;
     }
   }
@@ -144,6 +151,9 @@ public class VariantUtils {
    *             out-of-bounds indices, and container mismatches produce null rows. Wildcards,
    *             negative indices, and quoted names inside brackets are not supported.
    * @return LIST&lt;UINT8&gt; column of raw encoded Variant values
+   * @throws NullPointerException if {@code variantStruct} or {@code path} is null
+   * @throws CudfException if the path is empty or malformed, the input is not a Variant struct,
+   *         or a result exceeds libcudf's size limits
    */
   public static ColumnVector getVariantFieldValue(ColumnView variantStruct, String path) {
     Objects.requireNonNull(variantStruct, "variantStruct");
@@ -166,6 +176,9 @@ public class VariantUtils {
    * @param variantStruct Variant materialization
    * @param path JSONPath-like path accepted by cuDF's Variant extractor
    * @return owning value and status columns
+   * @throws NullPointerException if {@code variantStruct} or {@code path} is null
+   * @throws CudfException if the path is empty or malformed, the input is not a Variant struct,
+   *         or a result exceeds libcudf's size limits
    */
   public static VariantOperationResult getVariantFieldValueWithStatus(
       ColumnView variantStruct, String path) {
@@ -194,6 +207,8 @@ public class VariantUtils {
    *
    * @param valueBytes LIST&lt;UINT8&gt; column of raw Variant-encoded values
    * @return owning UINT8 column of logical type IDs
+   * @throws NullPointerException if {@code valueBytes} is null
+   * @throws CudfException if libcudf rejects the input
    */
   public static ColumnVector getVariantTypeId(ColumnView valueBytes) {
     Objects.requireNonNull(valueBytes, "valueBytes");
@@ -231,6 +246,9 @@ public class VariantUtils {
    * @param valueBytes raw Variant-encoded value bytes, LIST&lt;UINT8&gt;
    * @param targetType decoded output type
    * @return the decoded column; the caller must close it
+   * @throws NullPointerException if {@code valueBytes} or {@code targetType} is null
+   * @throws IllegalArgumentException if {@code targetType} is unsupported
+   * @throws CudfException if libcudf rejects the input
    */
   public static ColumnVector castVariantValue(ColumnView valueBytes, DType targetType) {
     Objects.requireNonNull(valueBytes, "valueBytes");
@@ -257,6 +275,9 @@ public class VariantUtils {
    * @param valueBytes LIST&lt;UINT8&gt; column of raw Variant-encoded values
    * @param targetType decoded output type
    * @return owning value and status columns
+   * @throws NullPointerException if {@code valueBytes} or {@code targetType} is null
+   * @throws IllegalArgumentException if {@code targetType} is unsupported
+   * @throws CudfException if libcudf rejects the input
    */
   public static VariantOperationResult castVariantValueWithStatus(
       ColumnView valueBytes, DType targetType) {
@@ -274,7 +295,7 @@ public class VariantUtils {
   /**
    * Decode raw Variant values while propagating status from an earlier raw extraction.
    *
-   * <p>The incoming status is copied before the native call and is never modified. Rows whose
+   * <p>The incoming status is copied before decoding and is never modified. Rows whose
    * incoming status is not {@link VariantOperationStatus#SUCCESS} are not decoded; their status is
    * propagated and their value is null.
    *
@@ -286,13 +307,19 @@ public class VariantUtils {
    * @param priorStatus UINT8 status column aligned with {@code valueBytes}, with no validity
    *                    buffer (an all-valid mask is also rejected)
    * @return owning value and final status columns
+   * @throws NullPointerException if {@code valueBytes}, {@code targetType} or {@code priorStatus}
+   *         is null
+   * @throws IllegalArgumentException if {@code targetType} is unsupported, or {@code priorStatus}
+   *         is not UINT8, has a different row count from {@code valueBytes}, or has a validity
+   *         buffer
+   * @throws CudfException if libcudf rejects the input
    */
   public static VariantOperationResult castVariantValueWithStatus(
       ColumnView valueBytes, DType targetType, ColumnView priorStatus) {
     Objects.requireNonNull(valueBytes, "valueBytes");
     validateTargetType(targetType);
-    validatePriorStatus(valueBytes, priorStatus);
     try {
+      validatePriorStatus(valueBytes, priorStatus);
       return new VariantOperationResult(castVariantValueWithStatus(
           valueBytes.getNativeView(), targetType.getTypeId().getNativeId(),
           targetType.getScale(), priorStatus.getNativeView()));
@@ -336,6 +363,11 @@ public class VariantUtils {
    *             negative indices, and quoted names inside brackets are not supported.
    * @param targetType decoded output type
    * @return the decoded column; the caller must close it
+   * @throws NullPointerException if {@code variantStruct}, {@code path} or {@code targetType} is
+   *         null
+   * @throws IllegalArgumentException if {@code targetType} is unsupported
+   * @throws CudfException if the path is empty or malformed, the input is not a Variant struct,
+   *         or a result exceeds libcudf's size limits
    */
   public static ColumnVector extractVariantField(
       ColumnView variantStruct, String path, DType targetType) {
@@ -364,6 +396,11 @@ public class VariantUtils {
    * @param path JSONPath-like path accepted by cuDF's Variant extractor
    * @param targetType decoded output type
    * @return owning value and status columns
+   * @throws NullPointerException if {@code variantStruct}, {@code path} or {@code targetType} is
+   *         null
+   * @throws IllegalArgumentException if {@code targetType} is unsupported
+   * @throws CudfException if the path is empty or malformed, the input is not a Variant struct,
+   *         or a result exceeds libcudf's size limits
    */
   public static VariantOperationResult extractVariantFieldWithStatus(
       ColumnView variantStruct, String path, DType targetType) {
@@ -400,7 +437,10 @@ public class VariantUtils {
    * @return one owning LIST&lt;UINT8&gt; column per path, in path order; the caller must close
    *         each element
    * @throws NullPointerException if {@code variantStruct}, {@code paths}, or any path is null
-   * @throws CudfException if any path is empty or malformed, or the input is not a Variant struct
+   * @throws CudfException if any path is empty or malformed, the input is not a Variant
+   *         struct, the paths total more than 2 GiB
+   *         (<a href="https://github.com/NVIDIA/cudf/issues/26171">cudf#26171</a>), or a result
+   *         exceeds libcudf's size limits
    */
   public static ColumnVector[] getVariantFieldValues(ColumnView variantStruct, String[] paths) {
     Objects.requireNonNull(variantStruct, "variantStruct");
@@ -439,7 +479,10 @@ public class VariantUtils {
    * @return one owning value and status result per path, in path order; the caller must close
    *         each element
    * @throws NullPointerException if {@code variantStruct}, {@code paths}, or any path is null
-   * @throws CudfException if any path is empty or malformed, or the input is not a Variant struct
+   * @throws CudfException if any path is empty or malformed, the input is not a Variant
+   *         struct, the paths total more than 2 GiB
+   *         (<a href="https://github.com/NVIDIA/cudf/issues/26171">cudf#26171</a>), or a result
+   *         exceeds libcudf's size limits
    */
   public static VariantOperationResult[] getVariantFieldValuesWithStatus(
       ColumnView variantStruct, String[] paths) {
@@ -471,18 +514,19 @@ public class VariantUtils {
    * @return one owning typed column per path, in path order; the caller must close each element
    * @throws NullPointerException if any argument or array element is null
    * @throws IllegalArgumentException if the array lengths differ or a target type is unsupported
-   * @throws CudfException if any path is empty or malformed, or the input is not a Variant struct
+   * @throws CudfException if any path is empty or malformed, the input is not a Variant
+   *         struct, the paths total more than 2 GiB
+   *         (<a href="https://github.com/NVIDIA/cudf/issues/26171">cudf#26171</a>), or a result
+   *         exceeds libcudf's size limits
    */
   public static ColumnVector[] extractVariantFields(
       ColumnView variantStruct, String[] paths, DType[] targetTypes) {
     Objects.requireNonNull(variantStruct, "variantStruct");
     validatePaths(paths);
-    int[] typeIds = new int[paths.length];
-    int[] scales = new int[paths.length];
-    validateTargetTypes(targetTypes, paths.length, typeIds, scales);
+    NativeTypes types = validateTargetTypes(targetTypes, paths.length);
     try {
       return toColumns(extractVariantFields(
-          variantStruct.getNativeView(), paths, typeIds, scales, false), paths.length);
+          variantStruct.getNativeView(), paths, types.typeIds, types.scales, false), paths.length);
     } finally {
       reachabilityFence(variantStruct);
     }
@@ -510,18 +554,19 @@ public class VariantUtils {
    *         each element
    * @throws NullPointerException if any argument or array element is null
    * @throws IllegalArgumentException if the array lengths differ or a target type is unsupported
-   * @throws CudfException if any path is empty or malformed, or the input is not a Variant struct
+   * @throws CudfException if any path is empty or malformed, the input is not a Variant
+   *         struct, the paths total more than 2 GiB
+   *         (<a href="https://github.com/NVIDIA/cudf/issues/26171">cudf#26171</a>), or a result
+   *         exceeds libcudf's size limits
    */
   public static VariantOperationResult[] extractVariantFieldsWithStatus(
       ColumnView variantStruct, String[] paths, DType[] targetTypes) {
     Objects.requireNonNull(variantStruct, "variantStruct");
     validatePaths(paths);
-    int[] typeIds = new int[paths.length];
-    int[] scales = new int[paths.length];
-    validateTargetTypes(targetTypes, paths.length, typeIds, scales);
+    NativeTypes types = validateTargetTypes(targetTypes, paths.length);
     try {
       return toResults(extractVariantFields(
-          variantStruct.getNativeView(), paths, typeIds, scales, true), paths.length);
+          variantStruct.getNativeView(), paths, types.typeIds, types.scales, true), paths.length);
     } finally {
       reachabilityFence(variantStruct);
     }

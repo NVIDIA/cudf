@@ -106,17 +106,11 @@ namespace {
     CUDF_FAIL("Unsupported compression type: " + compression_type_name(compression)); \
   } while (0)
 
-/**
- * @brief Options for nvCOMP GZIP decompression
- *
- * nvCOMP's hardware Decompression Engine fails on a GZIP chunk that holds more than one member
- * (seen on GB300), so GZIP always uses the CUDA backend, whatever `LIBCUDF_HW_DECOMPRESSION` says.
- * The temporary size queries use the same options as the decompression itself.
- */
-[[nodiscard]] nvcompBatchedGzipDecompressOpts_t gzip_decompress_opts()
+template <typename Opts>
+[[nodiscard]] Opts with_backend(Opts opts, std::optional<bool> use_hw_decompression)
 {
-  auto opts    = nvcompBatchedGzipDecompressDefaultOpts;
-  opts.backend = NVCOMP_DECOMPRESS_BACKEND_CUDA;
+  opts.backend = use_hw_decompression.value_or(true) ? NVCOMP_DECOMPRESS_BACKEND_DEFAULT
+                                                     : NVCOMP_DECOMPRESS_BACKEND_CUDA;
   return opts;
 }
 
@@ -162,23 +156,17 @@ auto batched_decompress_get_temp_size(compression_type compression,
                                           temp_bytes,
                                           max_total_uncompressed_bytes);
     case compression_type::GZIP:
-      return NVCOMP_BATCHED_GET_TEMP_SIZE(nvcompBatchedGzipDecompressGetTempSize,
-                                          stream.get(),
-                                          num_chunks,
-                                          max_uncompressed_chunk_bytes,
-                                          gzip_decompress_opts(),
-                                          temp_bytes,
-                                          max_total_uncompressed_bytes);
+      return NVCOMP_BATCHED_GET_TEMP_SIZE(
+        nvcompBatchedGzipDecompressGetTempSize,
+        stream.get(),
+        num_chunks,
+        max_uncompressed_chunk_bytes,
+        // Hardware decompression fails for multi-member GZIP chunks, so always use the CUDA backend
+        with_backend(nvcompBatchedGzipDecompressDefaultOpts, false),
+        temp_bytes,
+        max_total_uncompressed_bytes);
     default: UNSUPPORTED_COMPRESSION(compression);
   }
-}
-
-template <typename Opts>
-[[nodiscard]] Opts with_backend(Opts opts, std::optional<bool> use_hw_decompression)
-{
-  opts.backend = use_hw_decompression.value_or(true) ? NVCOMP_DECOMPRESS_BACKEND_DEFAULT
-                                                     : NVCOMP_DECOMPRESS_BACKEND_CUDA;
-  return opts;
 }
 
 // Dispatcher for nvcompBatched<format>DecompressAsync
@@ -249,17 +237,19 @@ auto batched_decompress_async(compression_type compression,
         device_statuses,
         stream.get());
     case compression_type::GZIP:
-      return nvcompBatchedGzipDecompressAsync(device_compressed_chunk_ptrs,
-                                              device_compressed_chunk_bytes,
-                                              device_uncompressed_buffer_bytes,
-                                              device_uncompressed_chunk_bytes,
-                                              num_chunks,
-                                              device_temp_ptr,
-                                              temp_bytes,
-                                              device_uncompressed_chunk_ptrs,
-                                              gzip_decompress_opts(),
-                                              device_statuses,
-                                              stream.get());
+      return nvcompBatchedGzipDecompressAsync(
+        device_compressed_chunk_ptrs,
+        device_compressed_chunk_bytes,
+        device_uncompressed_buffer_bytes,
+        device_uncompressed_chunk_bytes,
+        num_chunks,
+        device_temp_ptr,
+        temp_bytes,
+        device_uncompressed_chunk_ptrs,
+        // Hardware decompression fails for multi-member GZIP chunks, so always use the CUDA backend
+        with_backend(nvcompBatchedGzipDecompressDefaultOpts, false),
+        device_statuses,
+        stream.get());
     default: UNSUPPORTED_COMPRESSION(compression);
   }
 }
@@ -514,15 +504,17 @@ auto batched_decompress_get_temp_size_sync(compression_type compression,
         device_statuses,
         stream);
     case compression_type::GZIP:
-      return nvcompBatchedGzipDecompressGetTempSizeSync(device_compressed_chunk_ptrs,
-                                                        device_compressed_chunk_bytes,
-                                                        num_chunks,
-                                                        max_uncompressed_chunk_bytes,
-                                                        temp_bytes,
-                                                        max_total_uncompressed_bytes,
-                                                        gzip_decompress_opts(),
-                                                        device_statuses,
-                                                        stream);
+      return nvcompBatchedGzipDecompressGetTempSizeSync(
+        device_compressed_chunk_ptrs,
+        device_compressed_chunk_bytes,
+        num_chunks,
+        max_uncompressed_chunk_bytes,
+        temp_bytes,
+        max_total_uncompressed_bytes,
+        // Hardware decompression fails for multi-member GZIP chunks, so always use the CUDA backend
+        with_backend(nvcompBatchedGzipDecompressDefaultOpts, false),
+        device_statuses,
+        stream);
     default: UNSUPPORTED_COMPRESSION(compression);
   }
 }

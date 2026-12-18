@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 import pytest
 
@@ -180,6 +181,37 @@ def test_index_only_append_preserves_physical_name(
     assert result.to_pandas().index.name == index.name
 
 
+@pytest.mark.parametrize("field", ["row", "__index_level_0__"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_index_only_partition_needs_non_partition_column(
+    tmp_path, field, explicit
+):
+    row = cudf.RangeIndex(10, 12, name="row")
+    options = {"partition_cols": [field]}
+    if explicit:
+        options = {
+            "partitioning": ds.partitioning(
+                pa.schema([(field, pa.int64()), ("absent", pa.int64())]),
+                flavor="hive",
+            )
+        }
+    old = tmp_path / f"{field}=10" / "previous.parquet"
+    old.parent.mkdir(parents=True)
+    pq.write_table(pa.table({"v": [8]}), old)
+    original = old.read_bytes()
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(ValueError, match="at least one non-partition field"),
+    ):
+        cudf.DataFrame(index=row).to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            existing_data_behavior="delete_matching",
+            **options,
+        )
+    assert old.read_bytes() == original
+
+
 def test_dataset_options_preserve_rows_and_callbacks(tmp_path):
     frame = pd.DataFrame(index=pd.RangeIndex(10, 25, 5, name="rows"))
     path = tmp_path / "dataset"
@@ -310,6 +342,28 @@ def test_full_directory_replacement_ignores_old_schema(tmp_path):
     )
 
 
+@pytest.mark.parametrize("field", ["part", "__index_level_0__"])
+def test_partition_replacement_uses_target_schema(tmp_path, field):
+    old = tmp_path / f"{field}=7" / "part-0.parquet"
+    old.parent.mkdir()
+    frame = cudf.DataFrame({"v": [2]}, index=cudf.RangeIndex(7, 8, name="row"))
+    if field == "part":
+        old.write_bytes(b"unreadable footer")
+        frame["part"] = 7
+    else:
+        pd.DataFrame({"v": [1]}).to_parquet(old)
+    frame.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        partition_cols=[field],
+        basename_template="part-{i}.parquet",
+        existing_data_behavior="delete_matching"
+        if field == "part"
+        else "overwrite_or_ignore",
+    )
+    assert pq.ParquetFile(old).read()["v"].to_pylist() == [2]
+
+
 @pytest.mark.parametrize("dataset", [False, True])
 @pytest.mark.parametrize("kind", ["float", "timestamp", "struct"])
 def test_index_only_preserves_arrow_values(tmp_path, dataset, kind):
@@ -412,6 +466,66 @@ def test_explicit_schema_keeps_index_metadata(tmp_path, data):
     )
 
 
+@pytest.mark.parametrize("partitioned", [False, True])
+@pytest.mark.parametrize("unreadable", [True, False])
+def test_index_only_overwrite_ignores_replaced_footer(
+    tmp_path, partitioned, unreadable
+):
+    folder = tmp_path / "part=7" if partitioned else tmp_path
+    folder.mkdir(exist_ok=True)
+    old = folder / "part-0.parquet"
+    if unreadable:
+        old.write_bytes(b"invalid footer")
+    else:
+        pd.DataFrame({"v": [1]}).to_parquet(old)
+    if partitioned:
+        index = cudf.MultiIndex.from_arrays([[7], [3]], names=["part", "row"])
+    else:
+        index = cudf.RangeIndex(3, 4, name="row")
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.DataFrame(index=index).to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            partition_cols=["part"] if partitioned else None,
+            existing_data_behavior="delete_matching"
+            if partitioned
+            else "overwrite_or_ignore",
+            basename_template="part-{i}.parquet",
+        )
+    assert pq.ParquetFile(old).read().column(0).to_pylist() == [3]
+
+
+def test_index_only_replacement_checks_surviving_partition(tmp_path):
+    for part in (7, 8):
+        folder = tmp_path / f"part={part}"
+        folder.mkdir()
+        pd.DataFrame({"v": [1]}).to_parquet(folder / "part-0.parquet")
+    index = cudf.MultiIndex.from_arrays([[7], [3]], names=["part", "row"])
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(ValueError, match="metadata-only RangeIndex"),
+    ):
+        cudf.DataFrame(index=index).to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            partition_cols=["part"],
+            existing_data_behavior="delete_matching",
+        )
+    assert pq.read_table(tmp_path)["v"].to_pylist() == [1, 1]
+
+
+def test_index_only_rejects_hidden_partition(tmp_path):
+    index = cudf.MultiIndex.from_arrays([[7], [3]], names=[None, "row"])
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(ValueError, match="hidden partition"),
+    ):
+        cudf.DataFrame(index=index).to_parquet(
+            tmp_path, engine="pyarrow", partition_cols=["__index_level_0__"]
+        )
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_index_only_append_checks_encoded_timestamp_unit(tmp_path, nested):
     index = cudf.DatetimeIndex(["2023-01-01 00:00:00.001000"], name="row")
@@ -436,6 +550,106 @@ def test_explicit_schema_with_matching_range_and_column_names(tmp_path):
     schema = frame.to_arrow(preserve_index=True).schema
     frame.to_parquet(tmp_path, engine="pyarrow", schema=schema)
     pd.testing.assert_frame_equal(pd.read_parquet(tmp_path), frame.to_pandas())
+
+
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_index_only_delete_without_creating_dirs(tmp_path, partitioned):
+    folder = tmp_path / "part=7" if partitioned else tmp_path
+    folder.mkdir(exist_ok=True)
+    old = folder / "part-0.parquet"
+    pd.DataFrame({"v": [1]}).to_parquet(old)
+    index = (
+        cudf.MultiIndex.from_arrays([[7], [3]], names=["part", "row"])
+        if partitioned
+        else cudf.RangeIndex(3, 4)
+    )
+    frame = cudf.DataFrame(index=index)
+    options = dict(
+        engine="pyarrow",
+        existing_data_behavior="delete_matching",
+        create_dir=False,
+        partition_cols=["part"] if partitioned else None,
+    )
+    with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+        frame.to_parquet(tmp_path, **options)
+    frame.to_parquet(tmp_path, **options, basename_template="part-{i}.parquet")
+    assert pq.ParquetFile(old).read().column(0).to_pylist() == [3]
+
+
+@pytest.mark.parametrize(
+    "flavor,name", [("filename", "part"), (None, "_part")]
+)
+def test_index_only_partition_path(tmp_path, flavor, name):
+    partitioning = ds.partitioning(
+        pa.schema([(name, pa.int64())]), flavor=flavor
+    )
+    if flavor == "filename":
+        pd.DataFrame({"v": [1]}).to_parquet(tmp_path / "old.parquet")
+    index = cudf.MultiIndex.from_arrays([[7], [3]], names=[name, "row"])
+    cudf.DataFrame(index=index).to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        partitioning=partitioning,
+        existing_data_behavior="delete_matching",
+    )
+    result = pq.read_table(tmp_path, partitioning=partitioning)
+    assert result[name].to_pylist() == [7]
+    assert result["row"].to_pylist() == [3]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_index_only_unicode_partition_preserves_sibling(tmp_path, explicit):
+    options = {"partition_cols": ["café"]}
+    if explicit:
+        options = {
+            "partitioning": ds.partitioning(
+                pa.schema([("café", pa.int64())]), flavor="hive"
+            )
+        }
+
+    def write(parts):
+        index = cudf.MultiIndex.from_arrays(
+            [parts, parts], names=["café", "row"]
+        )
+        cudf.DataFrame(index=index).to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            existing_data_behavior="delete_matching",
+            **options,
+        )
+
+    write([7, 8])
+    # Discover the partition without assuming how the filesystem encodes
+    # the non-ASCII field name. Check that it holds the untouched row.
+    (sibling,) = tmp_path.glob("*=8/*.parquet")
+    original = sibling.read_bytes()
+    assert pq.read_table(BytesIO(original)).to_pydict() == {"row": [8]}
+    write([7])
+    assert sibling.read_bytes() == original
+
+
+@pytest.mark.parametrize("replaced", [True, False])
+def test_index_only_nan_partition(tmp_path, replaced):
+    key = "nan" if replaced else "__HIVE_DEFAULT_PARTITION__"
+    folder = tmp_path / f"part={key}"
+    folder.mkdir()
+    old = folder / "old.parquet"
+    pd.DataFrame({"v": [1]}).to_parquet(old)
+    index = cudf.MultiIndex.from_arrow(
+        pa.table({"part": [float("nan")], "row": [3]})
+    )
+    frame = cudf.DataFrame(index=index)
+    options = dict(
+        engine="pyarrow",
+        partition_cols=["part"],
+        existing_data_behavior="delete_matching",
+    )
+    if replaced:
+        frame.to_parquet(tmp_path, **options)
+        assert not old.exists()
+    else:
+        with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+            frame.to_parquet(tmp_path, **options)
 
 
 def test_index_only_logical_name_mismatch(tmp_path):
@@ -760,6 +974,81 @@ def test_index_only_file_policy_change(tmp_path, monkeypatch):
     assert not metadata
     assert path.read_bytes() == b"original"
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("flavor", ["hive", "filename"])
+@pytest.mark.parametrize(
+    "rollover,open_files",
+    [(False, 0), (False, 1), (False, 2), (True, 0), (True, 2), (True, 3)],
+)
+def test_index_only_reopened_partition_preserves_survivor(
+    tmp_path, flavor, rollover, open_files
+):
+    def frame(parts, rows):
+        return cudf.DataFrame(
+            index=cudf.MultiIndex.from_arrays(
+                [parts, rows], names=["part", "row"]
+            )
+        )
+
+    options = {
+        "engine": "pyarrow",
+        "use_threads": False,
+        "partitioning": ds.partitioning(
+            pa.schema([("part", pa.int64())]), flavor=flavor
+        ),
+    }
+    frame([7], [-1]).to_parquet(
+        tmp_path, basename_template="part-{i}.parquet", **options
+    )
+    (old,) = tmp_path.rglob("*.parquet")
+    survivor = old.rename(old.with_name(old.name.replace("part-0", "part-1")))
+    before = survivor.read_bytes()
+
+    # A middle batch can evict part 7, even with two slots when part 8
+    # rolls over before Arrow finishes closing its first file.
+    n = 32768
+    parts = [7] * n + [8] * (3 * n if rollover else n) + [7] * n
+    if rollover:
+        options.update(max_rows_per_file=2 * n, row_group_size=n)
+    data = frame(parts, range(len(parts)))
+    options.update(
+        max_open_files=open_files, basename_template="part-{i}.parquet"
+    )
+    if open_files == (2 if rollover else 1):
+        with pytest.raises(ValueError, match="surviving fragment"):
+            data.to_parquet(tmp_path, **options)
+        assert list(tmp_path.rglob("*.parquet")) == [survivor]
+    else:
+        data.to_parquet(tmp_path, **options)
+        assert (
+            pq.read_table(
+                tmp_path, partitioning=options["partitioning"]
+            ).num_rows
+            == len(data) + 1
+        )
+    assert survivor.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "template", ["_part-{i}.parquet", ".part-{i}.parquet"]
+)
+def test_index_only_hidden_basename(tmp_path, template):
+    frame = cudf.DataFrame(index=cudf.Index([1, 2], name="row"))
+    options = dict(engine="pyarrow", basename_template=template)
+    with pytest.raises(ValueError, match="hidden"):
+        frame.to_parquet(tmp_path, **options)
+    assert not list(tmp_path.iterdir())
+
+    # The filename partition prefix makes the final basename visible.
+    frame.index = cudf.MultiIndex.from_arrays(
+        [[7, 7], [1, 2]], names=["part", "row"]
+    )
+    partitioning = ds.partitioning(
+        pa.schema([("part", pa.int64())]), flavor="filename"
+    )
+    frame.to_parquet(tmp_path, partitioning=partitioning, **options)
+    assert pq.read_table(tmp_path, partitioning=partitioning).num_rows == 2
 
 
 @pytest.mark.parametrize("target", ["buffer", "local", "memory"])

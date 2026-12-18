@@ -241,3 +241,66 @@ def test_reindex_numeric_index_int_float(labels):
     pdf = pd.DataFrame({"a": range(5)}, index=[1.5, 2.0, 3.0, 4.0, 5.0])
     gdf = cudf.from_pandas(pdf)
     assert_eq(pdf.reindex(labels), gdf.reindex(labels), check_index_type=False)
+
+
+@pytest.mark.parametrize("rows", [["new"], [0, 2]])
+def test_reindex_preserves_nullable_column_level_dtypes(rows):
+    labels = pd.MultiIndex.from_arrays(
+        [pd.array([1, 2], dtype="Int8"), ["x", "y"]], names=["n", "s"]
+    )
+    expected = pd.DataFrame([[1, 2]], columns=labels, index=[0])
+    actual = cudf.from_pandas(expected).reindex(rows)
+    pd.testing.assert_index_equal(
+        actual.columns, expected.reindex(rows).columns, exact=True
+    )
+
+
+@pytest.mark.parametrize("codes", [[[], []], [[1], [0]]])
+@pytest.mark.parametrize("rows", [None, [0, 1], ["new"]])
+def test_multiindex_reindex_preserves_unused_levels(codes, rows):
+    columns = pd.MultiIndex.from_tuples([("a", 1), ("b", 2)])
+    frame = pd.DataFrame([[1, 2]], columns=columns)
+    target = pd.MultiIndex(
+        levels=[["unused", "a", "b"], [1, 2, 7]],
+        codes=codes,
+        names=["key", "field"],
+    )
+    if rows is None:
+        expected = frame.reindex(columns=target).columns
+        actual = cudf.from_pandas(frame).reindex(columns=target).columns
+    else:
+        source = cudf.from_pandas(frame.reindex(columns=target))
+        expected = target
+        actual = source.reindex(index=rows, copy=True).columns
+    for a, e in zip(actual.levels, expected.levels, strict=True):
+        pd.testing.assert_index_equal(a, e)
+    assert [code.tolist() for code in actual.codes] == [
+        code.tolist() for code in expected.codes
+    ]
+    actual.names = ["changed", "field"]
+    assert target.names == ["key", "field"]
+    if rows is not None:
+        assert source.columns.names == ["key", "field"]
+
+
+def test_reindex_rows_keeps_distinct_wide_integer_columns():
+    wide = 2**53 + 1
+    frame = cudf.DataFrame({0.5: [1], wide: [2], wide - 1: [3]})
+    result = frame.reindex(index=["missing"])
+    assert result.shape == (1, 3)
+    assert result[wide].isna().all()
+    assert result[wide - 1].isna().all()
+
+
+def test_reindex_empty_sequence_preserves_multiindex_levels():
+    columns = pd.MultiIndex(
+        levels=[["unused", "a", "b"], [1, 2, 7]],
+        codes=[[1, 2], [0, 1]],
+        names=["key", "field"],
+    )
+    frame = pd.DataFrame([[1, 2]], columns=columns)
+    actual = cudf.from_pandas(frame).reindex(columns=[]).columns
+    expected = frame.reindex(columns=[]).columns
+    pd.testing.assert_index_equal(actual, expected)
+    for got, want in zip(actual.levels, expected.levels, strict=True):
+        pd.testing.assert_index_equal(got, want)

@@ -36,6 +36,7 @@ This mirrors spark-rapids' ``GpuSortExec`` and the standalone
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import math
 import shutil
@@ -98,6 +99,7 @@ if TYPE_CHECKING:
     from rapidsmpf.memory.packed_data import PackedData
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
+    from rmm.pylibrmm.memory_resource import DeviceMemoryResource
     from rmm.pylibrmm.stream import Stream
 
     from cudf_polars.containers import DataFrame
@@ -176,7 +178,9 @@ def _write_parquet_page(path: Path, table: plc.Table, stream: Stream) -> None:
     plc.io.parquet.write_parquet(options, stream=stream)
 
 
-def _read_parquet_page(path: Path, stream: Stream, mr: object) -> plc.Table:
+def _read_parquet_page(
+    path: Path, stream: Stream, mr: DeviceMemoryResource
+) -> plc.Table:
     options = plc.io.parquet.ParquetReaderOptions.builder(
         plc.io.types.SourceInfo([str(path)])
     ).build()
@@ -283,10 +287,8 @@ class RunCursor:
                 _read_parquet_page, page.path, stream, context.br().device_mr
             )
         if not self._pages:  # last page of this run: drop the (now empty) run directory
-            try:
+            with contextlib.suppress(OSError):
                 page.path.parent.rmdir()
-            except OSError:
-                pass
         nrows = table.num_rows()
         keys = plc.Table([table.columns()[i] for i in key_indices])
         # Owning copy: a slice view would keep the whole page alive.

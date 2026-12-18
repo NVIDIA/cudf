@@ -11,6 +11,7 @@ RAPIDS_PY_CUDA_SUFFIX="$(rapids-wheel-ctk-name-gen "${RAPIDS_CUDA_VERSION}")"
 RUN_PYLIBCUDF_TESTS="${RUN_PYLIBCUDF_TESTS:-true}"
 RUN_CUDF_TESTS="${RUN_CUDF_TESTS:-true}"
 RUN_CUDF_STREAMING_TESTS="${RUN_CUDF_STREAMING_TESTS:-true}"
+RUN_DASK_CUDF_TESTS="${RUN_DASK_CUDF_TESTS:-false}"
 
 # uv's shared cache reuses the nightly wheel across the isolated test environments.
 CUPY_NIGHTLY="${CUPY_NIGHTLY:-false}"
@@ -193,6 +194,41 @@ if [[ "${RUN_CUDF_STREAMING_TESTS}" == "true" ]]; then
   if [ ${EXITCODE} -eq 5 ]; then
     rapids-logger "No cudf_streaming tests were collected; accepting exit code 5"
   fi
+  popd
+
+  deactivate
+fi
+
+if [[ "${RUN_DASK_CUDF_TESTS}" == "true" && "$(arch)" == "x86_64" ]]; then
+  DASK_CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python dask-cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")
+  if [[ -z "${CUDF_WHEELHOUSE:-}" ]]; then
+    CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")
+  fi
+
+  RESULTS_DIR=${RAPIDS_TESTS_DIR:-"$(mktemp -d)"}
+  RAPIDS_TESTS_DIR=${RAPIDS_TESTS_DIR:-"${RESULTS_DIR}/test-results"}/
+  mkdir -p "${RAPIDS_TESTS_DIR}"
+
+  rapids-generate-pip-constraints py_test_dask_cudf "${PIP_CONSTRAINT}"
+
+  rapids-logger "Install dask_cudf, cudf, pylibcudf, and test requirements"
+  uv venv --python "$(command -v python)" dask-cudf-env
+  . dask-cudf-env/bin/activate
+
+  rapids-uv-pip install \
+    --constraint "${PIP_CONSTRAINT}" \
+    "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
+    "$(echo "${DASK_CUDF_WHEELHOUSE}"/dask_cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[test]" \
+    "$(echo "${LIBCUDF_WHEELHOUSE}"/libcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
+    "$(echo "${PYLIBCUDF_WHEELHOUSE}"/pylibcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)"
+
+  rapids-logger "pytest dask_cudf"
+  pushd python/dask_cudf/dask_cudf
+  timeout 15m python -m pytest \
+    --junitxml="${RAPIDS_TESTS_DIR}/junit-dask-cudf.xml" \
+    --numprocesses=8 \
+    --dist=worksteal \
+    .
   popd
 
   deactivate

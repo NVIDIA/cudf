@@ -32,7 +32,6 @@ jobs:
       - wheel-tests-cudf
       - wheel-tests-cudf-polars
       - cudf-polars-polars-tests
-      - wheel-tests-dask-cudf
       - devcontainer
       - unit-tests-cudf-pandas
       - pandas-tests
@@ -741,7 +740,9 @@ jobs:
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf ||
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming ||
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_wheel_dask_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_dask_cudf
     with:
       build_type: pull-request
       script: >-
@@ -769,6 +770,12 @@ jobs:
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf
+        }}
+        RUN_DASK_CUDF_TESTS=${{
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_wheel_dask_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_dask_cudf
         }}
         ci/test_wheel_cudf.sh
       # https://github.com/NVIDIA/cudf/issues/23498
@@ -833,26 +840,6 @@ jobs:
         --inject-gpu-engine-blocksize default
       file_to_upload: cudf-polars-fallback-diagnostics
       artifact-name: cudf-polars-fallback-diagnostics
-  wheel-tests-dask-cudf:
-    needs: [wheel-build, changed-files]
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-      packages: read
-      pull-requests: read
-    uses: rapidsai/shared-workflows/.github/workflows/wheels-test.yaml@main
-    if: >
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_wheel_dask_cudf ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_dask_cudf
-    with:
-      # This selects "ARCH=amd64 + the latest supported Python + CUDA".
-      matrix_filter: map(select(.ARCH == "amd64")) | group_by(.CUDA_VER|split(".")|map(tonumber)|.[0]) | map(max_by([(.PY_VER|split(".")|map(tonumber)), (.CUDA_VER|split(".")|map(tonumber))]))
-      build_type: pull-request
-      script: ci/test_wheel_dask_cudf.sh
-      matrix_type: pull-request
   # build cudf with benchmarks but disable for cudf_streaming since we can't use MPI/UCX in wheel-based builds
   devcontainer:
     permissions:

@@ -589,6 +589,7 @@ public final class Table implements AutoCloseable {
                                                 boolean keySorted, boolean[] keysDescending,
                                                 boolean[] keysNullSmallest) throws CudfException;
 
+
   private static native long[] groupByScan(long inputTable, int[] keyIndices, int[] aggColumnsIndices,
       long[] aggInstances, boolean ignoreNullKeys,
       boolean keySorted, boolean[] keysDescending,

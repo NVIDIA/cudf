@@ -78,16 +78,28 @@ struct replace_multi_parallel_fn {
   __device__ bool is_valid(size_type idx) const { return d_strings.is_valid(idx); }
 
   /**
+   * @brief Converts a byte index relative to the first row of the (possibly sliced)
+   * input into a position relative to the start of the chars buffer
+   *
+   * Target positions are stored in this form so they can be used with
+   * create_offsets_from_positions() and get_base_ptr().
+   *
+   * @param idx Index of the byte position relative to the first row
+   */
+  __device__ int64_t chars_position(int64_t idx) const { return d_strings_offsets[0] + idx; }
+
+  /**
    * @brief Returns the index of the target string found at the given byte position
    * in the input strings column
    *
-   * @param idx Index of the byte position in the chars column
-   * @param chars_bytes Number of bytes in the chars column
+   * @param idx Index of the byte position relative to the first row
+   * @param chars_bytes Number of bytes in the input rows
    */
   __device__ size_type target_index(int64_t idx, int64_t chars_bytes) const
   {
     auto const d_offsets = d_strings_offsets;
-    auto const d_chars   = get_base_ptr() + d_offsets[0] + idx;
+    auto const position  = chars_position(idx);
+    auto const d_chars   = get_base_ptr() + position;
     size_type str_idx    = -1;
     string_view d_str{};
     for (std::size_t t = 0; t < d_targets.size(); ++t) {
@@ -95,10 +107,11 @@ struct replace_multi_parallel_fn {
       if (!d_tgt.empty() && (idx + d_tgt.size_bytes() <= chars_bytes) &&
           (d_tgt.compare(d_chars, d_tgt.size_bytes()) == 0)) {
         if (str_idx < 0) {
+          // d_offsets values are positions in the chars buffer
           auto const idx_itr =
-            thrust::upper_bound(thrust::seq, d_offsets, d_offsets + d_strings.size(), idx);
+            thrust::upper_bound(thrust::seq, d_offsets, d_offsets + d_strings.size(), position);
           str_idx = cuda::std::distance(d_offsets, idx_itr) - 1;
-          d_str   = get_string(str_idx - d_offsets[0]);
+          d_str   = get_string(str_idx);
         }
         if ((d_chars + d_tgt.size_bytes()) <= (d_str.data() + d_str.size_bytes())) { return t; }
       }
@@ -108,7 +121,7 @@ struct replace_multi_parallel_fn {
 
   __device__ bool has_target(int64_t idx, int64_t chars_bytes) const
   {
-    auto const d_chars = get_base_ptr() + d_strings_offsets[0] + idx;
+    auto const d_chars = get_base_ptr() + chars_position(idx);
     for (auto& d_tgt : d_targets) {
       if (!d_tgt.empty() && (idx + d_tgt.size_bytes() <= chars_bytes) &&
           (d_tgt.compare(d_chars, d_tgt.size_bytes()) == 0)) {
@@ -292,7 +305,7 @@ CUDF_KERNEL void count_targets(replace_multi_parallel_fn fn, int64_t chars_bytes
 struct pair_generator {
   __device__ target_pair operator()(int64_t idx) const
   {
-    return cuda::std::make_tuple(idx, fn.target_index(idx, chars_bytes));
+    return cuda::std::make_tuple(fn.chars_position(idx), fn.target_index(idx, chars_bytes));
   }
   replace_multi_parallel_fn fn;
   int64_t chars_bytes;

@@ -35,6 +35,7 @@ from cudf.api.types import (
     is_dtype_equal,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import (
     aggregation,
     copying,
@@ -3701,7 +3702,16 @@ def as_column(
         elif isinstance(arbitrary, (pd.Timestamp, pd.Timedelta)):
             arbitrary = arbitrary.to_numpy()
         elif isinstance(arbitrary, (np.datetime64, np.timedelta64)):
-            unit = np.datetime_data(arbitrary.dtype)[0]
+            unit, multiplier = np.datetime_data(arbitrary.dtype)
+            if PANDAS_GE_31 and multiplier != 1 and not np.isnat(arbitrary):
+                if dtype is None:
+                    raise ValueError(
+                        f"np.{type(arbitrary).__name__} objects with units containing a multiplier "
+                        "are not supported"
+                    )
+                arbitrary = arbitrary.astype(
+                    np.dtype(f"{arbitrary.dtype.kind}8[{unit}]")
+                )
             if unit not in {"s", "ms", "us", "ns"}:
                 arbitrary = arbitrary.astype(
                     np.dtype(f"{arbitrary.dtype.kind}8[s]")
@@ -3950,6 +3960,10 @@ def as_column(
                 isinstance(
                     element,
                     (datetime.datetime, datetime.timedelta, pd.Interval),
+                )
+                or (
+                    PANDAS_GE_31
+                    and isinstance(element, (np.datetime64, np.timedelta64))
                 )
                 or element is pd.NaT
             ):

@@ -5,6 +5,7 @@ import datetime
 import decimal
 import glob
 import hashlib
+import json
 import math
 import os
 import pathlib
@@ -1941,6 +1942,43 @@ def test_parquet_writer_int96_timestamps(tmp_path, pdf, gdf):
 
     # verify INT96 timestamps were converted back to the same data.
     assert_eq(expect, got, check_categorical=False, check_dtype=False)
+
+
+@pytest.mark.parametrize("store_schema", [False, True])
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [({}, True), ({"utc_timestamps": False}, False)],
+)
+def test_parquet_writer_chunked_utc_timestamps(
+    tmp_path, kwargs, expected, store_schema
+):
+    gdf = cudf.DataFrame(
+        {
+            "ts": cudf.Series([0, 1_000_000, None], dtype="datetime64[us]"),
+            "td": cudf.Series([0, 1_000_000, None], dtype="timedelta64[us]"),
+        }
+    )
+    fname = tmp_path / "gdf.parquet"
+
+    with ParquetWriter(fname, store_schema=store_schema, **kwargs) as writer:
+        writer.write_table(gdf)
+        writer.write_table(gdf)
+
+    schema = pq.ParquetFile(fname).schema
+    ts_type = json.loads(schema.column(0).logical_type.to_json())
+    td_type = json.loads(schema.column(1).logical_type.to_json())
+    assert ts_type["isAdjustedToUTC"] is expected
+    if store_schema:
+        # Durations are written as unannotated INT64 with the arrow schema
+        assert td_type["Type"] == "None"
+        arrow_tz = pq.read_schema(fname).field("ts").type.tz
+        assert arrow_tz == ("UTC" if expected else None)
+    else:
+        assert td_type["Type"] == "Time"
+        assert td_type["isAdjustedToUTC"] is expected
+    assert_eq(
+        cudf.read_parquet(fname), cudf.concat([gdf, gdf], ignore_index=True)
+    )
 
 
 def test_multifile_parquet_folder(tmp_path):
@@ -5735,6 +5773,19 @@ def test_read_parquet_case_insensitive_error():
         )
 
 
+@pytest.mark.parametrize("columns", [None, ["a"]])
+def test_read_parquet_case_insensitive_index_name(columns):
+    # pandas writes the index `A` after the column `a`
+    pdf = pd.DataFrame({"a": [1, 2]}, index=pd.Index([3, 4], name="A"))
+    buf = BytesIO()
+    pdf.to_parquet(buf)
+
+    result = cudf.read_parquet(
+        buf, columns=columns, case_sensitive_names=False
+    )
+    assert_eq(result, pdf)
+
+
 def test_read_parquet_case_insensitive_structs():
     struct_data = [
         {"a": 1, "b": {"a_a": 10, "b_b": 20}, "c": 2},
@@ -5840,6 +5891,27 @@ def test_parquet_dataset_writer_explicit_filesystem(
     assert got == {"a=1": [8, 9], "a=2": [6, 7], "a=3": [4, 5]}
 
 
+@pytest.mark.parametrize("use_url", [False, True])
+def test_parquet_dataset_writer_failed_remote_context(tmp_path, use_url):
+    import fsspec
+
+    fs = fsspec.filesystem("memory")
+    root = f"/{tmp_path.name}/pdw"
+    first = cudf.DataFrame({"p": [0], "x": [1]}, index=[10])
+    with pytest.raises(RuntimeError, match="aborted"):
+        with ParquetDatasetWriter(
+            f"memory://{root}" if use_url else root,
+            partition_cols=["p"],
+            index=True,
+            filesystem=None if use_url else fs,
+        ) as writer:
+            writer.write_table(first)
+            raise RuntimeError("aborted")
+
+    assert not fs.find(root)
+    assert not os.path.exists(writer.path)
+
+
 def test_parquet_writer_pathlike_explicit_filesystem(tmp_path):
     import fsspec
 
@@ -5935,3 +6007,27 @@ def test_dataset_writer_stale_partition(tmp_path):
     got = cudf.read_parquet(path).sort_values("x").reset_index(drop=True)
     got["centroid"] = got["centroid"].astype(df["centroid"].dtype)
     assert_eq(expect, got)
+
+
+@pytest.mark.parametrize(
+    "filename", ["gzip_multi_member.parquet", "zstd_multi_frame.parquet"]
+)
+def test_parquet_reader_multi_part_compressed_page(
+    set_decomp_env_vars, datadir, filename
+):
+    # Each file holds one page whose two rows are compressed as separate GZIP
+    # members or ZSTD frames
+    expected = cudf.DataFrame({"s": ["a", "b"]})
+    assert_eq(expected, cudf.read_parquet(datadir / filename))
+
+
+def test_parquet_reader_empty_page_size_mismatch(datadir):
+    data = bytearray((datadir / "empty_datapage_v2.parquet").read_bytes())
+    # Byte 7 is the uncompressed size of a page that has only 2 level bytes,
+    # as a zigzag varint
+    assert data[7] == 4
+    data[7] = 6
+    with pytest.raises(
+        RuntimeError, match="Page size does not match its level bytes"
+    ):
+        cudf.read_parquet(BytesIO(data))

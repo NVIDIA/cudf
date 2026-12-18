@@ -166,6 +166,7 @@ extensions = [
     "sphinx.ext.autodoc",
     "sphinx.ext.autosummary",
     "sphinx_copybutton",
+    "sphinx_llm.txt",
     "sphinx_remove_toctrees",
     "sphinxcontrib.mermaid",
     "sphinx.ext.linkcode",
@@ -175,6 +176,13 @@ extensions = [
     "PandasCompat",
     "myst_nb",
 ]
+
+# configuration for 'sphinx-llm'
+llms_txt_summary_enabled = False
+llms_txt_suppress_unknown_node_warnings = True
+# cudf doc builds run notebooks that use GPU resources parallel builds and can have
+# CUDA context initialization failures and MyST-NB warnings
+llms_txt_build_parallel = False
 
 remove_from_toctrees = ["cudf/api_docs/api/*"]
 
@@ -629,9 +637,6 @@ _names_to_skip_in_cpp = {
     "concepts",
     # Test-only helper types are intentionally not published as API pages.
     "classcudf_1_1test_1_1",
-    # kafka objects
-    "python_callable_type",
-    "kafka_oauth_callback_wrapper_type",
     "jit_compilation_error",
     # Template types
     "Radix",
@@ -888,6 +893,7 @@ nitpick_ignore = [
     ("py:class", "CudaStreamLike"),
     ("py:class", "Datasource"),
     ("py:class", "Kind"),
+    ("py:class", "overflow_policy"),
     ("py:class", "PyarrowDataType"),
     ("py:class", "Span"),
     ("py:class", "SupportsArrayInterface"),
@@ -907,10 +913,8 @@ nitpick_ignore_regex = [
 # based on pandas doc/source/conf.py
 _python_source_roots = {
     "cudf": "python/cudf/cudf",
-    "cudf_kafka": "python/cudf_kafka/cudf_kafka",
     "cudf_polars": "python/cudf_polars/cudf_polars",
     "cudf_streaming": "python/cudf_streaming/cudf_streaming",
-    "custreamz": "python/custreamz/custreamz",
     "dask_cudf": "python/dask_cudf/dask_cudf",
     "libcudf": "python/libcudf/libcudf",
     "libcudf_streaming": "python/libcudf_streaming/libcudf_streaming",
@@ -1031,6 +1035,29 @@ class PLCIntEnumDocumenter(ClassDocumenter):
         for the_member_name in enum_object.__members__:  # type: ignore[attr-defined]
             self.add_line(f"* ``{the_member_name}``", source_name)
             self.add_line("", source_name)
+
+
+def unwrap_untitled_sections(app: Sphinx, document: Node) -> None:
+    """
+    Remove the untitled sections Breathe renders for Doxygen Markdown headings.
+
+    A ``## Heading`` in a member's docs becomes an untitled ``sect1`` around
+    a titled ``sect2``. The empty title renders as an empty HTML heading and
+    crashes the Markdown builder used by sphinx-llm.
+    """
+    for section in list(document.findall(nodes.section)):
+        title = section.next_node(nodes.title)
+        if title is None or title.parent is not section or title.astext():
+            continue
+        children = [child for child in section.children if child is not title]
+        inner = next(
+            (c for c in children if isinstance(c, nodes.section)), None
+        )
+        if inner is not None:
+            inner["ids"].extend(
+                i for i in section["ids"] if i not in inner["ids"]
+            )
+        section.replace_self(children)
 
 
 def register_sections_as_label(app: Sphinx, document: Node) -> None:
@@ -1237,6 +1264,8 @@ def setup(app: Sphinx):
     )
     # Then rewrite xrefs in all documents for aliases.
     app.connect("doctree-read", resolve_aliases, priority=200)
+    # Drop untitled sections Breathe renders for Doxygen Markdown headings.
+    app.connect("doctree-read", unwrap_untitled_sections, priority=250)
     # Finally add std:label labels to all section headers for intersphinx
     app.connect("doctree-read", register_sections_as_label, priority=300)
 

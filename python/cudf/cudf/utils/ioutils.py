@@ -215,6 +215,8 @@ case_sensitive_names : boolean, default True
     matched case-sensitively against the column names in Parquet schema.
     Otherwise, if there are multiple case-insensitive matches, the first
     matched column from the Parquet schema is selected.
+    With ``allow_mismatched_pq_schemas``, an error is raised if the
+    case-insensitive match is ambiguous in any file.
 prefetch_options : dict, default None
     WARNING: This is an experimental feature and may be removed at any
     time without warning or deprecation period.
@@ -1406,33 +1408,6 @@ df : DataFrame
 doc_dataframe_to_csv = docfmt_partial(
     docstring=_docstring_to_csv.format(df_param="", example=_to_csv_example)
 )
-
-_docstring_kafka_datasource = """
-Configuration object for a Kafka Datasource
-
-Parameters
-----------
-kafka_configs : dict, key/value pairs of librdkafka configuration values.
-    The complete list of valid configurations can be found at
-    https://github.com/edenhill/librdkafka/blob/master/CONFIGURATION.md
-topic : string, case sensitive name of the Kafka topic that contains the
-    source data.
-partition : int,
-    Zero-based identifier of the Kafka partition that the underlying consumer
-    should consume messages from. Valid values are 0 - (N-1)
-start_offset : int, Kafka Topic/Partition offset that consumption
-    should begin at. Inclusive.
-end_offset : int, Kafka Topic/Partition offset that consumption
-    should end at. Inclusive.
-batch_timeout : int, default 10000
-    Maximum number of milliseconds that will be spent trying to
-    consume messages between the specified 'start_offset' and 'end_offset'.
-delimiter : string, default None, optional delimiter to insert into the
-    output between kafka messages, Ex: "\n"
-
-"""
-doc_kafka_datasource = docfmt_partial(docstring=_docstring_kafka_datasource)
-
 
 _docstring_text_datasource = """
 Configuration object for a text Datasource

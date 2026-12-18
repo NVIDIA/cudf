@@ -498,7 +498,7 @@ class ScanTask(IR):
         return (
             type(self),
             tuple(self.schema.items()),
-            self.base_scan.get_hashable(),
+            self.base_scan,
             tuple(self.paths),
             self.split_index,
             self.total_splits,
@@ -590,7 +590,7 @@ class ParquetScanTask(ScanTask):
         return (
             type(self),
             tuple(self.schema.items()),
-            self.base_scan.get_hashable(),
+            self.base_scan,
             tuple(self.paths),
             self.split_index,
             self.total_splits,
@@ -898,7 +898,7 @@ class ParquetScanTask(ScanTask):
 def _(
     ir: Empty, rec: LowerIRTransformer
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    return ir, {ir: PartitionInfo(count=1)}  # pragma: no cover
+    return ir, {ir: PartitionInfo(count=1, compact=True)}  # pragma: no cover
 
 
 @lower_ir_node.register(PythonScan)
@@ -954,7 +954,9 @@ def _(
         nranks=rec.state["nranks"],
         parquet_options=parquet_options,
     )
-    return new_ir, {new_ir: PartitionInfo(count=count, io_plan=plan)}
+    # Each task emits one table.
+    compact = rec.state["nranks"] == 1 and len(new_ir.tasks) <= 1
+    return new_ir, {new_ir: PartitionInfo(count=count, compact=compact, io_plan=plan)}
 
 
 class StreamingScan(IR):
@@ -989,7 +991,7 @@ class StreamingScan(IR):
     def get_hashable(self) -> Hashable:
         """Hashable representation of the node."""
         # We don't need to include base_scan / schema, since it's in all the scan tasks.
-        return (type(self), *tuple(task.get_hashable() for task in self.tasks))
+        return (type(self), *self.tasks)
 
     @classmethod
     def do_evaluate(
@@ -1007,6 +1009,8 @@ class StreamingScan(IR):
 
 class StreamingSink(IR):
     """Sink a dataframe in streaming mode."""
+
+    drains_input_first: ClassVar[bool] = True
 
     __slots__ = ("sink", "sink_to_directory")
     _non_child = ("schema", "sink", "sink_to_directory")

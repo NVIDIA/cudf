@@ -115,3 +115,16 @@ def test_outer_merge_integer_category_and_integral_float(
     result = left.merge(right, on="key", how="outer", sort=True)
     assert result["key"].dtype == expected_dtype
     assert result["key"].to_arrow().to_pylist() == [2**53, 2**53 + 1]
+
+
+def test_left_merge_sorts_integer_categories_by_value():
+    left = pd.DataFrame(
+        {"key": pd.Categorical([2, 1], categories=[2**53 + 1, 2, 1])}
+    )
+    right = pd.DataFrame({"key": [1.0, 2.0, 0.5]})
+    expected = left.merge(right, on="key", how="left", sort=True)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(left).merge(
+            cudf.from_pandas(right), on="key", how="left", sort=True
+        )
+    assert_eq(expected, actual)

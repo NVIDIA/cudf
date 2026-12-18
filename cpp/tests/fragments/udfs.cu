@@ -535,7 +535,7 @@ __device__ errc xor_popcount(bool* output, int32_t left_val, int32_t right_val)
   return errc::SUCCESS;
 }
 
-__device__ errc join_overflow_filter(uint8_t* output, int32_t a, int32_t b, int32_t limit)
+__device__ errc join_overflow_filter(bool* output, int32_t a, int32_t b, int32_t limit)
 {
   *output = 0;
   if (a < limit) { return errc::ARITHMETIC_OVERFLOW; }
@@ -545,12 +545,12 @@ __device__ errc join_overflow_filter(uint8_t* output, int32_t a, int32_t b, int3
 }
 
 __device__ errc join_overflow_filter_with_user_data(
-  size_type left_row, size_type, uint8_t* output, int32_t a, int32_t b, void* user_data)
+  size_type left_row, size_type, bool* output, int32_t a, int32_t b, void* user_data)
 {
   return join_overflow_filter(output, a, b, static_cast<int32_t const*>(user_data)[left_row]);
 }
 
-__device__ errc join_null_aware_filter(optional<uint8_t>* output,
+__device__ errc join_null_aware_filter(optional<bool>* output,
                                        optional<int32_t> a,
                                        optional<int32_t> b,
                                        optional<int32_t> offset)

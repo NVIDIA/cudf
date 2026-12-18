@@ -47,7 +47,7 @@ inline column_view as_column_view(transform_input const& input)
 }
 
 /// @brief The UDF symbol the transform and join kernels call.
-inline constexpr std::string_view udf_entry_point = "__cudf_transform";
+inline constexpr std::string_view transform_entry_point = "__cudf_transform";
 
 /// @brief Names a kernel fragment by its instance, UDF type, and indexing for kernel lookups.
 std::string udf_kernel_fragment_name(std::string_view kernel_name,
@@ -65,7 +65,7 @@ column_views_to_device(std::span<ColumnView const> views,
 {
   std::vector<std::unique_ptr<DeviceView, std::function<void(DeviceView*)>>> handles;
 
-  std::transform(views.begin(), views.end(), std::back_inserter(handles), [&](auto const& view) {
+  std::ranges::transform(views, std::back_inserter(handles), [&](auto const& view) {
     return DeviceView::create(view, stream);
   });
 

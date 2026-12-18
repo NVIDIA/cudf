@@ -138,7 +138,7 @@ kernel get_kernel(transform_udf const& udf, kernel_reflection const& specs)
       .owner    = std::move(blob)};
   }
 
-  auto adapter = get_udf_adapter(udf.symbol, jit::udf_entry_point, specs.physical.parameters);
+  auto adapter = get_udf_adapter(udf.symbol, jit::transform_entry_point, specs.physical.parameters);
 
   std::vector<rtcx::memory_fragment> fragments{jit::as_rtcx_fragment(fragment.fragment)};
   fragments.front().name = fragment.name.c_str();
@@ -788,7 +788,7 @@ std::unique_ptr<table> compute_table_jit(
                                                            fragments,
                                                            table,
                                                                {},
-                                                           jit::udf_entry_point,
+                                                           jit::transform_entry_point,
                                                            stream,
                                                            mr);
   auto compiled = get_user_fragment("cudf_row_ir.cu", args.udf.c_str(), {}, {}, {}, true);
@@ -876,7 +876,7 @@ transform_program::transform_program(
                                                            fragments,
                                                            table,
                                                                {},
-                                                           jit::udf_entry_point,
+                                                           jit::transform_entry_point,
                                                            stream,
                                                            mr);
   auto compiled = get_user_fragment("cudf_row_ir.cu", args.udf.c_str(), {}, {}, {}, true);

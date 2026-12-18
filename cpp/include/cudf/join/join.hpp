@@ -485,7 +485,7 @@ filter_join_indices_output_size(
  * auto compiled = cudf::compile_cuda_to_lto_ir(R"CUDA(
  *   #include <cudf/udf_includes.hpp>
  *   extern "C" __device__ cudf::errc predicate(
- *     uint8_t* output, double left_val, double right_val)
+ *     bool* output, double left_val, double right_val)
  *   {
  *     *output = left_val > right_val;
  *     return cudf::errc::SUCCESS;

@@ -93,7 +93,7 @@ kernel build_join_filter_kernel(transform_udf const& udf,
     "cudf/cpp/src/join/jit/filter_join_kernel.cu", name, physical.udf_signature, udf.indexed);
   auto const fragment_name =
     jit::udf_kernel_fragment_name(name, physical.udf_signature, udf.indexed);
-  auto adapter = get_udf_adapter(udf.symbol, jit::udf_entry_point, physical.parameters);
+  auto adapter = get_udf_adapter(udf.symbol, jit::transform_entry_point, physical.parameters);
 
   std::vector<rtcx::memory_fragment> fragments{{.data = kernel_fragment->view(),
                                                 .type = rtcx::binary_type::LTO_IR,
@@ -451,7 +451,7 @@ filter_join_indices_jit(cudf::table_view const& left,
                                                      fragments,
                                                      left,
                                                      right,
-                                                     jit::udf_entry_point,
+                                                     jit::transform_entry_point,
                                                      stream,
                                                      mr.get_temporary_mr());
   auto compiled = get_user_fragment("cudf_row_ir.cu", filter_result.udf.c_str(), {}, {}, {}, true);

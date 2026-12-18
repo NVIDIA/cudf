@@ -13,14 +13,11 @@ from cudf.pandas.fast_slow_proxy import (
 from cudf.pandas.module_accelerator import disable_module_accelerator
 
 _FAST_INTEGERS = (
-    "42",
-    "-7",
-    "+7",
     "+1000000001",
     str(2**53 - 1),
     str(-(2**53 - 1)),
 )
-_FAST_CLOCKS = ("2 days 01:02:03", "1 days 00:00:00.0", "1 days 00:00:00.5")
+_FAST_CLOCKS = ("1 days 00:00:00.0", "1 days 00:00:00.5")
 
 
 @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])

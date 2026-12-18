@@ -159,16 +159,16 @@ jobs:
             export CPM_SOURCE_CACHE="${CPM_CACHE_DIR}"
           fi
           if [[ "${INPUTS_INCLUDE_NOARCH}" == true && "${MATRIX_ARCH}" == amd64 ]]; then
-            # Noarch artifacts are keyed by CUDA major; pick the newest minor per major.
-            newest_major_cuda=$(python -c 'import json, os; m = json.loads(os.environ["BUILD_MATRIX"])["include"]; major = os.environ["MATRIX_CUDA_VER"].split(".")[0]; print(max((e["CUDA_VER"] for e in m if e["ARCH"] == "amd64" and e["CUDA_VER"].split(".")[0] == major), key=lambda v: tuple(map(int, v.split(".")))))')
-            if [[ "${MATRIX_CUDA_VER}" == "${newest_major_cuda}" ]]; then
+            # Noarch artifacts are keyed by CUDA major; pick the newest (CUDA, Python) per major.
+            selected_noarch=$(python -c 'import json, os; ver = lambda s: tuple(map(int, s.split("."))); m = json.loads(os.environ["BUILD_MATRIX"])["include"]; major = os.environ["MATRIX_CUDA_VER"].split(".")[0]; best = max((e for e in m if e["ARCH"] == "amd64" and e["CUDA_VER"].split(".")[0] == major), key=lambda e: (ver(e["CUDA_VER"]), ver(e["PY_VER"]))); print(best["CUDA_VER"], best["PY_VER"])')
+            if [[ "${MATRIX_CUDA_VER} ${MATRIX_PY_VER}" == "${selected_noarch}" ]]; then
               export INCLUDE_NOARCH=true
             fi
           fi
           if [[ "${INPUTS_INCLUDE_QUENT}" == true && ("${INPUTS_PACKAGE_FORMAT}" == conda || "${MATRIX_ARCH}" == amd64) ]]; then
-            # Quent is CUDA-independent; run it on the newest CUDA entry where build slack is largest.
-            newest_cuda=$(python -c 'import json, os; m = json.loads(os.environ["BUILD_MATRIX"])["include"]; print(max((e["CUDA_VER"] for e in m), key=lambda v: tuple(map(int, v.split(".")))))')
-            if [[ "${MATRIX_CUDA_VER}" == "${newest_cuda}" ]]; then
+            # Quent is CUDA-independent; run it on the newest CUDA entry per arch where build slack is largest.
+            selected_quent=$(python -c 'import json, os; ver = lambda s: tuple(map(int, s.split("."))); m = json.loads(os.environ["BUILD_MATRIX"])["include"]; arch = os.environ["MATRIX_ARCH"]; best = max((e for e in m if e["ARCH"] == arch), key=lambda e: (ver(e["CUDA_VER"]), tuple(-x for x in ver(e["PY_VER"])))); print(best["CUDA_VER"], best["PY_VER"])')
+            if [[ "${MATRIX_CUDA_VER} ${MATRIX_PY_VER}" == "${selected_quent}" ]]; then
               export INCLUDE_QUENT=true
             fi
           fi
@@ -183,6 +183,7 @@ jobs:
           INPUTS_SCRIPT: ${{ inputs.script || format('ci/build_{0}{1}.sh', inputs.package-format, inputs.pure-package && '_noarch' || '') }}
           MATRIX_ARCH: ${{ matrix.ARCH }}
           MATRIX_CUDA_VER: ${{ matrix.CUDA_VER }}
+          MATRIX_PY_VER: ${{ matrix.PY_VER }}
           # Match the shared Conda jobs until sharded repodata is reliable in CI.
           CONDA_PLUGINS_USE_SHARDED_REPODATA: false
           MAMBA_USE_SHARDED_REPODATA: false

@@ -31,6 +31,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <memory>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <string>
@@ -1875,11 +1877,42 @@ TEST_F(StringsContainsTests, CountMatchesFindall)
   }
 }
 
+namespace {
+// Sets LIBCUDF_DISABLE_GLUSHKOV for its lifetime and then restores the original value
+struct disable_glushkov_guard {
+  static constexpr auto name = "LIBCUDF_DISABLE_GLUSHKOV";
+  std::optional<std::string> original;
+  disable_glushkov_guard()
+  {
+    if (auto const* value = std::getenv(name); value != nullptr) { original = value; }
+    setenv(name, "1", 1);
+  }
+  disable_glushkov_guard(disable_glushkov_guard const&)            = delete;
+  disable_glushkov_guard& operator=(disable_glushkov_guard const&) = delete;
+  ~disable_glushkov_guard()
+  {
+    if (original.has_value()) {
+      setenv(name, original->c_str(), 1);
+    } else {
+      unsetenv(name);
+    }
+  }
+};
+
+// Creates a program for the Thompson engine
+std::unique_ptr<cudf::strings::regex_program> create_thompson_program(
+  std::string const& pattern, cudf::strings::regex_flags flags)
+{
+  disable_glushkov_guard guard;
+  return cudf::strings::regex_program::create(pattern, flags);
+}
+}  // namespace
+
 TEST_F(StringsContainsTests, AnchorsMatchThompson)
 {
   // Patterns with ^ before the first character and $ at the end run on the Glushkov engine.
   // Each result is compared with the Thompson engine, which is selected by setting
-  // LIBCUDF_DISABLE_GLUSHKOV while the program is created.
+  // LIBCUDF_DISABLE_GLUSHKOV while the program is created (see create_thompson_program).
   auto input = cudf::test::strings_column_wrapper({"abc",
                                                    "xabc",
                                                    "abcx",
@@ -1938,9 +1971,7 @@ TEST_F(StringsContainsTests, AnchorsMatchThompson)
     for (auto const f : flags) {
       SCOPED_TRACE(pattern + " flags=" + std::to_string(static_cast<int>(f)));
       auto const gk_prog = cudf::strings::regex_program::create(pattern, f);
-      setenv("LIBCUDF_DISABLE_GLUSHKOV", "1", 1);
-      auto const th_prog = cudf::strings::regex_program::create(pattern, f);
-      unsetenv("LIBCUDF_DISABLE_GLUSHKOV");
+      auto const th_prog = create_thompson_program(pattern, f);
 
       CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::contains_re(sv, *gk_prog),
                                      *cudf::strings::contains_re(sv, *th_prog));

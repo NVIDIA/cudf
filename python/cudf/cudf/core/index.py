@@ -3235,25 +3235,29 @@ class RangeIndex(Index):
     def join(
         self, other, how="left", level=None, return_indexers=False, sort=False
     ):
-        if how in {"left", "right"} or self.equals(other):
-            # pandas supports directly merging RangeIndex objects and can
-            # intelligently create RangeIndex outputs depending on the type of
-            # join. Hence falling back to performing a merge on pd.RangeIndex
-            # since the conversion is cheap.
-            if isinstance(other, RangeIndex):
-                result = self.to_pandas().join(
-                    other.to_pandas(),
-                    how=how,
-                    level=level,
-                    return_indexers=return_indexers,
-                    sort=sort,
-                )
-                if return_indexers:
-                    return tuple(
-                        cudf.from_pandas(result[0]), result[1], result[2]
-                    )
-                else:
-                    return cudf.from_pandas(result)
+        if isinstance(other, RangeIndex) and (
+            how in {"left", "right"} or self.equals(other)
+        ):
+            # pandas can join ranges without materializing either input.
+            left = self.to_pandas()
+            right = left if other is self else other.to_pandas()
+            result = left.join(
+                right,
+                how=how,
+                level=level,
+                return_indexers=return_indexers,
+                sort=sort,
+            )
+            joined = result[0] if return_indexers else result
+            if joined is left:
+                index = self
+            elif joined is right:
+                index = other
+            else:
+                index = cudf.from_pandas(joined)
+            if return_indexers:
+                return index, result[1], result[2]
+            return index
         return self._as_int_index().join(
             other, how, level, return_indexers, sort
         )

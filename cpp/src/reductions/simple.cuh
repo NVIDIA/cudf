@@ -329,9 +329,15 @@ struct same_element_type_dispatcher {
     if (!cudf::is_dictionary(col.type())) {
       return simple_reduction<ElementType, ElementType, Op>(col, init, stream, mr);
     }
-    auto mm = cudf::reduction::detail::minmax(col, stream, mr);
-    return std::is_same_v<Op, cudf::reduction::detail::op::min> ? std::move(mm.first)
-                                                                : std::move(mm.second);
+    // Only min and max can be resolved from the dictionary keys
+    if constexpr (cuda::std::same_as<Op, cudf::reduction::detail::op::min> or
+                  cuda::std::same_as<Op, cudf::reduction::detail::op::max>) {
+      auto mm = cudf::reduction::detail::minmax(col, stream, mr);
+      return std::is_same_v<Op, cudf::reduction::detail::op::min> ? std::move(mm.first)
+                                                                  : std::move(mm.second);
+    } else {
+      CUDF_FAIL("Reduction operator not supported for dictionary columns", cudf::data_type_error);
+    }
   }
 
   template <cudf::concepts::fixed_point ElementType>

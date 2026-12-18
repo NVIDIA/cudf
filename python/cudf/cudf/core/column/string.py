@@ -409,6 +409,16 @@ class StringColumn(ColumnBase, Scannable):
         format = _infer_timedelta_format(self)
         return self.strptime(dtype, format)  # type: ignore[return-value]
 
+    def _supports_arrow_duration_source(self, dtype: pd.ArrowDtype) -> bool:
+        # pandas rejects a unit on object strings, and Python-backed strings
+        # can only convert directly to nanoseconds.
+        if isinstance(self.dtype, pd.StringDtype):
+            return (
+                self.dtype.storage == "pyarrow"
+                or dtype.pyarrow_dtype.unit == "ns"
+            )
+        return isinstance(self.dtype, pd.ArrowDtype) or self.is_all_null
+
     def as_decimal_column(self, dtype: DecimalDtype) -> DecimalColumn:
         with self.access(mode="read", scope="internal"):
             plc_column = (

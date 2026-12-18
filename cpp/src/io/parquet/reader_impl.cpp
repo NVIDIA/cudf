@@ -651,9 +651,14 @@ reader_impl::reader_impl(std::size_t chunk_read_limit,
   if (options.get_filter().has_value() and has_column_selection) {
     // list, struct, dictionary are not supported by AST filter yet.
     // extract columns not present in get_column_names() & keep count to remove at end.
+    // Pandas index columns are always selected, so a filter on one must not read it again
+    auto skip_names = *select_column_names;
+    if (options.is_enabled_use_pandas_metadata()) {
+      std::ranges::move(_metadata->get_pandas_index_names(), std::back_inserter(skip_names));
+    }
     filter_only_columns_names = get_column_names_in_expression(
       options.get_filter(),
-      *select_column_names,
+      skip_names,
       options,
       _metadata->get_schema_tree(),
       get_column_path_resolver(options.is_enabled_case_sensitive_names()));

@@ -53,7 +53,7 @@ struct nz_map_page_view {
  *
  * Walks the page's already-decoded definition levels once, writing
  *  - every nesting depth's null mask for the rows this page contributes
- *  - for a struct page, every depth's null count to `page_nz_map::level_null_counts`
+ *  - for a struct page, the null counts the host reads to `page_nz_map::level_null_counts`
  *  - `nz_idx[rank] = input position of the rank-th valid value`
  *  - `nz_count`.
  * The matching decode kernel reads that map so it can skip walking levels. The column has no
@@ -225,14 +225,15 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
             if (nulls > 0) { atomicAdd(&counts[depth], nulls); }
           }
         };
-      // A struct's depths above the leaf.
+      // A struct's depths above the leaf. Only the leaf that owns a depth's null mask writes it and
+      // counts its nulls, since the host ignores the other leaves' counts. The check is the same
+      // for the whole block, so skipping the ballot is safe.
       if constexpr (is_struct) {
         for (int d = 0; d < num_depths - 1; ++d) {
-          bitmask_type* depth_valid_map = nullptr;
-          if (col.column_data_base != nullptr and col.valid_map_base[d] != nullptr) {
-            depth_valid_map = col.valid_map_base[d] + output_word;
-          }
-          write_depth(d, depth_valid_map, ballot(def_level >= pp->nesting_decode[d].max_def_level));
+          if (col.column_data_base == nullptr or col.valid_map_base[d] == nullptr) { continue; }
+          write_depth(d,
+                      col.valid_map_base[d] + output_word,
+                      ballot(def_level >= pp->nesting_decode[d].max_def_level));
         }
       }
       write_depth(num_depths - 1, valid_map, valid_mask);

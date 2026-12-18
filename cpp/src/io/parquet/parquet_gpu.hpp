@@ -372,8 +372,8 @@ struct page_nz_map {
   // Valid-rank map: `nz_idx[rank]` is the input position of the rank-th valid value. Null for a
   // required page, whose map is the identity and is synthesized by the consumer.
   uint32_t* nz_idx{};
-  // Each nesting depth's null count over the rows this page contributes. Null for a flat or
-  // required page.
+  // Each nesting depth's null count over the rows this page contributes, read only for the depths
+  // whose null mask this page's leaf writes. Null for a flat or required page.
   int32_t* level_null_counts{};
   // Negative until the producer runs; the page's valid count afterwards.
   int32_t nz_count{not_yet_produced};

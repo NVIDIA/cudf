@@ -438,6 +438,11 @@
         "io/parquet_test.cpp"
       ]
     },
+    "GB300_REPRO_TEST": {
+      "srcs": [
+        "io/gb300_repro_test.cpp"
+      ]
+    },
     "PARQUET_READER_TEST": {
       "srcs": [
         "io/experimental/parquet_footer_facade_test.cpp",

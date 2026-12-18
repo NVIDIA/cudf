@@ -22,7 +22,9 @@
 
 namespace cudf::io::arrow_ipc::flatbuf {
 struct Message;
-}
+enum MessageHeader : uint8_t;
+enum MetadataVersion : int16_t;
+}  // namespace cudf::io::arrow_ipc::flatbuf
 
 namespace cudf::io::feather::detail {
 
@@ -70,11 +72,37 @@ struct batch_message {
   buffer_range body;
 };
 
-// Keep the verified messages alive while the read plan references them.
+struct block_range {
+  buffer_range metadata;
+  buffer_range body;
+};
+
+// Retain only the group containing the requested message. A reader that switches
+// paths can reuse the current group or restart from the footer's block offsets.
+class batch_messages {
+ public:
+  batch_messages(datasource& source,
+                 std::vector<block_range> blocks,
+                 arrow_ipc::flatbuf::MessageHeader header,
+                 arrow_ipc::flatbuf::MetadataVersion version);
+
+  [[nodiscard]] std::size_t size() const { return _blocks.size(); }
+  // The returned message is valid until the next group is loaded.
+  [[nodiscard]] batch_message at(std::size_t index) const;
+
+ private:
+  datasource& _source;
+  std::vector<block_range> _blocks;
+  arrow_ipc::flatbuf::MessageHeader _header;
+  arrow_ipc::flatbuf::MetadataVersion _version;
+  mutable std::size_t _first{};
+  mutable std::vector<std::unique_ptr<uint8_t[]>> _storage;
+  mutable std::vector<batch_message> _messages;
+};
+
 struct batch_metadata {
-  std::vector<std::unique_ptr<uint8_t[]>> storage;
-  std::vector<batch_message> dictionaries;
-  std::vector<batch_message> records;
+  batch_messages dictionaries;
+  batch_messages records;
 };
 
 batch_metadata read_batch_metadata(datasource& source, file_footer const& file);

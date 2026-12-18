@@ -29,6 +29,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <span>
@@ -43,6 +44,9 @@ using cudf::io::feather_reader_options;
 using cudf::io::read_feather;
 
 struct FeatherReaderTest : cudf::test::BaseFixtureWithHarness {};
+
+auto const temp_env = static_cast<cudf::test::TempDirTestEnvironment*>(
+  ::testing::AddGlobalTestEnvironment(new cudf::test::TempDirTestEnvironment));
 
 using cudf::test::feather::append_uint32;
 
@@ -192,6 +196,169 @@ TEST_F(FeatherReaderTest, ProjectsBooleanColumnsAcrossBatches)
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_b, result.tbl->view().column(0));
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_a, result.tbl->view().column(1));
   }
+}
+
+TEST_F(FeatherReaderTest, ProjectsColumnFromPyArrowFile)
+{
+  // Generated with PyArrow 20.0.0 independently of the reader's IPC definitions.
+  // table = pa.table({"id": [1, 2, 3], "value": pa.array([17, None, -9], pa.int32()),
+  //                   "flag": [True, False, True]})
+  // feather.write_feather(table, path, compression="uncompressed", version=2)
+  static constexpr uint8_t data[]{
+    65,  82,  82,  79,  87,  49,  0,   0,   255, 255, 255, 255, 224, 0,   0,   0,   16,  0,   0,
+    0,   0,   0,   10,  0,   12,  0,   6,   0,   5,   0,   8,   0,   10,  0,   0,   0,   0,   1,
+    4,   0,   12,  0,   0,   0,   8,   0,   8,   0,   0,   0,   4,   0,   8,   0,   0,   0,   4,
+    0,   0,   0,   3,   0,   0,   0,   120, 0,   0,   0,   52,  0,   0,   0,   4,   0,   0,   0,
+    164, 255, 255, 255, 0,   0,   1,   6,   16,  0,   0,   0,   28,  0,   0,   0,   4,   0,   0,
+    0,   0,   0,   0,   0,   4,   0,   0,   0,   102, 108, 97,  103, 0,   0,   0,   0,   4,   0,
+    4,   0,   4,   0,   0,   0,   208, 255, 255, 255, 0,   0,   1,   2,   16,  0,   0,   0,   24,
+    0,   0,   0,   4,   0,   0,   0,   0,   0,   0,   0,   5,   0,   0,   0,   118, 97,  108, 117,
+    101, 0,   0,   0,   196, 255, 255, 255, 0,   0,   0,   1,   32,  0,   0,   0,   16,  0,   20,
+    0,   8,   0,   6,   0,   7,   0,   12,  0,   0,   0,   16,  0,   16,  0,   0,   0,   0,   0,
+    1,   2,   16,  0,   0,   0,   28,  0,   0,   0,   4,   0,   0,   0,   0,   0,   0,   0,   2,
+    0,   0,   0,   105, 100, 0,   0,   8,   0,   12,  0,   8,   0,   7,   0,   8,   0,   0,   0,
+    0,   0,   0,   1,   64,  0,   0,   0,   0,   0,   0,   0,   255, 255, 255, 255, 232, 0,   0,
+    0,   20,  0,   0,   0,   0,   0,   0,   0,   12,  0,   22,  0,   6,   0,   5,   0,   8,   0,
+    12,  0,   12,  0,   0,   0,   0,   3,   4,   0,   24,  0,   0,   0,   56,  0,   0,   0,   0,
+    0,   0,   0,   0,   0,   10,  0,   24,  0,   12,  0,   4,   0,   8,   0,   10,  0,   0,   0,
+    124, 0,   0,   0,   16,  0,   0,   0,   3,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    0,   6,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   24,  0,   0,   0,   0,   0,   0,   0,   24,
+    0,   0,   0,   0,   0,   0,   0,   1,   0,   0,   0,   0,   0,   0,   0,   32,  0,   0,   0,
+    0,   0,   0,   0,   12,  0,   0,   0,   0,   0,   0,   0,   48,  0,   0,   0,   0,   0,   0,
+    0,   0,   0,   0,   0,   0,   0,   0,   0,   48,  0,   0,   0,   0,   0,   0,   0,   1,   0,
+    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   3,   0,   0,   0,   3,   0,   0,   0,   0,
+    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   3,   0,   0,   0,   0,   0,   0,   0,
+    1,   0,   0,   0,   0,   0,   0,   0,   3,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    0,   0,   0,   0,   0,   1,   0,   0,   0,   0,   0,   0,   0,   2,   0,   0,   0,   0,   0,
+    0,   0,   3,   0,   0,   0,   0,   0,   0,   0,   5,   0,   0,   0,   0,   0,   0,   0,   17,
+    0,   0,   0,   0,   0,   0,   0,   247, 255, 255, 255, 0,   0,   0,   0,   5,   0,   0,   0,
+    0,   0,   0,   0,   255, 255, 255, 255, 0,   0,   0,   0,   16,  0,   0,   0,   12,  0,   20,
+    0,   6,   0,   8,   0,   12,  0,   16,  0,   12,  0,   0,   0,   0,   0,   4,   0,   56,  0,
+    0,   0,   40,  0,   0,   0,   4,   0,   0,   0,   1,   0,   0,   0,   240, 0,   0,   0,   0,
+    0,   0,   0,   240, 0,   0,   0,   0,   0,   0,   0,   56,  0,   0,   0,   0,   0,   0,   0,
+    0,   0,   0,   0,   0,   0,   0,   0,   8,   0,   8,   0,   0,   0,   4,   0,   8,   0,   0,
+    0,   4,   0,   0,   0,   3,   0,   0,   0,   120, 0,   0,   0,   52,  0,   0,   0,   4,   0,
+    0,   0,   164, 255, 255, 255, 0,   0,   1,   6,   16,  0,   0,   0,   28,  0,   0,   0,   4,
+    0,   0,   0,   0,   0,   0,   0,   4,   0,   0,   0,   102, 108, 97,  103, 0,   0,   0,   0,
+    4,   0,   4,   0,   4,   0,   0,   0,   208, 255, 255, 255, 0,   0,   1,   2,   16,  0,   0,
+    0,   24,  0,   0,   0,   4,   0,   0,   0,   0,   0,   0,   0,   5,   0,   0,   0,   118, 97,
+    108, 117, 101, 0,   0,   0,   196, 255, 255, 255, 0,   0,   0,   1,   32,  0,   0,   0,   16,
+    0,   20,  0,   8,   0,   6,   0,   7,   0,   12,  0,   0,   0,   16,  0,   16,  0,   0,   0,
+    0,   0,   1,   2,   16,  0,   0,   0,   28,  0,   0,   0,   4,   0,   0,   0,   0,   0,   0,
+    0,   2,   0,   0,   0,   105, 100, 0,   0,   8,   0,   12,  0,   8,   0,   7,   0,   8,   0,
+    0,   0,   0,   0,   0,   1,   64,  0,   0,   0,   8,   1,   0,   0,   65,  82,  82,  79,  87,
+    49};
+  auto const filename = temp_env->get_temp_filepath("pyarrow.feather");
+  std::ofstream file(filename, std::ios::binary);
+  file.write(reinterpret_cast<char const*>(data), sizeof(data));
+  file.close();
+  ASSERT_TRUE(file.good());
+
+  auto const options =
+    feather_reader_options::builder(cudf::io::source_info{filename}).columns({"value"}).build();
+  auto const result = read_feather(options, stream(), resources());
+  ASSERT_EQ(result.tbl->num_columns(), 1);
+  ASSERT_EQ(result.metadata.schema_info.size(), 1);
+  auto const& field = result.metadata.schema_info.front();
+  EXPECT_EQ(field.name, "value");
+  EXPECT_EQ(field.is_nullable, true);
+  auto const column = result.tbl->view().column(0);
+  EXPECT_EQ(column.type().id(), cudf::type_id::INT32);
+  EXPECT_EQ(column.null_count(), 1);
+  cudf::test::fixed_width_column_wrapper<int32_t> const expected{{17, 0, -9}, {true, false, true}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, column);
+}
+
+TEST_F(FeatherReaderTest, ProjectsOnlyRequestedColumn)
+{
+  auto const input = cudf::test::feather::make_boolean_file();
+  auto const options =
+    feather_reader_options::builder(cudf::io::source_info(cudf::host_span<uint8_t const>{input}))
+      .columns({"b"})
+      .build();
+  auto const result = read_feather(options, stream(), resources());
+  ASSERT_EQ(result.tbl->num_columns(), 1);
+  ASSERT_EQ(result.metadata.schema_info.size(), 1);
+  EXPECT_EQ(result.metadata.schema_info.front().name, "b");
+  std::vector<int> values(40, 1);
+  cudf::test::fixed_width_column_wrapper<bool> const expected(values.begin(), values.end());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result.tbl->view().column(0));
+}
+
+TEST_F(FeatherReaderTest, ReadsUnalignedHostInputAndLegacyMessages)
+{
+  for (bool legacy : {false, true}) {
+    auto const file = cudf::test::feather::make_boolean_file(40, legacy);
+    std::vector<uint8_t> storage{0};
+    storage.insert(storage.end(), file.begin(), file.end());
+    auto const options =
+      feather_reader_options::builder(
+        cudf::io::source_info(cudf::host_span<uint8_t const>{storage.data() + 1, file.size()}))
+        .build();
+    auto const result = read_feather(options, stream(), resources());
+    EXPECT_EQ(result.tbl->num_rows(), 40);
+    ASSERT_EQ(result.tbl->num_columns(), 2);
+    EXPECT_EQ(result.tbl->view().column(0).null_count(), 2);
+  }
+}
+
+TEST_F(FeatherReaderTest, RejectsOnlyAmbiguousProjections)
+{
+  auto const schema = [](flatbuffers::FlatBufferBuilder& builder) {
+    auto const type  = ipc::CreateInt(builder, 32, true);
+    auto const field = [&](char const* name) {
+      return ipc::CreateField(
+        builder, builder.CreateString(name), false, ipc::Type_Int, type.Union());
+    };
+    std::array const fields{field("x"), field("x"), field("y")};
+    return ipc::CreateSchema(
+      builder, ipc::Endianness_Little, builder.CreateVector(fields.data(), fields.size()));
+  };
+  cudf::test::feather::record_batch batch{
+    1, {{1, 0}, {1, 0}, {1, 0}}, {{0, 0}, {0, 4}, {8, 0}, {8, 4}, {16, 0}, {16, 4}}, {}};
+  for (int i = 1; i <= 3; ++i) {
+    append_uint32(batch.body, i);
+    append_uint32(batch.body, 0);
+  }
+  auto const input  = cudf::test::feather::make_file(schema, {&batch, 1});
+  auto const source = cudf::io::source_info(cudf::host_span<uint8_t const>{input});
+  auto const all =
+    read_feather(feather_reader_options::builder(source).build(), stream(), resources());
+  ASSERT_EQ(all.tbl->num_columns(), 3);
+  for (int i = 0; i < 3; ++i) {
+    cudf::test::fixed_width_column_wrapper<int32_t> const expected{i + 1};
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, all.tbl->view().column(i));
+  }
+  auto const selected = read_feather(
+    feather_reader_options::builder(source).columns({"y"}).build(), stream(), resources());
+  ASSERT_EQ(selected.tbl->num_columns(), 1);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(all.tbl->view().column(2), selected.tbl->view().column(0));
+  auto const ambiguous = feather_reader_options::builder(source).columns({"x"}).build();
+  EXPECT_THAT(
+    [&] { read_feather(ambiguous, stream(), resources()); },
+    ::testing::ThrowsMessage<cudf::logic_error>(::testing::HasSubstr("Ambiguous Feather column")));
+}
+
+TEST_F(FeatherReaderTest, ReadsAcrossMetadataGroups)
+{
+  auto const schema = [](flatbuffers::FlatBufferBuilder& builder) {
+    auto const type = ipc::CreateInt(builder, 32, true);
+    auto const field =
+      ipc::CreateField(builder, builder.CreateString("a"), false, ipc::Type_Int, type.Union());
+    return ipc::CreateSchema(builder, ipc::Endianness_Little, builder.CreateVector(&field, 1));
+  };
+  // Empty batches exercise multiple metadata groups without launching a kernel per batch.
+  std::vector<cudf::test::feather::record_batch> batches(
+    1024, cudf::test::feather::record_batch{0, {{0, 0}}, {{0, 0}, {0, 0}}, {}});
+  batches.push_back({1, {{1, 0}}, {{0, 0}, {0, 4}}, {42, 0, 0, 0, 0, 0, 0, 0}});
+  auto const input = cudf::test::feather::make_file(schema, batches);
+  auto const options =
+    feather_reader_options::builder(cudf::io::source_info(cudf::host_span<uint8_t const>{input}))
+      .build();
+  auto const result = read_feather(options, stream(), resources());
+  cudf::test::fixed_width_column_wrapper<int32_t> const expected{42};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result.tbl->view().column(0));
 }
 
 TEST_F(FeatherReaderTest, RejectsShortDataReads)

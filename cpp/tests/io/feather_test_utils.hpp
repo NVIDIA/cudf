@@ -34,7 +34,9 @@ struct record_batch {
 };
 
 template <typename SchemaBuilder>
-std::vector<uint8_t> make_file(SchemaBuilder build_schema, std::span<record_batch const> batches)
+std::vector<uint8_t> make_file(SchemaBuilder build_schema,
+                               std::span<record_batch const> batches,
+                               bool legacy_prefix = false)
 {
   constexpr std::array<uint8_t, 6> magic{'A', 'R', 'R', 'O', 'W', '1'};
   std::vector<uint8_t> output(magic.begin(), magic.end());
@@ -42,11 +44,11 @@ std::vector<uint8_t> make_file(SchemaBuilder build_schema, std::span<record_batc
 
   auto append_message = [&](flatbuffers::FlatBufferBuilder const& builder) {
     auto const padded_size = (builder.GetSize() + 7) & ~size_t{7};
-    append_uint32(output, 0xffffffff);
-    append_uint32(output, padded_size);
+    if (!legacy_prefix) { append_uint32(output, 0xffffffff); }
+    append_uint32(output, padded_size + (legacy_prefix ? 4 : 0));
     output.insert(
       output.end(), builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
-    output.resize(output.size() + padded_size - builder.GetSize(), 0);
+    output.resize(output.size() + padded_size - builder.GetSize() + (legacy_prefix ? 4 : 0), 0);
     return padded_size + 8;
   };
 
@@ -87,7 +89,7 @@ std::vector<uint8_t> make_file(SchemaBuilder build_schema, std::span<record_batc
 }
 
 // Start the final batch partway through a validity word.
-inline std::vector<uint8_t> make_boolean_file(int64_t total_rows = 40)
+inline std::vector<uint8_t> make_boolean_file(int64_t total_rows = 40, bool legacy_prefix = false)
 {
   auto const schema = [](flatbuffers::FlatBufferBuilder& builder) {
     auto const boolean = ipc::CreateBool(builder);
@@ -113,7 +115,7 @@ inline std::vector<uint8_t> make_boolean_file(int64_t total_rows = 40)
     return batch;
   };
   std::array const batches{make_batch(0), make_batch(19), make_batch(total_rows - 19)};
-  return make_file(schema, batches);
+  return make_file(schema, batches, legacy_prefix);
 }
 
 }  // namespace cudf::test::feather

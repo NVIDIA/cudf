@@ -2989,16 +2989,33 @@ def test_concat_iterator_inputs(wrapper, ignore_index):
 )
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("compatible", [False, True])
-def test_concat_zoned_and_all_null_naive(reverse, compatible):
+@pytest.mark.parametrize("ignore_index", [False, True])
+def test_concat_zoned_and_all_null_naive(reverse, compatible, ignore_index):
     when = pd.Timestamp("2024-05-13 12:00:00", tz="America/New_York")
     parts = [pd.Series([when]), pd.Series([pd.NaT])]
     target_dtype = parts[0].dtype
     if reverse:
         parts.reverse()
     with cudf.option_context("mode.pandas_compatible", compatible):
-        result = cudf.concat([cudf.from_pandas(part) for part in parts])
-    expected = pd.concat(parts).astype(target_dtype)
-    assert_eq(result, expected)
+        result = cudf.concat(
+            [cudf.from_pandas(part) for part in parts],
+            ignore_index=ignore_index,
+        )
+    expected = pd.concat(parts, ignore_index=ignore_index)
+    assert_eq(result, expected.astype(target_dtype))
+    assert result.min() == expected.min() == when
+    assert result.max() == expected.max() == when
+
+
+def test_concat_same_timezone():
+    parts = [
+        pd.Series([stamp])
+        for stamp in pd.date_range("2024", periods=2, tz="UTC")
+    ]
+    result = cudf.concat(
+        [cudf.from_pandas(part) for part in parts], ignore_index=True
+    )
+    assert_eq(result, pd.concat(parts, ignore_index=True))
 
 
 def test_concat_zoned_and_all_null_categorical():

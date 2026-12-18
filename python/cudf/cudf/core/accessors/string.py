@@ -23,11 +23,12 @@ from cudf.api.types import (
     is_scalar,
     is_string_dtype,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.accessors.base_accessor import BaseAccessor
 from cudf.core.accessors.lists import ListMethods
 from cudf.core.column.column import ColumnBase, as_column, column_empty
 from cudf.core.dtypes import ListDtype
-from cudf.errors import MixedTypeError
+from cudf.errors import MixedTypeError, _PandasArgumentError
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     can_convert_to_column,
@@ -38,7 +39,7 @@ _ARROW_HAS_UNICODE_DIGIT = Version(pa.__version__) >= Version("21")
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from cudf._typing import ColumnLike
+    from cudf._typing import ColumnLike, NoDefault
     from cudf.core.column.string import StringColumn
     from cudf.core.dataframe import DataFrame
     from cudf.core.index import Index
@@ -700,7 +701,8 @@ class StringMethods(BaseAccessor):
         expand : bool, default True
             If True, return DataFrame with one column per capture group.
             If False, return a Series/Index if there is one capture group or
-            DataFrame if there are multiple capture groups.
+            DataFrame if there are multiple capture groups in a Series.
+            For an Index, ``expand=False`` requires one capture group.
 
         Returns
         -------
@@ -985,6 +987,16 @@ class StringMethods(BaseAccessor):
             raise MixedTypeError(
                 "cuDF cannot preserve explicit pd.NA in object string predicate "
                 "results in mode.pandas_compatible"
+            )
+        if (
+            regex
+            and isinstance(pat, str)
+            and re.search(r"(?<!\\)(?:\\\\)*\\[uUN]", pat)
+        ):
+            # libcudf does not interpret Python's Unicode escape syntax.
+            re.compile(pat)
+            raise NotImplementedError(
+                "Unicode regex escapes require Python regex matching"
             )
 
         if is_scalar(pat):
@@ -2708,6 +2720,32 @@ class StringMethods(BaseAccessor):
             )
         )
 
+    def _split_expanded(
+        self, pat: str, n: int, regex: bool | None, *, reverse: bool
+    ) -> dict[int, StringColumn]:
+        if self._column.is_all_null:
+            if (
+                PANDAS_GE_31
+                and not len(self._column)
+                and isinstance(self._column.dtype, pd.ArrowDtype)
+                and isinstance(self._parent, cudf.Series)
+            ):
+                return {}
+            return {0: self._column.copy()}
+
+        if regex is True:
+            split_re = (
+                self._column.rsplit_re if reverse else self._column.split_re
+            )
+            data = split_re(pat, n)
+        else:
+            split = self._column.rsplit if reverse else self._column.split
+            data = split(
+                plc.Scalar.from_py(pat, dtype=plc.DataType(plc.TypeId.STRING)),
+                n,
+            )
+        return {} if len(data) == 1 and data[0].is_all_null else data
+
     def split(
         self,
         pat: str | None = None,
@@ -2866,22 +2904,7 @@ class StringMethods(BaseAccessor):
                     "cuDF cannot match pandas empty Index split results "
                     "with expand=True in mode.pandas_compatible"
                 )
-            elif self._column.is_all_null:
-                result_table = {0: self._column.copy()}
-            else:
-                if regex is True:
-                    data = self._column.split_re(pat, n)
-                else:
-                    data = self._column.split(
-                        plc.Scalar.from_py(
-                            pat, dtype=plc.DataType(plc.TypeId.STRING)
-                        ),
-                        n,
-                    )
-                if len(data) == 1 and data[0].is_all_null:
-                    result_table = {}
-                else:
-                    result_table = data
+            result_table = self._split_expanded(pat, n, regex, reverse=False)
         else:
             self._check_pandas_list_result()
             if regex is True:
@@ -3047,22 +3070,7 @@ class StringMethods(BaseAccessor):
 
         result_table: StringColumn | dict[int, StringColumn]
         if expand:
-            if self._column.is_all_null:
-                result_table = {0: self._column.copy()}
-            else:
-                if regex is True:
-                    data = self._column.rsplit_re(pat, n)
-                else:
-                    data = self._column.rsplit(
-                        plc.Scalar.from_py(
-                            pat, dtype=plc.DataType(plc.TypeId.STRING)
-                        ),
-                        n,
-                    )
-                if len(data) == 1 and data[0].is_all_null:
-                    result_table = {}
-                else:
-                    result_table = data
+            result_table = self._split_expanded(pat, n, regex, reverse=True)
         else:
             self._check_pandas_list_result()
             if regex is True:
@@ -3193,23 +3201,7 @@ class StringMethods(BaseAccessor):
             value is set.
 
         """
-        if expand is not True:
-            raise NotImplementedError(
-                "`expand=False` is currently not supported"
-            )
-
-        if sep is None:
-            sep = " "
-        if not isinstance(sep, str):
-            raise TypeError(
-                f"sep should be a string, but got {type(sep).__name__}"
-            )
-        return self._return_or_inplace(
-            self._column.partition(
-                plc.Scalar.from_py(sep, dtype=plc.DataType(plc.TypeId.STRING)),
-            ),
-            expand=expand,
-        )
+        return self._partition(sep, expand, reverse=False)
 
     def rpartition(
         self, sep: str = " ", expand: bool = True
@@ -3265,6 +3257,11 @@ class StringMethods(BaseAccessor):
                     ('Y', ' ', '999')],
                    )
         """
+        return self._partition(sep, expand, reverse=True)
+
+    def _partition(
+        self, sep: str, expand: bool, *, reverse: bool
+    ) -> Series | Index:
         if expand is not True:
             raise NotImplementedError(
                 "`expand=False` is currently not supported"
@@ -3276,8 +3273,22 @@ class StringMethods(BaseAccessor):
             raise TypeError(
                 f"sep should be a string, but got {type(sep).__name__}"
             )
+        if (
+            PANDAS_GE_31
+            and isinstance(self._column.dtype, pd.ArrowDtype)
+            and isinstance(self._parent, cudf.Series)
+            and self._column.is_all_null
+        ):
+            # Only partition validates the separator before skipping nulls.
+            if not reverse and not sep:
+                raise ValueError("empty separator")
+            data = {0: self._column.copy()} if len(self._column) else {}
+            return self._return_or_inplace(data, expand=expand)
+        partition = (
+            self._column.rpartition if reverse else self._column.partition
+        )
         return self._return_or_inplace(
-            self._column.rpartition(
+            partition(
                 plc.Scalar.from_py(sep, dtype=plc.DataType(plc.TypeId.STRING)),
             ),
             expand=expand,
@@ -4372,7 +4383,8 @@ class StringMethods(BaseAccessor):
 
         new_col: ColumnBase = self._column.find(method, sub, start, end)
         if (
-            isinstance(self._column.dtype, pd.ArrowDtype)
+            not PANDAS_GE_31
+            and isinstance(self._column.dtype, pd.ArrowDtype)
             and new_col.is_all_null
         ):
             # Pandas infers Arrow's null dtype when no positions are present.
@@ -4598,7 +4610,7 @@ class StringMethods(BaseAccessor):
     def match(
         self,
         pat: str,
-        case: bool = True,
+        case: bool | NoDefault = no_default,
         flags: int = 0,
         na=no_default,
     ) -> Series | Index:
@@ -4649,7 +4661,19 @@ class StringMethods(BaseAccessor):
             The `flags` parameter currently only supports re.DOTALL,
             re.MULTILINE and re.IGNORECASE.
         """
-        if case is not True:
+        if PANDAS_GE_31 and case is not no_default:
+            if isinstance(pat, re.Pattern):
+                if case != (not bool(pat.flags & re.IGNORECASE)):
+                    raise _PandasArgumentError(
+                        "Cannot both specify 'case' and pass a compiled "
+                        "regexp object with conflicting case-sensitivity"
+                    )
+            elif case and flags & re.IGNORECASE:
+                raise _PandasArgumentError(
+                    "Cannot both specify case=True and pass 'flags' "
+                    "containing re.IGNORECASE"
+                )
+        if case is not no_default and case is not True:
             raise NotImplementedError("`case` parameter is not yet supported")
         if isinstance(pat, re.Pattern):
             if flags:

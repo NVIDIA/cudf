@@ -2629,7 +2629,11 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
         # Check if size is less than base buffer size
         # Note: Some dtypes (like CategoricalDtype) don't have itemsize
-        if self.data is not None and hasattr(self.dtype, "itemsize"):
+        if (
+            self.data is not None
+            and hasattr(self.dtype, "itemsize")
+            and self.dtype.itemsize > 0
+        ):
             base_size_elements = self.data.size // self.dtype.itemsize
             if self.size < base_size_elements:
                 return True

@@ -1042,6 +1042,13 @@ class DatetimeColumn(TemporalBaseColumn):
         result._local_time = localized
         return result
 
+    def _with_timezone(self, dtype: pd.DatetimeTZDtype) -> DatetimeTZColumn:
+        """Attach a time zone to ticks that are already expressed in UTC."""
+        with self.access(mode="read", scope="internal"):
+            return cast(
+                "DatetimeTZColumn", ColumnBase.create(self.plc_column, dtype)
+            )
+
     def tz_convert(self, tz: str | None) -> DatetimeColumn:
         raise TypeError(
             "Cannot convert tz-naive timestamps, use tz_localize to localize"
@@ -1162,7 +1169,8 @@ class DatetimeTZColumn(DatetimeColumn):
         self, dtype: pd.ArrowDtype | pd.DatetimeTZDtype
     ) -> DatetimeColumn:
         if isinstance(dtype, pd.DatetimeTZDtype):
-            dtype = get_compatible_timezone(dtype)
+            if self.tz != dtype.tz:
+                dtype = get_compatible_timezone(dtype)
             if dtype.unit != self.time_unit:
                 casted_plc = (
                     super()

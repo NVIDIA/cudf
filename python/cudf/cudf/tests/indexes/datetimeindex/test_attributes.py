@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import zoneinfo
+
 import numpy as np
 import pandas as pd
 import pandas._testing as tm
@@ -298,3 +300,47 @@ def test_datetimeindex_inferred_type(dates):
     gidx = cudf.DatetimeIndex(dates)
     pidx = pd.DatetimeIndex(dates)
     assert_eq(gidx.inferred_type, pidx.inferred_type)
+
+
+@pytest.mark.parametrize("zone", ["UTC", "US/Eastern", "Europe/Berlin"])
+def test_datetime_equals_requires_matching_timezone(zone):
+    source = pd.date_range("2024-10-30", periods=3, tz="US/Eastern")
+    source = pd.DatetimeIndex(source, freq=None)
+    other = source.tz_convert(zone)
+    with cudf.option_context("mode.pandas_compatible", True):
+        left, right = cudf.from_pandas(source), cudf.from_pandas(other)
+        assert left.equals(right) == source.equals(other)
+        assert right.equals(left) == other.equals(source)
+
+
+@pytest.mark.parametrize("tz", [None, "UTC", "US/Eastern"])
+def test_datetime_equals_mixed_resolution(tz):
+    index = pd.date_range("2024", periods=3, tz=tz).take([0, 1, 1, 2])
+    left = pd.Series(range(4), index=index.as_unit("s"))
+    right = pd.Series(range(4), index=index.as_unit("ms"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        lhs = cudf.Series(range(4), index=cudf.from_pandas(left.index))
+        rhs = cudf.Series(range(4), index=cudf.from_pandas(right.index))
+        assert lhs.index.equals(rhs.index)
+        assert rhs.index.equals(lhs.index)
+        # Equal duplicate axes align positionally, without a Cartesian join.
+        pd.testing.assert_series_equal((lhs + rhs).to_pandas(), left + right)
+
+
+def test_utc_dtype_identity_preserved_in_pandas_mode():
+    source = pd.DatetimeIndex(["2020-01-01", None], tz="UTC")
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DatetimeIndex(source)
+        assert actual.dtype.tz is source.dtype.tz
+        assert actual[0].tz is source[0].tz
+        assert actual.mean() == source.mean()
+
+
+def test_datetime_equals_equivalent_utc():
+    source = pd.DatetimeIndex(["2020-01-01", None], tz="UTC")
+    other = source.tz_convert(zoneinfo.ZoneInfo("UTC"))
+    left, right = cudf.from_pandas(source), cudf.from_pandas(other)
+    assert left.tz is source.tz
+    assert right.tz is other.tz
+    assert left.equals(right) == source.equals(other)
+    assert right.equals(left) == other.equals(source)

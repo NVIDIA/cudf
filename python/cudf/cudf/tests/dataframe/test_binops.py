@@ -732,3 +732,147 @@ def test_binop_dot_nullable_extension_dtype_with_nulls_not_supported(
         other = cudf.Series([1, None], index=["a", "b"], dtype="Int32")
     with pytest.raises(NotImplementedError, match="nullable extension"):
         df.dot(other)
+
+
+@pytest.mark.parametrize("right_zone", ["US/Eastern", "Europe/Moscow"])
+def test_frame_arithmetic_aligns_aware_timezones(right_zone):
+    index = pd.date_range("2024-03-09", periods=4, freq="24h", tz="US/Eastern")
+    left = pd.DataFrame(
+        {"a": [0, 1, 2, 3]}, index=pd.DatetimeIndex(index, freq=None)
+    )
+    right = left.tz_convert(right_zone)
+    with cudf.option_context("mode.pandas_compatible", True):
+        lhs = cudf.from_pandas(left)
+        rhs = cudf.from_pandas(right)
+        for result, expected in (
+            (lhs + rhs, left + right),
+            (rhs + lhs, right + left),
+        ):
+            assert result.index.tz is expected.index.tz
+            pd.testing.assert_frame_equal(result.to_pandas(), expected)
+        assert str(lhs.index.tz) == "US/Eastern"
+        assert str(rhs.index.tz) == right_zone
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_duplicate_mixed_zone_join_preserves_timestamp_resolution(
+    reverse, empty
+):
+    coarse = pd.DatetimeIndex(["2024-01-01"] * 2, dtype="datetime64[s, UTC]")
+    fine = pd.DatetimeIndex(
+        ["2024-01-01", "2024-01-01 00:00:00.500"],
+        dtype="datetime64[ms, UTC]",
+    ).tz_convert("Europe/Paris")
+    if empty:
+        fine = fine[:0]
+    coarse_frame = pd.DataFrame({"x": [1, 2]}, index=coarse)
+    fine_frame = pd.DataFrame({"x": range(len(fine))}, index=fine)
+    left, right = (
+        (fine_frame, coarse_frame) if reverse else (coarse_frame, fine_frame)
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(left) + cudf.from_pandas(right)
+    pd.testing.assert_frame_equal(result.to_pandas(), left + right)
+
+
+@pytest.mark.parametrize("freq", ["h", "24h", "D"])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("split", [True, False])
+def test_mixed_zone_join_preserves_tick(freq, reverse, split):
+    index = pd.date_range("2024-03-09", periods=4, freq=freq, tz="US/Eastern")
+    if reverse:
+        index = index[::-1]
+    left = pd.DataFrame({"a": range(4)}, index=index.as_unit("s"))
+    right = pd.DataFrame(
+        {"a": range(4)}, index=index.as_unit("ms").tz_convert("Europe/Paris")
+    )
+    if split:
+        left, right = left.iloc[:2], right.iloc[2:]
+    result = cudf.from_pandas(left) + cudf.from_pandas(right)
+    expected = left + right
+    assert result.index.freq == expected.index.freq
+    pd.testing.assert_frame_equal(result.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize("matched", [False, True])
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_mixed_zone_integer_alignment(series, matched, pandas_compatible):
+    index = pd.DatetimeIndex(["2024-01-01", "2024-01-01 01:00"], tz="UTC")
+    left = pd.DataFrame({"a": [120]}, index=index[:1], dtype="int8")
+    right = pd.DataFrame(
+        {"a": [120, 0]}, index=index.tz_convert("Europe/Paris"), dtype="int8"
+    )
+    if matched:
+        right = right.iloc[:1]
+    if series:
+        left, right = left["a"], right["a"]
+    lhs, rhs = cudf.from_pandas(left), cudf.from_pandas(right)
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        result = lhs + rhs
+        if pandas_compatible or matched:
+            expected = left + right
+            assert_eq(result, expected)
+        else:
+            assert (result if series else result["a"]).dtype == np.dtype(
+                "int8"
+            )
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("series", [False, True])
+def test_mixed_zone_interleaved_ticks(descending, series):
+    index = pd.date_range("2024", periods=4, freq="h", tz="Europe/London")
+    if descending:
+        index = index[::-1]
+    left = pd.DataFrame({"a": [1, 2]}, index=index[::2])
+    right = pd.DataFrame(
+        {"a": [3, 4]}, index=index[1::2].tz_convert("Europe/Paris")
+    )
+    if series:
+        left, right = left["a"], right["a"]
+    result = cudf.from_pandas(left) + cudf.from_pandas(right)
+    expected = left + right
+    assert result.index.freq == expected.index.freq
+    assert_eq(result, expected, check_dtype=False)
+
+
+@pytest.mark.parametrize(
+    "left_order,right_order",
+    [
+        ([0], [1]),
+        ([4, 0], [1]),
+        ([0, 1], [0]),
+        ([0, 1], [1, 2]),
+        ([0, 1, 1, 2], [0, 1, 1, 2]),
+        ([0, 1, 1, 2], [2, 1, 3, 1]),
+        ([], [2, 1, 1]),
+        ([0, 0, 4], [0, 1, 4]),
+        ([4, 1, 4], []),
+        ([1, 3, 0, 2], [1, 3, 0, 2]),
+        ([3, 2, 1, 0], [3, 2, 1, 0]),
+    ],
+)
+@pytest.mark.parametrize("series", [False, True])
+def test_irregular_mixed_timezone_arithmetic(left_order, right_order, series):
+    idx = pd.date_range("2024-03-09", periods=4, freq="24h", tz="US/Eastern")
+    if 4 in left_order or 4 in right_order:
+        idx = idx.insert(len(idx), pd.NaT)
+    left = pd.DataFrame(
+        {"a": range(len(left_order))},
+        index=idx.take(left_order).rename("left"),
+    )
+    right = pd.DataFrame(
+        {"a": np.arange(len(right_order)) * 10},
+        index=idx.take(right_order)
+        .tz_convert("Europe/Moscow")
+        .rename("right"),
+    )
+    # Isolate alignment from frequency inference on empty or reversed takes.
+    left.index.freq = right.index.freq = None
+    if series:
+        left, right = left["a"], right["a"]
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(left) + cudf.from_pandas(right)
+        assert_eq(result, left + right)

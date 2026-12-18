@@ -138,6 +138,27 @@ def test_loc_range_extension_integer_and_boolean_labels(label):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("key", [(1, "x"), 1])
+def test_loc_append_preserves_dtype_warning_write(monkeypatch, key):
+    frame = cudf.DataFrame({"other": [0], "x": [1]})
+    seen = []
+
+    def on_warning(message, *args, **kwargs):
+        if "incompatible dtype" in str(message):
+            seen.append(str(message))
+            frame.at[0, "other"] = 7
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", on_warning)
+        frame.loc[key] = [2, 1.5] if key == 1 else 1.5
+
+    assert len(seen) == 1
+    assert frame.at[0, "other"] == 7
+    assert frame.at[1, "x"] == 1.5
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
 def test_series_loc_append_rechecks_row_created_by_warning(monkeypatch):
     series = cudf.Series([1])
     seen = []
@@ -239,6 +260,43 @@ def test_loc_expansion_old_null_still_warns():
     assert series.to_arrow().to_pylist() == [1, None]
 
 
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_loc_warning_handler_adds_columns(monkeypatch):
+    frame = cudf.DataFrame({"a": [1]})
+
+    def add_column(*args, **kwargs):
+        if len(frame.columns) > 2:
+            pytest.fail("repeated expansion warning")
+        frame[len(frame.columns)] = 1
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", add_column)
+        frame.loc[1] = 1.5
+    assert len(frame.columns) == 2
+    assert frame.at[1, "a"] == 1.5
+
+
+def test_loc_append_keeps_writes_during_attrs_copy():
+    frame = cudf.DataFrame({"a": [1]})
+
+    class Callback:
+        def __deepcopy__(self, memo):
+            nonlocal count
+            count += 1
+            if count == 2:
+                frame["a"] = 7
+            return self
+
+    count = 0
+    frame.attrs["callback"] = Callback()
+    frame.loc[1] = [2]
+    assert frame._columns[0].to_arrow().to_pylist() == [
+        7 if count >= 2 else 1,
+        2,
+    ]
+
+
 @pytest.mark.parametrize("first", [False, True])
 def test_loc_append_ordered_categorical(first):
     if first and not PANDAS_GE_31:
@@ -328,6 +386,22 @@ def test_loc_new_wide_interval_column(left, size):
         assert pd.isna(converted.iloc[1])
 
 
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_loc_warning_hook_preserves_inplace_changes(monkeypatch):
+    series = cudf.Series([1])
+
+    def mutate(*args, **kwargs):
+        series.index.name = "new"
+        series.iloc[:] = 7
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", mutate)
+        series.loc[1] = 1.5
+    expected = pd.Series([7.0, 1.5], index=pd.RangeIndex(2, name="new"))
+    assert_eq(series, expected)
+
+
 @pytest.mark.parametrize("row", [0, 1])
 @pytest.mark.parametrize("values", [[], (), [1]])
 def test_loc_zero_columns_list_assignment(row, values):
@@ -358,6 +432,24 @@ def test_loc_wide_label_does_not_overwrite_narrow_index(label):
     assert series.to_arrow().to_pylist() == [1, 2]
 
 
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("value", [1.5, [1.5, 2.5]])
+def test_loc_warning_hook_creates_row_before_failed_overwrite(
+    monkeypatch, value
+):
+    frame = cudf.DataFrame({"a": [1.0], "b": [2]})
+
+    def insert_row(*args, **kwargs):
+        frame.loc[1] = [3.0, 4]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", insert_row)
+        with pytest.raises(TypeError, match="Invalid value"):
+            frame.loc[1] = value
+    assert_eq(frame, pd.DataFrame({"a": [1.0, 3.0], "b": [2, 4]}))
+
+
 def test_loc_expansion_with_column_iterator():
     expected = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
     actual = cudf.from_pandas(expected)
@@ -374,6 +466,24 @@ def test_loc_empty_interval_row():
     assert_eq(actual, expected)
 
 
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("box", [list, np.array, pd.Series])
+def test_loc_warning_handler_mutates_column_selector(monkeypatch, box):
+    frame = cudf.DataFrame({"a": [1], "b": [2]})
+    columns = box(["a"])
+
+    def change_column(*args, **kwargs):
+        columns[0] = "b"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", change_column)
+        frame.loc[1, columns] = 1.5
+
+    assert columns[0] == "b"
+    assert_eq(frame, pd.DataFrame({"a": [1.0, 1.5], "b": [2.0, np.nan]}))
+
+
 @pytest.mark.parametrize("width", [32, 64])
 @pytest.mark.parametrize("gap", [0, 1])
 def test_loc_range_extension_at_dtype_limit(width, gap):
@@ -383,6 +493,43 @@ def test_loc_range_extension_at_dtype_limit(width, gap):
         series.loc[np.uint64(stop + gap)] = 2
         assert series.index.dtype.kind in "iu"
         assert series.index.to_arrow().to_pylist() == [stop - 1, stop + gap]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_loc_warning_handler_mutates_values(monkeypatch):
+    frame = cudf.DataFrame({"a": [1]})
+    values = [1.5]
+
+    def change_value(*args, **kwargs):
+        values[0] = 2
+        frame.at[0, "a"] = 7
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", change_value)
+        frame.loc[1] = values
+    assert values == [2]
+    assert_eq(frame, pd.DataFrame({"a": [7.0, 1.5]}))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize(
+    "dtype,swap", [("int32", True), ("int64", True), ("int64", False)]
+)
+def test_loc_warning_handler_changes_promotion(monkeypatch, dtype, swap):
+    frame = cudf.DataFrame({"a": np.array([1], dtype=dtype), "b": [2.0]})
+
+    def change_dtypes(*args, **kwargs):
+        if swap:
+            frame["a"] = frame["a"].astype("float64")
+        frame["b"] = frame["b"].astype("int64")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", change_dtypes)
+        with pytest.raises(RuntimeError, match="dtype promotion"):
+            frame.loc[1] = [1.5, 2.5]
+    assert_eq(frame, pd.DataFrame({"a": [1.0] if swap else [1], "b": [2]}))
 
 
 @pytest.mark.parametrize("dtype", ["int64", "Int8", "UInt8"])
@@ -414,3 +561,47 @@ def test_loc_new_column_float32_index():
     for frame in (expected, actual):
         frame.loc[1.0 + 2**-25, "new"] = 7
     assert_eq(actual, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("mask", [True, False])
+@pytest.mark.parametrize("a,b", [("a", "b"), (True, False)])
+def test_loc_warning_handler_reorders_columns(monkeypatch, mask, a, b):
+    frame = cudf.DataFrame({a: [1], b: [2]})
+
+    def reorder(*args, **kwargs):
+        frame[a] = frame.pop(a)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", reorder)
+        if mask:
+            frame.loc[1, [True, False]] = 1.5
+        else:
+            frame.loc[1] = [1.5, 2.5]
+    assert_eq(
+        frame,
+        pd.DataFrame({b: [2.0, np.nan if mask else 2.5], a: [1.0, 1.5]}),
+    )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("removed", ["a", "b"])
+def test_loc_warning_handler_removes_column(monkeypatch, removed):
+    frame = cudf.DataFrame(
+        {"a": cudf.Series([1, None], dtype="int64"), "b": [2, 3]}
+    )
+
+    def remove(*args, **kwargs):
+        frame.pop(removed)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", remove)
+        if removed == "a":
+            with pytest.raises(RuntimeError, match="target columns"):
+                frame.loc[2, "a"] = 1.5
+            assert_eq(frame, pd.DataFrame({"b": [2, 3]}))
+        else:
+            frame.loc[2, "a"] = 1.5
+            assert frame["a"].to_arrow().to_pylist() == [1.0, None, 1.5]

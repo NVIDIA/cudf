@@ -277,8 +277,17 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
     // https://github.com/NVIDIA/cudf/blob/a8b25cd205dc5d04b9918dcb0b3abd6b8c4e4a74/cpp/src/io/parquet/reader_impl.cpp#L556-L569
     std::optional<std::vector<std::string>> filter_only_columns_names;
     if (options.get_filter().has_value() and select_column_names.has_value()) {
+      // Pandas index columns are always selected, so a filter on one must not read it again
+      auto skip_names = *select_column_names;
+      if (options.is_enabled_use_pandas_metadata()) {
+        std::ranges::move(_metadata->get_pandas_index_names(), std::back_inserter(skip_names));
+      }
       filter_only_columns_names = parquet::detail::get_column_names_in_expression(
-        options.get_filter(), *select_column_names, options, _extended_metadata->get_schema_tree());
+        options.get_filter(),
+        skip_names,
+        options,
+        _extended_metadata->get_schema_tree(),
+        get_column_path_resolver(options.is_enabled_case_sensitive_names()));
       _num_filter_only_columns = filter_only_columns_names->size();
     }
     std::tie(_input_columns, _output_buffers, _output_column_schemas) =
@@ -288,7 +297,11 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
     selection_options.ignore_missing_columns = false;
 
     _filter_columns_names = cudf::io::parquet::detail::get_column_names_in_expression(
-      options.get_filter(), {}, options, _extended_metadata->get_schema_tree());
+      options.get_filter(),
+      {},
+      options,
+      _extended_metadata->get_schema_tree(),
+      get_column_path_resolver(options.is_enabled_case_sensitive_names()));
     // Select only filter columns using the base `select_columns` method
     std::tie(_input_columns, _output_buffers, _output_column_schemas) =
       _extended_metadata->select_columns(_filter_columns_names, {}, selection_options);
@@ -296,7 +309,11 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
     // Ensure filter columns are already selected to be excluded from payload columns
     if (not _filter_columns_names.has_value() and options.get_filter().has_value()) {
       _filter_columns_names = cudf::io::parquet::detail::get_column_names_in_expression(
-        options.get_filter(), {}, options, _extended_metadata->get_schema_tree());
+        options.get_filter(),
+        {},
+        options,
+        _extended_metadata->get_schema_tree(),
+        get_column_path_resolver(options.is_enabled_case_sensitive_names()));
     }
     auto select_column_names = get_column_projection(options);
     std::tie(_input_columns, _output_buffers, _output_column_schemas) =
@@ -1086,11 +1103,12 @@ parquet_filter_normalizer hybrid_scan_reader_impl::build_normalized_expression(
 
   table_metadata metadata;
   populate_metadata(metadata);
-  auto expr_conv = parquet_filter_normalizer(options.get_filter(),
-                                             metadata,
-                                             _extended_metadata->get_schema_tree(),
-                                             options,
-                                             options.is_enabled_case_sensitive_names());
+  auto expr_conv =
+    parquet_filter_normalizer(options.get_filter(),
+                              metadata,
+                              _extended_metadata->get_schema_tree(),
+                              options,
+                              get_column_path_resolver(options.is_enabled_case_sensitive_names()));
   CUDF_EXPECTS(expr_conv.get_converted_expr().has_value(),
                "Columns names in filter expression must be convertible to index references");
   return expr_conv;

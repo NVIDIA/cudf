@@ -537,6 +537,9 @@ def dtype_to_pylibcudf_type(dtype: DtypeObj) -> plc.DataType:
         dtype = np.dtype("object")
     elif is_pandas_nullable_numpy_dtype(dtype):
         dtype = dtype.numpy_dtype  # type: ignore[union-attr]
+    # Device storage is always native, even when preserving a host dtype.
+    if isinstance(dtype, np.dtype) and not dtype.isnative:
+        dtype = dtype.newbyteorder("=")
     return plc.DataType(SUPPORTED_NUMPY_TO_PYLIBCUDF_TYPES[dtype])
 
 

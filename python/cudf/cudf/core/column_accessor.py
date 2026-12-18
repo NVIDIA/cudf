@@ -310,7 +310,7 @@ class ColumnAccessor(MutableMapping):
     @property
     def nlevels(self) -> int:
         if len(self) == 0:
-            return 0
+            return len(self._level_names or ()) if self.multiindex else 0
         if not self.multiindex:
             return 1
         else:
@@ -499,7 +499,9 @@ class ColumnAccessor(MutableMapping):
         elif old_ncols > 0 and len(value) != self.nrows:
             raise ValueError("All columns must be of equal length")
 
-        if cudf.get_option("mode.pandas_compatible"):
+        # MultiIndex labels are already padded tuples. The single-level
+        # mixed-dtype check would rebuild two identical MultiIndexes.
+        if not self.multiindex and cudf.get_option("mode.pandas_compatible"):
             try:
                 pd_idx1 = pd.Index(
                     [*list(self.names), name], dtype=self.label_dtype
@@ -515,7 +517,7 @@ class ColumnAccessor(MutableMapping):
                     )
             except Exception as e:
                 raise e
-        else:
+        elif not self.multiindex:
             self.label_dtype = None
         # TODO: we should move all insert logic here
         if loc == old_ncols:

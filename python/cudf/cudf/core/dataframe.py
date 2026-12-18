@@ -53,7 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
-from cudf.core._compat import PANDAS_GE_31
+from cudf.core._compat import PANDAS_GE_31, PANDAS_GE_304
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -1770,6 +1770,27 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 f"__getitem__ on type {type(arg)} is not supported"
             )
 
+    def _initialize_row_index(self, index):
+        # DataFrame assignment into an empty frame takes the RHS labels but
+        # preserves the destination's index name, when present.
+        index = ensure_index(index).copy(deep=False)
+        if self.index.name is not None:
+            index.name = self.index.name
+        if self._num_columns:
+            # Native cuDF represents missing rows with a mask. Reindex only
+            # in pandas mode, where introducing nulls can promote the dtype.
+            if get_option("mode.pandas_compatible"):
+                columns = self.reindex(index=index)._columns
+            else:
+                columns = tuple(
+                    column_empty(row_count=len(index), dtype=col.dtype)
+                    for col in self._columns
+                )
+            self._data = self._data._from_columns_like_self(
+                columns, verify=False
+            )
+        self._index = index
+
     @_performance_tracking
     def __setitem__(self, arg, value):
         """Add/set column by *arg or DataFrame*"""
@@ -1798,6 +1819,57 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             scatter_map
                         ]
         elif is_scalar(arg) or isinstance(arg, tuple):
+            if self._data.multiindex:
+                prefix = arg if isinstance(arg, tuple) else (arg,)
+                if len(prefix) < self._data.nlevels:
+                    # A partial key names a group, never a wildcard selection.
+                    try:
+                        group = self._data._select_by_label_grouped(prefix)
+                    except (KeyError, TypeError):
+                        pass
+                    else:
+                        if isinstance(value, DataFrame):
+                            if value._num_columns != len(group):
+                                raise ValueError(
+                                    "Columns must be same length as key"
+                                )
+                            labels = group.to_pandas_index
+                            if not len(self) and len(value):
+                                self._initialize_row_index(value.index)
+                            if labels.equals(pd.Index([""])):
+                                # GH 62518: pandas 3.0.4 started replacing
+                                # this column positionally.
+                                if not PANDAS_GE_304:
+                                    return
+                            elif not labels.equals(
+                                value._data.to_pandas_index
+                            ):
+                                value = value.reindex(columns=labels)
+                        keys = [
+                            (*prefix, *k) if group.multiindex else (*prefix, k)
+                            for k in group
+                        ]
+                        if isinstance(value, DataFrame):
+                            _setitem_with_dataframe(self, value, keys, None)
+                        elif getattr(value, "ndim", 1) == 2:
+                            if value.shape != (len(self), len(keys)):
+                                _shape_mismatch_error(
+                                    value.shape, (len(self), len(keys))
+                                )
+                            # A later slice can fail conversion. Validate
+                            # the whole group before replacing any column.
+                            columns = [
+                                as_column(value[:, i])
+                                for i in range(len(keys))
+                            ]
+                            for col, column in zip(keys, columns, strict=True):
+                                self[col] = column
+                        else:
+                            for col in keys:
+                                self[col] = value
+                        return
+                if isinstance(value, DataFrame) and value._num_columns == 1:
+                    value = value[value._column_names[0]]
             if isinstance(value, DataFrame):
                 _setitem_with_dataframe(
                     input_df=self,
@@ -1807,6 +1879,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             else:
                 if arg in self._data:
+                    if (
+                        not len(self)
+                        and isinstance(value, (pd.Series, Series))
+                        and len(value)
+                    ):
+                        index = value.index
+                        value = as_column(value)
+                        self._initialize_row_index(index)
                     if not is_scalar(value) and len(self) == 0:
                         value = as_column(value)
                         length = len(value)
@@ -1826,10 +1906,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         self._data = self._data._from_columns_like_self(
                             new_columns, verify=False
                         )
-                        if isinstance(value, (pd.Series, Series)):
-                            self._index = Index(value.index)
-                        elif len(value) > 0:
-                            self._index = RangeIndex(length)
+                        self._index = RangeIndex(length)
                         return
                     elif isinstance(value, (pd.Series, Series)):
                         value = Series(value)._align_to_index(
@@ -1855,7 +1932,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         elif can_convert_to_column(arg):
             mask = arg
-            if is_list_like(mask):
+            if self._data.multiindex and isinstance(mask, list):
+                # Mixing tuple labels with scalars is valid for columns but
+                # cannot be represented by a regular NumPy array.
+                mask = pd.Index(mask, tupleize_cols=False)
+            elif is_list_like(mask):
                 mask = np.array(mask)
 
             if getattr(mask.dtype, "kind", None) == "b":
@@ -1885,29 +1966,54 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     for col_name in self._data:
                         self._data[col_name][mask] = value
             else:
-                if isinstance(value, (cupy.ndarray, np.ndarray)):
+                target = self
+                if (
+                    self._data.multiindex
+                    and len(arg) > 1
+                    and any(key not in self._data for key in arg)
+                ):
+                    # A later key or expansion warning may raise. Publish
+                    # the replacements only after the full batch succeeds.
+                    target = self.copy(deep=False)
+                if target._data.multiindex:
+                    # Match pandas' common dtype across nested Python rows.
+                    if isinstance(value, (list, tuple)) and np.ndim(value) > 1:
+                        value = pd.DataFrame(value).to_numpy()
+                    # A vector supplies one scalar per key. Fetch all
+                    # scalars together instead of synchronizing per column.
+                    elif isinstance(value, cupy.ndarray) and value.ndim < 2:
+                        value = value.get()
+                    if isinstance(value, np.ndarray) and value.ndim == 0:
+                        value = value[()]
+                is_array = isinstance(value, (cupy.ndarray, np.ndarray)) and (
+                    not target._data.multiindex or value.ndim > 1
+                )
+                if is_array or isinstance(value, DataFrame):
+                    if is_array:
+                        value = cudf.DataFrame(value)
                     _setitem_with_dataframe(
-                        input_df=self,
-                        replace_df=cudf.DataFrame(value),
-                        input_cols=arg,
-                        mask=None,
-                        ignore_index=True,
-                    )
-                elif isinstance(value, DataFrame):
-                    _setitem_with_dataframe(
-                        input_df=self,
+                        input_df=target,
                         replace_df=value,
                         input_cols=arg,
                         mask=None,
+                        ignore_index=is_array,
                     )
+                elif target._data.multiindex:
+                    scalar = is_scalar(value)
+                    if not scalar and len(value) != len(arg):
+                        raise ValueError("Columns must be same length as key")
+                    for i, col in enumerate(arg):
+                        target[col] = value if scalar else value[i]
                 else:
                     for col in arg:
                         if is_scalar(value):
-                            self._data[col] = as_column(
+                            target._data[col] = as_column(
                                 value, length=len(self)
                             )
                         else:
-                            self._data[col] = as_column(value)
+                            target._data[col] = as_column(value)
+                if target is not self:
+                    self._data, self._index = target._data, target._index
 
         else:
             raise TypeError(
@@ -4016,6 +4122,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             If ``None``/``True``, converts ``np.nan`` values to
             ``null`` values.
             If ``False``, leaves ``np.nan`` values as is.
+
+        .. pandas-compat::
+            :meth:`pandas.DataFrame.insert`
+
+            When a Series supplies rows for an empty frame, native cuDF
+            fills existing columns with nulls and retains their dtypes.
+            In pandas-compatible mode, pandas dtype promotion applies.
         """
         if allow_duplicates is not False:
             raise NotImplementedError(
@@ -4095,10 +4208,27 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 dtype=dtype,
             )
 
+        # Convert unsupported Series before warning or changing the row axis.
+        if isinstance(value, pd.Series):
+            value = Series(value, nan_as_null=nan_as_null)
+
         if len(self) == 0:
-            if isinstance(value, (pd.Series, Series)):
+            if (
+                not num_cols
+                and self._data.multiindex
+                and all(
+                    dtype == np.dtype("O")
+                    for dtype in self._data.level_dtypes or ()
+                )
+            ):
+                # Untyped empty levels take their dtypes from the first
+                # labels, even when a scalar leaves the row axis empty.
+                self._data = ColumnAccessor(
+                    {}, multiindex=True, level_names=self._data.level_names
+                )
+            if isinstance(value, Series):
                 if not ignore_index:
-                    self.index = Index(value.index)
+                    self._initialize_row_index(value.index)
             elif (length := len(value)) > 0:
                 if num_cols != 0:
                     ca = self._data._from_columns_like_self(
@@ -4108,15 +4238,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         ),
                         verify=False,
                     )
-                else:
-                    ca = ColumnAccessor({})
-                self._data = ca
+                    self._data = ca
+                elif not self._data.multiindex:
+                    self._data = ColumnAccessor({})
                 self._index = RangeIndex(length)
 
-        elif isinstance(value, (pd.Series, Series)):
-            value = Series(
-                value, nan_as_null=nan_as_null, copy=isinstance(value, Series)
-            )
+        elif isinstance(value, Series):
+            value = Series(value, nan_as_null=nan_as_null, copy=True)
             if not ignore_index:
                 value = value._align_to_index(
                     self.index, how="right", sort=False
@@ -9680,6 +9808,8 @@ def _setitem_with_dataframe(
         input_cols = input_df._column_names
 
     if len(input_cols) != replace_df._num_columns:
+        if input_df._data.multiindex:
+            raise ValueError("Columns must be same length as key")
         raise ValueError(
             "Number of Input Columns must be same replacement Dataframe"
         )
@@ -9692,21 +9822,28 @@ def _setitem_with_dataframe(
         replace_df = replace_df.reindex(input_df.index)
 
     for col_1, col_2 in zip(input_cols, replace_df._column_names, strict=True):
-        if col_1 in input_df._column_names:
+        if input_df._data.multiindex and mask is None:
+            # A partial label can name an existing group. Use the same
+            # resolution and expansion rules as direct column assignment.
+            input_df[col_1] = (
+                replace_df._data[col_2] if ignore_index else replace_df[col_2]
+            )
+        elif col_1 in input_df._data:
             if mask is not None:
                 input_df._data[col_1][mask] = as_column(replace_df[col_2])
             else:
                 input_df._data[col_1] = as_column(replace_df[col_2])
+        elif mask is not None:
+            raise ValueError("Can not insert new column with a bool mask")
         else:
-            if mask is not None:
-                raise ValueError("Can not insert new column with a bool mask")
-            else:
-                # handle append case
-                input_df._insert(
-                    loc=input_df._num_columns,
-                    name=col_1,
-                    value=replace_df[col_2],
-                )
+            input_df._insert(
+                loc=input_df._num_columns,
+                name=col_1,
+                value=replace_df[col_2],
+                # Nonempty frames were aligned above. An empty frame
+                # takes the replacement's row labels on first insertion.
+                ignore_index=bool(len(input_df)),
+            )
 
 
 def _index_from_listlike_of_series(

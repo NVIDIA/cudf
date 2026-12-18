@@ -756,3 +756,10 @@ def test_dataframe_broadcast_device_scalar_once(monkeypatch, method, width):
     result = getattr(actual, method)(device)
     assert copies == int(width > 0)
     assert_eq(getattr(expected, method)(np.int16(2)), result)
+
+
+@pytest.mark.parametrize("cls", [cudf.Series, cudf.DataFrame])
+def test_binops_masked_zero_dimensional_array(cls):
+    obj = cls([10])
+    with pytest.raises(NotImplementedError, match="Masked scalar"):
+        obj.add(np.ma.array(2, mask=True))

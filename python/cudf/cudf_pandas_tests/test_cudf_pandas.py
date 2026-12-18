@@ -45,7 +45,6 @@ from cudf.pandas.fast_slow_proxy import (
     is_proxy_object,
 )
 from cudf.testing import assert_eq
-from cudf.testing._utils import assert_exceptions_equal
 
 if not LOADED:
     raise ImportError("These tests must be run with cudf.pandas loaded")
@@ -221,19 +220,6 @@ def test_binops_df(dataframe):
     expected = pdf + pdf
     got = df + df
     tm.assert_frame_equal(expected, got)
-
-
-def test_binops_masked_zero_dimensional_array():
-    operand = np.ma.array(2, mask=True)
-    data = {"d": [10]}
-    expected = pd.DataFrame(data).add(operand)
-    result = xpd.DataFrame(data).add(operand)
-    assert result._fsproxy_state is _State.SLOW
-    pd.testing.assert_frame_equal(expected, result._fsproxy_slow)
-    assert_exceptions_equal(
-        lambda: pd.Series(data["d"]).add(operand),
-        lambda: xpd.Series(data["d"]).add(operand),
-    )
 
 
 def test_attribute(dataframe):

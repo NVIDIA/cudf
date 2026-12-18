@@ -1411,11 +1411,11 @@ class Series(SingleColumnFrame, IndexedFrame):
         inputs.
         """
         if isinstance(spec, indexing_utils.MapIndexer):
-            result = self._gather(spec.key, keep_index=True)
+            return spec.gather(self)
         elif isinstance(spec, indexing_utils.MaskIndexer):
-            result = self._apply_boolean_mask(spec.key, keep_index=True)
+            return self._apply_boolean_mask(spec.key, keep_index=True)
         elif isinstance(spec, indexing_utils.SliceIndexer):
-            result = self._slice(spec.key)
+            return self._slice(spec.key)
         elif isinstance(spec, indexing_utils.ScalarIndexer):
             return self._gather(
                 spec.key, keep_index=False
@@ -1424,15 +1424,6 @@ class Series(SingleColumnFrame, IndexedFrame):
             return self._empty_like(keep_index=True)
         else:
             assert_never(spec)
-
-        if isinstance(result.index, cudf.DatetimeIndex):
-            result.index._freq = (
-                result.index._get_slice_frequency(spec.key)
-                if isinstance(spec, indexing_utils.SliceIndexer)
-                else None
-            )
-
-        return result
 
     @_performance_tracking
     def __getitem__(self, arg):
@@ -1448,7 +1439,17 @@ class Series(SingleColumnFrame, IndexedFrame):
         ):
             raise KeyError(arg)
         else:
-            return self.loc[arg]
+            result = self.loc[arg]
+            if (
+                isinstance(self.index, DatetimeIndex)
+                and isinstance(result, Series)
+                and not isinstance(arg, (pd.DatetimeIndex, DatetimeIndex))
+                and result.index.freq != self.index.freq
+            ):
+                # Bare Series masks keep only contiguous slices, whereas
+                # .loc and .iloc take the retained positions.
+                result.index._freq = None
+            return result
 
     iteritems = SingleColumnFrame.__iter__
 

@@ -567,3 +567,14 @@ def test_drop_duplicates_ignore_index_wrong_type():
     gdf = cudf.DataFrame([1, 1, 2])
     with pytest.raises(ValueError):
         gdf.drop_duplicates(ignore_index="True")
+
+
+@pytest.mark.parametrize("series", [False, True])
+def test_noop_filters_preserve_datetime_frequency(series):
+    labels = pd.date_range("2024", periods=4, freq="h")
+    frame = cudf.DataFrame({"v": range(4)}, index=labels)
+    if series:
+        frame = frame["v"]
+    assert frame.drop_duplicates().index.freq == labels.freq
+    assert frame[[True] * 4].index.freq == labels.freq
+    assert frame[[True, False, True, True]].index.freq is None

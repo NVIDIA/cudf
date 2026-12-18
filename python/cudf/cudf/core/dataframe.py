@@ -1629,7 +1629,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         else:
             frame = self
         if isinstance(spec, indexing_utils.MapIndexer):
-            return frame._gather(spec.key, keep_index=True)
+            return spec.gather(frame)
         elif isinstance(spec, indexing_utils.MaskIndexer):
             return frame._apply_boolean_mask(spec.key, keep_index=True)
         elif isinstance(spec, indexing_utils.SliceIndexer):

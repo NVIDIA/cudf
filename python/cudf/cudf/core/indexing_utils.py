@@ -11,7 +11,7 @@ import pandas as pd
 
 import pylibcudf as plc
 
-import cudf  # noqa: TC001 (used at runtime for cudf.DataFrame etc., not type-only)
+import cudf
 from cudf.api.types import (
     _is_scalar_or_zero_d_array,
     is_integer,
@@ -25,6 +25,7 @@ from cudf.core.index import Index
 from cudf.core.multiindex import MultiIndex
 from cudf.core.series import Series
 from cudf.utils.dtypes import dtype_from_pylibcudf_column
+from cudf.utils.temporal import unit_to_nanoseconds_conversion
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -45,6 +46,13 @@ class MapIndexer:
     """An indexer for a gather map."""
 
     key: GatherMap
+    clear_freq: bool = False
+
+    def gather(self, frame):
+        result = frame._gather(self.key, keep_index=True)
+        if self.clear_freq and isinstance(result.index, cudf.DatetimeIndex):
+            result.index._freq = None
+        return result
 
 
 @dataclass
@@ -647,10 +655,10 @@ def find_label_range_or_mask(
         If the index is unsorted and not a DatetimeIndex
     """
     parsed_key = index.find_label_range(key)
-    if len(range(len(index))[parsed_key]) == 0:
-        return EmptyIndexer()
-    else:
+    # Empty datetime slices still apply the stride to the frequency.
+    if isinstance(index, cudf.DatetimeIndex) or range(len(index))[parsed_key]:
         return SliceIndexer(parsed_key)
+    return EmptyIndexer()
 
 
 def parse_single_row_loc_key(
@@ -689,9 +697,60 @@ def parse_single_row_loc_key(
         If labels cannot be coerced to index dtype
     """
     n = len(index)
+    if isinstance(key, str) and isinstance(index, cudf.DatetimeIndex) and n:
+        # Parse the resolution independently of spelling (e.g. 20240101
+        # and 2024-01-01). A day or hour can denote a whole interval.
+        try:
+            resolution = getattr(pd.Period(key), "freqstr", None)
+        except ValueError:
+            resolution = None
+    else:
+        resolution = None
+    if isinstance(index, cudf.DatetimeIndex) and resolution in ("D", "h"):
+        # Reject ambiguous or nonexistent wall times before stripping
+        # the timezone for local day/hour comparisons.
+        try:
+            start = pd.Timestamp(key, tz=index.tz).tz_localize(None)
+        except ValueError as err:
+            raise KeyError(key) from err
+        unit = index.unit
+        local = index.tz_localize(None) if index.tz is not None else index
+        span = pd.Timedelta(1, resolution)
+        ticks = span.value // unit_to_nanoseconds_conversion[unit]
+        if (local._column.astype(np.dtype(np.int64)) % ticks != 0).any():
+            stop = start + span - pd.Timedelta(1, unit)
+            # The repeated hour at a DST transition can move local times
+            # backwards even though the local dates are still ordered.
+            if (
+                index.tz is not None
+                and not local.is_monotonic_increasing
+                and index.is_monotonic_increasing
+            ):
+                local = local.floor(resolution)
+            increasing = local.is_monotonic_increasing
+            if not increasing:
+                if not local.is_monotonic_decreasing:
+                    matches = (local._column >= start) & (
+                        local._column <= stop
+                    )
+                    return MaskIndexer(BooleanMask(matches, n))
+                start, stop = stop, start
+            bounds = local.find_label_range(slice(start, stop))
+            positions = range(n)[bounds]
+            # An empty day between existing dates is a valid empty slice.
+            if increasing and not positions and positions.start in (0, n):
+                raise KeyError(key)
+            return SliceIndexer(bounds)
+        index = local
     if isinstance(key, slice):
         return find_label_range_or_mask(key, index)
     else:
+        # pandas takes the frequency from the gathered positions, except
+        # for label lists and datetime indexes without a frequency.
+        clear_freq = isinstance(key, list) or (
+            isinstance(key, (pd.DatetimeIndex, cudf.DatetimeIndex))
+            and key.freq is None
+        )
         is_scalar = _is_scalar_or_zero_d_array(key)
         if is_scalar and isinstance(key, np.ndarray):
             key = as_column(key.item())
@@ -713,7 +772,7 @@ def parse_single_row_loc_key(
                 )
             key = key.reindex(index)._column
         else:
-            labels = key
+            labels = key.array if isinstance(key, pd.DatetimeIndex) else key
             key = as_column(labels)
             if (
                 index.dtype.kind == "f"
@@ -738,6 +797,11 @@ def parse_single_row_loc_key(
             # TODO: is this right?
             key = key._get_decategorized_column()
         if len(key) == 0:
+            if isinstance(index, cudf.DatetimeIndex):
+                return MapIndexer(
+                    GatherMap(np.empty(0, dtype=np.int32), n, nullify=False),
+                    clear_freq=clear_freq,
+                )
             return EmptyIndexer()
         else:
             # TODO: promote to Index objects, so this can handle
@@ -749,7 +813,7 @@ def parse_single_row_loc_key(
                     )
                 else:
                     return MaskIndexer(BooleanMask(key, n))
-            elif index.dtype.kind == "M":
+            elif index.dtype.kind == "M" and key.dtype != index.dtype:
                 # Try to turn strings into datetimes
                 try:
                     key = as_column(key, dtype=index.dtype)
@@ -764,8 +828,7 @@ def parse_single_row_loc_key(
             gather_map = ordered_find(key, haystack, scalar_key=is_scalar)
             if is_scalar and len(gather_map.column) == 1:
                 return ScalarIndexer(gather_map)
-            else:
-                return MapIndexer(gather_map)
+            return MapIndexer(gather_map, clear_freq=clear_freq)
 
 
 def parse_row_loc_indexer(key: Any, index: Index) -> IndexingSpec:

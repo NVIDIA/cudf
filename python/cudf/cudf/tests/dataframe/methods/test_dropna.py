@@ -189,3 +189,25 @@ def test_dropna_dataframe_np_nan(data, axis):
     pdf = pd.DataFrame(pd_data)
 
     assert_eq(pdf.dropna(axis=axis), gdf.dropna(axis=axis), check_dtype=False)
+
+
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize(
+    "values",
+    [[1, 2, 3, 4], [None, 2, 3, 4], [1, None, 3, 4], [1, None, 3, None]],
+)
+def test_dropna_datetime_frequency(series, values):
+    source = pd.DataFrame(
+        {"v": values},
+        index=pd.date_range("2024-01-01", periods=4, freq="h"),
+    )
+    if series:
+        source = source["v"]
+    frame = cudf.from_pandas(source)
+    frame.attrs["tag"] = "source"
+    actual = frame.dropna()
+    actual.attrs["tag"] = "result"
+    assert frame.attrs["tag"] == "source"
+    expected = source.dropna()
+    assert actual.index.freq == expected.index.freq
+    assert_eq(actual, expected)

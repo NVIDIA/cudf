@@ -47,6 +47,7 @@ namespace {
 bool has_list_or_string(column_view const& column)
 {
   return column.type().id() == type_id::LIST || column.type().id() == type_id::STRING ||
+         column.type().id() == type_id::BINARY ||
          std::any_of(column.child_begin(), column.child_end(), has_list_or_string);
 }
 

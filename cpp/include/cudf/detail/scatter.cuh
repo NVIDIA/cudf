@@ -7,6 +7,7 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/copying.hpp>
+#include <cudf/detail/bytes_column.cuh>
 #include <cudf/detail/gather.cuh>
 #include <cudf/detail/indexalator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
@@ -156,8 +157,8 @@ struct column_scatterer_impl<Element> {
   }
 };
 
-template <>
-struct column_scatterer_impl<string_view> {
+template <cudf::concepts::bytes_view Element>
+struct column_scatterer_impl<Element> {
   template <typename MapIterator>
   std::unique_ptr<column> operator()(column_view const& source,
                                      MapIterator scatter_map_begin,
@@ -167,9 +168,10 @@ struct column_scatterer_impl<string_view> {
                                      cudf::memory_resources mr) const
   {
     auto d_column    = column_device_view::create(source, stream);
-    auto const begin = d_column->begin<string_view>();
+    auto const begin = cudf::detail::make_bytes_element_iterator(*d_column);
     auto const end   = begin + cudf::distance(scatter_map_begin, scatter_map_end);
-    return strings::detail::scatter(begin, end, scatter_map_begin, target, stream, mr);
+    return strings::detail::scatter(
+      begin, end, scatter_map_begin, cudf::detail::bytes_column_view(target), stream, mr);
   }
 };
 

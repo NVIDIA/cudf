@@ -71,6 +71,8 @@ MurmurHash3_x86_32<double>::result_type __device__ inline MurmurHash3_x86_32<dou
   return this->compute(normalize_nans_and_zeros(key));
 }
 
+// The row hasher also uses this specialization for BINARY elements
+// (see cudf::detail::row_dispatch_id), so it must hash only the bytes of the string.
 template <>
 MurmurHash3_x86_32<cudf::string_view>::result_type
   __device__ inline MurmurHash3_x86_32<cudf::string_view>::

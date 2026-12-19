@@ -144,11 +144,10 @@ class device_row_comparator {
                                        size_type const rhs_index) const noexcept
   {
     auto equal_elements = [lhs_index, rhs_index, this](column_device_view l, column_device_view r) {
-      return cudf::type_dispatcher(
-        l.type(),
-        element_comparator{check_nulls, l, r, nulls_are_equal, comparator},
-        lhs_index,
-        rhs_index);
+      return row_type_dispatcher(l.type(),
+                                 element_comparator{check_nulls, l, r, nulls_are_equal, comparator},
+                                 lhs_index,
+                                 rhs_index);
     };
 
     return thrust::equal(thrust::seq, lhs.begin(), lhs.end(), rhs.begin(), equal_elements);
@@ -298,7 +297,7 @@ class device_row_comparator {
       // would be re-read (each with its own index-type dispatch) in every key-type case.
       auto const lhs_key_index = lhs.element<cudf::dictionary32>(lhs_element_index).value();
       auto const rhs_key_index = rhs.element<cudf::dictionary32>(rhs_element_index).value();
-      return cudf::type_dispatcher<dispatch_void_if_nested>(
+      return row_type_dispatcher<dispatch_void_if_nested>(
         lhs.child(cudf::dictionary_column_view::keys_column_index).type(),
         dictionary_comparator{lhs, rhs, comparator},
         lhs_key_index,
@@ -362,7 +361,7 @@ class device_row_comparator {
 
       auto comp = column_comparator{
         element_comparator{check_nulls, lcol, rcol, nulls_are_equal, comparator}, lcol.size()};
-      return type_dispatcher<dispatch_void_if_nested>(lcol.type(), comp);
+      return row_type_dispatcher<dispatch_void_if_nested>(lcol.type(), comp);
     }
 
    private:

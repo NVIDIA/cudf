@@ -448,6 +448,12 @@ struct leaf_schema_fn {
     // DOUBLE needs no converted or logical type
   }
 
+  template <cudf::concepts::binary_view T>
+  void operator()()
+  {
+    CUDF_FAIL("The parquet writer does not support BINARY columns yet", cudf::data_type_error);
+  }
+
   template <cudf::concepts::string_view T>
   void operator()()
   {

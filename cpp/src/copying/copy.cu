@@ -4,6 +4,7 @@
  */
 
 #include <cudf/detail/algorithms/copy_if.cuh>
+#include <cudf/detail/bytes_column.cuh>
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/copy_if_else.cuh>
 #include <cudf/detail/gather.hpp>
@@ -115,6 +116,37 @@ struct copy_if_else_functor_impl<string_view> {
     auto lhs_iter = cudf::detail::make_optional_iterator<T>(lhs, nullate::DYNAMIC{left_nullable});
     auto rhs_iter = cudf::detail::make_optional_iterator<T>(rhs, nullate::DYNAMIC{right_nullable});
     return strings::detail::copy_if_else(lhs_iter, lhs_iter + size, rhs_iter, filter, stream, mr);
+  }
+};
+
+/**
+ * @brief Specialization of copy_if_else_functor for binary_views.
+ *
+ * Only column inputs are supported: there is no binary scalar type.
+ */
+template <>
+struct copy_if_else_functor_impl<binary_view> {
+  template <typename Left, typename Right, typename Filter>
+  std::unique_ptr<column> operator()(Left const& lhs_h,
+                                     Right const& rhs_h,
+                                     size_type size,
+                                     bool left_nullable,
+                                     bool right_nullable,
+                                     Filter filter,
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
+  {
+    if constexpr (cuda::std::same_as<Left, column_view> and
+                  cuda::std::same_as<Right, column_view>) {
+      auto const d_lhs = column_device_view::create(lhs_h, stream);
+      auto const d_rhs = column_device_view::create(rhs_h, stream);
+      auto lhs_iter    = cudf::detail::make_bytes_optional_iterator(*d_lhs, left_nullable);
+      auto rhs_iter    = cudf::detail::make_bytes_optional_iterator(*d_rhs, right_nullable);
+      return strings::detail::copy_if_else(
+        lhs_iter, lhs_iter + size, rhs_iter, filter, lhs_h.type(), stream, mr);
+    } else {
+      CUDF_FAIL("copy_if_else does not support binary scalars", cudf::data_type_error);
+    }
   }
 };
 

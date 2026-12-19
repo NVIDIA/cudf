@@ -144,6 +144,11 @@ class string_view {
    * @brief Comparing target string with this string. Each character is compared
    * as a UTF-8 code-point value.
    *
+   * For UTF-8, code-point order is the same as the unsigned-byte lexicographic order of the
+   * encoded bytes, and this function compares the bytes. The row operators also use it to
+   * compare `BINARY` elements (see `cudf::detail::row_dispatch_id`), so it must remain a
+   * byte-wise comparison.
+   *
    * @param str Target string to compare with this string.
    * @return 0  If they compare equal.
    *         <0 Either the value of the first character of this string that does

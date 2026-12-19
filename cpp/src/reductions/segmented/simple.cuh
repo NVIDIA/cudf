@@ -293,7 +293,8 @@ struct same_column_type_dispatcher {
   template <typename ElementType>
   static constexpr bool is_supported()
   {
-    return !(cudf::concepts::dictionary<ElementType> || cudf::concepts::nested<ElementType>);
+    return !(cudf::concepts::dictionary<ElementType> || cudf::concepts::nested<ElementType> ||
+             cudf::concepts::binary_view<ElementType>);
   }
 
  public:

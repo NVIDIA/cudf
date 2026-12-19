@@ -224,6 +224,20 @@ struct column_scalar_scatterer {
 };
 
 template <typename MapIterator>
+struct column_scalar_scatterer_impl<binary_view, MapIterator> {
+  std::unique_ptr<column> operator()(std::reference_wrapper<scalar const> const&,
+                                     MapIterator,
+                                     size_type,
+                                     column_view const&,
+                                     cuda::stream_ref,
+                                     cudf::memory_resources) const
+  {
+    CUDF_FAIL("Scattering a scalar into a BINARY column is not supported yet",
+              cudf::data_type_error);
+  }
+};
+
+template <typename MapIterator>
 struct column_scalar_scatterer_impl<struct_view, MapIterator> {
   std::unique_ptr<column> operator()(std::reference_wrapper<scalar const> const& source,
                                      MapIterator scatter_iter,

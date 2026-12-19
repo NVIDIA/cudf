@@ -1033,6 +1033,133 @@ class strings_column_wrapper : public detail::column_wrapper {
 };
 
 /**
+ * @brief `column_wrapper` derived class for wrapping BINARY columns.
+ *
+ * Each row is given as a `std::string` holding arbitrary bytes, including zero bytes.
+ */
+class binary_column_wrapper : public detail::column_wrapper {
+ public:
+  /**
+   * @brief Default constructor initializes an empty BINARY column.
+   */
+  binary_column_wrapper() : column_wrapper{} { wrapped = cudf::make_empty_column(type_id::BINARY); }
+
+  /**
+   * @brief Construct a non-nullable BINARY column from the range `[begin,end)`.
+   *
+   * Example:
+   * @code{.cpp}
+   * // Creates a non-nullable BINARY column with 3 rows: {0x00 0xff}, {}, {0x41}
+   * std::vector<std::string> values{std::string("\x00\xff", 2), "", "A"};
+   * binary_column_wrapper b(values.begin(), values.end());
+   * @endcode
+   *
+   * @tparam BytesIterator A `std::string` must be constructible from dereferencing a
+   * `BytesIterator`.
+   * @param begin The beginning of the sequence
+   * @param end The end of the sequence
+   * @param stream CUDA stream used for device memory operations
+   * @param mr Memory resources used to allocate the returned column
+   */
+  template <typename BytesIterator>
+  binary_column_wrapper(BytesIterator begin,
+                        BytesIterator end,
+                        cuda::stream_ref stream   = cudf::test::get_default_stream(),
+                        cudf::memory_resources mr = cudf::get_current_device_resource_ref())
+    : column_wrapper{}
+  {
+    size_type num_rows = std::distance(begin, end);
+    if (num_rows == 0) {
+      wrapped = cudf::make_empty_column(cudf::type_id::BINARY);
+      return;
+    }
+    auto all_valid        = cuda::make_constant_iterator(true);
+    auto [bytes, offsets] = detail::make_chars_and_offsets(begin, end, all_valid);
+    auto d_bytes   = cudf::detail::make_device_buffer_async(bytes, stream, mr.get_output_mr());
+    auto d_offsets = std::make_unique<cudf::column>(
+      cudf::detail::make_device_buffer(offsets, stream, mr.get_output_mr()),
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+      0);
+    wrapped = cudf::make_binary_column(num_rows,
+                                       std::move(d_offsets),
+                                       std::move(d_bytes),
+                                       0,
+                                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  }
+
+  /**
+   * @brief Construct a nullable BINARY column from the range `[begin,end)` using the range
+   * `[v, v + distance(begin,end))` interpreted as booleans to indicate the validity of each row.
+   *
+   * If `v[i] == true`, row `i` is valid, else it is null and its value is ignored.
+   *
+   * @tparam BytesIterator A `std::string` must be constructible from dereferencing a
+   * `BytesIterator`.
+   * @tparam ValidityIterator Dereferencing a ValidityIterator must be convertible to `bool`
+   *
+   * @param begin The beginning of the sequence
+   * @param end The end of the sequence
+   * @param v The beginning of the sequence of validity indicators
+   * @param stream CUDA stream used for device memory operations
+   * @param mr Memory resources used to allocate the returned column
+   */
+  template <typename BytesIterator, typename ValidityIterator>
+  binary_column_wrapper(BytesIterator begin,
+                        BytesIterator end,
+                        ValidityIterator v,
+                        cuda::stream_ref stream   = cudf::test::get_default_stream(),
+                        cudf::memory_resources mr = cudf::get_current_device_resource_ref())
+    : column_wrapper{}
+  {
+    size_type num_rows = std::distance(begin, end);
+    if (num_rows == 0) {
+      wrapped = cudf::make_empty_column(cudf::type_id::BINARY);
+      return;
+    }
+    auto [bytes, offsets] = detail::make_chars_and_offsets(begin, end, v);
+    auto d_bytes   = cudf::detail::make_device_buffer_async(bytes, stream, mr.get_output_mr());
+    auto d_offsets = std::make_unique<cudf::column>(
+      cudf::detail::make_device_buffer_async(offsets, stream, mr.get_output_mr()),
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+      0);
+    auto [d_bitmask, null_count] = detail::make_null_mask(v, v + num_rows, stream, mr);
+    wrapped                      = cudf::make_binary_column(
+      num_rows, std::move(d_offsets), std::move(d_bytes), null_count, std::move(d_bitmask));
+  }
+
+  /**
+   * @brief Construct a non-nullable BINARY column from a list of byte strings.
+   *
+   * @param values The rows, each a `std::string` of bytes
+   * @param stream CUDA stream used for device memory operations
+   * @param mr Memory resources used to allocate the returned column
+   */
+  binary_column_wrapper(std::initializer_list<std::string> values,
+                        cuda::stream_ref stream   = cudf::test::get_default_stream(),
+                        cudf::memory_resources mr = cudf::get_current_device_resource_ref())
+    : binary_column_wrapper(std::cbegin(values), std::cend(values), stream, mr)
+  {
+  }
+
+  /**
+   * @brief Construct a nullable BINARY column from a list of byte strings and validity values.
+   *
+   * @param values The rows, each a `std::string` of bytes
+   * @param validity The validity of each row
+   * @param stream CUDA stream used for device memory operations
+   * @param mr Memory resources used to allocate the returned column
+   */
+  binary_column_wrapper(std::initializer_list<std::string> values,
+                        std::initializer_list<bool> validity,
+                        cuda::stream_ref stream   = cudf::test::get_default_stream(),
+                        cudf::memory_resources mr = cudf::get_current_device_resource_ref())
+    : binary_column_wrapper(
+        std::cbegin(values), std::cend(values), std::cbegin(validity), stream, mr)
+  {
+  }
+};
+
+/**
  * @brief `column_wrapper` derived class for wrapping dictionary columns.
  *
  * This class handles fixed-width type keys.

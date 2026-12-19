@@ -11,11 +11,15 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/lists/contains.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/utilities/concepts.hpp>
 
 #include <cuda/std/concepts>
+
+#include <vector>
 
 namespace {
 template <cudf::concepts::arithmetic T>
@@ -1873,5 +1877,287 @@ TYPED_TEST(TypedListContainsTest, ColumnKeyWithListsOfStructsNoNulls)
       cudf::lists::index_of(cudf::lists_column_view{lists->view()}, key, FIND_LAST);
     auto const expected = indices_col{2, 1};
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+  }
+}
+
+template <typename T>
+struct TypedListScalarContainsTest : public ContainsTest {};
+
+TYPED_TEST_SUITE(TypedListScalarContainsTest, ContainsTestTypes);
+
+TYPED_TEST(TypedListScalarContainsTest, NoNulls)
+{
+  using T = TypeParam;
+
+  auto const elements = cudf::test::fixed_width_column_wrapper<T, int32_t>{1, 3, 5, 3, 7};
+  auto const list     = cudf::list_scalar(elements);
+  auto const keys     = cudf::test::fixed_width_column_wrapper<T, int32_t>{3, 2, 1, 7, 0, 5, 5};
+
+  auto const result   = cudf::lists::contains(list, keys);
+  auto const expected = bools_col{1, 0, 1, 1, 0, 1, 1};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
+}
+
+TYPED_TEST(TypedListScalarContainsTest, NullKeysAndNullElements)
+{
+  using T = TypeParam;
+
+  auto const elements =
+    cudf::test::fixed_width_column_wrapper<T, int32_t>{{1, X, 3, X}, nulls_at({1, 3})};
+  auto const list = cudf::list_scalar(elements);
+  auto const keys =
+    cudf::test::fixed_width_column_wrapper<T, int32_t>{{3, X, 2, 1, X, 0}, nulls_at({1, 4})};
+
+  auto const result   = cudf::lists::contains(list, keys);
+  auto const expected = bools_col{{1, X, 0, 1, X, 0}, nulls_at({1, 4})};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+}
+
+TYPED_TEST(TypedListScalarContainsTest, NullList)
+{
+  using T = TypeParam;
+
+  auto const elements = cudf::test::fixed_width_column_wrapper<T, int32_t>{1, 2, 3};
+  auto const list     = cudf::list_scalar(elements, false);
+  auto const keys     = cudf::test::fixed_width_column_wrapper<T, int32_t>{{1, X, 4}, null_at(1)};
+
+  auto const result   = cudf::lists::contains(list, keys);
+  auto const expected = bools_col{{X, X, X}, all_nulls()};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+}
+
+TYPED_TEST(TypedListScalarContainsTest, EmptyListAndEmptyKeys)
+{
+  using T = TypeParam;
+
+  auto const empty_elements = cudf::test::fixed_width_column_wrapper<T, int32_t>{};
+  auto const elements       = cudf::test::fixed_width_column_wrapper<T, int32_t>{1, 2, 3};
+  auto const keys       = cudf::test::fixed_width_column_wrapper<T, int32_t>{{1, X, 4}, null_at(1)};
+  auto const empty_keys = cudf::test::fixed_width_column_wrapper<T, int32_t>{};
+
+  {
+    // Empty list: no key is found, but null keys still produce nulls.
+    auto const result   = cudf::lists::contains(cudf::list_scalar(empty_elements), keys);
+    auto const expected = bools_col{{0, X, 0}, null_at(1)};
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+  }
+  {
+    // Empty keys.
+    auto const result = cudf::lists::contains(cudf::list_scalar(elements), empty_keys);
+    EXPECT_EQ(result->size(), 0);
+    EXPECT_EQ(result->type().id(), cudf::type_id::BOOL8);
+  }
+  {
+    // Empty keys with a null list.
+    auto const result = cudf::lists::contains(cudf::list_scalar(elements, false), empty_keys);
+    EXPECT_EQ(result->size(), 0);
+    EXPECT_EQ(result->type().id(), cudf::type_id::BOOL8);
+  }
+  {
+    // Empty list and empty keys.
+    auto const result = cudf::lists::contains(cudf::list_scalar(empty_elements), empty_keys);
+    EXPECT_EQ(result->size(), 0);
+    EXPECT_EQ(result->type().id(), cudf::type_id::BOOL8);
+  }
+}
+
+TYPED_TEST(TypedListScalarContainsTest, SlicedKeysAndElements)
+{
+  using T = TypeParam;
+
+  auto const elements =
+    cudf::test::fixed_width_column_wrapper<T, int32_t>{{9, 1, X, 3, 9}, null_at(2)};
+  auto const list = cudf::list_scalar(cudf::slice(elements, {1, 4})[0]);  // {1, null, 3}
+  auto const keys =
+    cudf::test::fixed_width_column_wrapper<T, int32_t>{{9, 3, X, 2, 1, 9}, null_at(2)};
+  auto const sliced_keys = cudf::slice(keys, {1, 5})[0];  // {3, null, 2, 1}
+
+  auto const result   = cudf::lists::contains(list, sliced_keys);
+  auto const expected = bools_col{{1, X, 0, 1}, null_at(1)};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+}
+
+TYPED_TEST(TypedListScalarContainsTest, SlicedKeysAcrossMaskWords)
+{
+  // Key slices start at offset 31 and span multiple null-mask words and thread blocks.
+  using T = TypeParam;
+
+  auto const elements =
+    cudf::test::fixed_width_column_wrapper<T, int32_t>{{1, X, 3, 5, 7}, null_at(1)};
+  auto const list = cudf::list_scalar(elements);
+
+  auto constexpr offset = cudf::size_type{31};
+  for (auto const num_keys : {33, 65, 1025}) {
+    auto const total = offset + num_keys + 2;
+    std::vector<int32_t> values(total);
+    std::vector<bool> validity(total);
+    for (auto i = 0; i < total; ++i) {
+      values[i]   = i % 10;
+      validity[i] = (i % 7) != 3;
+    }
+    auto const keys = cudf::test::fixed_width_column_wrapper<T, int32_t>(
+      values.begin(), values.end(), validity.begin());
+    auto const sliced_keys = cudf::slice(keys, {offset, offset + num_keys})[0];
+
+    std::vector<int32_t> expected_values(num_keys);
+    std::vector<bool> expected_validity(num_keys);
+    for (auto j = 0; j < num_keys; ++j) {
+      auto const v         = values[offset + j];
+      expected_values[j]   = (v == 1 || v == 3 || v == 5 || v == 7);
+      expected_validity[j] = validity[offset + j];
+    }
+    auto const expected =
+      bools_col(expected_values.begin(), expected_values.end(), expected_validity.begin());
+
+    auto const result = cudf::lists::contains(list, sliced_keys);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+  }
+}
+
+TYPED_TEST(TypedListScalarContainsTest, MatchesColumnOverload)
+{
+  // Searching one list scalar for n keys should give the same result as searching
+  // n copies of that list row for the corresponding keys.
+  using T = TypeParam;
+
+  auto const lists =
+    cudf::test::lists_column_wrapper<T, int32_t>{{{1, 2, 3, 4}, nulls_at({1, 3})}}.release();
+  auto const list = cudf::list_scalar(cudf::lists_column_view(lists->view()).child());
+  auto const keys =
+    cudf::test::fixed_width_column_wrapper<T, int32_t>{{1, 2, 3, 4, X, 5}, null_at(4)};
+
+  auto const repeated = cudf::make_column_from_scalar(list, 6);
+  auto const expected = cudf::lists::contains(repeated->view(), keys);
+  auto const result   = cudf::lists::contains(list, keys);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*expected, *result);
+}
+
+TYPED_TEST(TypedContainsNaNsTest, ListScalarWithNaNs)
+{
+  using T = TypeParam;
+
+  auto const nan_1 = get_nan<T>("1");
+  auto const nan_2 = get_nan<T>("2");
+
+  auto const keys =
+    cudf::test::fixed_width_column_wrapper<T>{{nan_2, T{1.0}, T{2.0}, T{0.0}, nan_1}, null_at(4)};
+  {
+    // NaNs with different bit representations compare equal.
+    auto const elements = cudf::test::fixed_width_column_wrapper<T>{T{0.0}, nan_1, T{1.0}};
+    auto const result   = cudf::lists::contains(cudf::list_scalar(elements), keys);
+    auto const expected = bools_col{{1, 1, 0, 1, X}, null_at(4)};
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+  }
+  {
+    // No NaN in the list.
+    auto const elements = cudf::test::fixed_width_column_wrapper<T>{T{0.0}, T{2.0}};
+    auto const result   = cudf::lists::contains(cudf::list_scalar(elements), keys);
+    auto const expected = bools_col{{0, 0, 1, 1, X}, null_at(4)};
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+  }
+}
+
+TEST_F(ContainsTest, ListScalarBoolKeys)
+{
+  auto const elements = cudf::test::fixed_width_column_wrapper<bool, int32_t>{{1, X}, null_at(1)};
+  auto const keys = cudf::test::fixed_width_column_wrapper<bool, int32_t>{{1, 0, X}, null_at(2)};
+
+  auto const result   = cudf::lists::contains(cudf::list_scalar(elements), keys);
+  auto const expected = bools_col{{1, 0, X}, null_at(2)};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+}
+
+TEST_F(ContainsTest, ListScalarStringKeys)
+{
+  auto const elements =
+    cudf::test::strings_column_wrapper{{"apple", "", "X", "cherry", "é", "日本"}, null_at(2)};
+  auto const keys = cudf::test::strings_column_wrapper{
+    {"cherry", "banana", "", "X", "apple", "Apple", "é", "e", "É", "日本", "日"}, null_at(3)};
+
+  auto const result   = cudf::lists::contains(cudf::list_scalar(elements), keys);
+  auto const expected = bools_col{{1, 0, 1, X, 1, 0, 1, 0, 0, 1, 0}, null_at(3)};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+
+  auto const null_result   = cudf::lists::contains(cudf::list_scalar(elements, false), keys);
+  auto const null_expected = bools_col{{X, X, X, X, X, X, X, X, X, X, X}, all_nulls()};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(null_expected, *null_result);
+}
+
+TYPED_TEST(TypedContainsDecimalsTest, ListScalarKeys)
+{
+  using T = TypeParam;
+
+  auto const elements =
+    cudf::test::fixed_point_column_wrapper<typename T::rep>{{1, 2, 3}, numeric::scale_type{-1}};
+  auto const keys = cudf::test::fixed_point_column_wrapper<typename T::rep>{
+    {3, 4, 1, 0}, null_at(3), numeric::scale_type{-1}};
+
+  auto const result   = cudf::lists::contains(cudf::list_scalar(elements), keys);
+  auto const expected = bools_col{{1, 0, 1, X}, null_at(3)};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+
+  // Mismatched scale.
+  auto const other_scale =
+    cudf::test::fixed_point_column_wrapper<typename T::rep>{{3}, numeric::scale_type{-2}};
+  EXPECT_THROW(cudf::lists::contains(cudf::list_scalar(elements), other_scale),
+               cudf::data_type_error);
+}
+
+TYPED_TEST(TypedListContainsTest, ListScalarOfLists)
+{
+  using T = TypeParam;
+
+  // list = [[1, 2], [], null, [3, null]]
+  auto const elements =
+    cudf::test::lists_column_wrapper<T, int32_t>{{{1, 2}, {}, {X}, {{3, X}, null_at(1)}},
+                                                 null_at(2)}
+      .release();
+  auto const list = cudf::list_scalar(std::move(*elements));
+
+  auto const keys =
+    cudf::test::lists_column_wrapper<T, int32_t>{
+      {{1, 2}, {2, 1}, {}, {X}, {{3, X}, null_at(1)}, {3}, {1}}, null_at(3)}
+      .release();
+
+  auto const result   = cudf::lists::contains(list, keys->view());
+  auto const expected = bools_col{{1, 0, 1, X, 1, 0, 0}, null_at(3)};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+}
+
+TYPED_TEST(TypedStructContainsTest, ListScalarOfStructs)
+{
+  using T = TypeParam;
+
+  // list = [{1, "a"}, {2, "b"}, null, {3, null}]
+  auto const elements = [] {
+    auto child1 = cudf::test::fixed_width_column_wrapper<T, int32_t>{1, 2, X, 3};
+    auto child2 = cudf::test::strings_column_wrapper{{"a", "b", "", ""}, null_at(3)};
+    return cudf::test::structs_column_wrapper{{child1, child2}, null_at(2)}.release();
+  }();
+  auto const list = cudf::list_scalar(elements->view());
+
+  // keys = [{2, "b"}, {1, "b"}, null, {3, null}, {3, "c"}]
+  auto const keys = [] {
+    auto child1 = cudf::test::fixed_width_column_wrapper<T, int32_t>{2, 1, X, 3, 3};
+    auto child2 = cudf::test::strings_column_wrapper{{"b", "b", "", "", "c"}, null_at(3)};
+    return cudf::test::structs_column_wrapper{{child1, child2}, null_at(2)}.release();
+  }();
+
+  auto const result   = cudf::lists::contains(list, keys->view());
+  auto const expected = bools_col{{1, 0, X, 1, 0}, null_at(2)};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+}
+
+TEST_F(ContainsTest, ListScalarTypeRelatedExceptions)
+{
+  auto const elements = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3};
+  auto const list     = cudf::list_scalar(elements);
+  {
+    auto const keys = cudf::test::fixed_width_column_wrapper<int64_t>{1, 2};
+    EXPECT_THROW(cudf::lists::contains(list, keys), cudf::data_type_error);
+  }
+  {
+    auto const keys = cudf::test::strings_column_wrapper{"1", "2"};
+    EXPECT_THROW(cudf::lists::contains(list, keys), cudf::data_type_error);
   }
 }

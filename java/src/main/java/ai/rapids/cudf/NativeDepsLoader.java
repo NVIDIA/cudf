@@ -46,6 +46,7 @@ import java.util.zip.CRC32;
  */
 public class NativeDepsLoader {
   private static final int COPY_BUFFER_SIZE = 1024 * 1024;
+  private static final long EXECUTOR_SHUTDOWN_TIMEOUT_MS = 10_000;
   // Positional extraction uses one copy buffer per worker.
   private static final int MAX_CONCURRENT_CHUNK_READS =
       Math.max(1, Math.min(12, Runtime.getRuntime().availableProcessors()));
@@ -290,48 +291,57 @@ public class NativeDepsLoader {
     Map<String, long[]> timings = libLogLoadTiming ? new ConcurrentHashMap<>() : null;
 
     ExecutorService executor = Executors.newCachedThreadPool();
-    List<List<Future<File>>> allFileFutures = new ArrayList<>();
+    try {
+      List<List<Future<File>>> allFileFutures = new ArrayList<>();
 
-    // Start unpacking and creating the temporary files for each dependency.
-    // Unpacking a dependency does not depend on stage order.
-    for (String[] stageDependencies : loadOrder) {
-      List<Future<File>> stageFileFutures = new ArrayList<>();
-      allFileFutures.add(stageFileFutures);
-      for (String name : stageDependencies) {
-        stageFileFutures.add(executor.submit(() -> createFileTimed(os, arch, name, timings)));
-      }
-    }
-
-    List<Future<?>> loadCompletionFutures = new ArrayList<>();
-
-    // Proceed stage-by-stage waiting for the dependency file to have been
-    // produced then submit them to the thread pool to be loaded.
-    for (int i = 0; i < allFileFutures.size(); i++) {
-      List<Future<File>> stageFileFutures = allFileFutures.get(i);
-      String[] stageNames = loadOrder[i];
-      // Submit all dependencies in the stage to be loaded in parallel
-      loadCompletionFutures.clear();
-      for (int j = 0; j < stageFileFutures.size(); j++) {
-        Future<File> fileFuture = stageFileFutures.get(j);
-        String name = stageNames[j];
-        loadCompletionFutures.add(
-            executor.submit(() -> loadDepTimed(fileFuture, preserveDeps, name, timings)));
-      }
-
-      // Wait for all dependencies in this stage to have been loaded
-      for (Future<?> loadCompletionFuture : loadCompletionFutures) {
-        try {
-          loadCompletionFuture.get();
-        } catch (ExecutionException | InterruptedException e) {
-          throw new IOException("Error loading dependencies", e);
+      // Start unpacking and creating the temporary files for each dependency.
+      // Unpacking a dependency does not depend on stage order.
+      for (String[] stageDependencies : loadOrder) {
+        List<Future<File>> stageFileFutures = new ArrayList<>();
+        allFileFutures.add(stageFileFutures);
+        for (String name : stageDependencies) {
+          stageFileFutures.add(executor.submit(() -> createFileTimed(os, arch, name, timings)));
         }
       }
-    }
 
-    executor.shutdownNow();
+      List<Future<?>> loadCompletionFutures = new ArrayList<>();
+
+      // Proceed stage-by-stage waiting for the dependency file to have been
+      // produced then submit them to the thread pool to be loaded.
+      for (int i = 0; i < allFileFutures.size(); i++) {
+        List<Future<File>> stageFileFutures = allFileFutures.get(i);
+        String[] stageNames = loadOrder[i];
+        // Submit all dependencies in the stage to be loaded in parallel
+        loadCompletionFutures.clear();
+        for (int j = 0; j < stageFileFutures.size(); j++) {
+          Future<File> fileFuture = stageFileFutures.get(j);
+          String name = stageNames[j];
+          loadCompletionFutures.add(
+              executor.submit(() -> loadDepTimed(fileFuture, preserveDeps, name, timings)));
+        }
+
+        // Wait for all dependencies in this stage to have been loaded
+        for (Future<?> loadCompletionFuture : loadCompletionFutures) {
+          awaitLoadCompletion(loadCompletionFuture);
+        }
+      }
+    } finally {
+      shutdownAndAwait(executor, EXECUTOR_SHUTDOWN_TIMEOUT_MS);
+    }
 
     if (libLogLoadTiming) {
       logLoadSummary(loadOrder, timings, System.currentTimeMillis() - t0);
+    }
+  }
+
+  static void awaitLoadCompletion(Future<?> loadCompletionFuture) throws IOException {
+    try {
+      loadCompletionFuture.get();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IOException("Interrupted while loading dependencies", e);
+    } catch (ExecutionException e) {
+      throw new IOException("Error loading dependencies", e);
     }
   }
 
@@ -385,7 +395,10 @@ public class NativeDepsLoader {
     File path;
     try {
       path = fileFuture.get();
-    } catch (ExecutionException | InterruptedException e) {
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new RuntimeException("Interrupted while loading dependencies", e);
+    } catch (ExecutionException e) {
       throw new RuntimeException("Error loading dependencies", e);
     }
     long t0 = System.currentTimeMillis();
@@ -500,13 +513,8 @@ public class NativeDepsLoader {
         try {
           Files.deleteIfExists(temporaryPath);
         } catch (IOException e) {
-          try {
-            Log.warn("Could not delete partial native dependency {}", temporaryPath, e);
-          } catch (LinkageError loggerUnavailable) {
-            // NativeDepUtil supports running with only the cuDF JAR on the class path.
-            System.err.println("Could not delete partial native dependency " + temporaryPath);
-            e.printStackTrace(System.err);
-          }
+          warnWithoutRequiringSlf4j(
+              "Could not delete partial native dependency " + temporaryPath, e);
         }
       }
     }
@@ -537,12 +545,13 @@ public class NativeDepsLoader {
 
   private static void extractChunkedResource(URL manifestResource, String mappedName, File loc)
       throws IOException {
-    extractChunkedResource(
-        manifestResource, mappedName, loc, MAX_CONCURRENT_CHUNK_READS);
+    extractChunkedResource(manifestResource, mappedName, loc, MAX_CONCURRENT_CHUNK_READS,
+        EXECUTOR_SHUTDOWN_TIMEOUT_MS);
   }
 
   static void extractChunkedResource(URL manifestResource, String mappedName, File loc,
-                                     int maxConcurrentReads) throws IOException {
+                                     int maxConcurrentReads, long shutdownTimeoutMs)
+      throws IOException {
     if (maxConcurrentReads <= 0) {
       throw new IllegalArgumentException("maxConcurrentReads must be positive");
     }
@@ -561,7 +570,7 @@ public class NativeDepsLoader {
         executor.shutdown();
         awaitChunks(chunkFutures, mappedName);
       } finally {
-        shutdownAndAwait(executor);
+        shutdownAndAwait(executor, shutdownTimeoutMs);
       }
     }
   }
@@ -611,18 +620,53 @@ public class NativeDepsLoader {
     }
   }
 
-  private static void shutdownAndAwait(ExecutorService executor) {
+  /**
+   * Stops the executor without starting queued tasks and waits at most {@code timeoutMs} for
+   * running tasks to stop. Callers run this in {@code finally} blocks, so it preserves the
+   * caller's interrupt status and does not throw over the original failure.
+   *
+   * @return true if the executor terminated within the timeout
+   */
+  static boolean shutdownAndAwait(ExecutorService executor, long timeoutMs) {
     executor.shutdownNow();
     boolean interrupted = Thread.interrupted();
-    while (!executor.isTerminated()) {
-      try {
-        executor.awaitTermination(1, TimeUnit.SECONDS);
-      } catch (InterruptedException e) {
-        interrupted = true;
+    try {
+      long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+      long remainingNanos = deadline - System.nanoTime();
+      while (!executor.isTerminated() && remainingNanos > 0) {
+        try {
+          executor.awaitTermination(remainingNanos, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException e) {
+          interrupted = true;
+        }
+        remainingNanos = deadline - System.nanoTime();
+      }
+      if (executor.isTerminated()) {
+        return true;
+      }
+      warnWithoutRequiringSlf4j("Timed out after " + timeoutMs
+          + " ms waiting for native dependency tasks to stop", null);
+      return false;
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
       }
     }
-    if (interrupted) {
-      Thread.currentThread().interrupt();
+  }
+
+  /**
+   * Logs a warning, falling back to stderr when SLF4J is absent. NativeDepUtil supports running
+   * with only the cuDF JAR on the class path, so a missing logger must not replace the failure
+   * that is being cleaned up after.
+   */
+  private static void warnWithoutRequiringSlf4j(String message, Throwable error) {
+    try {
+      Log.warn("{}", message, error);
+    } catch (LinkageError loggerUnavailable) {
+      System.err.println(message);
+      if (error != null) {
+        error.printStackTrace(System.err);
+      }
     }
   }
 

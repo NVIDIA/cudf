@@ -23,9 +23,33 @@ def test_groupby_keeps_temporary_resource_alive():
     assert len(offsets) == 3
     assert offsets[0] == 0
     assert offsets[-1] == 3
-    assert groupby.get_groups()[0] == offsets
+    repeated_offsets, _, _ = groupby.get_groups(
+        mr=plc.MemoryResources(temporary=temporary_ref())
+    )
+    assert repeated_offsets == offsets
     del groupby
     assert temporary_ref() is None
+
+
+def test_groupby_releases_previous_temporary_resource():
+    keys = plc.Table(
+        [plc.Column.from_arrow(pa.array([1, 1, 2, None, None], pa.int32()))]
+    )
+    groupby = plc.groupby.GroupBy(
+        keys, plc.types.NullPolicy.INCLUDE, plc.types.Sorted.YES
+    )
+    previous = None
+    for _ in range(3):
+        temporary = _WeakReferenceableResource()
+        offsets = groupby.get_groups(
+            mr=plc.MemoryResources(temporary=temporary)
+        )[0]
+        assert offsets == [0, 2, 3, 5]
+        if previous is not None:
+            assert previous() is None
+        previous = weakref.ref(temporary)
+        del temporary
+        assert previous() is not None
 
 
 @pytest.mark.parametrize(

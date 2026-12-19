@@ -16,12 +16,11 @@ from pylibcudf.libcudf.groupby cimport (
     scan_request,
 )
 from pylibcudf.libcudf.table.table cimport table
-from pylibcudf.libcudf.types cimport null_order, order
+from pylibcudf.libcudf.types cimport null_order, null_policy, order, sorted
 
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
 from .column cimport Column
-from .memory_resources cimport MemoryResources
 from .table cimport Table
 
 
@@ -39,14 +38,20 @@ cdef class GroupByRequest:
     cdef scan_request _to_libcudf_scan_request(self) except *
 
 
-cdef class GroupBy:
+cdef class _GroupByCache:
     cdef unique_ptr[groupby] c_obj
+    cdef DeviceMemoryResource temporary
+
+
+cdef class GroupBy:
+    cdef _GroupByCache _cache
     cdef Table _keys
+    cdef null_policy _null_handling
+    cdef sorted _keys_are_sorted
     cdef unique_ptr[vector[order]] _column_order
     cdef unique_ptr[vector[null_order]] _null_precedence
-    cdef list _temporary_resources
 
-    cdef MemoryResources _keep_temporary_resource_alive(self, DeviceMemoryResource mr)
+    cdef _GroupByCache _get_cache(self, DeviceMemoryResource temporary)
 
     cpdef tuple[Table, list[Table]] aggregate(
         self, list requests, object stream = *, DeviceMemoryResource mr=*

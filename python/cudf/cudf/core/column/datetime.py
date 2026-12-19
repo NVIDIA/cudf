@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 
 import pylibcudf as plc
 
@@ -29,6 +30,7 @@ from cudf.core.column.column import (
     ColumnBase,
     PylibcudfFunction,
     bool_same_kind_policy,
+    concat_columns,
     int16_same_kind_policy,
     pylibcudf_result_dtype_policy,
     same_dtype_policy,
@@ -113,6 +115,51 @@ def _get_tz_data(zone_name: str) -> tuple[ColumnBase, ColumnBase]:
     return tz_table
 
 
+@functools.lru_cache(maxsize=20)
+def _get_localization_tz_data(zone_name: str) -> tuple[ColumnBase, ColumnBase]:
+    """Use the same chronological transitions for gap detection and shifting."""
+    # Validate the IANA key before handing it to the TZif reader. Arrow
+    # timestamp metadata alone does not validate its timezone string.
+    zone = zoneinfo.ZoneInfo(zone_name)
+    times, offsets = _get_tz_data(zone_name)
+    if len(times) == 1:
+        return times, offsets
+
+    # libcudf appends a 400-year cycle of two transitions per year.
+    # Historical rules take precedence where the two tables overlap.
+    history_end = len(times) - 2 * 400
+    future = history_end
+    if history_end > 1:
+        future += int(
+            times.slice(history_end, len(times))
+            .searchsorted(
+                times.slice(history_end - 1, history_end), side="right"
+            )
+            .element_indexing(0)
+        )
+
+    # Row zero duplicates a standard offset. Recover the actual offset
+    # before the first transition, which can itself introduce a gap.
+    initial = datetime.datetime.min.replace(tzinfo=zone).utcoffset()
+    assert initial is not None
+    return (
+        concat_columns(
+            [
+                as_column([np.datetime64("0001-01-01", "s")]),
+                times.slice(1, history_end),
+                times.slice(future, len(times)),
+            ]
+        ),
+        concat_columns(
+            [
+                as_column([np.timedelta64(initial, "s")]),
+                offsets.slice(1, history_end),
+                offsets.slice(future, len(offsets)),
+            ]
+        ),
+    )
+
+
 def _find_and_read_tzfile_tzpath(
     zone_name: str,
 ) -> tuple[ColumnBase, ColumnBase]:
@@ -174,9 +221,7 @@ def _read_tzfile_as_columns(
     return result
 
 
-def _check_ambiguous_and_nonexistent(
-    ambiguous: Literal["NaT"], nonexistent: Literal["NaT"]
-) -> tuple[Literal["NaT"], Literal["NaT"]]:
+def _check_ambiguous_and_nonexistent(ambiguous: str, nonexistent: str) -> None:
     if ambiguous != "NaT":
         raise NotImplementedError(
             "Only ambiguous='NaT' is currently supported"
@@ -185,7 +230,6 @@ def _check_ambiguous_and_nonexistent(
         raise NotImplementedError(
             "Only nonexistent='NaT' is currently supported"
         )
-    return ambiguous, nonexistent
 
 
 class DatetimeColumn(TemporalBaseColumn):
@@ -948,8 +992,10 @@ class DatetimeColumn(TemporalBaseColumn):
         transitions occur in the time zone database for the given timezone.
         If no transitions occur, the tuple `(False, False)` is returned.
         """
-        transition_times, offsets = _get_tz_data(zone_name)
-        offsets = offsets.astype(np.dtype(f"timedelta64[{self.time_unit}]"))
+        transition_times, offsets = _get_localization_tz_data(zone_name)
+        # Search at transition resolution. Future table entries can
+        # overflow when converted to nanoseconds.
+        wall = self.cast(np.dtype("datetime64[s]"))
 
         if len(offsets) == 1:  # no transitions
             return False, False
@@ -974,7 +1020,7 @@ class DatetimeColumn(TemporalBaseColumn):
         # The end of an ambiguous time period is what Clock 2 reads at
         # the moment of transition:
         ambiguous_end = clock_2.apply_retention_mask(cond)
-        ambiguous = self.label_bins(
+        ambiguous = wall.label_bins(
             left_edge=ambiguous_begin,
             left_inclusive=True,
             right_edge=ambiguous_end,
@@ -989,7 +1035,7 @@ class DatetimeColumn(TemporalBaseColumn):
         # The end of the non-existent time period is what Clock 1 reads
         # at the moment of transition:
         nonexistent_end = clock_1.apply_retention_mask(cond)
-        nonexistent = self.label_bins(
+        nonexistent = wall.label_bins(
             left_edge=nonexistent_begin,
             left_inclusive=True,
             right_edge=nonexistent_end,
@@ -998,46 +1044,96 @@ class DatetimeColumn(TemporalBaseColumn):
 
         return ambiguous, nonexistent  # type: ignore[return-value]
 
+    def _resolve_arrow_dst(
+        self,
+        zone: str,
+        ambiguous: NumericalColumn | bool,
+        nonexistent: NumericalColumn | bool,
+        policy: str,
+    ) -> DatetimeColumn:
+        if isinstance(ambiguous, bool) or isinstance(nonexistent, bool):
+            return self.copy(deep=False)  # No transitions in this zone.
+        errors = ambiguous | nonexistent if policy == "raise" else ambiguous
+        if errors.any():
+            # Arrow reports the last offending wall time and both candidate
+            # offsets. Only this one timestamp is transferred to the host.
+            pos = errors.find_last_value(True)
+            ts = cast("pa.TimestampArray", self.slice(pos, pos + 1).to_arrow())
+            pc.assume_timezone(ts, zone)
+        if policy == "raise" or not nonexistent.any():
+            return self.copy(deep=False)
+
+        # Every time in a spring-forward gap maps to the transition instant
+        # (forward) or the last representable tick before it (backward).
+        times, offsets = _get_localization_tz_data(zone)
+        missing = self.apply_retention_mask(nonexistent)
+        seconds = missing.cast(np.dtype("datetime64[s]"))
+        ends = times + offsets
+        indices = ends.searchsorted(seconds, side="right")
+        offset_indices = indices if policy == "shift_forward" else indices - 1
+        boundary = times.take(indices) + offsets.take(offset_indices)
+        wall = boundary.cast(self.dtype)
+        if policy == "shift_backward":
+            unit = cast('Literal["s", "ms", "us", "ns"]', self.time_unit)
+            wall = wall - np.timedelta64(1, unit)
+        return self._scatter_by_column(nonexistent, wall)
+
     def tz_localize(
         self,
         tz: str | None,
-        ambiguous: Literal["NaT"] = "NaT",
-        nonexistent: Literal["NaT"] = "NaT",
+        ambiguous: Literal["NaT", "raise"] = "NaT",
+        nonexistent: Literal[
+            "NaT", "raise", "shift_forward", "shift_backward"
+        ] = "NaT",
     ) -> DatetimeColumn | DatetimeTZColumn:
+        is_arrow = isinstance(self.dtype, pd.ArrowDtype)
+        arrow_raise = is_arrow and ambiguous == "raise"
+        if arrow_raise and nonexistent not in {
+            "raise",
+            "shift_backward",
+            "shift_forward",
+        }:
+            raise NotImplementedError(f"{nonexistent=} is not supported")
         if tz is None:
             return self.copy()
-        ambiguous, nonexistent = _check_ambiguous_and_nonexistent(
-            ambiguous, nonexistent
-        )
-        is_arrow = isinstance(self.dtype, pd.ArrowDtype)
-        dtype = get_compatible_timezone(pd.DatetimeTZDtype(self.time_unit, tz))
-        tzname = dtype.tz.key
+        if not arrow_raise:
+            _check_ambiguous_and_nonexistent(ambiguous, nonexistent)
+        if is_arrow:
+            dtype = pd.ArrowDtype(pa.timestamp(self.time_unit, tz))  # type: ignore[call-overload]
+            tzname = dtype.pyarrow_dtype.tz
+        else:
+            dtype = get_compatible_timezone(
+                pd.DatetimeTZDtype(self.time_unit, tz)
+            )
+            tzname = dtype.tz.key
         ambiguous_col, nonexistent_col = self._find_ambiguous_and_nonexistent(
             tzname
         )
-        localized = self._scatter_by_column(
-            self.isnull() | (ambiguous_col | nonexistent_col),
-            plc.Scalar.from_py(
-                None, dtype=dtype_to_pylibcudf_type(self.dtype)
-            ),
-        )
+        if arrow_raise:
+            localized = self._resolve_arrow_dst(
+                tzname, ambiguous_col, nonexistent_col, nonexistent
+            )
+        else:
+            localized = self._scatter_by_column(
+                self.isnull() | (ambiguous_col | nonexistent_col),
+                plc.Scalar.from_py(
+                    None, dtype=dtype_to_pylibcudf_type(self.dtype)
+                ),
+            )
 
-        transition_times, offsets = _get_tz_data(tzname)
-        # Use the raw cast: transition tables contain sentinel entries
-        # beyond the finer units' bounds that intentionally wrap around.
-        transition_times_local = (transition_times + offsets).cast(
-            localized.dtype
-        )
-        indices = (
-            transition_times_local.searchsorted(localized, side="right") - 1
-        )
+        transition_times, offsets = _get_localization_tz_data(tzname)
+        transition_times_local = transition_times + offsets
+        wall = localized.cast(np.dtype("datetime64[s]"))
+        indices = transition_times_local.searchsorted(wall, side="right") - 1
         offsets_to_utc = offsets.take(indices, nullify=True)
         gmt_data = localized - offsets_to_utc
-        if is_arrow:
-            dtype = pd.ArrowDtype(pa.timestamp(self.time_unit, tz))  # type: ignore[call-overload]
-        result = cast(
-            "DatetimeTZColumn", ColumnBase.create(gmt_data.plc_column, dtype)
-        )
+        # The UTC data is already wrapped at the correct resolution.
+        # Attaching the zone only changes metadata.
+        with gmt_data.access(mode="read", scope="internal"):
+            result = cast(
+                "DatetimeTZColumn",
+                ColumnBase.create(gmt_data.plc_column, dtype, validate=False),
+            )
         # Avoid re-computing local times from UTC times
         result._local_time = localized
         return result
@@ -1120,17 +1216,11 @@ class DatetimeTZColumn(DatetimeColumn):
     @functools.cached_property
     def _local_time(self) -> DatetimeColumn:
         """Return the local time as naive timestamps."""
-        transition_times, offsets = _get_tz_data(str(self.tz))
-        base_dtype = _get_base_dtype(self.dtype)
-        indices = (
-            # Use the raw cast: transition tables contain sentinel
-            # entries beyond the finer units' bounds that intentionally
-            # wrap around.
-            transition_times.cast(base_dtype).searchsorted(
-                self._utc_time.astype(base_dtype), side="right"
-            )
-            - 1
-        )
+        transition_times, offsets = _get_localization_tz_data(str(self.tz))
+        # Search at transition resolution, as in tz_localize. Casting the
+        # transition table to nanoseconds can overflow and reorder it.
+        utc = self._utc_time.cast(np.dtype("datetime64[s]"))
+        indices = transition_times.searchsorted(utc, side="right") - 1
         offsets_from_utc = offsets.take(indices, nullify=True)
         # Perform the add on the tz-naive UTC view so the result is naive
         # (``self + offsets`` now preserves tz by default). The local-time
@@ -1229,14 +1319,18 @@ class DatetimeTZColumn(DatetimeColumn):
     def tz_localize(
         self,
         tz: str | None,
-        ambiguous: Literal["NaT"] = "NaT",
-        nonexistent: Literal["NaT"] = "NaT",
+        ambiguous: Literal["NaT", "raise"] = "NaT",
+        nonexistent: Literal[
+            "NaT", "raise", "shift_forward", "shift_backward"
+        ] = "NaT",
     ) -> DatetimeColumn:
         if tz is None:
             return self._local_time
-        ambiguous, nonexistent = _check_ambiguous_and_nonexistent(
-            ambiguous, nonexistent
-        )
+        if isinstance(self.dtype, pd.ArrowDtype) and ambiguous == "raise":
+            raise pa.ArrowInvalid(
+                f"Timestamps already have a timezone: '{self.tz}'. Cannot localize to '{tz}'."
+            )
+        _check_ambiguous_and_nonexistent(ambiguous, nonexistent)
         raise ValueError(
             "Already localized. "
             "Use `tz_convert` to convert between time zones."

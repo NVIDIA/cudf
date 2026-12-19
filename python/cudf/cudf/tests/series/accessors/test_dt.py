@@ -849,15 +849,7 @@ def test_tz_localize(datetime_types_as_str, all_timezones):
     assert str(s.dtype.tz) == all_timezones
 
 
-def test_localize_ambiguous(
-    request, datetime_types_as_str, ambiguous_timezones
-):
-    request.applymarker(
-        pytest.mark.xfail(
-            condition=(ambiguous_timezones == "America/Metlakatla"),
-            reason="https://www.timeanddate.com/news/time/metlakatla-quits-dst.html",
-        )
-    )
+def test_localize_ambiguous(datetime_types_as_str, ambiguous_timezones):
     s = cudf.Series(
         [
             "2018-11-04 00:30:00",
@@ -878,15 +870,7 @@ def test_localize_ambiguous(
     assert_eq(expect, got)
 
 
-def test_localize_nonexistent(
-    request, datetime_types_as_str, nonexistent_timezones
-):
-    request.applymarker(
-        pytest.mark.xfail(
-            condition=nonexistent_timezones == "America/Grand_Turk",
-            reason="https://www.worldtimezone.com/dst_news/dst_news_turkscaicos03.html",
-        )
-    )
+def test_localize_nonexistent(datetime_types_as_str, nonexistent_timezones):
     s = cudf.Series(
         [
             "2018-03-11 01:30:00",
@@ -1161,3 +1145,162 @@ def test_to_pytimedelta(dtype):
         got = gs.dt.to_pytimedelta()
     np.testing.assert_array_equal(expect, got)
     assert all(type(v) is datetime.timedelta for v in got)
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Etc/UTC", "Europe/Berlin"])
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_arrow_datetime_timezone_matches_pandas(zone, pandas_compatible):
+    source = pd.Series([None], dtype=pd.ArrowDtype(pa.timestamp("ns")))
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        actual = cudf.from_pandas(source).dt.tz_localize(zone)
+        expect = source.dt.tz_localize(zone)
+        assert actual.dt.tz is expect.dt.tz
+        assert actual.to_arrow().equals(pa.array(expect))
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize(
+    "policy", ["raise", "shift_backward", "shift_forward"]
+)
+@pytest.mark.parametrize(
+    "zone, values",
+    [
+        ("America/New_York", ["2024-01-01", None]),
+        # The first historical gap has a non-hour offset before it.
+        ("America/Phoenix", ["1883-11-18T11:45"]),
+        # Historical DST rules differ from the generated modern cycle.
+        ("America/New_York", ["1974-01-06T02:30", "1974-03-10T02:30"]),
+        ("America/New_York", [None, "2024-03-10T02:30"]),
+        ("America/New_York", ["2024-11-03T01:30", "2024-03-10T02:30"]),
+        ("America/New_York", ["2024-03-10T02:30", "2024-11-03T01:30"]),
+        ("Australia/Lord_Howe", ["2024-10-06T02:10", "2024-10-06T02:30"]),
+    ],
+)
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_arrow_datetime_localize_dst(
+    zone, values, unit, policy, pandas_compatible
+):
+    source = pd.Series(
+        np.array(values, dtype=f"datetime64[{unit}]"),
+        dtype=pd.ArrowDtype(pa.timestamp(unit)),
+    )
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        actual = cudf.from_pandas(source)
+        try:
+            expected = source.dt.tz_localize(zone, nonexistent=policy)
+        except pa.ArrowInvalid as err:
+            with pytest.raises(pa.ArrowInvalid) as exc_info:
+                actual.dt.tz_localize(zone, nonexistent=policy)
+            assert str(exc_info.value) == str(err)
+        else:
+            result = actual.dt.tz_localize(zone, nonexistent=policy)
+            assert result.to_arrow().equals(pa.array(expected))
+            assert (
+                result.dt.tz_localize(None)
+                .to_arrow()
+                .equals(pa.array(expected.dt.tz_localize(None)))
+            )
+
+
+@pytest.mark.parametrize("tz", [None, "UTC"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"ambiguous": "NaT"},
+        {"ambiguous": True},
+        {"ambiguous": "infer"},
+        {"nonexistent": "NaT"},
+        {"nonexistent": datetime.timedelta(hours=1)},
+    ],
+)
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_arrow_datetime_localize_validates_explicit_options(
+    tz, options, pandas_compatible
+):
+    source = pd.Series([None], dtype=pd.ArrowDtype(pa.timestamp("ns")))
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        actual = cudf.from_pandas(source)
+        with pytest.raises(NotImplementedError) as expected:
+            source.dt.tz_localize(tz, **options)
+        with pytest.raises(NotImplementedError) as got:
+            actual.dt.tz_localize(tz, **options)
+        assert str(got.value) == str(expected.value)
+
+
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_arrow_datetime_localize_aware(pandas_compatible):
+    source = pd.Series([None], dtype=pd.ArrowDtype(pa.timestamp("ns")))
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        actual = cudf.from_pandas(source).dt.tz_localize("Etc/UTC")
+        expected = source.dt.tz_localize("Etc/UTC")
+        with pytest.raises(pa.ArrowInvalid) as reference:
+            expected.dt.tz_localize("Europe/Berlin")
+        with pytest.raises(pa.ArrowInvalid) as got:
+            actual.dt.tz_localize("Europe/Berlin")
+        assert str(got.value) == str(reference.value)
+
+
+@pytest.mark.parametrize("zone", ["Etc/UTC", "Europe/Berlin"])
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_arrow_datetime_localization_independent_of_source(
+    zone, pandas_compatible
+):
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        dtype = pd.ArrowDtype(pa.timestamp("s"))
+        start = pd.Timestamp("2024-01-01 12:00")
+        source = cudf.from_pandas(pd.Series([start], dtype=dtype))
+        localized = source.dt.tz_localize(zone)
+        source.iloc[0] = start + pd.Timedelta(hours=1)
+        assert localized.dt.hour.iloc[0] == 12
+        assert localized.dt.tz_localize(None).iloc[0] == start
+
+
+def test_arrow_column_rejects_unsupported_nonexistent():
+    source = cudf.Series([None], dtype=pd.ArrowDtype(pa.timestamp("us")))
+    with pytest.raises(NotImplementedError, match="nonexistent='NaT'"):
+        source._column.tz_localize(
+            "Europe/Paris", ambiguous="raise", nonexistent="NaT"
+        )
+
+
+def test_arrow_localize_validates_zone_before_transition_lookup(monkeypatch):
+    from cudf.core.column import datetime as datetime_column
+
+    def unexpected_lookup(zone):
+        pytest.fail("Invalid time zone reached the transition reader")
+
+    monkeypatch.setattr(datetime_column, "_get_tz_data", unexpected_lookup)
+    source = cudf.Series([None], dtype=pd.ArrowDtype(pa.timestamp("us")))
+    with pytest.raises(ValueError):
+        source.dt.tz_localize("Invalid//Zone")
+
+
+@pytest.mark.parametrize(
+    "policy", ["raise", "shift_forward", "shift_backward"]
+)
+def test_arrow_localize_after_generated_transitions(policy):
+    source = pd.Series(
+        np.array(["2424-03-10T02:30"], dtype="datetime64[us]"),
+        dtype=pd.ArrowDtype(pa.timestamp("us")),
+    )
+    zone = "America/New_York"
+    expected = source.dt.tz_localize(zone, nonexistent=policy)
+    actual = cudf.from_pandas(source).dt.tz_localize(zone, nonexistent=policy)
+    assert actual.to_arrow().equals(pa.array(expected))
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("wall", ["1850-01-01T12:00", "1883-11-18T11:45"])
+def test_arrow_localized_wall_time_after_copy(unit, wall):
+    zone = "America/Phoenix"
+    source = pd.Series(
+        np.array([wall, None], dtype=f"datetime64[{unit}]"),
+        dtype=pd.ArrowDtype(pa.timestamp(unit)),
+    )
+    expected = source.dt.tz_localize(zone, nonexistent="shift_backward")
+    result = cudf.from_pandas(source).dt.tz_localize(
+        zone, nonexistent="shift_backward"
+    )
+    # Reconstruct local time from UTC without the cached wall times.
+    actual = result.dt.tz_convert(zone).dt.tz_localize(None)
+    assert actual.to_arrow().equals(pa.array(expected.dt.tz_localize(None)))

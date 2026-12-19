@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "groupby/hash/group_reductions.hpp"
+
 #include <cudf/aggregation/host_udf.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -103,6 +105,10 @@ struct empty_column_constructor {
                                  cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                  stream,
                                  mr);
+    }
+
+    if constexpr (k == aggregation::COMOMENT || k == aggregation::MERGE_COMOMENT) {
+      return cudf::groupby::detail::make_comoment_column(values, k, 0, stream, mr);
     }
 
     if constexpr (k == aggregation::Kind::RANK) {

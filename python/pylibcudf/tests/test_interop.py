@@ -10,7 +10,7 @@ import nanoarrow.device
 import numpy as np
 import pyarrow as pa
 import pytest
-from utils import assert_column_eq, assert_table_eq
+from utils import _WeakReferenceableResource, assert_column_eq, assert_table_eq
 
 import rmm
 
@@ -150,11 +150,6 @@ def test_round_trip_dlpack_array(array, patch_cupy_stream):
     result = plc.interop.from_dlpack(arr.__dlpack__())
     expected = pa.table({"a": [1, 2, 3]})
     assert_table_eq(expected, result)
-
-
-# A Python subclass supports weak references; rmm's resource types do not.
-class _WeakReferenceableResource(rmm.mr.CudaMemoryResource):
-    pass
 
 
 @pytest.mark.parametrize("consume", [True, False])

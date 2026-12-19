@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 from utils import (
     BLOOM_FILTER_OPTIONS,
+    _WeakReferenceableResource,
     assert_table_and_meta_eq,
     extract_parquet_footer,
     requires_pyarrow_bloom_filters,
@@ -883,11 +884,6 @@ def test_hybrid_scan_has_next_table_chunk(
     # Now has_next_table_chunk should work
     has_next = simple_hybrid_scan_reader.has_next_table_chunk()
     assert isinstance(has_next, bool)
-
-
-# A Python subclass supports weak references; rmm's resource types do not.
-class _WeakReferenceableResource(rmm.mr.CudaMemoryResource):
-    pass
 
 
 @pytest.mark.parametrize("pass_memory_resources", [True, False])

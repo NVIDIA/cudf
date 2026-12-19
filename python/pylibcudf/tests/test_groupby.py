@@ -5,15 +5,9 @@ import weakref
 
 import pyarrow as pa
 import pytest
-
-import rmm
+from utils import _WeakReferenceableResource
 
 import pylibcudf as plc
-
-
-# A Python subclass supports weak references; rmm's resource types do not.
-class _WeakReferenceableResource(rmm.mr.CudaMemoryResource):
-    pass
 
 
 def test_groupby_keeps_temporary_resource_alive():

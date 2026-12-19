@@ -6,6 +6,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/iterator.cuh>
+#include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
@@ -133,7 +134,80 @@ CUDF_KERNEL void gather_string_sizes(gather_string_column const* columns,
   }
 }
 
+/**
+ * @brief Copies each unchanged row from the input to the output
+ *
+ * Each row is copied by a group of `threads_per_row` consecutive threads.
+ * Rows where `d_changed[idx]` is true are skipped: the caller writes those separately.
+ * Null rows should have an output size of 0 and so copy nothing.
+ *
+ * @tparam threads_per_row Number of threads copying one row: a power of 2 no larger than a warp
+ */
+template <int threads_per_row>
+CUDF_KERNEL void copy_unchanged_rows_kernel(char const* d_in_chars,
+                                            cudf::detail::input_offsetalator d_in_offsets,
+                                            bool const* d_changed,
+                                            char* d_out_chars,
+                                            cudf::detail::input_offsetalator d_out_offsets,
+                                            size_type num_rows)
+{
+  auto const tid = cudf::detail::grid_1d::global_thread_id();
+  auto const idx = static_cast<size_type>(tid / threads_per_row);
+  if (idx >= num_rows || d_changed[idx]) { return; }
+  auto const lane      = static_cast<int64_t>(tid % threads_per_row);
+  auto const d_src     = d_in_chars + d_in_offsets[idx];
+  auto const out_start = d_out_offsets[idx];
+  auto const out_end   = d_out_offsets[idx + 1];
+  if constexpr (threads_per_row == cudf::detail::warp_size) {
+    // a full warp per row: use the vectorized warp copy
+    auto const alignment_offset = cuda::std::bit_cast<std::uintptr_t>(d_out_chars) % sizeof(uint4);
+    copy_string_warp(d_src, d_out_chars, out_start, out_end, alignment_offset, lane);
+  } else {
+    // the threads of a row copy consecutive bytes so their accesses are coalesced
+    auto const d_dst = d_out_chars + out_start;
+    auto const size  = out_end - out_start;
+    for (auto i = lane; i < size; i += threads_per_row) {
+      d_dst[i] = d_src[i];
+    }
+  }
+}
+
 }  // namespace
+
+void copy_unchanged_rows(strings_column_view const& input,
+                         bool const* d_changed,
+                         char* d_out_chars,
+                         column_view const& out_offsets,
+                         int64_t avg_bytes,
+                         cuda::stream_ref stream)
+{
+  auto const num_rows        = input.size();
+  auto const threads_per_row = static_cast<int>(
+    std::min(cuda::std::bit_ceil(static_cast<uint64_t>(std::max(avg_bytes / 8, int64_t{1}))),
+             static_cast<uint64_t>(cudf::detail::warp_size)));
+
+  auto const d_in_chars = input.chars_begin(stream);
+  auto const d_in_offsets =
+    cudf::detail::offsetalator_factory::make_input_iterator(input.offsets(), input.offset());
+  auto const d_out_offsets = cudf::detail::offsetalator_factory::make_input_iterator(out_offsets);
+
+  auto const launch = [&](auto kernel) {
+    auto constexpr block_size = 256;
+    auto const grid =
+      cudf::detail::grid_1d{static_cast<thread_index_type>(num_rows) * threads_per_row, block_size};
+    kernel<<<grid.num_blocks, block_size, 0, stream.get()>>>(
+      d_in_chars, d_in_offsets, d_changed, d_out_chars, d_out_offsets, num_rows);
+    CUDF_CUDA_TRY(cudaGetLastError());
+  };
+  switch (threads_per_row) {
+    case 1: launch(copy_unchanged_rows_kernel<1>); break;
+    case 2: launch(copy_unchanged_rows_kernel<2>); break;
+    case 4: launch(copy_unchanged_rows_kernel<4>); break;
+    case 8: launch(copy_unchanged_rows_kernel<8>); break;
+    case 16: launch(copy_unchanged_rows_kernel<16>); break;
+    default: launch(copy_unchanged_rows_kernel<32>); break;
+  }
+}
 
 std::unique_ptr<table> gather_non_null_permutation(table_view const& input,
                                                    device_span<size_type const> gather_map,

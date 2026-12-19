@@ -113,6 +113,7 @@ void launch(cudf::kernel const& kernel,
             void* user_data,
             column_device_view_core const* input_cols,
             mutable_column_device_view_core const* output_cols,
+            size_type* null_counts,
             detail::packed_evaluation_status* status,
             cuda::stream_ref stream)
 {
@@ -130,6 +131,7 @@ void launch(cudf::kernel const& kernel,
                      user_data,
                      input_cols,
                      output_cols,
+                     null_counts,
                      status);
 }
 
@@ -282,6 +284,7 @@ void run(bool is_null_aware,
          void* user_data,
          std::span<input_column_view const> inputs,
          std::span<output_column> outputs,
+         size_type* null_counts,
          detail::packed_evaluation_status* d_status,
          std::string const& udf,
          udf_source_type source_type,
@@ -296,7 +299,8 @@ void run(bool is_null_aware,
   auto* input_cols     = reinterpret_cast<column_device_view_core const*>(cols.data());
   auto* output_cols =
     reinterpret_cast<mutable_column_device_view_core const*>(input_cols + inputs.size());
-  return launch(kernel, row_size, d_stencil, user_data, input_cols, output_cols, d_status, stream);
+  return launch(
+    kernel, row_size, d_stencil, user_data, input_cols, output_cols, null_counts, d_status, stream);
 }
 
 void run(kernel const& kernel,
@@ -305,6 +309,7 @@ void run(kernel const& kernel,
          void* user_data,
          std::span<input_column_view const> inputs,
          std::span<output_column> outputs,
+         size_type* null_counts,
          detail::packed_evaluation_status* d_status,
          cuda::stream_ref stream,
          cudf::memory_resources mr)
@@ -313,7 +318,8 @@ void run(kernel const& kernel,
   auto* input_cols     = reinterpret_cast<column_device_view_core const*>(cols.data());
   auto* output_cols =
     reinterpret_cast<mutable_column_device_view_core const*>(input_cols + inputs.size());
-  return launch(kernel, row_size, d_stencil, user_data, input_cols, output_cols, d_status, stream);
+  return launch(
+    kernel, row_size, d_stencil, user_data, input_cols, output_cols, null_counts, d_status, stream);
 }
 
 void run_lto(std::optional<std::tuple<std::span<uint8_t const>, lto_binary_type, char const*>>
@@ -325,6 +331,7 @@ void run_lto(std::optional<std::tuple<std::span<uint8_t const>, lto_binary_type,
              void* user_data,
              std::span<input_column_view const> inputs,
              std::span<output_column> outputs,
+             size_type* null_counts,
              detail::packed_evaluation_status* d_status,
              std::span<uint8_t const> udf_binary,
              lto_binary_type source_type,
@@ -343,7 +350,8 @@ void run_lto(std::optional<std::tuple<std::span<uint8_t const>, lto_binary_type,
   auto* input_cols     = reinterpret_cast<column_device_view_core const*>(cols.data());
   auto* output_cols =
     reinterpret_cast<mutable_column_device_view_core const*>(input_cols + inputs.size());
-  return launch(kernel, row_size, d_stencil, user_data, input_cols, output_cols, d_status, stream);
+  return launch(
+    kernel, row_size, d_stencil, user_data, input_cols, output_cols, null_counts, d_status, stream);
 }
 
 }  // namespace jit_transform
@@ -704,35 +712,41 @@ auto make_outputs(null_aware is_null_aware,
   return std::make_tuple(std::move(cols), stencil);
 }
 
-void update_null_counts(std::span<output_column> outputs,
-                        null_aware is_null_aware,
-                        size_type row_size,
-                        cuda::stream_ref stream)
-{
-  // update null counts if the function is not null-aware, since we haven't processed nullability
-  // ahead of time (as in the non-null-aware case)
-  if (is_null_aware == null_aware::YES) {
-    std::vector<bitmask_type const*> bitmasks;
-    std::vector<int32_t> indices;
+// Counts and error status are read back together before any output is finalized.
+struct transform_state {
+  detail::device_scalar<detail::packed_evaluation_status> status;
+  cuda::device_buffer<size_type> null_counts;
 
-    for (size_t i = 0; i < outputs.size(); i++) {
+  transform_state(null_aware is_null_aware,
+                  size_t num_outputs,
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr)
+    : status{detail::evaluation_status::success, stream, mr.get_temporary_mr()},
+      null_counts{detail::make_zeroed_device_buffer_async<size_type>(
+        is_null_aware == null_aware::YES ? num_outputs : 0, stream, mr.as_temporary())}
+  {
+  }
+
+  void finish(std::span<output_column> outputs,
+              std::span<detail::error_operator const> error_operator_map,
+              cuda::stream_ref stream) const
+  {
+    auto h_status = detail::make_pinned_vector_async(
+      device_span<detail::packed_evaluation_status const>{status.data(), 1}, stream);
+    auto h_null_counts = detail::make_pinned_vector_async(
+      device_span<size_type const>{null_counts.data(), null_counts.size()}, stream);
+    detail::sync_stream(stream);
+    detail::handle_evaluation_status(h_status[0], error_operator_map, "Transform UDF evaluation");
+
+    for (size_t i = 0; i < h_null_counts.size(); ++i) {
       std::visit(
         [&](auto& c) {
-          if (c.nullable()) {
-            indices.push_back(i);
-            bitmasks.push_back(c.null_mask());
-          }
+          if (c.nullable()) { c.set_null_count(h_null_counts[i]); }
         },
         outputs[i]);
     }
-
-    auto null_counts = batch_null_count(bitmasks, 0, row_size, stream);
-
-    for (size_t i = 0; i < bitmasks.size(); i++) {
-      std::visit([&](auto& c) { c.set_null_count(null_counts[i]); }, outputs[indices[i]]);
-    }
   }
-}
+};
 
 auto finalize_output(fixed_width_column&& c, cuda::stream_ref, cudf::memory_resources)
 {
@@ -754,15 +768,11 @@ auto finalize_output(string_views_column&& c, cuda::stream_ref stream, cudf::mem
     mr);
 }
 
-auto finalize_outputs(null_aware is_null_aware,
-                      size_type row_size,
-                      std::vector<output_column> outputs,
+auto finalize_outputs(std::vector<output_column> outputs,
                       cuda::stream_ref stream,
                       cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-
-  update_null_counts(outputs, is_null_aware, row_size, stream);
 
   std::vector<std::unique_ptr<column>> results;
 
@@ -802,8 +812,7 @@ std::unique_ptr<table> execute_transform(std::string const& udf,
   auto stencil_arg       = stencil.has_value() ? stencil->first : nullptr;
   auto stencil_has_nulls = stencil.has_value() ? (stencil->second > 0) : false;
 
-  detail::device_scalar<detail::packed_evaluation_status> d_status(
-    detail::evaluation_status::success, stream, mr.get_temporary_mr());
+  transform_state state{is_null_aware, output_columns.size(), stream, mr};
 
   if (compiled_kernel == nullptr) {
     jit_transform::run(is_null_aware == null_aware::YES,
@@ -813,7 +822,8 @@ std::unique_ptr<table> execute_transform(std::string const& udf,
                        user_data.value_or(nullptr),
                        inputs,
                        output_columns,
-                       d_status.data(),
+                       state.null_counts.data(),
+                       state.status.data(),
                        udf,
                        source_type,
                        stream,
@@ -827,15 +837,15 @@ std::unique_ptr<table> execute_transform(std::string const& udf,
                        user_data.value_or(nullptr),
                        inputs,
                        output_columns,
-                       d_status.data(),
+                       state.null_counts.data(),
+                       state.status.data(),
                        stream,
                        mr);
   }
 
-  detail::handle_evaluation_status(
-    d_status.value(stream), error_operator_map, "Transform UDF evaluation");
+  state.finish(output_columns, error_operator_map, stream);
 
-  auto finalized = finalize_outputs(is_null_aware, row_size, std::move(output_columns), stream, mr);
+  auto finalized = finalize_outputs(std::move(output_columns), stream, mr);
   return std::make_unique<table>(std::move(finalized));
 }
 
@@ -1003,8 +1013,7 @@ std::unique_ptr<table> transform_lto(std::span<uint8_t const> udf,
   auto precompiled_kernel_fragment = dispatch_lto_kernel_fragment(
     is_null_aware == null_aware::YES, user_data.has_value(), inputs, output_columns);
 
-  detail::device_scalar<detail::packed_evaluation_status> d_status(
-    detail::evaluation_status::success, stream, mr.get_temporary_mr());
+  transform_state state{is_null_aware, output_columns.size(), stream, mr};
 
   jit_transform::run_lto(precompiled_kernel_fragment,
                          is_null_aware == null_aware::YES,
@@ -1014,15 +1023,16 @@ std::unique_ptr<table> transform_lto(std::span<uint8_t const> udf,
                          user_data.value_or(nullptr),
                          inputs,
                          output_columns,
-                         d_status.data(),
+                         state.null_counts.data(),
+                         state.status.data(),
                          udf,
                          binary_type,
                          stream,
                          mr);
 
-  detail::handle_evaluation_status(d_status.value(stream), {}, "Transform UDF evaluation");
+  state.finish(output_columns, {}, stream);
 
-  auto finalized = finalize_outputs(is_null_aware, row_size, std::move(output_columns), stream, mr);
+  auto finalized = finalize_outputs(std::move(output_columns), stream, mr);
   return std::make_unique<table>(std::move(finalized));
 }
 

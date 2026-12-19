@@ -886,6 +886,31 @@ def test_groupby_idxminmax_all_na_group_raises(op):
         getattr(gdf.groupby("key"), op)()
 
 
+@pytest.mark.parametrize("op", ["idxmin", "idxmax"])
+def test_groupby_idxminmax_ties_deterministic(op):
+    # Regression test for #17479: idxmin/idxmax must deterministically break
+    # ties by first row occurrence (matching pandas), verified with a shuffled
+    # index so first-occurrence cannot be satisfied by picking the smallest label.
+    rng = np.random.default_rng(42)
+    n = 10_000
+    c = rng.integers(0, 3, size=n).astype("float64")
+    c[::10] = np.nan
+    pdf = pd.DataFrame(
+        {
+            "a": rng.integers(0, 5, size=n),
+            "b": rng.integers(0, 3, size=n),
+            "c": c,
+        },
+        index=rng.permutation(n),
+    )
+    gdf = cudf.DataFrame(pdf)
+
+    expected = getattr(pdf.groupby("a"), op)()
+    for _ in range(5):
+        got = getattr(gdf.groupby("a"), op)()
+        assert_groupby_results_equal(expected, got)
+
+
 def test_agg_multiindex_columns_preserved():
     # aggregating a MultiIndex-column frame keeps hierarchical columns
     pdf = pd.DataFrame(

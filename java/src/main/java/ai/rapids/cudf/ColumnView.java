@@ -396,9 +396,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * TRUE for any entry that is not null, and FALSE for any null entry (as per the validity mask)
    *
    * @return - Boolean vector
-   * @deprecated Use {@link #isNotNull(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector isNotNull() {
     return isNotNull(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -421,9 +419,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * FALSE for any entry that is not null, and TRUE for any null entry (as per the validity mask)
    *
    * @return - Boolean vector
-   * @deprecated Use {@link #isNull(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector isNull() {
     return isNull(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -523,9 +519,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * Returns a Boolean vector with the same number of rows as this instance, that has
    * TRUE for any entry that is NaN, and FALSE if null or a valid floating point value
    * @return - Boolean vector
-   * @deprecated Use {@link #isNan(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector isNan() {
     return isNan(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -546,9 +540,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * Returns a Boolean vector with the same number of rows as this instance, that has
    * TRUE for any entry that is null or a valid floating point value, FALSE otherwise
    * @return - Boolean vector
-   * @deprecated Use {@link #isNotNan(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector isNotNan() {
     return isNotNan(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -600,9 +592,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    *
    * @param scalar - Scalar value to use as replacement
    * @return - ColumnVector with nulls replaced by scalar
-   * @deprecated Use {@link #replaceNulls(Scalar, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector replaceNulls(Scalar scalar) {
     return replaceNulls(scalar, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -628,9 +618,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    *
    * @param replacements column of replacement values
    * @return column with nulls replaced by corresponding row of replacements column
-   * @deprecated Use {@link #replaceNulls(ColumnView, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector replaceNulls(ColumnView replacements) {
     return replaceNulls(replacements, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -651,8 +639,6 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
         stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream);
   }
 
-  /** @deprecated Use {@link #replaceNulls(ReplacePolicy, Cuda.Stream, MemoryResources)}. */
-  @Deprecated
   public final ColumnVector replaceNulls(ReplacePolicy policy) {
     return replaceNulls(policy, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -673,9 +659,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @param trueValues the values to select if a row in this column is true
    * @param falseValues the values to select if a row in this column is not true
    * @return the computed vector
-   * @deprecated Use {@link #ifElse(ColumnView, ColumnView, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector ifElse(ColumnView trueValues, ColumnView falseValues) {
     return ifElse(trueValues, falseValues, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -714,9 +698,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @param trueValues the values to select if a row in this column is true
    * @param falseValue the value to select if a row in this column is not true
    * @return the computed vector
-   * @deprecated Use {@link #ifElse(ColumnView, Scalar, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector ifElse(ColumnView trueValues, Scalar falseValue) {
     return ifElse(trueValues, falseValue, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -756,9 +738,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @param trueValue the value to select if a row in this column is true
    * @param falseValues the values to select if a row in this column is not true
    * @return the computed vector
-   * @deprecated Use {@link #ifElse(Scalar, ColumnView, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector ifElse(Scalar trueValue, ColumnView falseValues) {
     return ifElse(trueValue, falseValues, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -796,9 +776,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @param trueValue the value to select if a row in this column is true
    * @param falseValue the value to select if a row in this column is not true
    * @return the computed vector
-   * @deprecated Use {@link #ifElse(Scalar, Scalar, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector ifElse(Scalar trueValue, Scalar falseValue) {
     return ifElse(trueValue, falseValue, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1396,9 +1374,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * Multiple different unary operations. The output is the same type as input.
    * @param op      the operation to perform
    * @return the result
-   * @deprecated Use {@link #unaryOp(UnaryOp, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector unaryOp(UnaryOp op) {
     return unaryOp(op, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1417,9 +1393,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the sin, output is the same type as input.
-   * @deprecated Use {@link #sin(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector sin() {
     return sin(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1435,9 +1409,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the cos, output is the same type as input.
-   * @deprecated Use {@link #cos(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector cos() {
     return cos(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1453,9 +1425,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the tan, output is the same type as input.
-   * @deprecated Use {@link #tan(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector tan() {
     return tan(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1471,9 +1441,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the arcsin, output is the same type as input.
-   * @deprecated Use {@link #arcsin(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector arcsin() {
     return arcsin(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1489,9 +1457,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the arccos, output is the same type as input.
-   * @deprecated Use {@link #arccos(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector arccos() {
     return arccos(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1507,9 +1473,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the arctan, output is the same type as input.
-   * @deprecated Use {@link #arctan(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector arctan() {
     return arctan(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1525,9 +1489,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the hyperbolic sin, output is the same type as input.
-   * @deprecated Use {@link #sinh(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector sinh() {
     return sinh(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1543,9 +1505,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the hyperbolic cos, output is the same type as input.
-   * @deprecated Use {@link #cosh(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector cosh() {
     return cosh(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1561,9 +1521,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the hyperbolic tan, output is the same type as input.
-   * @deprecated Use {@link #tanh(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector tanh() {
     return tanh(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1579,9 +1537,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the hyperbolic arcsin, output is the same type as input.
-   * @deprecated Use {@link #arcsinh(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector arcsinh() {
     return arcsinh(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1597,9 +1553,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the hyperbolic arccos, output is the same type as input.
-   * @deprecated Use {@link #arccosh(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector arccosh() {
     return arccosh(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1615,9 +1569,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the hyperbolic arctan, output is the same type as input.
-   * @deprecated Use {@link #arctanh(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector arctanh() {
     return arctanh(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1633,9 +1585,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the exp, output is the same type as input.
-   * @deprecated Use {@link #exp(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector exp() {
     return exp(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1651,9 +1601,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the log, output is the same type as input.
-   * @deprecated Use {@link #log(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector log() {
     return log(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1669,9 +1617,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the log with base 2, output is the same type as input.
-   * @deprecated Use {@link #log2(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector log2() {
     return log2(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1687,9 +1633,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the log with base 10, output is the same type as input.
-   * @deprecated Use {@link #log10(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector log10() {
     return log10(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1733,9 +1677,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the sqrt, output is the same type as input.
-   * @deprecated Use {@link #sqrt(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector sqrt() {
     return sqrt(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1751,9 +1693,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the cube root, output is the same type as input.
-   * @deprecated Use {@link #cbrt(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector cbrt() {
     return cbrt(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1769,9 +1709,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the ceil, output is the same type as input.
-   * @deprecated Use {@link #ceil(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector ceil() {
     return ceil(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1787,9 +1725,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the floor, output is the same type as input.
-   * @deprecated Use {@link #floor(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector floor() {
     return floor(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1805,9 +1741,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Calculate the abs, output is the same type as input.
-   * @deprecated Use {@link #abs(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector abs() {
     return abs(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1823,9 +1757,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Rounds a floating-point argument to the closest integer value, but returns it as a float.
-   * @deprecated Use {@link #rint(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector rint() {
     return rint(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1841,9 +1773,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Count the number of set bit for each integer value.
-   * @deprecated Use {@link #bitCount(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector bitCount() {
     return bitCount(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1861,9 +1791,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * Invert the bits, output is the same type as input.
    * For BOOL8 type, this is equivalent to logical not (UnaryOp.NOT), but this does not
    * matter since Spark does not support bitwise inverting on boolean type.
-   * @deprecated Use {@link #bitInvert(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector bitInvert() {
     return bitInvert(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -2753,9 +2681,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   /**
    * Returns a vector of the logical `not` of each value in the input
    * column (this)
-   * @deprecated Use {@link #not(Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public final ColumnVector not() {
     return not(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -2896,9 +2822,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    *
    * @param type type of the resulting ColumnVector
    * @return A new vector allocated on the GPU
-   * @deprecated Use {@link #castTo(DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public ColumnVector castTo(DType type) {
     return castTo(type, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }

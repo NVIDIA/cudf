@@ -105,10 +105,7 @@ public interface BinaryOperable {
    * @param rhs     the rhs of the operation
    * @param outType the type of output you want.
    * @return the result
-   * @deprecated Use
-   *     {@link #binaryOp(BinaryOp, BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector binaryOp(BinaryOp op, BinaryOperable rhs, DType outType) {
     return binaryOp(op, rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -129,9 +126,7 @@ public interface BinaryOperable {
    * Add one vector to another with the given output type. this + rhs
    * Output type is ignored for the operations between decimal types and
    * it is always decimal type.
-   * @deprecated Use {@link #add(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector add(BinaryOperable rhs, DType outType) {
     return add(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -150,9 +145,7 @@ public interface BinaryOperable {
 
   /**
    * Add + operator. this + rhs
-   * @deprecated Use {@link #add(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector add(BinaryOperable rhs) {
     return add(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -170,9 +163,7 @@ public interface BinaryOperable {
    * Subtract one vector from another with the given output type. this - rhs
    * Output type is ignored for the operations between decimal types and
    * it is always decimal type.
-   * @deprecated Use {@link #sub(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector sub(BinaryOperable rhs, DType outType) {
     return sub(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -191,9 +182,7 @@ public interface BinaryOperable {
 
   /**
    * Subtract one vector from another. this - rhs
-   * @deprecated Use {@link #sub(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector sub(BinaryOperable rhs) {
     return sub(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -211,9 +200,7 @@ public interface BinaryOperable {
    * Multiply two vectors together with the given output type. this * rhs
    * Output type is ignored for the operations between decimal types and
    * it is always decimal type.
-   * @deprecated Use {@link #mul(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector mul(BinaryOperable rhs, DType outType) {
     return mul(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -232,9 +219,7 @@ public interface BinaryOperable {
 
   /**
    * Multiply two vectors together. this * rhs
-   * @deprecated Use {@link #mul(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector mul(BinaryOperable rhs) {
     return mul(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -252,9 +237,7 @@ public interface BinaryOperable {
    * Divide one vector by another with the given output type. this / rhs
    * Output type is ignored for the operations between decimal types and
    * it is always decimal type.
-   * @deprecated Use {@link #div(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector div(BinaryOperable rhs, DType outType) {
     return div(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -273,9 +256,7 @@ public interface BinaryOperable {
 
   /**
    * Divide one vector by another. this / rhs
-   * @deprecated Use {@link #div(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector div(BinaryOperable rhs) {
     return div(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -292,9 +273,7 @@ public interface BinaryOperable {
   /**
    * Divide one vector by another converting to FLOAT64 in between with the given output type.
    * (double)this / (double)rhs
-   * @deprecated Use {@link #trueDiv(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector trueDiv(BinaryOperable rhs, DType outType) {
     return trueDiv(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -313,9 +292,7 @@ public interface BinaryOperable {
   /**
    * Divide one vector by another converting to FLOAT64 in between.
    * (double)this / (double)rhs
-   * @deprecated Use {@link #trueDiv(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector trueDiv(BinaryOperable rhs) {
     return trueDiv(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -333,9 +310,7 @@ public interface BinaryOperable {
   /**
    * Divide one vector by another and calculate the floor of the result with the given output type.
    * Math.floor(this/rhs)
-   * @deprecated Use {@link #floorDiv(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector floorDiv(BinaryOperable rhs, DType outType) {
     return floorDiv(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -354,9 +329,7 @@ public interface BinaryOperable {
   /**
    * Divide one vector by another and calculate the floor of the result.
    * Math.floor(this/rhs)
-   * @deprecated Use {@link #floorDiv(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector floorDiv(BinaryOperable rhs) {
     return floorDiv(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -374,9 +347,7 @@ public interface BinaryOperable {
   /**
    * Compute the modulus with the given output type.
    * this % rhs
-   * @deprecated Use {@link #mod(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector mod(BinaryOperable rhs, DType outType) {
     return mod(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -395,9 +366,7 @@ public interface BinaryOperable {
   /**
    * Compute the modulus.
    * this % rhs
-   * @deprecated Use {@link #mod(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector mod(BinaryOperable rhs) {
     return mod(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -415,9 +384,7 @@ public interface BinaryOperable {
   /**
    * Compute the power with the given output type.
    * Math.pow(this, rhs)
-   * @deprecated Use {@link #pow(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector pow(BinaryOperable rhs, DType outType) {
     return pow(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -436,9 +403,7 @@ public interface BinaryOperable {
   /**
    * Compute the power.
    * Math.pow(this, rhs)
-   * @deprecated Use {@link #pow(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector pow(BinaryOperable rhs) {
     return pow(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -455,9 +420,7 @@ public interface BinaryOperable {
 
   /**
    * this == rhs 1 is true 0 is false with the output cast to the given type.
-   * @deprecated Use {@link #equalTo(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector equalTo(BinaryOperable rhs, DType outType) {
     return equalTo(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -474,9 +437,7 @@ public interface BinaryOperable {
 
   /**
    * this == rhs 1 is true 0 is false.  The output type is BOOL8.
-   * @deprecated Use {@link #equalTo(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector equalTo(BinaryOperable rhs) {
     return equalTo(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -492,9 +453,7 @@ public interface BinaryOperable {
 
   /**
    * this != rhs 1 is true 0 is false with the output cast to the given type.
-   * @deprecated Use {@link #notEqualTo(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector notEqualTo(BinaryOperable rhs, DType outType) {
     return notEqualTo(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -511,9 +470,7 @@ public interface BinaryOperable {
 
   /**
    * this != rhs 1 is true 0 is false. The output type is BOOL8.
-   * @deprecated Use {@link #notEqualTo(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector notEqualTo(BinaryOperable rhs) {
     return notEqualTo(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -529,9 +486,7 @@ public interface BinaryOperable {
 
   /**
    * this < rhs 1 is true 0 is false with the output cast to the given type.
-   * @deprecated Use {@link #lessThan(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector lessThan(BinaryOperable rhs, DType outType) {
     return lessThan(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -548,9 +503,7 @@ public interface BinaryOperable {
 
   /**
    * this < rhs 1 is true 0 is false.  The output type is BOOL8.
-   * @deprecated Use {@link #lessThan(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector lessThan(BinaryOperable rhs) {
     return lessThan(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -566,9 +519,7 @@ public interface BinaryOperable {
 
   /**
    * this > rhs 1 is true 0 is false with the output cast to the given type.
-   * @deprecated Use {@link #greaterThan(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector greaterThan(BinaryOperable rhs, DType outType) {
     return greaterThan(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -585,9 +536,7 @@ public interface BinaryOperable {
 
   /**
    * this > rhs 1 is true 0 is false.  The output type is BOOL8.
-   * @deprecated Use {@link #greaterThan(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector greaterThan(BinaryOperable rhs) {
     return greaterThan(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -603,9 +552,7 @@ public interface BinaryOperable {
 
   /**
    * this <= rhs 1 is true 0 is false with the output cast to the given type.
-   * @deprecated Use {@link #lessOrEqualTo(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector lessOrEqualTo(BinaryOperable rhs, DType outType) {
     return lessOrEqualTo(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -622,9 +569,7 @@ public interface BinaryOperable {
 
   /**
    * this <= rhs 1 is true 0 is false.  The output type is BOOL8.
-   * @deprecated Use {@link #lessOrEqualTo(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector lessOrEqualTo(BinaryOperable rhs) {
     return lessOrEqualTo(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -640,9 +585,7 @@ public interface BinaryOperable {
 
   /**
    * this >= rhs 1 is true 0 is false with the output cast to the given type.
-   * @deprecated Use {@link #greaterOrEqualTo(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector greaterOrEqualTo(BinaryOperable rhs, DType outType) {
     return greaterOrEqualTo(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -659,9 +602,7 @@ public interface BinaryOperable {
 
   /**
    * this >= rhs 1 is true 0 is false.  The output type is BOOL8.
-   * @deprecated Use {@link #greaterOrEqualTo(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector greaterOrEqualTo(BinaryOperable rhs) {
     return greaterOrEqualTo(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -678,9 +619,7 @@ public interface BinaryOperable {
 
   /**
    * Bit wise and (&) with the given output type. this & rhs
-   * @deprecated Use {@link #bitAnd(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector bitAnd(BinaryOperable rhs, DType outType) {
     return bitAnd(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -697,9 +636,7 @@ public interface BinaryOperable {
 
   /**
    * Bit wise and (&). this & rhs
-   * @deprecated Use {@link #bitAnd(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector bitAnd(BinaryOperable rhs) {
     return bitAnd(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -715,9 +652,7 @@ public interface BinaryOperable {
 
   /**
    * Bit wise or (|) with the given output type. this | rhs
-   * @deprecated Use {@link #bitOr(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector bitOr(BinaryOperable rhs, DType outType) {
     return bitOr(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -734,9 +669,7 @@ public interface BinaryOperable {
 
   /**
    * Bit wise or (|). this | rhs
-   * @deprecated Use {@link #bitOr(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector bitOr(BinaryOperable rhs) {
     return bitOr(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -752,9 +685,7 @@ public interface BinaryOperable {
 
   /**
    * Bit wise xor (^) with the given output type. this ^ rhs
-   * @deprecated Use {@link #bitXor(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector bitXor(BinaryOperable rhs, DType outType) {
     return bitXor(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -771,9 +702,7 @@ public interface BinaryOperable {
 
   /**
    * Bit wise xor (^). this ^ rhs
-   * @deprecated Use {@link #bitXor(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector bitXor(BinaryOperable rhs) {
     return bitXor(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -789,9 +718,7 @@ public interface BinaryOperable {
 
   /**
    * Logical and (&&) with the given output type. this && rhs
-   * @deprecated Use {@link #and(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector and(BinaryOperable rhs, DType outType) {
     return and(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -808,9 +735,7 @@ public interface BinaryOperable {
 
   /**
    * Logical and (&&). this && rhs
-   * @deprecated Use {@link #and(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector and(BinaryOperable rhs) {
     return and(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -826,9 +751,7 @@ public interface BinaryOperable {
 
   /**
    * Logical or (||) with the given output type. this || rhs
-   * @deprecated Use {@link #or(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector or(BinaryOperable rhs, DType outType) {
     return or(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -845,9 +768,7 @@ public interface BinaryOperable {
 
   /**
    * Logical or (||). this || rhs
-   * @deprecated Use {@link #or(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector or(BinaryOperable rhs) {
     return or(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -870,9 +791,7 @@ public interface BinaryOperable {
    * If "this" is a vector and shiftBy is a scalar then returns a vector of size this.rows
    *    with this[i] << shiftBy
    *
-   * @deprecated Use {@link #shiftLeft(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector shiftLeft(BinaryOperable shiftBy, DType outType) {
     return shiftLeft(shiftBy, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -902,9 +821,7 @@ public interface BinaryOperable {
    *    with the scalar << shiftBy[i]
    * If "this" is a vector and shiftBy is a scalar then returns a vector of size this.rows
    *    with this[i] << shiftBy
-   * @deprecated Use {@link #shiftLeft(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector shiftLeft(BinaryOperable shiftBy) {
     return shiftLeft(shiftBy, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -932,9 +849,7 @@ public interface BinaryOperable {
    *    with the scalar >> shiftBy[i]
    * If "this" is a vector and shiftBy is a scalar then returns a vector of size this.rows
    *    with this[i] >> shiftBy
-   * @deprecated Use {@link #shiftRight(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector shiftRight(BinaryOperable shiftBy, DType outType) {
     return shiftRight(shiftBy, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -963,9 +878,7 @@ public interface BinaryOperable {
    *    with the scalar >> shiftBy[i]
    * If "this" is a vector and shiftBy is a scalar then returns a vector of size this.rows
    *    with this[i] >> shiftBy
-   * @deprecated Use {@link #shiftRight(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector shiftRight(BinaryOperable shiftBy) {
     return shiftRight(shiftBy, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -994,10 +907,7 @@ public interface BinaryOperable {
    *    with the scalar >>> shiftBy[i]
    * If "this" is a vector and shiftBy is a scalar then returns a vector of size this.rows
    *    with this[i] >>> shiftBy
-   * @deprecated Use
-   *     {@link #shiftRightUnsigned(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector shiftRightUnsigned(BinaryOperable shiftBy, DType outType) {
     return shiftRightUnsigned(shiftBy, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1028,9 +938,7 @@ public interface BinaryOperable {
    *    with the scalar >>> shiftBy[i]
    * If "this" is a vector and shiftBy is a scalar then returns a vector of size this.rows
    *    with this[i] >>> shiftBy
-   * @deprecated Use {@link #shiftRightUnsigned(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector shiftRightUnsigned(BinaryOperable shiftBy) {
     return shiftRightUnsigned(shiftBy, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1055,9 +963,7 @@ public interface BinaryOperable {
 
   /**
    * Calculate the log with the specified base
-   * @deprecated Use {@link #log(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector log(BinaryOperable rhs, DType outType) {
     return log(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1074,9 +980,7 @@ public interface BinaryOperable {
 
   /**
    * Calculate the log with the specified base, output is the same as this.
-   * @deprecated Use {@link #log(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector log(BinaryOperable rhs) {
     return log(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1093,9 +997,7 @@ public interface BinaryOperable {
   /**
    * The function arctan2(y,x) or atan2(y,x) is defined as the angle in the Euclidean plane, given
    * in radians, between the positive x axis and the ray to the point (x, y) ≠ (0, 0).
-   * @deprecated Use {@link #arctan2(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector arctan2(BinaryOperable xCoordinate, DType outType) {
     return arctan2(xCoordinate, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1114,9 +1016,7 @@ public interface BinaryOperable {
   /**
    * The function arctan2(y,x) or atan2(y,x) is defined as the angle in the Euclidean plane, given
    * in radians, between the positive x axis and the ray to the point (x, y) ≠ (0, 0).
-   * @deprecated Use {@link #arctan2(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector arctan2(BinaryOperable xCoordinate) {
     return arctan2(xCoordinate, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1138,9 +1038,7 @@ public interface BinaryOperable {
    * if r < 0 then (r + rhs) % rhs
    * else r
    *
-   * @deprecated Use {@link #pmod(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector pmod(BinaryOperable rhs, DType outputType) {
     return pmod(rhs, outputType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1167,9 +1065,7 @@ public interface BinaryOperable {
    * if r < 0 then (r + rhs) % rhs
    * else r
    *
-   * @deprecated Use {@link #pmod(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector pmod(BinaryOperable rhs) {
     return pmod(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1190,9 +1086,7 @@ public interface BinaryOperable {
 
   /**
    * like equalTo but NULL == NULL is TRUE and NULL == not NULL is FALSE
-   * @deprecated Use {@link #equalToNullAware(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector equalToNullAware(BinaryOperable rhs, DType outType) {
     return equalToNullAware(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1209,9 +1103,7 @@ public interface BinaryOperable {
 
   /**
    * like equalTo but NULL == NULL is TRUE and NULL == not NULL is FALSE
-   * @deprecated Use {@link #equalToNullAware(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector equalToNullAware(BinaryOperable rhs) {
     return equalToNullAware(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1228,10 +1120,7 @@ public interface BinaryOperable {
 
   /**
    * like notEqualTo but NULL != NULL is FALSE and NULL != not NULL is TRUE
-   * @deprecated Use
-   *     {@link #notEqualToNullAware(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector notEqualToNullAware(BinaryOperable rhs, DType outType) {
     return notEqualToNullAware(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1248,9 +1137,7 @@ public interface BinaryOperable {
 
   /**
    * like notEqualTo but NULL != NULL is FALSE and NULL != not NULL is TRUE
-   * @deprecated Use {@link #notEqualToNullAware(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector notEqualToNullAware(BinaryOperable rhs) {
     return notEqualToNullAware(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1267,9 +1154,7 @@ public interface BinaryOperable {
 
   /**
    * Returns the max non null value.
-   * @deprecated Use {@link #maxNullAware(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector maxNullAware(BinaryOperable rhs, DType outType) {
     return maxNullAware(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1286,9 +1171,7 @@ public interface BinaryOperable {
 
   /**
    * Returns the max non null value.
-   * @deprecated Use {@link #maxNullAware(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector maxNullAware(BinaryOperable rhs) {
     return maxNullAware(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1304,9 +1187,7 @@ public interface BinaryOperable {
 
   /**
    * Returns the min non null value.
-   * @deprecated Use {@link #minNullAware(BinaryOperable, DType, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector minNullAware(BinaryOperable rhs, DType outType) {
     return minNullAware(rhs, outType, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -1323,9 +1204,7 @@ public interface BinaryOperable {
 
   /**
    * Returns the min non null value.
-   * @deprecated Use {@link #minNullAware(BinaryOperable, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   default ColumnVector minNullAware(BinaryOperable rhs) {
     return minNullAware(rhs, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }

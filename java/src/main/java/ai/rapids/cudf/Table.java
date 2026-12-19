@@ -2118,9 +2118,7 @@ public final class Table implements AutoCloseable {
    * Concatenate multiple tables together to form a single table.
    * The schema of each table (i.e.: number of columns and types of each column) must be equal
    * across all tables and will determine the schema of the resulting table.
-   * @deprecated Use {@link #concatenate(Table[], Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public static Table concatenate(Table... tables) {
     return concatenate(tables, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -2389,9 +2387,7 @@ public final class Table implements AutoCloseable {
    * is only needed for sorting.
    * @param args what order to sort the data by
    * @return a gather map
-   * @deprecated Use {@link #sortOrder(OrderByArg[], Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public ColumnVector sortOrder(OrderByArg... args) {
     return sortOrder(args, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -2436,9 +2432,7 @@ public final class Table implements AutoCloseable {
    * Example usage: orderBy(true, OrderByArg.asc(0), OrderByArg.desc(3)...);
    * @param args Suppliers to initialize sortKeys.
    * @return Sorted Table
-   * @deprecated Use {@link #orderBy(OrderByArg[], Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public Table orderBy(OrderByArg... args) {
     return orderBy(args, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -2611,9 +2605,7 @@ public final class Table implements AutoCloseable {
    *             the input column
    * @return table containing copy of all elements of this table passing
    * the filter defined by the boolean mask
-   * @deprecated Use {@link #filter(ColumnView, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public Table filter(ColumnView mask) {
     return filter(mask, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -3017,9 +3009,7 @@ public final class Table implements AutoCloseable {
 
    * @param gatherMap the map of indexes.  Must be non-nullable and integral type.
    * @return the resulting Table.
-   * @deprecated Use {@link #gather(ColumnView, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public Table gather(ColumnView gatherMap) {
     return gather(gatherMap, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -3054,9 +3044,7 @@ public final class Table implements AutoCloseable {
    * @param gatherMap the map of indexes.  Must be non-nullable and integral type.
    * @param outOfBoundsPolicy policy to use when an out-of-range value is in `gatherMap`.
    * @return the resulting Table.
-   * @deprecated Use {@link #gather(ColumnView, OutOfBoundsPolicy, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public Table gather(ColumnView gatherMap, OutOfBoundsPolicy outOfBoundsPolicy) {
     return gather(gatherMap, outOfBoundsPolicy, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -3108,9 +3096,7 @@ public final class Table implements AutoCloseable {
    * @param target The table into which rows from the current table are to be scattered out-of-place.
    * @return A new table which is the result of out-of-place scattering the source table into the
    *         target table.
-   * @deprecated Use {@link #scatter(ColumnView, Table, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public Table scatter(ColumnView scatterMap, Table target) {
     return scatter(scatterMap, target, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
@@ -3169,9 +3155,7 @@ public final class Table implements AutoCloseable {
    * @param target The table into which the values from source are to be scattered out-of-place.
    * @return A new table which is the result of out-of-place scattering the source values into the
    *         target table.
-   * @deprecated Use {@link #scatter(Scalar[], ColumnView, Table, Cuda.Stream, MemoryResources)}.
    */
-  @Deprecated
   public static Table scatter(Scalar[] source, ColumnView scatterMap, Table target) {
     return scatter(source, scatterMap, target, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }

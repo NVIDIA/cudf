@@ -33,6 +33,7 @@
 
 #include <limits>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 struct FromArrowDeviceTest : public cudf::test::BaseFixture {};
@@ -1344,4 +1345,151 @@ TYPED_TEST(FromArrowDeviceDictionaryNarrowIndicesTest, WidenAboveSignedLimit)
 
   auto expected_sliced = cudf::slice(expected->view(), {1, 3}).front();
   expect_unsigned_dictionary_from_device<IndexType>(keys, indices, expected_sliced, 1, 1);
+}
+
+TEST_F(FromArrowDeviceTest, UnknownNullCount)
+{
+  auto [table, schema, array] = get_nanoarrow_tables(100);
+  auto const mark_unknown     = [](auto const& self, ArrowArray* input) -> void {
+    if (input->n_buffers > 0 && (input->buffers[0] != nullptr || input->length == 0)) {
+      input->null_count = -1;
+    }
+    for (int64_t i = 0; i < input->n_children; ++i) {
+      self(self, input->children[i]);
+    }
+    if (input->dictionary != nullptr) { self(self, input->dictionary); }
+  };
+
+  for (auto const start : {0, 1, 33}) {
+    for (auto const length : {0, 1, 3}) {
+      SCOPED_TRACE(start);
+      SCOPED_TRACE(length);
+      slice_nanoarrow(array.get(), start, start + length);
+      mark_unknown(mark_unknown, array.get());
+      auto const expected = cudf::slice(table->view(), {start, start + length}).front();
+      ArrowDeviceArray input{};
+      input.array       = *array.get();
+      input.device_id   = rmm::get_current_cuda_device().value();
+      input.device_type = ARROW_DEVICE_CUDA;
+      auto const result = cudf::from_arrow_device(schema.get(), &input);
+      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected, *result);
+      auto const column   = cudf::from_arrow_device_column(schema.get(), &input);
+      auto const children = cudf::table_view{
+        std::vector<cudf::column_view>(column->child_begin(), column->child_end())};
+      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected, children);
+    }
+  }
+}
+
+TEST_F(FromArrowDeviceTest, UnknownNullCountWithoutValidityBuffer)
+{
+  auto expected = cudf::test::fixed_width_column_wrapper<int32_t>({10, 20, 30});
+  nanoarrow::UniqueSchema schema;
+  NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(schema.get(), NANOARROW_TYPE_INT32));
+  nanoarrow::UniqueArray array;
+  NANOARROW_THROW_NOT_OK(ArrowArrayInitFromSchema(array.get(), schema.get(), nullptr));
+  populate_from_col<int32_t>(array.get(), expected);
+  NANOARROW_THROW_NOT_OK(
+    ArrowArrayFinishBuilding(array.get(), NANOARROW_VALIDATION_LEVEL_NONE, nullptr));
+
+  ArrowDeviceArray input{};
+  input.array            = *array.get();
+  input.array.null_count = -1;
+  input.device_id        = rmm::get_current_cuda_device().value();
+  input.device_type      = ARROW_DEVICE_CUDA;
+  ASSERT_EQ(input.array.buffers[0], nullptr);
+
+  auto const result = cudf::from_arrow_device_column(schema.get(), &input);
+  EXPECT_EQ(result->null_count(), 0);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
+}
+
+TEST_F(FromArrowDeviceTest, DictionaryKeysUnknownNullCount)
+{
+  auto keys    = cudf::test::fixed_width_column_wrapper<int64_t>({10, 20, 30}, {1, 0, 1});
+  auto indices = cudf::test::fixed_width_column_wrapper<int32_t>({2, 0, 2, 0}, {1, 1, 0, 1});
+
+  nanoarrow::UniqueSchema schema;
+  NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(schema.get(), NANOARROW_TYPE_INT32));
+  NANOARROW_THROW_NOT_OK(ArrowSchemaAllocateDictionary(schema.get()));
+  NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(schema->dictionary, NANOARROW_TYPE_INT64));
+  nanoarrow::UniqueArray array;
+  NANOARROW_THROW_NOT_OK(ArrowArrayInitFromSchema(array.get(), schema.get(), nullptr));
+  populate_from_col<int32_t>(array.get(), indices);
+  populate_from_col<int64_t>(array->dictionary, keys);
+  NANOARROW_THROW_NOT_OK(
+    ArrowArrayFinishBuilding(array.get(), NANOARROW_VALIDATION_LEVEL_NONE, nullptr));
+  array->null_count             = -1;
+  array->dictionary->null_count = -1;
+
+  ArrowDeviceArray input{};
+  input.array       = *array.get();
+  input.device_id   = rmm::get_current_cuda_device().value();
+  input.device_type = ARROW_DEVICE_CUDA;
+
+  auto const expected = cudf::make_dictionary_column(
+    cudf::test::fixed_width_column_wrapper<int64_t>({10, 20, 30}), indices);
+  auto const result = cudf::from_arrow_device_column(schema.get(), &input);
+  EXPECT_EQ(result->null_count(), 1);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected->view(), *result);
+}
+
+TEST_F(FromArrowDeviceTest, DictionaryNestedKeysUnknownNullCount)
+{
+  using LCW                 = cudf::test::lists_column_wrapper<int64_t>;
+  auto struct_child         = cudf::test::fixed_width_column_wrapper<int64_t>({10, 20, 30});
+  auto struct_keys          = cudf::test::structs_column_wrapper({struct_child}, {1, 0, 1});
+  auto list_keys            = LCW({{10}, {20}, {30}}, cudf::test::iterators::null_at(1));
+  auto struct_meta          = cudf::column_metadata{"keys"};
+  struct_meta.children_meta = {cudf::column_metadata{"x"}};
+
+  auto indices = cudf::test::fixed_width_column_wrapper<int32_t>({2, 0, 2, 0}, {1, 1, 0, 1});
+  auto const indices_view = cudf::column_view{indices};
+
+  auto const keys_and_meta = std::vector<std::pair<cudf::column_view, cudf::column_metadata>>{
+    {struct_keys, struct_meta}, {list_keys, cudf::column_metadata{"keys"}}};
+  for (auto const& [keys, keys_meta] : keys_and_meta) {
+    auto const dict = cudf::column_view(cudf::data_type{cudf::type_id::DICTIONARY32},
+                                        indices_view.size(),
+                                        nullptr,
+                                        indices_view.null_mask(),
+                                        indices_view.null_count(),
+                                        0,
+                                        {indices_view, keys});
+
+    auto metadata          = cudf::column_metadata{"a"};
+    metadata.children_meta = {keys_meta};
+    auto const schema =
+      cudf::to_arrow_schema(cudf::table_view({dict}), std::vector<cudf::column_metadata>{metadata});
+    auto input                          = cudf::to_arrow_device(dict);
+    input->array.null_count             = -1;
+    input->array.dictionary->null_count = -1;
+
+    auto const result      = cudf::from_arrow_device_column(schema->children[0], input.get());
+    auto const result_dict = cudf::dictionary_column_view(*result);
+    EXPECT_EQ(result_dict.keys().null_mask(), nullptr);
+    EXPECT_EQ(result_dict.keys().null_count(), 0);
+    EXPECT_EQ(result->null_count(), 1);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result_dict.get_indices_annotated(), indices_view);
+  }
+}
+
+TEST_F(FromArrowDeviceTest, UnknownNullCountInvalidRange)
+{
+  nanoarrow::UniqueSchema schema;
+  NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(schema.get(), NANOARROW_TYPE_INT32));
+  ArrowDeviceArray input{};
+  input.array.null_count = -1;
+  input.device_id        = rmm::get_current_cuda_device().value();
+  input.device_type      = ARROW_DEVICE_CUDA;
+
+  auto constexpr max_offset = std::numeric_limits<int64_t>::max();
+  for (auto const& [offset, length] :
+       {std::pair<int64_t, int64_t>{-1, 1}, {0, -1}, {max_offset, 1}, {max_offset, 0}}) {
+    SCOPED_TRACE(offset);
+    SCOPED_TRACE(length);
+    input.array.offset = offset;
+    input.array.length = length;
+    EXPECT_THROW(cudf::from_arrow_device_column(schema.get(), &input), std::overflow_error);
+  }
 }

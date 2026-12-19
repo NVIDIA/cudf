@@ -2045,6 +2045,16 @@ def test_na_filter_empty_fields():
     )
     assert_eq(pdf, gdf)
 
+    quoted_data = 's\n""""\n""\nhi\n'
+    for na_values in [None, ['"']]:
+        pdf = pd.read_csv(StringIO(quoted_data), na_values=na_values)
+        gdf = cudf.read_csv(StringIO(quoted_data), na_values=na_values)
+        assert_eq(pdf, gdf)
+    gdf_no_default = cudf.read_csv(
+        StringIO(quoted_data), keep_default_na=False, na_values=['"']
+    )
+    assert gdf_no_default["s"].iloc[1] == ""
+
 
 def test_csv_sep_error():
     pdf = pd.DataFrame({"a": [1, 2, 3]})

@@ -324,8 +324,8 @@ public class MemoryResourcesTest extends CudfTestBase {
           assertEquals(DType.STRING, child.getType());
           try (HostColumnVector expectedStrings = strings.copyToHost();
                HostColumnVector expectedNested = nested.copyToHost()) {
-            assertColumnsAreEqual(expectedStrings, hostStrings);
-            assertColumnsAreEqual(expectedNested, hostNested);
+            assertColumnsAreEqual(expectedStrings, hostStrings, "strings");
+            assertColumnsAreEqual(expectedNested, hostNested, "nested");
           }
         }
       }

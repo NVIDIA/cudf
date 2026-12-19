@@ -1459,15 +1459,41 @@ class IndexedFrame(Frame):
         return self.iloc[-n:]
 
     def _find_valid_index(self, *, how: str) -> Hashable:
-        if self._num_columns == 0:
+        nrows = len(self)
+        if self._num_columns == 0 or nrows == 0:
             return None
-        valid = self.notna()
-        if valid.ndim == 2:
-            valid = valid.any(axis=1)
-        valid_index = self.index[valid]
-        if len(valid_index) == 0:
+        # Track the best row position found so far and scan each column only
+        # over the rows that could still improve it. `notna().any(axis=1)`
+        # would instead materialise a boolean column per input column plus a
+        # dense reduction matrix over all of them: one byte per cell, for a
+        # method that returns a single label.
+        best = nrows if how == "first" else -1
+        for col in self._columns:
+            if col.null_count == 0:
+                # Every row is valid in this column, so it settles the answer
+                # on its own.
+                best = 0 if how == "first" else nrows - 1
+                break
+            if how == "first" and best == 0:
+                break
+            window = (
+                col.slice(0, best)
+                if how == "first"
+                else col.slice(best + 1, nrows)
+            )
+            valid = window.is_valid()
+            if not valid.any():
+                continue
+            if how == "first":
+                best = valid.find_first_value(True)
+            else:
+                best = best + 1 + valid.find_last_value(True)
+        if best == nrows or best < 0:
             return None
-        return valid_index[0] if how == "first" else valid_index[-1]
+        # Look the label up by position. Handing a boolean mask to the index
+        # goes through `take`, which casts True/False to the positions 0 and 1
+        # and returns the wrong label for a MultiIndex.
+        return self.index[best]
 
     @_performance_tracking
     def first_valid_index(self) -> Hashable:

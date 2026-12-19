@@ -54,3 +54,53 @@ def test_dataframe_first_last_valid_index(data, index):
 
     assert gdf.first_valid_index() == pdf.first_valid_index()
     assert gdf.last_valid_index() == pdf.last_valid_index()
+
+
+@pytest.mark.parametrize("how", ["first", "last"])
+def test_dataframe_valid_index_multiindex_label(how):
+    # A label must be looked up by position. A boolean row mask handed to a
+    # MultiIndex is treated as gather positions 0/1, which silently returns
+    # ('a', 0) here instead of ('b', 1).
+    pdf = pd.DataFrame(
+        {"A": [None, 7, None], "B": [None, None, None]},
+        index=pd.MultiIndex.from_tuples([("a", 0), ("b", 1), ("c", 2)]),
+    )
+    gdf = cudf.from_pandas(pdf)
+
+    expected = getattr(pdf, f"{how}_valid_index")()
+    assert getattr(gdf, f"{how}_valid_index")() == expected
+    assert expected == ("b", 1)
+
+
+@pytest.mark.parametrize("how", ["first", "last"])
+def test_dataframe_valid_index_multiindex_all_null(how):
+    pdf = pd.DataFrame(
+        {"A": [None, None], "B": [None, None]},
+        index=pd.MultiIndex.from_tuples([("a", 0), ("b", 1)]),
+    )
+    gdf = cudf.from_pandas(pdf)
+
+    assert getattr(gdf, f"{how}_valid_index")() is None
+
+
+@pytest.mark.parametrize("how", ["first", "last"])
+def test_series_valid_index_multiindex_label(how):
+    ps = pd.Series(
+        [None, 2, 3],
+        index=pd.MultiIndex.from_tuples([("a", 0), ("b", 1), ("c", 2)]),
+    )
+    gs = cudf.from_pandas(ps)
+
+    expected = ("b", 1) if how == "first" else ("c", 2)
+    assert getattr(ps, f"{how}_valid_index")() == expected
+    assert getattr(gs, f"{how}_valid_index")() == expected
+
+
+def test_dataframe_valid_index_no_null_columns():
+    # A column without nulls makes every row valid, so the answer is the first
+    # or last label without scanning anything.
+    pdf = pd.DataFrame({"A": [1, 2, 3], "B": [None, 5, None]})
+    gdf = cudf.from_pandas(pdf)
+
+    assert gdf.first_valid_index() == pdf.first_valid_index() == 0
+    assert gdf.last_valid_index() == pdf.last_valid_index() == 2

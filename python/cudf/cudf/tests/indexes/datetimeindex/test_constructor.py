@@ -1,6 +1,9 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+
+import datetime
+import zoneinfo
 
 import pandas as pd
 import pytest
@@ -139,3 +142,27 @@ def test_datetime_index_string_input_us_default(values):
     actual = cudf.DatetimeIndex(values)
     assert actual.dtype == expected.dtype
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "tz", [zoneinfo.ZoneInfo("UTC"), datetime.timezone.utc]
+)
+def test_datetime_index_naive_strings_keep_utc_tz_object(tz):
+    data = ["2020-01-01 00:00:00", "2020-06-01 12:30:00"]
+    dtype = pd.DatetimeTZDtype("ns", tz)
+    expect = pd.DatetimeIndex(data, dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        got = DatetimeIndex(data, dtype=dtype)
+        assert got.dtype.tz is expect.dtype.tz
+        assert_eq(expect, got)
+
+
+def test_datetime_index_naive_strings_pytz_dtype_pandas_compatible():
+    pytz = pytest.importorskip("pytz")
+    data = ["2020-01-01 00:00:00", "2020-06-01 12:30:00"]
+    dtype = pd.DatetimeTZDtype("ns", pytz.timezone("US/Pacific"))
+    expect = pd.DatetimeIndex(data, dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        got = DatetimeIndex(data, dtype=dtype)
+        assert_eq(expect.tz_convert(None), got.tz_convert(None))
+        assert str(got.dtype.tz) == "US/Pacific"

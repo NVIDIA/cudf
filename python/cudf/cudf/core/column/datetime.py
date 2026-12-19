@@ -1000,7 +1000,7 @@ class DatetimeColumn(TemporalBaseColumn):
 
     def tz_localize(
         self,
-        tz: str | None,
+        tz: str | datetime.tzinfo | None,
         ambiguous: Literal["NaT"] = "NaT",
         nonexistent: Literal["NaT"] = "NaT",
     ) -> DatetimeColumn | DatetimeTZColumn:
@@ -1011,7 +1011,7 @@ class DatetimeColumn(TemporalBaseColumn):
         )
         is_arrow = isinstance(self.dtype, pd.ArrowDtype)
         dtype = get_compatible_timezone(pd.DatetimeTZDtype(self.time_unit, tz))
-        tzname = dtype.tz.key
+        tzname = str(dtype.tz)
         ambiguous_col, nonexistent_col = self._find_ambiguous_and_nonexistent(
             tzname
         )
@@ -1049,6 +1049,16 @@ class DatetimeColumn(TemporalBaseColumn):
 
 
 class DatetimeTZColumn(DatetimeColumn):
+    def element_indexing(self, index: int) -> ScalarLike:
+        result = super().element_indexing(index)
+        if isinstance(result, pd.Timestamp) and isinstance(
+            self.dtype, pd.DatetimeTZDtype
+        ):
+            # Arrow names the tz by string, so "UTC" comes back as
+            # ZoneInfo("UTC"); return the dtype's own tz object instead.
+            return result.tz_convert(self.dtype.tz)
+        return result
+
     def _round_dt(
         self,
         round_func: Callable[
@@ -1061,7 +1071,7 @@ class DatetimeTZColumn(DatetimeColumn):
         rounded_local = cast(
             "DatetimeColumn", self._local_time._round_dt(round_func, freq)
         )
-        return rounded_local.tz_localize(str(self.tz))
+        return rounded_local.tz_localize(self.tz)
 
     def to_pandas(
         self,
@@ -1174,7 +1184,7 @@ class DatetimeTZColumn(DatetimeColumn):
                 )
             else:
                 casted = self
-            return casted.tz_convert(str(dtype.tz))
+            return casted.tz_convert(dtype.tz)
         elif isinstance(dtype, pd.ArrowDtype):
             if dtype.pyarrow_dtype.unit != self.time_unit:
                 casted_plc = (
@@ -1228,7 +1238,7 @@ class DatetimeTZColumn(DatetimeColumn):
 
     def tz_localize(
         self,
-        tz: str | None,
+        tz: str | datetime.tzinfo | None,
         ambiguous: Literal["NaT"] = "NaT",
         nonexistent: Literal["NaT"] = "NaT",
     ) -> DatetimeColumn:
@@ -1242,20 +1252,26 @@ class DatetimeTZColumn(DatetimeColumn):
             "Use `tz_convert` to convert between time zones."
         )
 
-    def tz_convert(self, tz: str | None) -> DatetimeColumn | DatetimeTZColumn:
+    def tz_convert(
+        self, tz: str | datetime.tzinfo | None
+    ) -> DatetimeColumn | DatetimeTZColumn:
         if tz is None:
             return self._utc_time
-        elif tz == str(self.tz):
-            return self.copy()
 
         if isinstance(self.dtype, pd.ArrowDtype):
+            if tz == (str(self.tz) if isinstance(tz, str) else self.tz):
+                return self.copy()
             target_dtype: DtypeObj = pd.ArrowDtype(
                 pa.timestamp(self.time_unit, tz)  # type: ignore[call-overload]
             )
         else:
+            # Resolve the target before the no-op check: in pandas 3 the
+            # name "UTC" means datetime.timezone.utc, not ZoneInfo("UTC").
             target_dtype = get_compatible_timezone(
                 pd.DatetimeTZDtype(self.time_unit, tz)
             )
+            if target_dtype.tz == self.tz:
+                return self.copy()
         return cast(
             "DatetimeTZColumn",
             ColumnBase.create(self.plc_column, target_dtype),

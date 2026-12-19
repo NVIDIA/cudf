@@ -15,13 +15,63 @@ from cudf_polars.containers import Column, DataType
 from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Self
 
     from polars import _plr as polars
 
+    from rmm.pylibrmm.stream import Stream
+
     from cudf_polars.containers import DataFrame
 
 __all__ = ["ArrayFunction"]
+
+
+def _reduce_rows(
+    column: plc.Column,
+    agg: plc.aggregation.Aggregation,
+    dtype: DataType,
+    stream: Stream,
+) -> plc.Column:
+    """
+    Reduce each row of an Array column (stored as LIST) to a single value.
+
+    Rows are exploded together with their row number and grouped by it,
+    which keeps one output row per input row, in order. A null row gives a
+    null result. Nulls inside a row are skipped, so a sum over a row that
+    holds no values is 0 while a min or max over it is null.
+    """
+    n = column.size()
+    int32 = plc.DataType(plc.TypeId.INT32)
+    row_ids = plc.filling.sequence(
+        n,
+        plc.Scalar.from_py(0, int32, stream=stream),
+        plc.Scalar.from_py(1, int32, stream=stream),
+        stream=stream,
+    )
+    row_id_col, values = plc.lists.explode_outer(
+        plc.Table([row_ids, column]), 1, stream=stream
+    ).columns()
+    grouper = plc.groupby.GroupBy(
+        plc.Table([row_id_col]),
+        keys_are_sorted=plc.types.Sorted.YES,
+        column_order=[plc.types.Order.ASCENDING],
+        null_precedence=[plc.types.NullOrder.BEFORE],
+    )
+    _, results = grouper.aggregate(
+        [plc.groupby.GroupByRequest(values, [agg])], stream=stream
+    )
+    result = plc.unary.cast(results[0].columns()[0], dtype.plc_type, stream=stream)
+    if agg.kind() == plc.aggregation.Kind.SUM:
+        result = plc.replace.replace_nulls(
+            result, plc.Scalar.from_py(0, dtype.plc_type, stream=stream), stream=stream
+        )
+    return plc.copying.copy_if_else(
+        result,
+        plc.Scalar.from_py(None, dtype.plc_type, stream=stream),
+        plc.unary.is_valid(column, stream=stream),
+        stream=stream,
+    )
 
 
 class ArrayFunction(Expr):
@@ -64,8 +114,16 @@ class ArrayFunction(Expr):
     _valid_ops: ClassVar[frozenset[Name]] = frozenset(
         {
             Name.Length,
+            Name.Max,
+            Name.Min,
+            Name.Sum,
         }
     )
+    _REDUCTIONS: ClassVar[dict[Name, Callable[[], plc.aggregation.Aggregation]]] = {
+        Name.Max: plc.aggregation.max,
+        Name.Min: plc.aggregation.min,
+        Name.Sum: plc.aggregation.sum,
+    }
 
     def __init__(
         self,
@@ -83,6 +141,13 @@ class ArrayFunction(Expr):
             raise NotImplementedError(
                 f"ArrayFunction.{self.name.name} is not supported"
             )
+        if self.name in self._REDUCTIONS:
+            inner = children[0].dtype.polars_type
+            assert isinstance(inner, pl.Array)
+            if not (inner.inner.is_numeric() and not inner.inner.is_decimal()):
+                raise NotImplementedError(
+                    f"ArrayFunction.{self.name.name} on {inner.inner}"
+                )
 
     def do_evaluate(
         self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME
@@ -95,6 +160,14 @@ class ArrayFunction(Expr):
                 plc.lists.count_elements(column.obj, stream=df.stream),
                 dtype=DataType(pl.Int32()),
             ).astype(self.dtype, stream=df.stream)
+        if self.name in self._REDUCTIONS:
+            (column,) = (child.evaluate(df, context=context) for child in self.children)
+            return Column(
+                _reduce_rows(
+                    column.obj, self._REDUCTIONS[self.name](), self.dtype, df.stream
+                ),
+                dtype=self.dtype,
+            )
         raise NotImplementedError(
             f"ArrayFunction.{self.name.name} is not supported"
         )  # pragma: no cover

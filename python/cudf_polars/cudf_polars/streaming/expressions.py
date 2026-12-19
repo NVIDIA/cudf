@@ -42,6 +42,7 @@ import pylibcudf as plc
 
 from cudf_polars.containers import DataType
 from cudf_polars.dsl.expressions.aggregation import Agg
+from cudf_polars.dsl.expressions.array import ArrayFunction
 from cudf_polars.dsl.expressions.base import Col, ExecutionContext, NamedExpr
 from cudf_polars.dsl.expressions.binaryop import BinOp
 from cudf_polars.dsl.expressions.literal import Literal
@@ -580,6 +581,22 @@ def _decompose(expr: Expr, rec: ExprDecomposer) -> DecomposedExpr:
         *(rec(c) for c in expr.children), strict=True
     )
     partition_info = reduce(operator.or_, _partition_info)
+
+    # Strict ArrayFunction.Get treats a 1-row scalar index differently from a
+    # multi-row column index (null / out-of-range UInt64 returns nulls rather
+    # than raising). Decomposing the index into a broadcast column via HConcat
+    # would hide that distinction, so fall back to single-partition evaluation.
+    if (
+        isinstance(expr, ArrayFunction)
+        and expr.name is ArrayFunction.Name.Get
+        and not expr.options[0]
+        and hconcat_shapes[1] == "broadcast"
+        and any(isinstance(e, Col) for e in traversal([children[1]]))
+    ):
+        raise NotImplementedError(
+            "Strict ArrayFunction.Get with a decomposed scalar index is not "
+            "supported for multiple partitions."
+        )
 
     # Assume the partition count is the maximum input-IR partition count
     input_ir: IR

@@ -274,6 +274,64 @@ def test_array_get_column_index(engine: pl.GPUEngine) -> None:
         ),
         engine=engine,
     )
+    # Single-row column index stays on the column path.
+    assert_gpu_result_equal(
+        lf.slice(0, 1).select(pl.col("a").arr.get("i32")),
+        engine=engine,
+    )
+
+
+def test_array_get_computed_scalar_index(engine: pl.GPUEngine) -> None:
+    # 5 rows so spmd-small splits across 2 partitions for decomposed aggs like min().
+    lf = pl.LazyFrame(
+        {
+            "a": pl.Series(
+                [[10, 20], [30, 40], [50, 60], [70, 80], [90, 100]],
+                dtype=pl.Array(pl.Int64, 2),
+            ),
+            "i_null": pl.Series([None, 0, 1, 0, 1], dtype=pl.Int64),
+            "i_valid": pl.Series([0, None, 1, 0, 1], dtype=pl.Int64),
+            "i_oob": pl.Series([5, 0, 1, 0, 1], dtype=pl.Int64),
+            "i_all_null": pl.Series([None, None, None, None, None], dtype=pl.Int64),
+            "u64_over": pl.Series([(1 << 63) + 1, 0, 1, 0, 1], dtype=pl.UInt64),
+        }
+    )
+    assert_gpu_result_equal(
+        lf.select(
+            first_null=pl.col("a").arr.get(pl.col("i_null").first()),
+            first_plus_zero=pl.col("a").arr.get(pl.col("i_null").first() + 0),
+            first_valid=pl.col("a").arr.get(pl.col("i_valid").first()),
+            first_u64_over=pl.col("a").arr.get(pl.col("u64_over").first()),
+            lit_expr_null=pl.col("a").arr.get(
+                pl.lit(None, dtype=pl.Int64) + pl.lit(1, dtype=pl.Int64)
+            ),
+        ),
+        engine=engine,
+    )
+    # Test decomposable aggs separately so streaming runs decompose_select on them
+    # instead of falling back early on first().
+    assert_gpu_result_equal(
+        lf.select(min_null=pl.col("a").arr.get(pl.col("i_all_null").min())),
+        engine=engine,
+    )
+    assert_gpu_result_equal(
+        lf.select(
+            perm_min_null=pl.col("a").arr.get(
+                pl.col("i_all_null").min(), null_on_oob=True
+            )
+        ),
+        engine=engine,
+    )
+    assert_gpu_result_equal(
+        lf.slice(0, 1).select(
+            one_row_first_plus_zero=pl.col("a").arr.get(pl.col("i_null").first() + 0),
+        ),
+        engine=engine,
+    )
+    _assert_oob_raises(
+        lf.select(pl.col("a").arr.get(pl.col("i_oob").first())),
+        engine,
+    )
 
 
 def test_array_get_column_index_errors(engine: pl.GPUEngine) -> None:

@@ -12,7 +12,7 @@ import polars as pl
 import pylibcudf as plc
 
 from cudf_polars.containers import Column, DataType
-from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
+from cudf_polars.dsl.expressions.base import Col, ExecutionContext, Expr
 from cudf_polars.dsl.expressions.literal import Literal, LiteralColumn
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.dsl.utils.reshape import broadcast
@@ -30,6 +30,46 @@ if TYPE_CHECKING:
 __all__ = ["ArrayFunction"]
 
 _INT64_MAX = (1 << 63) - 1
+
+
+def _extract_scalar_index(
+    arrays: Column,
+    val: int | None,
+    idx_dtype: DataType,
+    width: int,
+    *,
+    dtype: DataType,
+    null_on_oob: bool,
+    stream: Stream,
+) -> Column:
+    """
+    Extract element ``val`` from every row of ``arrays``.
+
+    ``arrays.obj`` must be valid on ``stream``. Returns a column valid on
+    ``stream`` without host synchronization.
+    """
+    if (
+        arrays.size == 0
+        or val is None
+        or (idx_dtype.id() == plc.TypeId.UINT64 and val > _INT64_MAX)
+    ):
+        return Column(
+            make_all_null_column(dtype, arrays.size, stream),
+            dtype=dtype,
+        )
+    if -width <= val < width:
+        return Column(
+            plc.lists.extract_list_element(arrays.obj, val, stream=stream),
+            dtype=dtype,
+        )
+    if not null_on_oob:
+        raise pl.exceptions.ComputeError(
+            f"get index {val} is out of bounds for array of width {width}"
+        )
+    return Column(
+        make_all_null_column(dtype, arrays.size, stream),
+        dtype=dtype,
+    )
 
 
 def _check_column_index_bounds(indices: plc.Column, width: int, stream: Stream) -> None:
@@ -167,16 +207,13 @@ class ArrayFunction(Expr):
         Evaluate ``ArrayFunction.Name.Get`` on ``df``.
 
         Evaluates children on ``df.stream`` and returns a column valid on
-        ``df.stream``. Synchronizes to the host when validating bounds for a
-        column index with ``null_on_oob=False``.
+        ``df.stream``. Synchronizes to the host when reading a computed scalar
+        index or validating bounds for a column index with ``null_on_oob=False``.
         """
         arrays_expr, index_expr = self.children
         arrays = arrays_expr.evaluate(df, context=context)
         width = cast("pl.Array", arrays.dtype.polars_type).size
         (null_on_oob,) = self.options
-        # Only literal scalars (and length-1 literal series) take the
-        # single-index path so 1-row streaming partitions of a column
-        # index keep strict vector validation.
         if isinstance(index_expr, Literal) or (
             isinstance(index_expr, LiteralColumn) and len(index_expr.value) == 1
         ):
@@ -185,27 +222,14 @@ class ArrayFunction(Expr):
                 if isinstance(index_expr, Literal)
                 else index_expr.value[0]
             )
-            if (
-                arrays.size == 0
-                or val is None
-                or (index_expr.dtype.id() == plc.TypeId.UINT64 and val > _INT64_MAX)
-            ):
-                return Column(
-                    make_all_null_column(self.dtype, arrays.size, df.stream),
-                    dtype=self.dtype,
-                )
-            if -width <= val < width:
-                return Column(
-                    plc.lists.extract_list_element(arrays.obj, val, stream=df.stream),
-                    dtype=self.dtype,
-                )
-            if not null_on_oob:
-                raise pl.exceptions.ComputeError(
-                    f"get index {val} is out of bounds for array of width {width}"
-                )
-            return Column(
-                make_all_null_column(self.dtype, arrays.size, df.stream),
+            return _extract_scalar_index(
+                arrays,
+                val,
+                index_expr.dtype,
+                width,
                 dtype=self.dtype,
+                null_on_oob=null_on_oob,
+                stream=df.stream,
             )
         indices = index_expr.evaluate(df, context=context)
         if arrays.size != indices.size and arrays.size != 1 and indices.size != 1:
@@ -216,6 +240,26 @@ class ArrayFunction(Expr):
         if arrays.size == 0 or indices.size == 0:
             return Column(
                 make_all_null_column(self.dtype, 0, df.stream), dtype=self.dtype
+            )
+        # Route computed 1-row scalar indices (e.g. aggregations, literal
+        # expressions) through scalar semantics, while keeping pointwise column
+        # indices on strict vector validation (including 1-row streaming partitions).
+        if indices.is_scalar and (
+            not index_expr.all_pointwise()
+            or not any(isinstance(e, Col) for e in traversal([index_expr]))
+        ):
+            val = cast(
+                "int | None",
+                indices.obj_scalar(stream=df.stream).to_py(stream=df.stream),
+            )
+            return _extract_scalar_index(
+                arrays,
+                val,
+                indices.dtype,
+                width,
+                dtype=self.dtype,
+                null_on_oob=null_on_oob,
+                stream=df.stream,
             )
         arrays, indices = broadcast(arrays, indices, stream=df.stream)
         if not null_on_oob:

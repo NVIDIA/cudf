@@ -35,6 +35,7 @@ from cudf.api.types import (
     is_dtype_equal,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import (
     aggregation,
     copying,
@@ -3767,7 +3768,22 @@ def as_column(
             return result_column
         elif arbitrary.dtype.kind in "mM":
             time_unit = np.datetime_data(arbitrary.dtype)[0]
-            if time_unit in ("D", "W", "M", "Y"):
+            if (
+                PANDAS_GE_31
+                and arbitrary.dtype.kind == "m"
+                and time_unit in {"M", "Y"}
+            ):
+                # pandas interprets these host-array units as calendar offsets
+                # from the epoch rather than NumPy's average year/month length.
+                cast_after = _is_categorical_dtype(dtype) or dtype == np.dtype(
+                    "object"
+                )
+                return as_column(
+                    pd.Series(arbitrary, dtype=None if cast_after else dtype),
+                    dtype=dtype if cast_after else None,
+                    nan_as_null=nan_as_null,
+                )
+            elif time_unit in ("D", "W", "M", "Y"):
                 # TODO: Raise in these cases instead of downcasting to s?
                 new_type = f"{arbitrary.dtype.type.__name__}[s]"
                 arbitrary = arbitrary.astype(new_type)

@@ -26,10 +26,11 @@ impl QuentViewer for Viewer {
 
     fn context_inventory(dir: &Path) -> quent_io::ImporterResult<ContextInventory> {
         let (context_id, root) = context_location(dir)?;
-        let loader = quent_store::event::filesystem::Loader::<CudfPolars>::new(
+        let loader = quent_store::event::filesystem::Loader::<CudfPolars>::try_new(
             root,
             ContextSet::one(context_id),
-        );
+        )
+        .map_err(quent_io::ImporterError::other)?;
         let engine_ids = EventLoader::<generated::Engine>::events(&loader)
             .map_err(quent_io::ImporterError::other)?
             .map(|event| event.map(|event| event.id))
@@ -54,10 +55,11 @@ impl QuentViewer for Viewer {
 
     fn import_events(dir: &Path) -> quent_io::ImporterResult<ViewerEventStream<Self::Analyzer>> {
         let (context_id, root) = context_location(dir)?;
-        let events = quent_store::event::filesystem::Loader::<CudfPolars>::new(
+        let events = quent_store::event::filesystem::Loader::<CudfPolars>::try_new(
             root,
             ContextSet::one(context_id),
         )
+        .map_err(quent_io::ImporterError::other)?
         .combined_events()
         .map_err(quent_io::ImporterError::other)?
         .collect::<Result<Vec<_>, _>>()

@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use quent_analyzer::{AnalyzerResult, Entity, Span};
 use quent_dynamic_attributes::DynamicAttribute;
+use quent_events::EventModel;
 use quent_query_engine_analyzer::{
     EngineEntity, OperatorEntity, PlanEntity, PortEntity, QueryEngineModel, QueryEntity,
     WorkerEntity,
@@ -14,13 +15,13 @@ use quent_query_engine_ui::{
 };
 use quent_ui::{
     FsmTypeSelection, Resource, ResourceGroup, ResourceGroupNode, ResourceGroupTypeDecl,
-    ResourceTree, ResourceTypeDecl as UiResourceTypeDecl,
-    fsm::{FsmStateTypeDecl, FsmTransitionDecl, FsmTypeDecl},
-    quantity::{CapacityDecl as UiCapacityDecl, CapacityKind, PrefixSystem, QuantitySpec},
+    ResourceTree, ResourceTypePresentation,
+    quantity::{PrefixSystem, QuantitySpec},
 };
 use uuid::Uuid;
 
 use super::{CudfPolarsUiAnalyzer, add_dropped_reservation_event_count};
+use crate::generated::CudfPolars;
 use crate::reservation::OCCUPANCY_ENTITY_TYPE;
 use crate::reservation_metrics::aggregate_operator_occupancy;
 use crate::resource::{
@@ -32,6 +33,7 @@ impl CudfPolarsUiAnalyzer {
     pub(super) fn build_query_bundle(&self, query_id: Uuid) -> AnalyzerResult<QueryBundle> {
         let view = self.model.query_view(query_id)?;
         let query = view.query(query_id)?;
+        let query_span = query.span()?;
         let epoch = view.query_epoch(query_id)?;
         let worker_ids: HashSet<_> = view.workers().map(|worker| worker.id()).collect();
         let query_resource_group_ids: HashSet<_> = self
@@ -60,48 +62,26 @@ impl CudfPolarsUiAnalyzer {
             })
             .collect();
 
+        let presentation =
+            |schema_path: &str, quantity: &str, fsm: Option<&str>| ResourceTypePresentation {
+                schema_path: schema_path.to_owned(),
+                capacity_quantities: [(quantity.to_owned(), quantity.to_owned())].into(),
+                display_order: std::iter::once(FsmTypeSelection::All)
+                    .chain(fsm.map(|name| FsmTypeSelection::Type(name.to_owned())))
+                    .collect(),
+            };
         let mut resource_types: HashMap<_, _> = [
             (
                 PROCESSOR_RESOURCE_TYPE.to_owned(),
-                UiResourceTypeDecl {
-                    name: PROCESSOR_RESOURCE_TYPE.to_owned(),
-                    capacities: vec![UiCapacityDecl {
-                        name: "unit".to_owned(),
-                        kind: CapacityKind::Occupancy,
-                        quantity: "unit".to_owned(),
-                    }],
-                    display_order: vec![
-                        FsmTypeSelection::All,
-                        FsmTypeSelection::Type(EVALUATE_ENTITY_TYPE.to_owned()),
-                    ],
-                },
+                presentation("Processor", "unit", Some(EVALUATE_ENTITY_TYPE)),
             ),
             (
                 DEVICE_MEMORY_RESOURCE_TYPE.to_owned(),
-                UiResourceTypeDecl {
-                    name: DEVICE_MEMORY_RESOURCE_TYPE.to_owned(),
-                    capacities: vec![UiCapacityDecl {
-                        name: "bytes".to_owned(),
-                        kind: CapacityKind::Occupancy,
-                        quantity: "bytes".to_owned(),
-                    }],
-                    display_order: vec![FsmTypeSelection::All],
-                },
+                presentation("DeviceMemory", "bytes", None),
             ),
             (
                 DATA_CHANNEL_RESOURCE_TYPE.to_owned(),
-                UiResourceTypeDecl {
-                    name: DATA_CHANNEL_RESOURCE_TYPE.to_owned(),
-                    capacities: vec![UiCapacityDecl {
-                        name: "bytes".to_owned(),
-                        kind: CapacityKind::Rate,
-                        quantity: "bytes".to_owned(),
-                    }],
-                    display_order: vec![
-                        FsmTypeSelection::All,
-                        FsmTypeSelection::Type(EVALUATE_ENTITY_TYPE.to_owned()),
-                    ],
-                },
+                presentation("DataChannel", "bytes", Some(EVALUATE_ENTITY_TYPE)),
             ),
         ]
         .into_iter()
@@ -118,18 +98,7 @@ impl CudfPolarsUiAnalyzer {
         for type_name in &reservable_resource_types {
             resource_types.insert(
                 type_name.clone(),
-                UiResourceTypeDecl {
-                    name: type_name.clone(),
-                    capacities: vec![UiCapacityDecl {
-                        name: "bytes".to_owned(),
-                        kind: CapacityKind::Occupancy,
-                        quantity: "bytes".to_owned(),
-                    }],
-                    display_order: vec![
-                        FsmTypeSelection::All,
-                        FsmTypeSelection::Type(OCCUPANCY_ENTITY_TYPE.to_owned()),
-                    ],
-                },
+                presentation("ReservableMemory", "bytes", Some(OCCUPANCY_ENTITY_TYPE)),
             );
         }
         let group_type = |name: &str, contains_resource_types: Vec<String>| ResourceGroupTypeDecl {
@@ -219,71 +188,29 @@ impl CudfPolarsUiAnalyzer {
                 })
                 .collect(),
         });
-        let fsm_types = [
-            (
-                EVALUATE_ENTITY_TYPE.to_owned(),
-                FsmTypeDecl {
-                    name: EVALUATE_ENTITY_TYPE.to_owned(),
-                    states: vec![
-                        FsmStateTypeDecl {
-                            name: "queued".to_owned(),
-                            usages: vec![],
-                        },
-                        FsmStateTypeDecl {
-                            name: "running".to_owned(),
-                            usages: vec!["processor".to_owned(), "channel".to_owned()],
-                        },
-                        FsmStateTypeDecl {
-                            name: "completed".to_owned(),
-                            usages: vec![],
-                        },
-                        FsmStateTypeDecl {
-                            name: "failed".to_owned(),
-                            usages: vec![],
-                        },
-                    ],
-                    transitions: vec![
-                        FsmTransitionDecl::Entry("queued".to_owned()),
-                        FsmTransitionDecl::Transition("queued".to_owned(), "running".to_owned()),
-                        FsmTransitionDecl::Transition("running".to_owned(), "completed".to_owned()),
-                        FsmTransitionDecl::Transition("running".to_owned(), "failed".to_owned()),
-                        FsmTransitionDecl::Exit("completed".to_owned()),
-                        FsmTransitionDecl::Exit("failed".to_owned()),
-                    ],
-                },
-            ),
-            (
-                OCCUPANCY_ENTITY_TYPE.to_owned(),
-                FsmTypeDecl {
-                    name: OCCUPANCY_ENTITY_TYPE.to_owned(),
-                    states: vec![
-                        FsmStateTypeDecl {
-                            name: "created".to_owned(),
-                            usages: vec![],
-                        },
-                        FsmStateTypeDecl {
-                            name: "held".to_owned(),
-                            usages: vec!["memory".to_owned()],
-                        },
-                        FsmStateTypeDecl {
-                            name: "released".to_owned(),
-                            usages: vec![],
-                        },
-                    ],
-                    transitions: vec![
-                        FsmTransitionDecl::Entry("created".to_owned()),
-                        FsmTransitionDecl::Transition("created".to_owned(), "held".to_owned()),
-                        FsmTransitionDecl::Transition("held".to_owned(), "held".to_owned()),
-                        FsmTransitionDecl::Transition("held".to_owned(), "released".to_owned()),
-                        FsmTransitionDecl::Exit("released".to_owned()),
-                    ],
-                },
-            ),
+        let query_operator_ids: HashSet<_> =
+            view.operators().map(|operator| operator.id()).collect();
+        let has_evaluates = self.evaluates.iter().any(|evaluate| {
+            self.evaluate_operator_id(evaluate)
+                .is_some_and(|operator_id| query_operator_ids.contains(&operator_id))
+        });
+        let has_occupancies = self.occupancies.iter().any(|occupancy| {
+            occupancy.actor_id.is_none_or(|actor_id| {
+                self.actor_operator_ids
+                    .get(&actor_id)
+                    .is_some_and(|operator_id| query_operator_ids.contains(operator_id))
+            }) && occupancy
+                .lifecycle()
+                .is_ok_and(|lifecycle| lifecycle.intersects(&query_span))
+        });
+        let recorded_fsm_paths = [
+            has_evaluates.then_some(EVALUATE_ENTITY_TYPE),
+            has_occupancies.then_some(OCCUPANCY_ENTITY_TYPE),
         ]
         .into_iter()
+        .flatten()
+        .map(str::to_owned)
         .collect();
-
-        let query_operator_ids = view.operators().map(|operator| operator.id()).collect();
         let mut reservation_metrics = aggregate_operator_occupancy(
             &self.occupancies,
             &self.actor_operator_ids,
@@ -348,7 +275,7 @@ impl CudfPolarsUiAnalyzer {
             resources,
             resource_groups,
             resource_group_types,
-            fsm_types,
+            recorded_fsm_paths,
         };
         let unique_operator_names = view
             .operators()
@@ -377,7 +304,8 @@ impl CudfPolarsUiAnalyzer {
             ]
             .into(),
             start_time_unix_ns: epoch,
-            duration_s: quent_time::to_secs(query.span()?.duration()),
+            duration_s: quent_time::to_secs(query_span.duration()),
+            schema: CudfPolars::schema(),
         })
     }
 }

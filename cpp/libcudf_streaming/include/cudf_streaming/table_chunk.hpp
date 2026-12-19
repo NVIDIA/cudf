@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cudf/interop.hpp>
 #include <cudf/packed_types.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
@@ -24,8 +25,67 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
+#include <utility>
 
 namespace cudf_streaming {
+
+/**
+ * @brief Arrow host data and its schema.
+ *
+ * Returned by `table_chunk::to_arrow_host()`. Arrow data from another library is imported with
+ * `from_stream()` or `from_array()`, and handed back with `release()`.
+ */
+struct arrow_host_table {
+  cudf::unique_schema_t schema;       ///< A struct schema with one child per column
+  cudf::unique_device_array_t array;  ///< A struct array in host memory
+
+  /**
+   * @brief Import an Arrow stream with at most one batch, taking ownership of its data.
+   *
+   * The stream is released. A stream without batches gives a table without rows.
+   *
+   * @param input The Arrow stream.
+   * @return The schema and the batch of @p input.
+   *
+   * @throws std::invalid_argument If @p input has more than one batch.
+   * @throws std::runtime_error If @p input fails to produce its schema or a batch.
+   */
+  [[nodiscard]] static arrow_host_table from_stream(ArrowArrayStream* input);
+
+  /**
+   * @brief Import an Arrow schema and host array, taking ownership of both.
+   *
+   * @param schema The Arrow schema, moved from.
+   * @param array The Arrow host array of type @p schema, moved from.
+   * @return The schema and the array.
+   */
+  [[nodiscard]] static arrow_host_table from_array(ArrowSchema* schema, ArrowArray* array);
+
+  /**
+   * @brief Move the data into a schema and an array allocated with `new`.
+   *
+   * For handing the data to another library, for example through the Arrow PyCapsule
+   * interface. Free them with `delete_schema()` and `delete_array()`.
+   *
+   * @return The schema and the array.
+   */
+  [[nodiscard]] std::pair<ArrowSchema*, ArrowArray*> release() &&;
+
+  /**
+   * @brief Release and delete a schema from `release()`.
+   *
+   * @param schema The schema, released unless it has been moved from.
+   */
+  static void delete_schema(ArrowSchema* schema) noexcept;
+
+  /**
+   * @brief Release and delete an array from `release()`.
+   *
+   * @param array The array, released unless it has been moved from.
+   */
+  static void delete_array(ArrowArray* array) noexcept;
+};
 
 /**
  * @brief A unit of table data in a streaming pipeline.
@@ -112,6 +172,45 @@ class table_chunk {
    * @param packed_data Serialized host/device data with metadata.
    */
   table_chunk(std::unique_ptr<rapidsmpf::PackedData> packed_data);
+
+  /**
+   * @brief Construct a table_chunk from Arrow host data, packed into host memory.
+   *
+   * The data is packed with `cudf::experimental::pack_from_arrow_host` into a buffer
+   * allocated from @p reservation. No device memory is used. The new chunk
+   * holds packed data in host memory, the same state as a chunk spilled to host memory, so
+   * it is unavailable until `make_available()` moves it to the device.
+   *
+   * @param table Arrow host data, a struct with one child per column. The validity of the
+   * struct itself is ignored, as in `cudf::from_arrow_host`.
+   * @param stream CUDA stream to associate with the new chunk.
+   * @param reservation Host or pinned host memory reservation of at least
+   * `from_arrow_host_cost()` bytes.
+   * @return A new, unavailable table_chunk.
+   *
+   * @throws std::invalid_argument If @p reservation is not for host or pinned host memory.
+   * @throws std::invalid_argument If the array of @p table does not match its schema or is
+   * invalid.
+   * @throws cudf::data_type_error If @p table contains a type that cannot be packed.
+   * @throws std::overflow_error If @p table exceeds the row or size limits of cudf.
+   * @throws rapidsmpf::reservation_error If @p reservation is too small.
+   */
+  [[nodiscard]] static table_chunk from_arrow_host(arrow_host_table const& table,
+                                                   cuda::stream_ref stream,
+                                                   rapidsmpf::MemoryReservation& reservation);
+
+  /**
+   * @brief Return the host memory `from_arrow_host()` reserves for the packed data.
+   *
+   * @param table Arrow host data, a struct with one child per column.
+   * @return The cost in bytes.
+   *
+   * @throws std::invalid_argument If the array of @p table does not match its schema or is
+   * invalid.
+   * @throws cudf::data_type_error If @p table contains a type that cannot be packed.
+   * @throws std::overflow_error If @p table exceeds the row or size limits of cudf.
+   */
+  [[nodiscard]] static std::size_t from_arrow_host_cost(arrow_host_table const& table);
 
   ~table_chunk() = default;
 
@@ -232,6 +331,43 @@ class table_chunk {
    * @throws std::invalid_argument if `is_available() == false`.
    */
   [[nodiscard]] cudf::table_view table_view() const;
+
+  /**
+   * @brief Copy the table to Arrow host data.
+   *
+   * Packed data in host or pinned host memory is converted on the host with
+   * `cudf::experimental::unpack_to_arrow_host` and `cudf::experimental::unpack_to_arrow_schema`,
+   * without device memory. An available table
+   * is copied with `cudf::to_arrow_host`. Packed data on disk is first read into host
+   * memory allocated from @p reservation, which is released when this function returns.
+   *
+   * The chunk is left unchanged. It must not be modified, for example by another thread, during
+   * the call.
+   *
+   * @param metadata Names and other metadata of the columns, one entry per column, as for
+   * `cudf::to_arrow_schema`.
+   * @param reservation Host memory reservation of at least `to_arrow_host_cost()` bytes.
+   * @return The Arrow schema, a struct with one child per column, and the data, an
+   * ArrowDeviceArray with a device type of CPU.
+   *
+   * @throws std::invalid_argument If the packed data is on disk and @p reservation is not
+   * for host or pinned host memory.
+   * @throws std::invalid_argument If the packed data is compressed.
+   * @throws cudf::logic_error If @p metadata does not have one entry per column.
+   * @throws rapidsmpf::reservation_error If @p reservation is too small.
+   */
+  [[nodiscard]] arrow_host_table to_arrow_host(std::span<cudf::column_metadata const> metadata,
+                                               rapidsmpf::MemoryReservation& reservation) const;
+
+  /**
+   * @brief Return the host memory `to_arrow_host()` reserves to read packed data from disk.
+   *
+   * Zero unless the packed data is on disk. Does not include the memory of the Arrow
+   * arrays, which are allocated outside of RapidsMPF.
+   *
+   * @return The cost in bytes.
+   */
+  [[nodiscard]] std::size_t to_arrow_host_cost() const noexcept;
 
   /**
    * @brief Indicates whether this table chunk can be spilled from device to host memory.

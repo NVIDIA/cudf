@@ -460,14 +460,14 @@ filter_join_indices_jit(cudf::table_view const& left,
   if (left_indices.empty()) { return make_empty_result(stream, mr); }
 
   // Convert AST predicate to JIT code
-  auto filter_result = row_ir::ast_converter::filter(row_ir::target::CUDA,
-                                                     predicate,
-                                                     fragments,
-                                                     left,
-                                                     right,
-                                                     "filter_operation",
-                                                     stream,
-                                                     mr.get_temporary_mr());
+  auto filter_result = row_ir::lower_filter(row_ir::target::CUDA,
+                                            predicate,
+                                            fragments,
+                                            left,
+                                            right,
+                                            "filter_operation",
+                                            stream,
+                                            mr.get_temporary_mr());
 
   auto template_args =
     build_join_filter_template_params(cudf::jit::make_input_specs(filter_result.inputs),

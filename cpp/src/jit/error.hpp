@@ -6,23 +6,12 @@
 
 #include <cudf/detail/evaluation_status.hpp>
 
-#include <cstdint>
-#include <optional>
 #include <span>
-#include <string>
 #include <string_view>
-#include <variant>
-
-namespace cudf::detail::row_ir {
-enum class opcode : int32_t;
-}  // namespace cudf::detail::row_ir
 
 namespace cudf::detail {
 
-struct error_operator {
-  std::variant<row_ir::opcode, std::string> op;
-  std::optional<int32_t> expression_id{};
-};
+struct error_operator;
 
 void handle_evaluation_status(packed_evaluation_status packed,
                               std::span<error_operator const> operators,

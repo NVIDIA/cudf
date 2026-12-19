@@ -8,6 +8,13 @@ RUN_PYLIBCUDF_TESTS="${RUN_PYLIBCUDF_TESTS:-true}"
 RUN_CUDF_TESTS="${RUN_CUDF_TESTS:-true}"
 RUN_CUDF_BENCHMARK_TESTS="${RUN_CUDF_BENCHMARK_TESTS:-true}"
 
+pylibcudf_timeout=10m
+cudf_timeout=20m
+if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request ]]; then
+  pylibcudf_timeout=5m
+  cudf_timeout=15m
+fi
+
 # Support invoking test_python_cudf.sh outside the script directory
 cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../
 
@@ -23,7 +30,7 @@ set +e
 
 if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" ]]; then
   rapids-logger "pytest pylibcudf"
-  timeout 40m ./ci/run_pylibcudf_pytests.sh \
+  timeout "${pylibcudf_timeout}" ./ci/run_pylibcudf_pytests.sh \
     --junitxml="${RAPIDS_TESTS_DIR}/junit-pylibcudf.xml" \
     --numprocesses=8 \
     --dist=worksteal \
@@ -31,7 +38,8 @@ if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" ]]; then
     --cov=pylibcudf \
     --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/pylibcudf-coverage.xml" \
     --cov-report=term \
-    --durations=50 --durations-min=1
+    --durations=50 \
+    --durations-min=1
 fi
 
 version_gte() {
@@ -40,7 +48,7 @@ version_gte() {
 
 if [[ "${RUN_CUDF_TESTS}" == "true" ]]; then
   rapids-logger "pytest cudf"
-  timeout 40m ./ci/run_cudf_pytests.sh \
+  timeout "${cudf_timeout}" ./ci/run_cudf_pytests.sh \
     --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf.xml" \
     --numprocesses=8 \
     --dist=worksteal \
@@ -48,7 +56,8 @@ if [[ "${RUN_CUDF_TESTS}" == "true" ]]; then
     --cov=cudf \
     --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-coverage.xml" \
     --cov-report=term \
-    --durations=50 --durations-min=1
+    --durations=50 \
+    --durations-min=1
 fi
 
 # Run benchmarks with both cudf and pandas to ensure compatibility is maintained.
@@ -58,7 +67,7 @@ fi
 
 if [[ "${RUN_CUDF_BENCHMARK_TESTS}" == "true" ]]; then
   rapids-logger "pytest for cudf benchmarks"
-  timeout 40m ./ci/run_cudf_pytest_benchmarks.sh \
+  timeout 10m ./ci/run_cudf_pytest_benchmarks.sh \
     --benchmark-disable \
     --numprocesses=8 \
     --dist=worksteal \
@@ -66,10 +75,11 @@ if [[ "${RUN_CUDF_BENCHMARK_TESTS}" == "true" ]]; then
     --cov=cudf \
     --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-benchmark-coverage.xml" \
     --cov-report=term \
-    --durations=50 --durations-min=1
+    --durations=50 \
+    --durations-min=1
 
   rapids-logger "pytest for cudf benchmarks using pandas"
-  timeout 40m ./ci/run_cudf_pandas_pytest_benchmarks.sh \
+  timeout 15m ./ci/run_cudf_pandas_pytest_benchmarks.sh \
     --benchmark-disable \
     --numprocesses=8 \
     --dist=worksteal \
@@ -77,7 +87,8 @@ if [[ "${RUN_CUDF_BENCHMARK_TESTS}" == "true" ]]; then
     --cov=cudf \
     --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-benchmark-pandas-coverage.xml" \
     --cov-report=term \
-    --durations=50 --durations-min=1
+    --durations=50 \
+    --durations-min=1
 fi
 
 rapids-logger "Test script exiting with value: $EXITCODE"

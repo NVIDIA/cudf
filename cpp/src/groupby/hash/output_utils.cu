@@ -14,8 +14,10 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
+#include <cuda/std/execution>
 #include <cuda/stream>
 
 #include <algorithm>
@@ -41,11 +43,11 @@ namespace {
 struct result_column_creator {
   size_type output_size;
   cuda::stream_ref stream;
-  rmm::device_async_resource_ref mr;
+  cudf::memory_resources mr;
 
   explicit result_column_creator(size_type output_size_,
                                  cuda::stream_ref stream_,
-                                 rmm::device_async_resource_ref mr_)
+                                 cudf::memory_resources mr_)
     : output_size{output_size_}, stream{stream_}, mr{mr_}
   {
   }
@@ -63,8 +65,13 @@ struct result_column_creator {
     auto const make_uninitialized_column = [&](data_type d_type, size_type size, mask_state state) {
       auto const type_size = cudf::size_of(d_type);
       if (type_size < 4) {
-        auto adjusted_size    = cudf::util::round_up_safe(size, static_cast<size_type>(4));
-        auto buffer           = rmm::device_buffer(adjusted_size * type_size, stream, mr);
+        auto adjusted_size = cudf::detail::round_up_safe(size, static_cast<size_type>(4));
+        auto buffer        = cuda::device_buffer<std::byte>(
+          stream,
+          mr.get_output_mr(),
+          adjusted_size * type_size,
+          cuda::no_init,
+          cuda::std::execution::prop{cuda::allocation_alignment, alignof(uint32_t)});
         auto mask             = create_null_mask(size, state, stream, mr);
         auto const null_count = state_null_count(state, size);
         return std::make_unique<column>(
@@ -87,18 +94,15 @@ struct result_column_creator {
       return children;
     };
 
-    auto [null_mask, null_count] = [&]() -> std::pair<cuda::device_buffer<std::byte>, size_type> {
+    auto [null_mask,
+          null_count] = [&]() -> std::pair<cuda::device_buffer<cudf::bitmask_type>, size_type> {
       if (output_size > 0 && nullable) {
         return {create_null_mask(output_size, mask_state::ALL_NULL, stream, mr), output_size};
       }
       return {cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0};
     }();
-    return create_structs_hierarchy(output_size,
-                                    make_children(output_size),
-                                    null_count,
-                                    std::move(null_mask),
-                                    stream,
-                                    cudf::get_current_device_resource_ref());
+    return create_structs_hierarchy(
+      output_size, make_children(output_size), null_count, std::move(null_mask), stream, mr);
   }
 };
 
@@ -109,7 +113,7 @@ std::unique_ptr<table> create_results_table(size_type output_size,
                                             host_span<aggregation::Kind const> agg_kinds,
                                             std::span<int8_t const> is_agg_intermediate,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   CUDF_EXPECTS(values.num_columns() == static_cast<size_type>(agg_kinds.size()),
                "The number of values columns and size of agg_kinds vector must be the same.");
@@ -136,8 +140,7 @@ void finalize_output(table_view const& values,
 {
   auto result_cols       = agg_results->release();
   auto const null_counts = [&]() -> std::vector<size_type> {
-    auto const has_null_masks = std::any_of(
-      result_cols.begin(), result_cols.end(), [](auto const& col) { return col->nullable(); });
+    auto const has_null_masks = std::ranges::any_of(result_cols, &column::nullable);
     if (!has_null_masks) { return {}; }
 
     auto null_masks =

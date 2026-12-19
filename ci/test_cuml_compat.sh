@@ -25,8 +25,12 @@ CUML_TESTS_DIR=/tmp/cuml/python/cuml/tests
 
 rapids-logger "pytest cuml cuDF-compat subset"
 
+# TODO: Remove this filter once CI uses a cuML build containing NVIDIA/cuml#9007.
 timeout 15m python -m pytest \
+  -W "ignore:The inplace keyword in Series.sort_index is deprecated:pandas.errors.Pandas4Warning:cuml.feature_extraction.text" \
   --cache-clear \
+  --durations=50 \
+  --durations-min=1 \
   "${CUML_TESTS_DIR}/test_compose.py" \
   "${CUML_TESTS_DIR}/test_kneighbors_classifier.py" \
   "${CUML_TESTS_DIR}/test_kneighbors_regressor.py" \

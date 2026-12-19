@@ -15,10 +15,12 @@
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/utilities/bit.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <cuda/iterator>
 
 #include <algorithm>
+#include <iterator>
 #include <ranges>
 #include <string>
 #include <utility>
@@ -122,6 +124,20 @@ bool is_boolean_valued(ast::expression const& expr)
   }
 }
 
+bool is_membership_queryable(cudf::data_type column_type, ast::literal const& literal)
+{
+  CUDF_EXPECTS(column_type.id() == literal.get_data_type().id(),
+               "Mismatched predicate column and literal types");
+  // Booleans and non-comparable compound types cannot be queried
+  if (column_type.id() == cudf::type_id::BOOL8 or
+      (cudf::is_compound(column_type) and column_type.id() != cudf::type_id::STRING)) {
+    return false;
+  }
+  // A decimal literal with a different scale cannot be queried
+  return not cudf::is_fixed_point(column_type) or
+         column_type.scale() == literal.get_data_type().scale();
+}
+
 unary_operand extract_unary_operand(ast::operation const& expr)
 {
   auto const& operands = expr.get_operands();
@@ -167,17 +183,14 @@ binary_operands extract_binary_operands(ast::operation const& expr)
 parquet_filter_normalizer::parquet_filter_normalizer(
   std::optional<std::reference_wrapper<ast::expression const>> expr,
   table_metadata const& metadata,
-  bool case_sensitive_names)
-  : _column_name_to_index(make_column_path_map<size_type>(case_sensitive_names))
+  column_path_resolver const& resolver)
 {
   if (!expr.has_value()) { return; }
-  // create map for column name.
-  std::ranges::transform(
-    metadata.schema_info,
-    std::views::iota(std::size_t{0}, metadata.schema_info.size()),
-    std::inserter(_column_name_to_index, _column_name_to_index.end()),
-    [](auto const& sch, auto index) { return std::make_pair(sch.name, index); });
-
+  // Selected column names are the names in the schema
+  for (size_type index = 0; auto const& sch : metadata.schema_info) {
+    _column_name_to_index.try_emplace(sch.name, index++);
+  }
+  _resolver = &resolver;
   expr.value().get().accept(*this);
 }
 
@@ -199,7 +212,7 @@ std::reference_wrapper<ast::expression const> parquet_filter_normalizer::visit(
   ast::column_name_reference const& expr)
 {
   // check if column name is in metadata
-  auto col_index_it = _column_name_to_index.find(expr.get_column_name());
+  auto col_index_it = _column_name_to_index.find(_resolver->resolve(expr.get_column_name()));
   CUDF_EXPECTS(col_index_it != _column_name_to_index.end(),
                "Column name in the filter expression not found in the "
                "metadata of selected columns. Note that only top-level "
@@ -283,7 +296,11 @@ std::reference_wrapper<ast::expression const> parquet_filter_normalizer::visit(
   if (operator_arity == 2) {
     _operators.emplace_back(op, new_operands.front(), new_operands.back());
   } else if (operator_arity == 1) {
-    _operators.emplace_back(op, new_operands.front());
+    if (expr.get_target_scale().has_value()) {
+      _operators.emplace_back(op, new_operands.front(), expr.get_target_scale().value());
+    } else {
+      _operators.emplace_back(op, new_operands.front());
+    }
   }
   _converted_expr = std::reference_wrapper<ast::expression const>(_operators.back());
   return std::reference_wrapper<ast::expression const>(_operators.back());
@@ -293,17 +310,14 @@ names_from_expression::names_from_expression(
   std::optional<std::reference_wrapper<ast::expression const>> expr,
   std::vector<std::string> const& skip_names,
   cudf::io::parquet_reader_options const& options,
-  std::vector<SchemaElement> const& schema_tree)
-  : _skip_names(make_column_path_set(options.is_enabled_case_sensitive_names()))
+  std::vector<SchemaElement> const& schema_tree,
+  column_path_resolver const& resolver)
+  : _skip_names{skip_names.cbegin(), skip_names.cend()}, _resolver{resolver}
 {
-  _skip_names.insert(skip_names.cbegin(), skip_names.cend());
-
   if (!expr.has_value()) { return; }
 
-  // Map original column names to indices
-  auto constexpr case_sensitive_names = true;
-  _column_indices_to_names =
-    map_column_indices_to_names(options, schema_tree, case_sensitive_names);
+  // Map column indices to their names in the schema
+  _column_indices_to_names = map_column_indices_to_names(options, schema_tree, resolver);
 
   expr.value().get().accept(*this);
 }
@@ -334,7 +348,7 @@ std::reference_wrapper<ast::expression const> names_from_expression::visit(
   ast::column_name_reference const& expr)
 {
   // collect column names
-  auto const col_name = expr.get_column_name();
+  auto const col_name = _resolver.resolve(expr.get_column_name());
   // If the normalized column name is not in the skip_names, add it
   if (_skip_names.count(col_name) == 0) { _column_names.insert(col_name); }
   return expr;
@@ -353,16 +367,14 @@ std::vector<std::string> names_from_expression::to_vector() &&
           std::make_move_iterator(_column_names.end())};
 }
 
-offset_column_references::offset_column_references(
-  std::optional<std::reference_wrapper<ast::expression const>> expr, size_type offset)
-  : _offset{offset}
+row_filter_expression_converter::row_filter_expression_converter(
+  ast::expression const& expr, size_type offset, std::span<data_type const> col_types)
+  : _offset{offset}, _col_types{col_types}, _converted_expr{expr}
 {
-  if (not expr.has_value()) { return; }
-  if (offset == 0) {
-    _converted_expr = expr;
-    return;
-  }
-  _converted_expr = expr.value().get().accept(*this);
+  CUDF_EXPECTS(std::cmp_less_equal(offset, col_types.size()),
+               "Number of prepended columns exceeds the number of input columns",
+               std::invalid_argument);
+  _converted_expr = expr.accept(*this);
 }
 
 std::optional<std::reference_wrapper<ast::expression const>>
@@ -371,44 +383,66 @@ parquet_filter_normalizer::get_converted_expr() const
   return _converted_expr;
 }
 
-std::optional<std::reference_wrapper<ast::expression const>>
-offset_column_references::get_converted_expr() const
-{
-  return _converted_expr;
-}
-
-std::reference_wrapper<ast::expression const> offset_column_references::visit(
+std::reference_wrapper<ast::expression const> row_filter_expression_converter::visit(
   ast::literal const& expr)
 {
   return expr;
 }
 
-std::reference_wrapper<ast::expression const> offset_column_references::visit(
+std::reference_wrapper<ast::expression const> row_filter_expression_converter::visit(
   ast::column_reference const& expr)
 {
   return _tree.push(
     ast::column_reference{expr.get_column_index() + _offset, expr.get_table_source()});
 }
 
-std::reference_wrapper<ast::expression const> offset_column_references::visit(
+std::reference_wrapper<ast::expression const> row_filter_expression_converter::visit(
   ast::operation const& expr)
 {
+  if (expr.get_operator() == ast::ast_operator::IS_NULL) {
+    auto const operand = extract_unary_operand(expr);
+    if (operand.operand_type == operand_kind::COLUMN_REF) {
+      auto const col_idx = operand.col_ref->get_column_index() + _offset;
+      CUDF_EXPECTS(std::cmp_less(col_idx, _col_types.size()),
+                   "Column index in the filter expression is out of range",
+                   std::out_of_range);
+      if (cudf::is_nested(_col_types[col_idx])) {
+        // Reference the null check column of `col_idx`, appended after the input columns
+        auto const it   = std::ranges::find(_null_check_cols, col_idx);
+        auto const slot = std::distance(_null_check_cols.begin(), it);
+        if (it == _null_check_cols.end()) { _null_check_cols.push_back(col_idx); }
+        return _tree.push(ast::column_reference{static_cast<size_type>(_col_types.size() + slot)});
+      }
+    }
+  }
+
   auto const new_operands = visit_operands(expr.get_operands());
   auto const arity        = cudf::ast::detail::ast_operator_arity(expr.get_operator());
-  if (arity == 1) { return _tree.push(ast::operation{expr.get_operator(), new_operands.front()}); }
+  if (arity == 1) {
+    return expr.get_target_scale().has_value()
+             ? _tree.push(ast::operation{
+                 expr.get_operator(), new_operands.front(), expr.get_target_scale().value()})
+             : _tree.push(ast::operation{expr.get_operator(), new_operands.front()});
+  }
   return _tree.push(ast::operation{expr.get_operator(), new_operands.front(), new_operands.back()});
 }
 
-std::reference_wrapper<ast::expression const> offset_column_references::visit(
+std::reference_wrapper<ast::expression const> row_filter_expression_converter::visit(
   ast::column_name_reference const&)
 {
-  CUDF_FAIL("Column name references are not supported in column reference offsetter");
+  CUDF_FAIL("Column name references are not supported in the normalized Parquet filter");
+}
+
+std::tuple<ast::tree, std::reference_wrapper<ast::expression const>, std::vector<size_type>>
+row_filter_expression_converter::get_converted_expr() &&
+{
+  return {std::move(_tree), _converted_expr, std::move(_null_check_cols)};
 }
 
 [[nodiscard]] std::unordered_map<cudf::size_type, std::string> map_column_indices_to_names(
   cudf::io::parquet_reader_options const& options,
   std::span<SchemaElement const> schema_tree,
-  bool case_sensitive_names)
+  column_path_resolver const& resolver)
 {
   std::unordered_map<cudf::size_type, std::string> column_indices_to_names;
 
@@ -422,9 +456,8 @@ std::reference_wrapper<ast::expression const> offset_column_references::visit(
                    selected_column_names->end(),
                    cuda::counting_iterator<cudf::size_type>{0},
                    std::inserter(column_indices_to_names, column_indices_to_names.end()),
-                   [case_sensitive_names](auto const& col_name, auto const col_index) {
-                     return std::make_pair(col_index,
-                                           normalize_column_path(col_name, case_sensitive_names));
+                   [&](auto const& col_name, auto const col_index) {
+                     return std::make_pair(col_index, resolver.resolve(col_name));
                    });
   }
   // Map selected top-level column indices to their names from the schema tree
@@ -442,9 +475,7 @@ std::reference_wrapper<ast::expression const> offset_column_references::visit(
           "Encountered an invalid col index in the top-level column selection",
           std::invalid_argument);
         auto const schema_idx = root.children_idx[selected_col_idx];
-        return std::make_pair(
-          mapped_col_idx,
-          normalize_column_path(schema_tree[schema_idx].name, case_sensitive_names));
+        return std::make_pair(mapped_col_idx, schema_tree[schema_idx].name);
       });
   }
   // Map selected field ids to column paths from the schema tree
@@ -463,23 +494,19 @@ std::reference_wrapper<ast::expression const> offset_column_references::visit(
                      "Encountered a non-existent Parquet field ID in selected columns",
                      std::invalid_argument);
         auto const schema_idx = static_cast<int>(std::distance(schema_tree.begin(), schema_iter));
-        return std::make_pair(mapped_col_idx,
-                              normalize_column_path(column_path_from_index(schema_tree, schema_idx),
-                                                    case_sensitive_names));
+        return std::make_pair(mapped_col_idx, column_path_from_index(schema_tree, schema_idx));
       });
   }
   // Map all top-level column indices to their names from the schema tree
   else {
     auto const& root = schema_tree.front();
 
-    std::for_each(
-      cuda::counting_iterator<int32_t>{0},
-      cuda::counting_iterator{static_cast<int32_t>(root.children_idx.size())},
-      [&](auto col_idx) {
-        auto const schema_idx = root.children_idx[col_idx];
-        column_indices_to_names.insert(
-          {col_idx, normalize_column_path(schema_tree[schema_idx].name, case_sensitive_names)});
-      });
+    std::for_each(cuda::counting_iterator<int32_t>{0},
+                  cuda::counting_iterator{static_cast<int32_t>(root.children_idx.size())},
+                  [&](auto col_idx) {
+                    auto const schema_idx = root.children_idx[col_idx];
+                    column_indices_to_names.insert({col_idx, schema_tree[schema_idx].name});
+                  });
   }
 
   return column_indices_to_names;
@@ -523,20 +550,25 @@ void parquet_expression_simplifier::validate_column_reference(
                std::out_of_range);
 }
 
-ast::expression const& parquet_expression_simplifier::placeholder_expr()
-{
-  return _tree.push(ast::column_reference{0});
-}
-
 void parquet_expression_simplifier::validate_operands(ast::expression const& expr) const
 {
   // Validate column references and traverse operations. Literals don't really need validation.
   if (auto const* col_ref = dynamic_cast<ast::column_reference const*>(&expr); col_ref != nullptr) {
     validate_column_reference(*col_ref);
+    CUDF_EXPECTS(not cudf::is_nested(_output_dtypes[col_ref->get_column_index()]),
+                 "Nested columns are only supported as operands of `IS_NULL` in Parquet filters",
+                 std::invalid_argument);
   } else if (auto const* operation = dynamic_cast<ast::operation const*>(&expr);
              operation != nullptr) {
+    auto const is_null = operation->get_operator() == ast::ast_operator::IS_NULL;
     for (auto const& operand : operation->get_operands()) {
-      validate_operands(operand.get());
+      // Nested columns are only valid directly under IS_NULL as only their validity is known
+      auto const* ref = dynamic_cast<ast::column_reference const*>(&operand.get());
+      if (is_null and ref != nullptr) {
+        validate_column_reference(*ref);
+      } else {
+        validate_operands(operand.get());
+      }
     }
   } else if (dynamic_cast<ast::column_name_reference const*>(&expr) != nullptr) {
     // Column name references must not exist in the normalized filter expression
@@ -656,20 +688,22 @@ simplified_expression_opt parquet_expression_simplifier::simplify_expr_impl(
   std::optional<std::reference_wrapper<ast::expression const>> expr,
   std::vector<std::string> const& skip_names,
   cudf::io::parquet_reader_options const& options,
-  std::vector<SchemaElement> const& schema_tree)
+  std::vector<SchemaElement> const& schema_tree,
+  column_path_resolver const& resolver)
 {
-  return names_from_expression(expr, skip_names, options, schema_tree).to_vector();
+  return names_from_expression(expr, skip_names, options, schema_tree, resolver).to_vector();
 }
 
 std::optional<std::vector<std::vector<size_type>>> collect_filtered_row_group_indices(
   cudf::table_view table,
   std::reference_wrapper<ast::expression const> ast_expr,
-  host_span<std::vector<size_type> const> input_row_group_indices,
-  cuda::stream_ref stream)
+  std::span<std::vector<size_type> const> input_row_group_indices,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   // Filter the input table using AST expression
-  auto predicate_col = cudf::detail::compute_column(
-    table, ast_expr.get(), stream, cudf::get_current_device_resource_ref());
+  auto predicate_col =
+    cudf::detail::compute_column(table, ast_expr.get(), stream, mr.as_temporary());
   auto predicate = predicate_col->view();
   CUDF_EXPECTS(predicate.type().id() == cudf::type_id::BOOL8,
                "Filter expression must return a boolean column");

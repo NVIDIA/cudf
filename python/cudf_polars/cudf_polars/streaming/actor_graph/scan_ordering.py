@@ -17,8 +17,9 @@ from cudf_streaming.table_chunk import TableChunk
 
 from cudf_polars.dsl.tracing import nvtx_annotate_cudf_polars
 from cudf_polars.dsl.utils.naming import names_to_indices
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
-from cudf_polars.streaming.actor_graph.collectives.sort import (
+from cudf_polars.streaming.actor_graph.collectives.ordering import (
     _extract_boundaries_from_endpoint_rows as _extract_ordering_boundaries,
 )
 from cudf_polars.streaming.io import ParquetScanTask
@@ -307,7 +308,6 @@ def _partitioning_from_task_bounds(
                             br=context.br(),
                         ),
                         strict_boundaries=strict,
-                        locally_ordered=False,
                     )
                 ]
             ),
@@ -360,12 +360,19 @@ async def parquet_metadata_ordering(
         local_chunk = TableChunk.from_pylibcudf_table(
             local_task_bounds, stream, exclusive_view=True, br=context.br()
         )
-        allgather = AllGatherManager(context, comm, collective_id)
-        with allgather.inserting() as inserter:
-            await inserter.insert(comm.rank, local_chunk)
-        global_task_bounds = await allgather.extract_concatenated(
-            stream, ordered=True, ir_context=ir_context
-        )
+        async with AllGatherManager(
+            context,
+            comm,
+            collective_id,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.ORDERING_ALLGATHER
+            ),
+        ) as allgather:
+            with allgather.inserting() as inserter:
+                await inserter.insert(comm.rank, local_chunk)
+            global_task_bounds = await allgather.extract_concatenated(
+                stream, ordered=True, ir_context=ir_context
+            )
 
     # StreamingScan emits one output chunk per scan task, so task-bound rows
     # also line up with the global chunk count used by Ordering metadata.

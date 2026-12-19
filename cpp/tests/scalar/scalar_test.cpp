@@ -15,6 +15,7 @@
 
 #include <rmm/mr/callback_memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
@@ -24,8 +25,30 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <type_traits>
 
 namespace {
+
+// Value construction must be intentional, especially when selecting a stream and resource.
+template <typename Scalar, typename Value>
+constexpr bool has_explicit_value_constructor =
+  std::is_convertible_v<Scalar const&, Scalar> && std::is_convertible_v<Scalar&&, Scalar> &&
+  !std::is_convertible_v<Value, Scalar> && std::is_constructible_v<Scalar, Value> &&
+  std::is_constructible_v<Scalar, Value, bool, cuda::stream_ref, cuda::mr::device_resource_ref> &&
+  std::is_constructible_v<Scalar, Value> && std::is_constructible_v<Scalar, Value, bool> &&
+  !std::is_constructible_v<Scalar, Value, cuda::stream_ref, cuda::mr::device_resource_ref> &&
+  !std::is_constructible_v<Scalar, Value, cuda::stream_ref>;
+
+static_assert(has_explicit_value_constructor<cudf::string_scalar, std::string_view>);
+static_assert(has_explicit_value_constructor<cudf::string_scalar, cudf::string_view>);
+static_assert(
+  has_explicit_value_constructor<cudf::string_scalar, cuda::device_buffer<std::byte>&&>);
+static_assert(has_explicit_value_constructor<cudf::list_scalar, cudf::column_view const&>);
+static_assert(has_explicit_value_constructor<cudf::list_scalar, cudf::column&&>);
+static_assert(has_explicit_value_constructor<cudf::struct_scalar, cudf::table_view const&>);
+static_assert(
+  has_explicit_value_constructor<cudf::struct_scalar, std::span<cudf::column_view const>>);
+static_assert(has_explicit_value_constructor<cudf::struct_scalar, cudf::table&&>);
 
 class host_func_gate {
  public:
@@ -89,6 +112,8 @@ TYPED_TEST_SUITE(TypedScalarTestWithoutFixedPoint, cudf::test::FixedWidthTypesWi
 TYPED_TEST(TypedScalarTest, DefaultValidity)
 {
   using Type = cudf::device_storage_type_t<TypeParam>;
+  static_assert(has_explicit_value_constructor<cudf::scalar_type_t<TypeParam>, Type>);
+  static_assert(has_explicit_value_constructor<cudf::scalar_type_t<TypeParam>, TypeParam>);
   Type value = static_cast<Type>(cudf::test::make_type_param_scalar<TypeParam>(7));
   cudf::scalar_type_t<TypeParam> s(value);
 
@@ -141,16 +166,18 @@ TEST_F(ScalarTest, AsyncStringConstructionOwnsHostSource)
   auto upstream = cudf::get_current_device_resource_ref();
   int allocations{0};
   rmm::mr::callback_memory_resource mr{
-    [upstream, &gate, &allocations](std::size_t bytes, auto stream, void*) mutable {
-      auto* ptr = upstream.allocate(stream, bytes, cuda::mr::default_cuda_malloc_alignment);
+    [upstream, &gate, &allocations](
+      cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void*) mutable {
+      auto* ptr = upstream.allocate(stream, bytes, alignment);
       if (allocations++ == 1) {
         CUDF_CUDA_TRY(cudaLaunchHostFunc(
           stream.get(), [](void* data) { static_cast<host_func_gate*>(data)->wait(); }, &gate));
       }
       return ptr;
     },
-    [upstream](void* ptr, std::size_t bytes, auto stream, void*) mutable {
-      upstream.deallocate(stream, ptr, bytes, cuda::mr::default_cuda_malloc_alignment);
+    [upstream](
+      cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void*) mutable {
+      upstream.deallocate(stream, ptr, bytes, alignment);
     }};
   std::string expected{"expected"};
   auto source = cudf::detail::make_pinned_vector<char>(expected.size(), stream_ref);
@@ -159,7 +186,7 @@ TEST_F(ScalarTest, AsyncStringConstructionOwnsHostSource)
   cudf::string_scalar scalar{std::string_view{source.data(), source.size()},
                              true,
                              stream_ref,
-                             rmm::device_async_resource_ref{mr}};
+                             cuda::mr::device_resource_ref{mr}};
   std::fill(source.begin(), source.end(), 'x');
   EXPECT_FALSE(gate.complete());
 

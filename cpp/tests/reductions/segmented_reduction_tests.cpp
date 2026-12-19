@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,13 +8,16 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/aggregation.hpp>
-#include <cudf/detail/utilities/vector_factories.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <limits>
+#include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -38,7 +41,7 @@ TYPED_TEST(SegmentedReductionTest, SumExcludeNulls)
   auto const input = cudf::test::fixed_width_column_wrapper<TypeParam>{
     {1, 2, 3, 1, XXX, 3, 1, XXX, XXX, XXX}, {1, 1, 1, 1, 0, 1, 1, 0, 0, 0}};
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 7, 8, 10, 10};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect =
     cudf::test::fixed_width_column_wrapper<TypeParam>{{6, 4, 1, XXX, XXX, XXX}, {1, 1, 1, 0, 0, 0}};
@@ -86,7 +89,7 @@ TYPED_TEST(SegmentedReductionTest, ProductExcludeNulls)
   auto const input = cudf::test::fixed_width_column_wrapper<TypeParam>{
     {1, 3, 5, XXX, 3, 5, 1, XXX, XXX, XXX}, {1, 1, 1, 0, 1, 1, 1, 0, 0, 0}};
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 7, 8, 10, 10};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect = cudf::test::fixed_width_column_wrapper<TypeParam>{{15, 15, 1, XXX, XXX, XXX},
                                                                         {1, 1, 1, 0, 0, 0}};
@@ -136,7 +139,7 @@ TYPED_TEST(SegmentedReductionTest, MaxExcludeNulls)
   auto const input = cudf::test::fixed_width_column_wrapper<TypeParam>{
     {1, 2, 3, 1, XXX, 3, 1, XXX, XXX, XXX}, {1, 1, 1, 1, 0, 1, 1, 0, 0, 0}};
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 7, 8, 10, 10};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect =
     cudf::test::fixed_width_column_wrapper<TypeParam>{{3, 3, 1, XXX, XXX, XXX}, {1, 1, 1, 0, 0, 0}};
@@ -184,7 +187,7 @@ TYPED_TEST(SegmentedReductionTest, MinExcludeNulls)
   auto const input = cudf::test::fixed_width_column_wrapper<TypeParam>{
     {1, 2, 3, 1, XXX, 3, 1, XXX, XXX, XXX}, {1, 1, 1, 1, 0, 1, 1, 0, 0, 0}};
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 7, 8, 10, 10};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect =
     cudf::test::fixed_width_column_wrapper<TypeParam>{{1, 1, 1, XXX, XXX, XXX}, {1, 1, 1, 0, 0, 0}};
@@ -233,7 +236,7 @@ TYPED_TEST(SegmentedReductionTest, AnyExcludeNulls)
     {0, 0, 0, 0, XXX, 0, 0, 1, 0, 1, XXX, 0, 0, 1, XXX, XXX, XXX},
     {1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0}};
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 9, 12, 12, 13, 14, 15, 17};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect = cudf::test::fixed_width_column_wrapper<bool>{
     {false, false, true, true, bool{XXX}, false, true, bool{XXX}, bool{XXX}},
@@ -273,7 +276,7 @@ TYPED_TEST(SegmentedReductionTest, AllExcludeNulls)
     {1, 2, 3, 1, XXX, 3, 1, XXX, XXX, XXX, 1, 0, 3, 1, XXX, 0, 0},
     {1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 0, 1, 1}};
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 6, 7, 8, 10, 13, 16, 17};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect = cudf::test::fixed_width_column_wrapper<bool>{
     {true, true, bool{XXX}, true, bool{XXX}, bool{XXX}, false, false, false},
@@ -324,7 +327,7 @@ TYPED_TEST(SegmentedReductionTest, SumIncludeNulls)
   auto const input = cudf::test::fixed_width_column_wrapper<TypeParam>{
     {1, 2, 3, 1, XXX, 3, 1, XXX, XXX, XXX}, {1, 1, 1, 1, 0, 1, 1, 0, 0, 0}};
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 7, 8, 10, 10};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect = cudf::test::fixed_width_column_wrapper<TypeParam>{{6, XXX, 1, XXX, XXX, XXX},
                                                                         {1, 0, 1, 0, 0, 0}};
@@ -375,7 +378,7 @@ TYPED_TEST(SegmentedReductionTest, ProductIncludeNulls)
   auto const input = cudf::test::fixed_width_column_wrapper<TypeParam>{
     {1, 3, 5, XXX, 3, 5, 1, XXX, XXX, XXX}, {1, 1, 1, 0, 1, 1, 1, 0, 0, 0}};
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 7, 8, 10, 10};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect = cudf::test::fixed_width_column_wrapper<TypeParam>{{15, XXX, 1, XXX, XXX, XXX},
                                                                         {1, 0, 1, 0, 0, 0}};
@@ -428,7 +431,7 @@ TYPED_TEST(SegmentedReductionTest, MaxIncludeNulls)
   auto const input = cudf::test::fixed_width_column_wrapper<TypeParam>{
     {1, 2, 3, 1, XXX, 3, 1, XXX, XXX, XXX}, {1, 1, 1, 1, 0, 1, 1, 0, 0, 0}};
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 7, 8, 10, 10};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect = cudf::test::fixed_width_column_wrapper<TypeParam>{{3, XXX, 1, XXX, XXX, XXX},
                                                                         {1, 0, 1, 0, 0, 0}};
@@ -479,7 +482,7 @@ TYPED_TEST(SegmentedReductionTest, MinIncludeNulls)
   auto const input = cudf::test::fixed_width_column_wrapper<TypeParam>{
     {1, 2, 3, 1, XXX, 3, 1, XXX, XXX, XXX}, {1, 1, 1, 1, 0, 1, 1, 0, 0}};
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 7, 8, 10, 10};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect = cudf::test::fixed_width_column_wrapper<TypeParam>{{1, XXX, 1, XXX, XXX, XXX},
                                                                         {1, 0, 1, 0, 0, 0}};
@@ -531,7 +534,7 @@ TYPED_TEST(SegmentedReductionTest, AnyIncludeNulls)
     {0, 0, 0, 0, XXX, 0, 0, 1, 0, 1, XXX, 0, 0, 1, XXX, XXX, XXX},
     {1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0}};
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 9, 12, 12, 13, 14, 15, 17};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect = cudf::test::fixed_width_column_wrapper<bool>{
     {false, bool{XXX}, true, bool{XXX}, bool{XXX}, false, true, bool{XXX}, bool{XXX}},
@@ -594,7 +597,7 @@ TYPED_TEST(SegmentedReductionTest, AllIncludeNulls)
     {1, 2, 3, 1, XXX, 3, 1, XXX, XXX, XXX, 1, 0, 3, 1, XXX, 0, 0},
     {1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 0, 1, 1}};
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 6, 7, 8, 10, 13, 16, 17};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect = cudf::test::fixed_width_column_wrapper<bool>{
     {true, bool{XXX}, bool{XXX}, true, bool{XXX}, bool{XXX}, false, bool{XXX}, false},
@@ -659,7 +662,7 @@ TEST_F(SegmentedReductionTestUntyped, PartialSegmentReduction)
   auto const input = cudf::test::fixed_width_column_wrapper<int32_t>{
     {1, 2, 3, 4, 5, 6, 7}, {true, true, true, true, true, true, true}};
   auto const offsets   = std::vector<cudf::size_type>{1, 3, 4};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect = cudf::test::fixed_width_column_wrapper<int32_t>{{5, 4}, {true, true}};
 
@@ -710,7 +713,7 @@ TEST_F(SegmentedReductionTestUntyped, NonNullableInput)
 
   auto const input     = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3, 4, 5, 6, 7};
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 3, 7};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect =
     cudf::test::fixed_width_column_wrapper<int32_t>{{1, XXX, 5, 22}, {true, false, true, true}};
@@ -756,7 +759,7 @@ TEST_F(SegmentedReductionTestUntyped, Mean)
   auto const input =
     cudf::test::fixed_width_column_wrapper<int32_t>{10, 20, 30, 40, 50, 60, 70, 80, 90};
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 4, 9};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg         = cudf::make_mean_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::FLOAT32};
@@ -775,7 +778,7 @@ TEST_F(SegmentedReductionTestUntyped, MeanNulls)
   auto const input = cudf::test::fixed_width_column_wrapper<int32_t>(
     {10, 20, 30, 40, 50, 60, 0, 80, 90}, {true, true, true, true, true, true, false, true, true});
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 4, 9};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg         = cudf::make_mean_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::FLOAT64};
@@ -797,7 +800,7 @@ TEST_F(SegmentedReductionTestUntyped, SumOfSquares)
   auto const input =
     cudf::test::fixed_width_column_wrapper<int32_t>{10, 20, 30, 40, 50, 60, 70, 80, 90};
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 4, 9};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg = cudf::make_sum_of_squares_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::INT32};
@@ -817,7 +820,7 @@ TEST_F(SegmentedReductionTestUntyped, SumOfSquaresNulls)
   auto const input = cudf::test::fixed_width_column_wrapper<int32_t>(
     {10, 20, 30, 40, 50, 60, 0, 80, 90}, {true, true, true, true, true, true, false, true, true});
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 4, 9};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg = cudf::make_sum_of_squares_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::INT64};
@@ -840,7 +843,7 @@ TEST_F(SegmentedReductionTestUntyped, StandardDeviation)
   auto const input =
     cudf::test::fixed_width_column_wrapper<int32_t>{10, 20, 30, 40, 50, 60, 70, 80, 90};
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 4, 9};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg         = cudf::make_std_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::FLOAT32};
@@ -860,7 +863,7 @@ TEST_F(SegmentedReductionTestUntyped, StandardDeviationNulls)
   auto const input = cudf::test::fixed_width_column_wrapper<int32_t>(
     {10, 0, 20, 30, 54, 63, 0, 72, 81}, {true, false, true, true, true, true, false, true, true});
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 4, 9};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg         = cudf::make_std_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::FLOAT64};
@@ -883,7 +886,7 @@ TEST_F(SegmentedReductionTestUntyped, Variance)
   auto const input =
     cudf::test::fixed_width_column_wrapper<int32_t>{10, 20, 30, 40, 50, 60, 70, 80, 90};
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 4, 9};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg         = cudf::make_variance_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::FLOAT32};
@@ -903,7 +906,7 @@ TEST_F(SegmentedReductionTestUntyped, VarianceNulls)
   auto const input = cudf::test::fixed_width_column_wrapper<int32_t>(
     {10, 0, 20, 30, 54, 63, 0, 72, 81}, {true, false, true, true, true, true, false, true, true});
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 4, 9};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg         = cudf::make_variance_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::FLOAT64};
@@ -925,7 +928,7 @@ TEST_F(SegmentedReductionTestUntyped, NUnique)
   auto const input =
     cudf::test::fixed_width_column_wrapper<int32_t>({10, 15, 20, 30, 60, 60, 70, 70, 80});
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 2, 4, 9};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg         = cudf::make_nunique_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::INT32};
@@ -940,12 +943,88 @@ TEST_F(SegmentedReductionTestUntyped, NUnique)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*result, expected);
 }
 
+TEST_F(SegmentedReductionTestUntyped, NUniqueNonzeroOffsets)
+{
+  std::vector<int32_t> const values{1, 2, 3, 3, 4, 4, 5};
+  cudf::test::fixed_width_column_wrapper<int32_t> input(values.begin(), values.end());
+  auto const agg         = cudf::make_nunique_aggregation<cudf::segmented_reduce_aggregation>();
+  auto const output_type = cudf::data_type{cudf::type_id::INT32};
+  for (auto const& offsets : std::vector<std::vector<cudf::size_type>>{
+         {2, 5}, {2, 2, 5}, {2, 3, 3, 5}, {2, 2}, {7, 7}, {2}, {0, 0, 3, 5, 5}}) {
+    auto const d_offsets = cudf::detail::make_device_buffer_async(
+      offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+    std::vector<int32_t> counts;
+    std::vector<bool> valid;
+    for (std::size_t i = 1; i < offsets.size(); ++i) {
+      auto const begin         = values.begin() + offsets[i - 1];
+      auto const end           = values.begin() + offsets[i];
+      auto const unique_values = std::set<int32_t>(begin, end);
+      counts.push_back(static_cast<int32_t>(unique_values.size()));
+      valid.push_back(begin != end);
+    }
+    cudf::test::fixed_width_column_wrapper<int32_t> expected(
+      counts.begin(), counts.end(), valid.begin());
+    for (auto const policy : {cudf::null_policy::INCLUDE, cudf::null_policy::EXCLUDE}) {
+      auto const result = cudf::segmented_reduce(input, d_offsets, *agg, output_type, policy);
+      CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+    }
+  }
+}
+
+TEST_F(SegmentedReductionTestUntyped, NUniqueNullsNonzeroOffsets)
+{
+  // values are grouped within each segment as required by nunique
+  std::vector<int32_t> const values{1, 2, 2, 0, 3, 3, 0, 0, 4, 4, 5};
+  std::vector<bool> const validity{1, 1, 1, 0, 1, 1, 0, 0, 1, 1, 1};
+  cudf::test::fixed_width_column_wrapper<int32_t> const int_input(
+    values.begin(), values.end(), validity.begin());
+  // strings with the same equality structure as the integer values
+  std::vector<std::string> const strings{"", "a", "a", "", "bé", "bé", "", "", "ccc", "ccc", "d"};
+  cudf::test::strings_column_wrapper const str_input(
+    strings.begin(), strings.end(), validity.begin());
+  auto const agg         = cudf::make_nunique_aggregation<cudf::segmented_reduce_aggregation>();
+  auto const output_type = cudf::data_type{cudf::type_id::INT32};
+  for (auto const& offsets : std::vector<std::vector<cudf::size_type>>{
+         {1, 4, 7, 9},     // trailing rows excluded; segment ending with nulls
+         {3, 5, 8},        // segments starting with a null; all-null segment
+         {5, 5, 7, 11},    // empty and all-null segments; null before a new value
+         {3, 3, 3, 6}}) {  // repeated start offsets
+    auto const d_offsets = cudf::detail::make_device_buffer_async(
+      offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+    for (auto const policy : {cudf::null_policy::INCLUDE, cudf::null_policy::EXCLUDE}) {
+      std::vector<int32_t> counts;
+      std::vector<bool> valid;
+      for (std::size_t i = 1; i < offsets.size(); ++i) {
+        std::set<int32_t> unique_values;
+        bool has_nulls = false;
+        for (auto r = offsets[i - 1]; r < offsets[i]; ++r) {
+          if (validity[r]) {
+            unique_values.insert(values[r]);
+          } else {
+            has_nulls = true;
+          }
+        }
+        auto const include_null = has_nulls && policy == cudf::null_policy::INCLUDE;
+        counts.push_back(static_cast<int32_t>(unique_values.size()) + include_null);
+        valid.push_back(policy == cudf::null_policy::INCLUDE ? offsets[i] > offsets[i - 1]
+                                                             : !unique_values.empty());
+      }
+      cudf::test::fixed_width_column_wrapper<int32_t> expected(
+        counts.begin(), counts.end(), valid.begin());
+      for (auto const& input : {cudf::column_view{int_input}, cudf::column_view{str_input}}) {
+        auto const result = cudf::segmented_reduce(input, d_offsets, *agg, output_type, policy);
+        CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+      }
+    }
+  }
+}
+
 TEST_F(SegmentedReductionTestUntyped, NUniqueNulls)
 {
   auto const input = cudf::test::fixed_width_column_wrapper<int32_t>(
     {10, 0, 20, 30, 60, 60, 70, 70, 0}, {true, false, true, true, true, true, true, true, false});
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 2, 4, 9};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg         = cudf::make_nunique_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::INT32};
@@ -967,7 +1046,7 @@ TEST_F(SegmentedReductionTestUntyped, Errors)
   auto const input = cudf::test::fixed_width_column_wrapper<int32_t>(
     {10, 0, 20, 30, 54, 63, 0, 72, 81}, {true, false, true, true, true, true, false, true, true});
   auto const offsets   = std::vector<cudf::size_type>{0, 1, 1, 4, 9};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const null_policy = cudf::null_policy::EXCLUDE;
   auto const output_type = cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};
@@ -1036,7 +1115,7 @@ TEST_F(SegmentedReductionTestUntyped, ReduceEmptyColumn)
 {
   auto const input     = cudf::test::fixed_width_column_wrapper<int32_t>{};
   auto const offsets   = std::vector<cudf::size_type>{0};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect = cudf::test::fixed_width_column_wrapper<int32_t>{};
 
@@ -1073,7 +1152,7 @@ TEST_F(SegmentedReductionTestUntyped, EmptyInputWithOffsets)
 {
   auto const input     = cudf::test::fixed_width_column_wrapper<int32_t>{};
   auto const offsets   = std::vector<cudf::size_type>{0, 0, 0, 0, 0, 0};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect = cudf::test::fixed_width_column_wrapper<int32_t>{
     {XXX, XXX, XXX, XXX, XXX}, {false, false, false, false, false}};
@@ -1141,7 +1220,7 @@ TYPED_TEST(SegmentedReductionFixedPointTest, MaxWithNulls)
   using RepType = cudf::device_storage_type_t<TypeParam>;
 
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 7, 8, 10, 10};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg = cudf::make_max_aggregation<cudf::segmented_reduce_aggregation>();
 
@@ -1169,7 +1248,7 @@ TYPED_TEST(SegmentedReductionFixedPointTest, MinWithNulls)
   using RepType = cudf::device_storage_type_t<TypeParam>;
 
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 7, 8, 10, 10};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg = cudf::make_min_aggregation<cudf::segmented_reduce_aggregation>();
 
@@ -1197,7 +1276,7 @@ TYPED_TEST(SegmentedReductionFixedPointTest, MaxNonNullableInput)
   using RepType = cudf::device_storage_type_t<TypeParam>;
 
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 4, 4};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg = cudf::make_max_aggregation<cudf::segmented_reduce_aggregation>();
 
@@ -1222,7 +1301,7 @@ TYPED_TEST(SegmentedReductionFixedPointTest, MinNonNullableInput)
   using RepType = cudf::device_storage_type_t<TypeParam>;
 
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 4, 4};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg = cudf::make_min_aggregation<cudf::segmented_reduce_aggregation>();
 
@@ -1247,7 +1326,7 @@ TYPED_TEST(SegmentedReductionFixedPointTest, Sum)
   using RepType = cudf::device_storage_type_t<TypeParam>;
 
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 7, 8, 10, 10};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg = cudf::make_sum_aggregation<cudf::segmented_reduce_aggregation>();
 
@@ -1285,7 +1364,7 @@ TYPED_TEST(SegmentedReductionFixedPointTest, Product)
   using RepType = cudf::device_storage_type_t<TypeParam>;
 
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 7, 8, 12, 12};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg = cudf::make_product_aggregation<cudf::segmented_reduce_aggregation>();
 
@@ -1322,7 +1401,7 @@ TYPED_TEST(SegmentedReductionFixedPointTest, SumOfSquares)
   using RepType = cudf::device_storage_type_t<TypeParam>;
 
   auto const offsets   = std::vector<cudf::size_type>{0, 3, 6, 7, 8, 10, 10};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const agg = cudf::make_sum_of_squares_aggregation<cudf::segmented_reduce_aggregation>();
 
@@ -1486,7 +1565,7 @@ TEST_F(SegmentedReductionStringTest, EmptyInputWithOffsets)
 {
   auto const input     = cudf::test::strings_column_wrapper{};
   auto const offsets   = std::vector<cudf::size_type>{0, 0, 0, 0};
-  auto const d_offsets = cudf::detail::make_device_uvector_async(
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
     offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto const expect = cudf::test::strings_column_wrapper({XXX, XXX, XXX}, {false, false, false});
 
@@ -1503,6 +1582,84 @@ TEST_F(SegmentedReductionStringTest, EmptyInputWithOffsets)
                                   cudf::data_type{cudf::type_id::STRING},
                                   cudf::null_policy::INCLUDE);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result, expect);
+}
+
+TEST_F(SegmentedReductionStringTest, MinMaxUtf8RepeatedExtrema)
+{
+  // Exercise repeated multibyte extrema; existing cases cover empty and all-null segments.
+  cudf::test::strings_column_wrapper input{{"é", "apple", "é", "é", "é", ""},
+                                           {true, true, true, true, true, false}};
+  auto const offsets   = std::vector<cudf::size_type>{0, 3, 6};
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
+    offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  for (auto const policy : {cudf::null_policy::INCLUDE, cudf::null_policy::EXCLUDE}) {
+    SCOPED_TRACE(policy == cudf::null_policy::INCLUDE ? "include nulls" : "exclude nulls");
+    auto const valid = std::vector<bool>{true, policy == cudf::null_policy::EXCLUDE};
+    cudf::test::strings_column_wrapper expected_min{{"apple", "é"}, valid.begin()};
+    cudf::test::strings_column_wrapper expected_max{{"é", "é"}, valid.begin()};
+    auto const minimum =
+      cudf::segmented_reduce(input,
+                             d_offsets,
+                             *cudf::make_min_aggregation<cudf::segmented_reduce_aggregation>(),
+                             cudf::data_type{cudf::type_id::STRING},
+                             policy);
+    auto const maximum =
+      cudf::segmented_reduce(input,
+                             d_offsets,
+                             *cudf::make_max_aggregation<cudf::segmented_reduce_aggregation>(),
+                             cudf::data_type{cudf::type_id::STRING},
+                             policy);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*minimum, expected_min);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*maximum, expected_max);
+  }
+}
+
+TEST_F(SegmentedReductionStringTest, MinMaxSlicedInput)
+{
+  // The prefix contains both extrema so ignoring the slice offset changes MIN and MAX.
+  cudf::test::strings_column_wrapper input{"", "ÿ", "é", "apple", "é", "", "z", "z", "ÿ"};
+  cudf::test::strings_column_wrapper nullable_input{
+    {"", "ÿ", "é", "apple", "é", "", "z", "z", "ÿ"},
+    {false, true, true, true, false, true, false, true, false}};
+  auto const sliced_input          = cudf::slice(input, {2, 8}).front();
+  auto const sliced_nullable_input = cudf::slice(nullable_input, {2, 8}).front();
+  auto const offsets               = std::vector<cudf::size_type>{0, 3, 3, 4, 6, 6};
+  auto const d_offsets             = cudf::detail::make_device_buffer_async(
+    offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  struct {
+    char const* name;
+    cudf::column_view values;
+    cudf::null_policy policy;
+  } const cases[] = {
+    {"nonnullable", sliced_input, cudf::null_policy::EXCLUDE},
+    {"nullable, include nulls", sliced_nullable_input, cudf::null_policy::INCLUDE},
+    {"nullable, exclude nulls", sliced_nullable_input, cudf::null_policy::EXCLUDE},
+  };
+
+  for (auto const& [name, values, policy] : cases) {
+    SCOPED_TRACE(name);
+    auto const valid = !values.has_nulls() || policy == cudf::null_policy::EXCLUDE;
+    cudf::test::strings_column_wrapper expected_min{{"apple", "", "", "z", ""},
+                                                    {valid, false, true, valid, false}};
+    cudf::test::strings_column_wrapper expected_max{{"é", "", "", "z", ""},
+                                                    {valid, false, true, valid, false}};
+    auto const minimum =
+      cudf::segmented_reduce(values,
+                             d_offsets,
+                             *cudf::make_min_aggregation<cudf::segmented_reduce_aggregation>(),
+                             cudf::data_type{cudf::type_id::STRING},
+                             policy);
+    auto const maximum =
+      cudf::segmented_reduce(values,
+                             d_offsets,
+                             *cudf::make_max_aggregation<cudf::segmented_reduce_aggregation>(),
+                             cudf::data_type{cudf::type_id::STRING},
+                             policy);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*minimum, expected_min);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*maximum, expected_max);
+  }
 }
 
 #undef XXX

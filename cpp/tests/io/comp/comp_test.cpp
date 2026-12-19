@@ -13,12 +13,12 @@
 #include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 
+#include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/io/detail/codec.hpp>
 #include <cudf/io/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
-
-#include <rmm/device_buffer.hpp>
-#include <rmm/device_uvector.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <cuda/buffer>
 #include <cuda/iterator>
@@ -27,6 +27,8 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
+#include <string>
 #include <vector>
 
 using cudf::device_span;
@@ -35,6 +37,12 @@ using cudf::io::detail::codec_status;
 namespace nvcomp = cudf::io::detail::nvcomp;
 
 enum class hw { CPU, GPU };
+
+template <typename T>
+concept has_gpu_impl = requires { &T::device_dispatch; };
+
+template <typename T>
+concept has_cpu_impl = requires { &T::host_dispatch; };
 
 /**
  * @brief Base test fixture for decompression
@@ -59,13 +67,13 @@ struct DecompressTest
     auto hw_type   = std::get<0>(GetParam());
     auto comp_type = std::get<1>(GetParam());
     if (hw_type == hw::GPU) {
-      if constexpr (has_gpu_impl<Decompressor>::value) {
+      if constexpr (has_gpu_impl<Decompressor>) {
         return DeviceDecompress(compressed, uncompressed_size);
       } else {
         CUDF_FAIL("Device decompression has not been implemented");
       }
     } else {
-      if constexpr (has_cpu_impl<Decompressor>::value) {
+      if constexpr (has_cpu_impl<Decompressor>) {
         return HostDecompress(comp_type, compressed, uncompressed_size);
       } else {
         CUDF_FAIL("Host decompression has not been implemented");
@@ -85,17 +93,23 @@ struct DecompressTest
                                               compressed.data(),
                                               compressed.data() + compressed.size()};
     }
-    rmm::device_uvector<uint8_t> dst{decompressed.size(), stream};
+    cuda::device_buffer<uint8_t> dst{stream,
+                                     cudf::get_current_device_resource_ref(),
+                                     decompressed.data(),
+                                     decompressed.data() + decompressed.size()};
 
-    cudf::detail::hostdevice_vector<device_span<uint8_t const>> inf_in(1, stream);
+    cudf::detail::hostdevice_vector<device_span<uint8_t const>> inf_in(
+      1, stream, cudf::get_current_device_resource_ref());
     inf_in[0] = {src.data(), src.size()};
     inf_in.host_to_device_async(stream);
 
-    cudf::detail::hostdevice_vector<device_span<uint8_t>> inf_out(1, stream);
+    cudf::detail::hostdevice_vector<device_span<uint8_t>> inf_out(
+      1, stream, cudf::get_current_device_resource_ref());
     inf_out[0] = dst;
     inf_out.host_to_device_async(stream);
 
-    cudf::detail::hostdevice_vector<codec_exec_result> inf_stat(1, stream);
+    cudf::detail::hostdevice_vector<codec_exec_result> inf_stat(
+      1, stream, cudf::get_current_device_resource_ref());
     inf_stat[0] = {};
     inf_stat.host_to_device_async(stream);
 
@@ -104,6 +118,7 @@ struct DecompressTest
       decompressed.data(), dst.data(), dst.size(), cudaMemcpyDefault, stream.get()));
     inf_stat.device_to_host(stream);
     CUDF_EXPECTS(inf_stat[0].status == codec_status::SUCCESS, "Failure in device decompression");
+    decompressed.resize(inf_stat[0].bytes_written);
 
     return decompressed;
   }
@@ -115,18 +130,6 @@ struct DecompressTest
     return static_cast<Decompressor*>(this)->host_dispatch(
       comp_type, compressed, uncompressed_size);
   }
-
-  template <typename T, typename = void>
-  struct has_gpu_impl : std::false_type {};
-
-  template <typename T>
-  struct has_gpu_impl<T, std::void_t<decltype(&T::device_dispatch)>> : std::true_type {};
-
-  template <typename T, typename = void>
-  struct has_cpu_impl : std::false_type {};
-
-  template <typename T>
-  struct has_cpu_impl<T, std::void_t<decltype(&T::host_dispatch)>> : std::true_type {};
 };
 
 struct HostCompressTest : public cudf::test::BaseFixture,
@@ -176,13 +179,13 @@ struct GzipDecompressTest : public DecompressTest<GzipDecompressTest> {
                                      cudf::host_span<uint8_t const> compressed,
                                      size_t uncompressed_size)
   {
-    CUDF_EXPECTS(uncompressed_size <= cudf::io::detail::get_uncompressed_size(
-                                        cudf::io::compression_type::AUTO, compressed),
-                 "Underestimating uncompressed size!");
     CUDF_EXPECTS(comp_type == cudf::io::compression_type::AUTO ||
                    comp_type == cudf::io::compression_type::GZIP,
                  "Invalid compression type");
-    return cudf::io::detail::decompress(comp_type, compressed);
+    std::vector<uint8_t> output(uncompressed_size);
+    output.resize(
+      cudf::io::detail::decompress(cudf::io::compression_type::GZIP, compressed, output));
+    return output;
   }
 };
 
@@ -424,6 +427,89 @@ TEST_F(NvcompConfigTest, Decompression)
   EXPECT_TRUE(decomp_disabled(compression_type::SNAPPY, {false, false}));
 }
 
+struct DecompressionScratchSizesTest : public cudf::test::BaseFixture {};
+
+TEST_F(DecompressionScratchSizesTest, MatchesPerElement)
+{
+  using cudf::io::compression_type;
+  using cudf::io::detail::decompression_info;
+  auto const stream = cudf::get_default_stream();
+
+  // Mixed and repeated codecs with different dimensions, plus elements with no pages
+  std::vector<decompression_info> const infos{
+    {compression_type::SNAPPY, 10, 1 << 16, 10 << 16},
+    {compression_type::NONE, 5, 1 << 10, 5 << 10},
+    {compression_type::ZSTD, 3, 1 << 20, 3 << 20},
+    {compression_type::SNAPPY, 0, 0, 0},
+    {compression_type::GZIP, 7, 1 << 12, 7 << 12},
+    {compression_type::BROTLI, 4, 1 << 14, 4 << 14},
+    {compression_type::SNAPPY, 1000, 1 << 20, 1000ul << 20},
+    {compression_type::ZLIB, 2, 1 << 8, 2 << 8},
+    {compression_type::BROTLI, 0, 0, 0},
+    {compression_type::BROTLI, 100, 1 << 10, 100 << 10},
+    {compression_type::ZSTD, 50, 1 << 16, 50 << 16},
+  };
+
+  auto const check = [&] {
+    std::vector<size_t> sizes(infos.size(), std::numeric_limits<size_t>::max());
+    cudf::io::detail::get_decompression_scratch_sizes(infos, sizes, stream);
+    for (size_t i = 0; i < infos.size(); ++i) {
+      auto const expected = infos[i].num_pages == 0
+                              ? 0
+                              : cudf::io::detail::get_decompression_scratch_size(infos[i], stream);
+      EXPECT_EQ(sizes[i], expected) << "element " << i;
+    }
+    // Elements without pages or compression never need scratch space
+    for (size_t i = 0; i < infos.size(); ++i) {
+      if (infos[i].num_pages == 0 or infos[i].type == compression_type::NONE) {
+        EXPECT_EQ(sizes[i], 0) << "element " << i;
+      }
+    }
+    return sizes;
+  };
+
+  {
+    // Device decompression with nvCOMP enabled (independent of the inherited environment)
+    tmp_env_var const host_decomp{host_decomp_env_var, "OFF"};
+    tmp_env_var const nvcomp_policy{nvcomp_policy_env_var, "STABLE"};
+    auto const sizes = check();
+    // ZSTD is only decompressed on the device through nvCOMP, which needs scratch space
+    if (not nvcomp::is_decompression_disabled(nvcomp::compression_type::ZSTD)) {
+      for (size_t i = 0; i < infos.size(); ++i) {
+        if (infos[i].type == compression_type::ZSTD and infos[i].num_pages > 0) {
+          EXPECT_GT(sizes[i], 0) << "element " << i;
+        }
+      }
+    }
+  }
+  for (auto const& [host, policy] : {std::pair{"ON", "STABLE"}, std::pair{"OFF", "OFF"}}) {
+    // Host decompression forced on, or nvCOMP disabled: only the Brotli kernel needs scratch space
+    tmp_env_var const host_decomp{host_decomp_env_var, host};
+    tmp_env_var const nvcomp_policy{nvcomp_policy_env_var, policy};
+    auto const sizes = check();
+    for (size_t i = 0; i < infos.size(); ++i) {
+      auto const expected = infos[i].type == compression_type::BROTLI and infos[i].num_pages > 0
+                              ? cudf::io::detail::get_gpu_debrotli_scratch_size(infos[i].num_pages)
+                              : 0;
+      EXPECT_EQ(sizes[i], expected) << "element " << i;
+    }
+  }
+}
+
+TEST_F(DecompressionScratchSizesTest, EmptyAndMismatched)
+{
+  using cudf::io::detail::decompression_info;
+  auto const stream = cudf::get_default_stream();
+
+  std::vector<decompression_info> infos;
+  std::vector<size_t> sizes;
+  EXPECT_NO_THROW(cudf::io::detail::get_decompression_scratch_sizes(infos, sizes, stream));
+
+  infos.push_back({cudf::io::compression_type::SNAPPY, 1, 1 << 10, 1 << 10});
+  EXPECT_THROW(cudf::io::detail::get_decompression_scratch_sizes(infos, sizes, stream),
+               cudf::logic_error);
+}
+
 std::vector<uint8_t> const& roundtrip_input()
 {
   static auto const input = [] {
@@ -452,7 +538,60 @@ std::vector<size_t> all_roundtrip_sizes()
           size_t{54},
           size_t{1 << 10},
           size_t{1 << 20},
-          roundtrip_input().size()};
+          size_t{4 << 20}};
+}
+
+TEST_P(GzipDecompressTest, MultipleMembers)
+{
+  // Both decoders must continue into every member of a multi-member GZIP stream
+  constexpr size_t member_size = 300'000;
+  constexpr size_t max_dist    = 32'768;
+  auto const gzip              = cudf::io::compression_type::GZIP;
+  auto const& data             = roundtrip_input();
+  auto compressed =
+    cudf::io::detail::compress(gzip, cudf::host_span<uint8_t const>{data.data(), member_size});
+  // A member with extra header data, a stored block of max_dist bytes, and a fixed Huffman block
+  // with a match of length 3 that refers back the maximum distance
+  compressed.insert(
+    compressed.end(),
+    {0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 0, 0xff, 2, 0, 'x', 'y', 0, 0, 0x80, 0xff, 0x7f});
+  compressed.insert(compressed.end(), max_dist, 'A');
+  compressed.insert(compressed.end(),
+                    {3, 0xde, 0xff, 0x0f, 0, 0x7d, 0xa0, 0xdc, 0x41, 3, 0x80, 0, 0});
+  auto const last = cudf::io::detail::compress(
+    gzip, cudf::host_span<uint8_t const>{data.data() + member_size, member_size});
+  compressed.insert(compressed.end(), last.begin(), last.end());
+
+  std::vector<uint8_t> expected(data.begin(), data.begin() + member_size);
+  expected.insert(expected.end(), max_dist + 3, 'A');
+  expected.insert(expected.end(), data.begin() + member_size, data.begin() + 2 * member_size);
+  EXPECT_EQ(Decompress(GetParam(), compressed, expected.size()), expected);
+}
+
+TEST_P(GzipDecompressTest, MultipleMembersInvalid)
+{
+  auto const gzip   = cudf::io::compression_type::GZIP;
+  auto const prefix = cudf::io::detail::compress(gzip, vector_from_string("xyz"));
+  auto const world  = cudf::io::detail::compress(gzip, vector_from_string("world"));
+  struct invalid_case {
+    std::vector<uint8_t> second_member;
+    size_t output_size;
+  };
+  std::vector<invalid_case> const cases{
+    // A member that starts with a match of length 3 at distance 3, into the previous member
+    {{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 3, 0x22, 0, 0x67, 0xba, 0x8e, 0xeb, 3, 0, 0, 0}, 9},
+    // The same match in a block that is not the last one, followed by an empty last block
+    {{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 2, 0x22, 0xc0, 0, 0x67, 0xba, 0x8e, 0xeb, 3, 0, 0, 0},
+     9},
+    // The same match followed by a match that copies the bytes the first one could not write
+    {{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 3, 0x22, 0x20, 2, 0, 0, 0, 0, 0, 6, 0, 0, 0}, 9},
+    // A valid member that no longer fits once the output is full
+    {world, 3}};
+  for (auto const& [second_member, output_size] : cases) {
+    auto compressed = prefix;
+    compressed.insert(compressed.end(), second_member.begin(), second_member.end());
+    EXPECT_THROW(Decompress(GetParam(), compressed, output_size), cudf::logic_error);
+  }
 }
 
 // With a harness, the codec calls must allocate only from its temporary resource.
@@ -477,20 +616,29 @@ void roundtrip_test(cudf::io::compression_type compression,
 
     auto const test_input = cudf::host_span<uint8_t const>{expected.data(), test_size};
 
-    auto d_comp = rmm::device_uvector<uint8_t>(
-      cudf::io::detail::max_compressed_size(compression, test_input.size()), stream, mr);
+    auto d_comp = cuda::device_buffer<uint8_t>(
+      stream,
+      mr,
+      cudf::io::detail::max_compressed_size(compression, test_input.size()),
+      cuda::no_init);
+    // Tracks the valid compressed bytes since device_buffer cannot be shrunk yet
+    // TODO: Remove this when https://github.com/NVIDIA/cccl/issues/12051 is resolved
+    device_span<uint8_t const> compressed = d_comp;
     {
-      auto const d_orig = cudf::detail::make_device_uvector_async(test_input, stream, mr);
-      auto hd_srcs      = cudf::detail::hostdevice_vector<device_span<uint8_t const>>(1, stream);
-      hd_srcs[0]        = d_orig;
+      auto const d_orig = cudf::detail::make_device_buffer_async(test_input, stream, mr);
+      auto hd_srcs      = cudf::detail::hostdevice_vector<device_span<uint8_t const>>(
+        1, stream, cudf::get_current_device_resource_ref());
+      hd_srcs[0] = d_orig;
       hd_srcs.host_to_device_async(stream);
 
-      auto hd_dsts = cudf::detail::hostdevice_vector<device_span<uint8_t>>(1, stream);
-      hd_dsts[0]   = d_comp;
+      auto hd_dsts = cudf::detail::hostdevice_vector<device_span<uint8_t>>(
+        1, stream, cudf::get_current_device_resource_ref());
+      hd_dsts[0] = d_comp;
       hd_dsts.host_to_device_async(stream);
 
-      auto hd_stats = cudf::detail::hostdevice_vector<codec_exec_result>(1, stream);
-      hd_stats[0]   = codec_exec_result{0, codec_status::FAILURE};
+      auto hd_stats = cudf::detail::hostdevice_vector<codec_exec_result>(
+        1, stream, cudf::get_current_device_resource_ref());
+      hd_stats[0] = codec_exec_result{0, codec_status::FAILURE};
       hd_stats.host_to_device_async(stream);
 
       run_codec([&](cudf::memory_resources codec_mr) {
@@ -498,21 +646,25 @@ void roundtrip_test(cudf::io::compression_type compression,
       });
       hd_stats.device_to_host(stream);
       ASSERT_EQ(hd_stats[0].status, codec_status::SUCCESS);
-      d_comp.resize(hd_stats[0].bytes_written, stream);
+      // TODO: Resize the buffer once https://github.com/NVIDIA/cccl/issues/12051 is resolved.
+      compressed = compressed.first(hd_stats[0].bytes_written);
     }
 
-    auto d_got = rmm::device_uvector<uint8_t>(test_input.size(), stream, mr);
+    auto d_got = cuda::device_buffer<uint8_t>(stream, mr, test_input.size(), cuda::no_init);
     {
-      auto hd_srcs = cudf::detail::hostdevice_vector<device_span<uint8_t const>>(1, stream);
-      hd_srcs[0]   = d_comp;
+      auto hd_srcs = cudf::detail::hostdevice_vector<device_span<uint8_t const>>(
+        1, stream, cudf::get_current_device_resource_ref());
+      hd_srcs[0] = compressed;
       hd_srcs.host_to_device_async(stream);
 
-      auto hd_dsts = cudf::detail::hostdevice_vector<device_span<uint8_t>>(1, stream);
-      hd_dsts[0]   = d_got;
+      auto hd_dsts = cudf::detail::hostdevice_vector<device_span<uint8_t>>(
+        1, stream, cudf::get_current_device_resource_ref());
+      hd_dsts[0] = d_got;
       hd_dsts.host_to_device_async(stream);
 
-      auto hd_stats = cudf::detail::hostdevice_vector<codec_exec_result>(1, stream);
-      hd_stats[0]   = codec_exec_result{0, codec_status::FAILURE};
+      auto hd_stats = cudf::detail::hostdevice_vector<codec_exec_result>(
+        1, stream, cudf::get_current_device_resource_ref());
+      hd_stats[0] = codec_exec_result{0, codec_status::FAILURE};
       hd_stats.host_to_device_async(stream);
 
       run_codec([&](cudf::memory_resources codec_mr) {

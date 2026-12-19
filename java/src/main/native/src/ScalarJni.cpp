@@ -24,8 +24,7 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_Scalar_closeScalar(JNIEnv* env,
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    cudf::scalar* s = reinterpret_cast<cudf::scalar*>(scalar_handle);
-    delete s;
+    cudf::jni::safe_delete<cudf::scalar>(scalar_handle);
   }
   JNI_CATCH(env, );
 }
@@ -584,7 +583,14 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_binaryOpSV(
       auto lhs_col  = cudf::make_column_from_scalar(*lhs, 1);
       auto out_view = out->mutable_view();
       cudf::binops::compiled::detail::apply_sorting_struct_binary_op(
-        out_view, lhs_col->view(), *rhs, true, false, op, cudf::get_default_stream());
+        out_view,
+        lhs_col->view(),
+        *rhs,
+        true,
+        false,
+        op,
+        cudf::get_default_stream(),
+        cudf::get_current_device_resource_ref());
       return release_as_jlong(out);
     }
 

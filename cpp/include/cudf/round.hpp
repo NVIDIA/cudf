@@ -40,6 +40,15 @@ enum class rounding_method : int32_t { HALF_UP, HALF_EVEN };
  * `decimal32` and `decimal64` numbers. For `decimal32` and `decimal64` numbers, negated
  * `numeric::scale` is equivalent to `decimal_places`.
  *
+ * For integer columns, if the requested power of ten is too large for the column's type, the
+ * result is zero. For example, rounding an INT8 value of 100 to the nearest 1000 returns 0.
+ * Overflow of the rounded result is unchecked. Unsigned results wrap; for example,
+ * rounding UINT8{255} to the nearest 100 returns 44.
+ * For floating-point columns, large magnitudes of `decimal_places` can overflow the rounding
+ * factor and produce NaN, even for finite inputs. `INT32_MIN` is unsupported for floating-point
+ * columns because computing its absolute value overflows.
+ * Null values remain null.
+ *
  * Example:
  * ```
  * using namespace cudf;
@@ -68,16 +77,22 @@ enum class rounding_method : int32_t { HALF_UP, HALF_EVEN };
  */
 [[deprecated]] std::unique_ptr<column> round(
   column_view const& input,
-  int32_t decimal_places            = 0,
-  rounding_method method            = rounding_method::HALF_UP,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  int32_t decimal_places    = 0,
+  rounding_method method    = rounding_method::HALF_UP,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Rounds all the values in a column to the specified number of decimal places.
  *
  * Supports HALF_UP and HALF_EVEN rounding for integer and fixed-point (decimal)
  * numbers. For decimal numbers, negated `numeric::scale` is equivalent to `decimal_places`.
+ *
+ * For integer columns, if the requested power of ten is too large for the column's type, the
+ * result is zero. For example, rounding an INT8 value of 100 to the nearest 1000 returns 0.
+ * Overflow of the rounded result is unchecked. Unsigned results wrap; for example,
+ * rounding UINT8{255} to the nearest 100 returns 44.
+ * Null values remain null.
  *
  * Example:
  * ```
@@ -107,10 +122,10 @@ enum class rounding_method : int32_t { HALF_UP, HALF_EVEN };
  */
 std::unique_ptr<column> round_decimal(
   column_view const& input,
-  int32_t decimal_places            = 0,
-  rounding_method method            = rounding_method::HALF_UP,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  int32_t decimal_places    = 0,
+  rounding_method method    = rounding_method::HALF_UP,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /** @} */  // end of group
 }  // namespace CUDF_EXPORT cudf

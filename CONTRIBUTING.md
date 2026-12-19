@@ -28,7 +28,7 @@ To make a contribution only to cuDF documentation:
 
 ```bash
 conda activate cudf_dev
-conda install cudf -c rapidsai-nightly -c conda-forge
+conda install cudf cudf-polars dask-cudf -c rapidsai-nightly -c conda-forge
 ```
 
 3. Build and view the docs locally following the instructions in the [Building
@@ -93,12 +93,17 @@ Compilers:
 
 * `gcc` version 13.3+
 * `nvcc` version 12.9+
-* `cmake` version 3.29.6+
+* `cmake` version 4.3+
 
 CUDA/GPU Runtime:
 
 * CUDA 12.2+
-* Volta architecture or better ([Compute Capability](https://docs.nvidia.com/deploy/cuda-compatibility/latest/) >=7.0)
+* Volta architecture or better ([Compute Capability](https://docs.nvidia.com/deploy/cuda-compatibility/latest/) >=7.0) with CUDA 12.x
+* Turing architecture or better (Compute Capability >=7.5) with CUDA 13.x
+
+Other requirements:
+
+* `zlib` 1.2.13+
 
 You can obtain CUDA from
 [https://developer.nvidia.com/cuda-downloads](https://developer.nvidia.com/cuda-downloads).
@@ -122,7 +127,7 @@ Instructions for a minimal build environment without conda are included below.
 
 ```bash
 # create the conda environment (assuming in base `cudf` directory)
-conda env create --name cudf_dev --file conda/environments/all_cuda-133_arch-$(uname -m).yaml
+conda env create --name cudf_dev --file conda/environments/all_cuda-134_arch-$(uname -m).yaml
 # activate the environment
 conda activate cudf_dev
 ```
@@ -150,6 +155,10 @@ conda activate cudf_dev
   active Python environment. Finally, note that the script depends on the `nvcc` executable being on
   your path, or defined in `$CUDACXX`.
 
+  The `PARALLEL_LEVEL` environment variable sets the number of C++ build jobs passed to
+  `cmake --build -j` and defaults to `nproc`. Lowering it reduces peak memory use at the cost of
+  longer C++ build times.
+
 ```bash
 cd $CUDF_HOME
 
@@ -162,9 +171,7 @@ cd $CUDF_HOME
 ./build.sh libcudf cudf  # libcudf and cudf only
 ```
 
-- Other libraries like `cudf-kafka` and `custreamz` can be installed with this
-  script. For the complete list of libraries as well as details about the script usage, run the
-  `help` command:
+Run the following command for the full list of build targets and options.
 
 ```bash
 ./build.sh --help
@@ -177,7 +184,7 @@ To build C++ tests, you can also request that build.sh build the `tests` target.
 To build all libraries and tests, with Python packages in development mode, simply run
 
 ```bash
-./build.sh --pydevelop tests libcudf libcudf_kafka libcudf_streaming pylibcudf cudf cudf_streaming cudf_polars dask_cudf cudf_kafka custreamz
+./build.sh --pydevelop tests libcudf libcudf_streaming pylibcudf cudf cudf_streaming cudf_polars dask_cudf
 ```
 
 - **Note**: if Cython files (`*.pyx` or `*.pxd`) have changed, the Python build must be rerun.
@@ -186,7 +193,6 @@ To run the C++ tests, run
 
 ```bash
 ctest --test-dir ${CUDF_HOME}/cpp/build  # libcudf
-ctest --test-dir ${CUDF_HOME}/cpp/libcudf_kafka/build  # libcudf_kafka
 ctest --test-dir ${CUDF_HOME}/cpp/libcudf_streaming/build  # libcudf_streaming
 ```
 
@@ -198,7 +204,6 @@ cd $CUDF_HOME/python
 pytest -v ${CUDF_HOME}/python/cudf/cudf/tests
 pytest -v ${CUDF_HOME}/python/dask_cudf/dask_cudf/ # There are tests in both tests/ and io/tests/
 pytest -v ${CUDF_HOME}/python/cudf_streaming/cudf_streaming/tests
-pytest -v ${CUDF_HOME}/python/custreamz/custreamz/tests
 ```
 
 #### `cudf` (Java):
@@ -329,6 +334,19 @@ The [C++ Developer Guide](https://docs.nvidia.com/cudf/latest/libcudf/developer_
 
 The [Python Developer Guide](https://docs.nvidia.com/cudf/latest/developer_guide/) includes details on contributing to cuDF Python code.
 
+## Automated and AI-assisted contributions
+
+AI-assisted contributions are welcome and must meet the same requirements as other contributions.
+
+- **You are responsible:** Review and understand the change before submission. Be able to explain it. For submissions from a bot or agent account, identify the responsible human.
+- **Verify correctness:** AI-generated code may contain bugs or security issues. Run the applicable tests and review the diff carefully.
+- **Write and self-review with the contribution skill:** Have your AI assistant follow the repository's contribution skill (`/contribute-cudf`, defined in `.agents/skills/contribute-cudf`) before writing the change and again before opening or updating the pull request. It requires a self-review with the review skill (`/review-cudf`, defined in `.agents/skills/review-cudf`), which maintainers also use, so address its findings before requesting review.
+- **No AI-generated sensitive content:** Do not use AI to generate security policies, legal, or license text.
+- **Disclose AI assistance:** Note AI assistance in the pull request description.
+- **Own review responses:** Review AI-assisted replies before posting them. You remain responsible for their content and your review decisions.
+  - Do not submit issues, pull requests, or review responses through a fully autonomous process. A human contributor must remain available and engaged.
+
+Maintainers may close submissions without technical review when they appear unvetted, misleading, or otherwise impose disproportionate review cost. Repeated submissions of this kind may result in account blocking.
 
 ## Attribution
 

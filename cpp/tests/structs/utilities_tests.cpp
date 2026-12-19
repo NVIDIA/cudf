@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -645,4 +645,21 @@ TYPED_TEST(TypedSuperimposeTest, NestedStruct_Sliced)
   auto expected_sliced_structs = slice_off_first_and_last_rows(expected_struct_structs);
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(output, expected_sliced_structs);
+}
+
+TEST_F(SuperimposeTest, Struct_SlicedToEmpty)
+{
+  // A STRUCT slice without rows has no nulls to push down. The STRUCT and its member are both
+  // nullable, the case in which push_down_nulls() ANDs their null masks over offset + size bits:
+  // no bits for the slice at offset 0.
+  auto nums_member = make_nums_member<int32_t>(cudf::test::iterators::null_at(3));
+  auto structs_column =
+    cudf::test::structs_column_wrapper{{nums_member}, cudf::test::iterators::null_at(1)};
+
+  for (auto const& empty_structs : cudf::slice(structs_column, {0, 0, 1, 1})) {
+    auto [output, backing_data] = cudf::structs::detail::push_down_nulls(
+      empty_structs, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(output, empty_structs);
+  }
 }

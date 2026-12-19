@@ -11,6 +11,7 @@
 #include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/offsets_iterator_factory.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/hashing/detail/default_hash.cuh>
 #include <cudf/hashing/detail/hashing.hpp>
@@ -20,7 +21,6 @@
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cub/device/device_radix_sort.cuh>
@@ -35,9 +35,6 @@
 #include <cuda/stream>
 #include <thrust/binary_search.h>
 #include <thrust/count.h>
-#include <thrust/fill.h>
-#include <thrust/gather.h>
-#include <thrust/reduce.h>
 #include <thrust/remove.h>
 #include <thrust/scan.h>
 #include <thrust/sequence.h>
@@ -156,34 +153,34 @@ struct checked_token_level_output {
  * @tparam KeyType key type
  * @param keys keys to sort
  * @param stream CUDA stream used for device memory operations and kernel launches.
+ * @param mr Memory resources used to allocate the returned buffers' device memory
  * @return Sorted keys and indices producing that sorted order
  */
 template <typename IndexType = size_t, typename KeyType>
-std::pair<rmm::device_uvector<KeyType>, rmm::device_uvector<IndexType>> stable_sorted_key_order(
-  cudf::device_span<KeyType const> keys, cuda::stream_ref stream)
+std::pair<cuda::device_buffer<KeyType>, cuda::device_buffer<IndexType>> stable_sorted_key_order(
+  cudf::device_span<KeyType const> keys, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
   // Determine temporary device storage requirements
-  rmm::device_uvector<KeyType> keys_buffer1(keys.size(), stream);
-  rmm::device_uvector<KeyType> keys_buffer2(keys.size(), stream);
-  rmm::device_uvector<IndexType> order_buffer1(keys.size(), stream);
-  rmm::device_uvector<IndexType> order_buffer2(keys.size(), stream);
+  cuda::device_buffer<KeyType> keys_buffer1(stream, mr.get_output_mr(), keys.size(), cuda::no_init);
+  cuda::device_buffer<KeyType> keys_buffer2(stream, mr.get_output_mr(), keys.size(), cuda::no_init);
+  cuda::device_buffer<IndexType> order_buffer1(
+    stream, mr.get_output_mr(), keys.size(), cuda::no_init);
+  cuda::device_buffer<IndexType> order_buffer2(
+    stream, mr.get_output_mr(), keys.size(), cuda::no_init);
   cub::DoubleBuffer<IndexType> order_buffer(order_buffer1.data(), order_buffer2.data());
   cub::DoubleBuffer<KeyType> keys_buffer(keys_buffer1.data(), keys_buffer2.data());
   size_t temp_storage_bytes = 0;
   cub::DeviceRadixSort::SortPairs(
     nullptr, temp_storage_bytes, keys_buffer, order_buffer, keys.size());
   cuda::device_buffer<std::byte> d_temp_storage(
-    stream, cudf::get_current_device_resource_ref(), temp_storage_bytes, cuda::no_init);
+    stream, mr.get_temporary_mr(), temp_storage_bytes, cuda::no_init);
 
-  thrust::copy(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-               keys.begin(),
-               keys.end(),
-               keys_buffer1.begin());
-  thrust::sequence(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                   order_buffer1.begin(),
-                   order_buffer1.end());
+  thrust::copy(
+    cudf::detail::exec_policy_nosync(stream, mr), keys.begin(), keys.end(), keys_buffer1.begin());
+  thrust::sequence(
+    cudf::detail::exec_policy_nosync(stream, mr), order_buffer1.begin(), order_buffer1.end());
 
   cub::DeviceRadixSort::SortPairs(d_temp_storage.data(),
                                   temp_storage_bytes,
@@ -207,17 +204,20 @@ std::pair<rmm::device_uvector<KeyType>, rmm::device_uvector<IndexType>> stable_s
  * @param parent_node_ids parent node ids initialized for first child of each push node,
  *                       and other siblings are initialized to -1.
  * @param stream CUDA stream used for device memory operations and kernel launches.
+ * @param mr Memory resources whose temporary resource is used for scratch allocations
  */
 void propagate_first_sibling_to_other(cudf::device_span<TreeDepthT const> node_levels,
                                       cudf::device_span<NodeIndexT> parent_node_ids,
-                                      cuda::stream_ref stream)
+                                      cuda::stream_ref stream,
+                                      cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  auto [sorted_node_levels, sorted_order] = stable_sorted_key_order<size_type>(node_levels, stream);
+  auto [sorted_node_levels, sorted_order] =
+    stable_sorted_key_order<size_type>(node_levels, stream, mr.as_temporary());
   // instead of gather, using permutation_iterator, which is ~17% faster
 
   thrust::inclusive_scan_by_key(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     sorted_node_levels.begin(),
     sorted_node_levels.end(),
     cuda::make_permutation_iterator(parent_node_ids.begin(), sorted_order.begin()),
@@ -231,7 +231,7 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
                                     device_span<SymbolOffsetT const> token_indices,
                                     bool is_strict_nested_boundaries,
                                     cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   // Whether a token does represent a node in the tree representation
@@ -268,18 +268,16 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
   };
 
   // Look for ErrorBegin and report the point of error.
-  if (auto const error_count =
-        thrust::count(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                      tokens.begin(),
-                      tokens.end(),
-                      token_t::ErrorBegin);
+  if (auto const error_count = thrust::count(cudf::detail::exec_policy_nosync(stream, mr),
+                                             tokens.begin(),
+                                             tokens.end(),
+                                             token_t::ErrorBegin);
       error_count > 0) {
-    auto const error_location =
-      thrust::find(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                   tokens.begin(),
-                   tokens.end(),
-                   token_t::ErrorBegin);
-    auto error_index = cudf::detail::make_host_vector<SymbolOffsetT>(
+    auto const error_location = thrust::find(cudf::detail::exec_policy_nosync(stream, mr),
+                                             tokens.begin(),
+                                             tokens.end(),
+                                             token_t::ErrorBegin);
+    auto error_index          = cudf::detail::make_host_vector<SymbolOffsetT>(
       device_span<SymbolOffsetT const>{
         token_indices.data() + cuda::std::distance(tokens.begin(), error_location), 1},
       stream);
@@ -289,12 +287,15 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
   }
 
   auto const num_tokens = tokens.size();
-  auto const num_nodes  = cudf::detail::count_if(tokens.begin(), tokens.end(), is_node, stream);
+  cudf::memory_resources mrs{mr};
+  auto const num_nodes =
+    cudf::detail::count_if(tokens.begin(), tokens.end(), is_node, stream, mrs.as_temporary());
 
   // Node levels: transform_exclusive_scan, copy_if.
-  rmm::device_uvector<TreeDepthT> node_levels(num_nodes, stream, mr);
+  cuda::device_buffer<TreeDepthT> node_levels(stream, mr.get_output_mr(), num_nodes, cuda::no_init);
   {
-    rmm::device_uvector<TreeDepthT> token_levels(num_tokens, stream);
+    cuda::device_buffer<TreeDepthT> token_levels(
+      stream, mr.get_temporary_mr(), num_tokens, cuda::no_init);
     auto const push_pop_it = cuda::transform_iterator(
       tokens.begin(),
       cuda::proclaim_return_type<size_type>(
@@ -302,10 +303,10 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
           return does_push(token) - does_pop(token);
         }));
     auto depth_out_of_range =
-      cudf::detail::device_scalar<int32_t>(0, stream, cudf::get_current_device_resource_ref());
+      cudf::detail::device_scalar<int32_t>(0, stream, mr.get_temporary_mr());
     auto const token_level_output_it = cuda::make_transform_output_iterator(
       token_levels.begin(), checked_token_level_output{depth_out_of_range.data()});
-    thrust::exclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::exclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                            push_pop_it,
                            push_pop_it + num_tokens,
                            token_level_output_it,
@@ -316,7 +317,8 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
                                                        tokens.begin(),
                                                        node_levels.begin(),
                                                        is_node,
-                                                       stream);
+                                                       stream,
+                                                       mrs.as_temporary());
     CUDF_EXPECTS(
       !depth_out_of_range.value(stream),
       "JSON token nesting depth is outside the supported range for TreeDepthT [" +
@@ -330,8 +332,12 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
 
   // Node parent ids:
   // previous push node_id transform, stable sort by level, segmented scan with Max, reorder.
-  rmm::device_uvector<NodeIndexT> parent_node_ids(num_nodes, stream, mr);
-  rmm::device_uvector<NodeIndexT> node_token_ids(num_nodes, stream);  // needed for SE, LE later
+  cuda::device_buffer<NodeIndexT> parent_node_ids(
+    stream, mr.get_output_mr(), num_nodes, cuda::no_init);
+  cuda::device_buffer<NodeIndexT> node_token_ids(stream,
+                                                 mr.get_temporary_mr(),
+                                                 num_nodes,
+                                                 cuda::no_init);  // needed for SE, LE later
   // This block of code is generalized logical stack algorithm. TODO: make this a separate function.
   {
     cudf::detail::copy_if_async(cuda::counting_iterator<NodeIndexT>{0},
@@ -339,7 +345,8 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
                                 tokens.begin(),
                                 node_token_ids.begin(),
                                 is_node,
-                                stream);
+                                stream,
+                                mrs.as_temporary());
 
     // previous push node_id
     // if previous node is a push, then i-1
@@ -364,7 +371,7 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
     };
 
     thrust::transform(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      cudf::detail::exec_policy_nosync(stream, mr),
       node_token_ids.begin(),
       node_token_ids.end(),
       parent_node_ids.begin(),
@@ -382,21 +389,24 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
   propagate_first_sibling_to_other(
     cudf::device_span<TreeDepthT const>{node_levels.data(), node_levels.size()},
     parent_node_ids,
-    stream);
+    stream,
+    mr);
 
   // Node categories: copy_if with transform.
-  rmm::device_uvector<NodeT> node_categories(num_nodes, stream, mr);
+  cuda::device_buffer<NodeT> node_categories(stream, mr.get_output_mr(), num_nodes, cuda::no_init);
   auto const node_categories_it =
     cuda::make_transform_output_iterator(node_categories.begin(), token_to_node{});
-  auto const node_categories_end =
-    cudf::detail::copy_if(tokens.begin(), tokens.end(), node_categories_it, is_node, stream);
+  auto const node_categories_end = cudf::detail::copy_if(
+    tokens.begin(), tokens.end(), node_categories_it, is_node, stream, mrs.as_temporary());
   CUDF_EXPECTS(cuda::std::distance(node_categories_it, node_categories_end) ==
                  static_cast<std::ptrdiff_t>(num_nodes),
                "node category count mismatch");
 
   // Node ranges: copy_if with transform.
-  rmm::device_uvector<SymbolOffsetT> node_range_begin(num_nodes, stream, mr);
-  rmm::device_uvector<SymbolOffsetT> node_range_end(num_nodes, stream, mr);
+  cuda::device_buffer<SymbolOffsetT> node_range_begin(
+    stream, mr.get_output_mr(), num_nodes, cuda::no_init);
+  cuda::device_buffer<SymbolOffsetT> node_range_end(
+    stream, mr.get_output_mr(), num_nodes, cuda::no_init);
   auto const node_range_tuple_it =
     cuda::make_zip_iterator(node_range_begin.begin(), node_range_end.begin());
   // Whether the tokenizer stage should keep quote characters for string values
@@ -412,7 +422,8 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
     [is_node, tokens_gpu = tokens.begin()] __device__(size_type i) -> bool {
       return is_node(tokens_gpu[i]);
     },
-    stream);
+    stream,
+    mrs.as_temporary());
   CUDF_EXPECTS(cuda::std::distance(node_range_out_it, node_range_out_end) ==
                  static_cast<std::ptrdiff_t>(num_nodes),
                "node range count mismatch");
@@ -434,10 +445,14 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
         default: return false;
       };
     };
-    auto const num_nested = cudf::detail::count_if(tokens.begin(), tokens.end(), is_nested, stream);
-    rmm::device_uvector<TreeDepthT> token_levels(num_nested, stream);
-    rmm::device_uvector<NodeIndexT> token_id(num_nested, stream);
-    rmm::device_uvector<NodeIndexT> parent_node_ids(num_nested, stream);
+    auto const num_nested =
+      cudf::detail::count_if(tokens.begin(), tokens.end(), is_nested, stream, mrs.as_temporary());
+    cuda::device_buffer<TreeDepthT> token_levels(
+      stream, mrs.get_temporary_mr(), num_nested, cuda::no_init);
+    cuda::device_buffer<NodeIndexT> token_id(
+      stream, mrs.get_temporary_mr(), num_nested, cuda::no_init);
+    cuda::device_buffer<NodeIndexT> parent_node_ids(
+      stream, mrs.get_temporary_mr(), num_nested, cuda::no_init);
     auto const push_pop_it = cuda::transform_iterator(
       tokens.begin(),
       cuda::proclaim_return_type<cudf::size_type>(
@@ -453,10 +468,15 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
     auto zipped_in_it =
       cuda::make_zip_iterator(push_pop_it, cuda::counting_iterator<NodeIndexT>{0});
     auto zipped_out_it = cuda::make_zip_iterator(token_levels.begin(), token_id.begin());
-    cudf::detail::copy_if_async(
-      zipped_in_it, zipped_in_it + num_tokens, tokens.begin(), zipped_out_it, is_nested, stream);
+    cudf::detail::copy_if_async(zipped_in_it,
+                                zipped_in_it + num_tokens,
+                                tokens.begin(),
+                                zipped_out_it,
+                                is_nested,
+                                stream,
+                                mrs.as_temporary());
 
-    thrust::exclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::exclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                            token_levels.begin(),
                            token_levels.end(),
                            token_levels.begin());
@@ -477,7 +497,7 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
     // initialize first child parent token ids
     // translate token ids to node id using similar binary search.
     thrust::transform(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      cudf::detail::exec_policy_nosync(stream, mr),
       cuda::counting_iterator<NodeIndexT>{0},
       cuda::counting_iterator<NodeIndexT>{0} + num_nested,
       parent_node_ids.begin(),
@@ -498,7 +518,8 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
     propagate_first_sibling_to_other(
       cudf::device_span<TreeDepthT const>{token_levels.data(), token_levels.size()},
       parent_node_ids,
-      stream);
+      stream,
+      mr);
 
     // scatter to node_range_end for only nested end tokens.
     auto token_indices_it = cuda::transform_iterator(
@@ -508,7 +529,7 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
         return i + 1;
       });
     auto stencil = cuda::transform_iterator(token_id.begin(), is_nested_end{tokens.data()});
-    thrust::scatter_if(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::scatter_if(cudf::detail::exec_policy_nosync(stream, mr),
                        token_indices_it,
                        token_indices_it + num_nested,
                        parent_node_ids.begin(),
@@ -524,18 +545,22 @@ tree_meta_t get_tree_representation(device_span<PdaTokenT const> tokens,
 }
 
 // Return field node ids after unicode decoding of field names and matching them to same field names
-std::pair<size_t, rmm::device_uvector<size_type>> remapped_field_nodes_after_unicode_decode(
+std::pair<size_t, cuda::device_buffer<size_type>> remapped_field_nodes_after_unicode_decode(
   device_span<SymbolT const> d_input,
   tree_meta_t const& d_tree,
   device_span<size_type const> keys,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   size_t num_keys = keys.size();
-  if (num_keys == 0) { return {num_keys, rmm::device_uvector<size_type>(num_keys, stream)}; }
-  rmm::device_uvector<size_type> offsets(num_keys, stream);
-  rmm::device_uvector<size_type> lengths(num_keys, stream);
-  auto offset_length_it = cuda::make_zip_iterator(offsets.begin(), lengths.begin());
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  if (num_keys == 0) {
+    return {num_keys,
+            cuda::device_buffer<size_type>(stream, mr.get_output_mr(), num_keys, cuda::no_init)};
+  }
+  cuda::device_buffer<size_type> offsets(stream, mr.get_temporary_mr(), num_keys, cuda::no_init);
+  cuda::device_buffer<size_type> lengths(stream, mr.get_temporary_mr(), num_keys, cuda::no_init);
+  auto offset_length_it = cuda::make_zip_iterator(offsets.data(), lengths.data());
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     keys.begin(),
                     keys.end(),
                     offset_length_it,
@@ -555,7 +580,7 @@ std::pair<size_t, rmm::device_uvector<size_type>> remapped_field_nodes_after_uni
                                         0,
                                         opt,
                                         stream,
-                                        cudf::get_current_device_resource_ref());
+                                        mr.as_temporary());
   // hash using iter, create a hashmap for 0-num_keys.
   // insert and find. -> array
   // store to static_map with keys as field key[index], and values as key[array[index]]
@@ -590,10 +615,10 @@ std::pair<size_t, rmm::device_uvector<size_type>> remapped_field_nodes_after_uni
                                   cuco::linear_probing<1, hasher_type>{d_hasher},
                                                                    {},
                                                                    {},
-                                  rmm::mr::polymorphic_allocator<char>{},
+                                  rmm::mr::polymorphic_allocator<char>{mr.get_temporary_mr()},
                                   stream.get()};
   auto const counting_iter                      = cuda::counting_iterator<size_type>{0};
-  rmm::device_uvector<size_type> found_keys(num_keys, stream);
+  cuda::device_buffer<size_type> found_keys(stream, mr.get_output_mr(), num_keys, cuda::no_init);
   key_set.insert_and_find_async(counting_iter,
                                 counting_iter + num_keys,
                                 found_keys.begin(),
@@ -614,21 +639,22 @@ std::pair<size_t, rmm::device_uvector<size_type>> remapped_field_nodes_after_uni
  * @param is_enabled_experimental Whether to enable experimental features such as
  * utf8 field name support
  * @param stream CUDA stream used for device memory operations and kernel launches.
+ * @param mr Memory resources used to allocate the returned vector's device memory
  * @return Vector of node_type ids
  */
-rmm::device_uvector<size_type> hash_node_type_with_field_name(device_span<SymbolT const> d_input,
+cuda::device_buffer<size_type> hash_node_type_with_field_name(device_span<SymbolT const> d_input,
                                                               tree_meta_t const& d_tree,
                                                               bool is_enabled_experimental,
-                                                              cuda::stream_ref stream)
+                                                              cuda::stream_ref stream,
+                                                              cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
-  auto const num_nodes = d_tree.node_categories.size();
-  auto const num_fields =
-    thrust::count(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                  d_tree.node_categories.begin(),
-                  d_tree.node_categories.end(),
-                  node_t::NC_FN);
+  auto const num_nodes  = d_tree.node_categories.size();
+  auto const num_fields = thrust::count(cudf::detail::exec_policy_nosync(stream, mr),
+                                        d_tree.node_categories.begin(),
+                                        d_tree.node_categories.end(),
+                                        node_t::NC_FN);
 
   auto const d_hasher = cuda::proclaim_return_type<
     typename cudf::hashing::detail::default_hash<cudf::string_view>::result_type>(
@@ -667,7 +693,7 @@ rmm::device_uvector<size_type> hash_node_type_with_field_name(device_span<Symbol
                                   cuco::linear_probing<1, hasher_type>{d_hasher},
                                                                    {},
                                                                    {},
-                                  rmm::mr::polymorphic_allocator<char>{},
+                                  rmm::mr::polymorphic_allocator<char>{mr.get_temporary_mr()},
                                   stream.get()};
   key_set.insert_if_async(counting_iter,
                           counting_iter + num_nodes,
@@ -680,7 +706,7 @@ rmm::device_uvector<size_type> hash_node_type_with_field_name(device_span<Symbol
   // rehash it using another map,
   // reassign the reverse map values to new matched node indices.
   auto get_utf8_matched_field_nodes = [&]() {
-    auto make_map = [&stream](auto num_keys) {
+    auto make_map = [&stream, &mr](auto num_keys) {
       using hasher_type3 = cudf::hashing::detail::default_hash<size_type>;
       return cuco::static_map{cuco::extent{static_cast<std::size_t>(num_keys)},
                               1.0,  // 100% load factor
@@ -690,17 +716,17 @@ rmm::device_uvector<size_type> hash_node_type_with_field_name(device_span<Symbol
                               cuco::linear_probing<1, hasher_type3>{hasher_type3{}},
                               {},
                               {},
-                              rmm::mr::polymorphic_allocator<char>{},
+                              rmm::mr::polymorphic_allocator<char>{mr.get_temporary_mr()},
                               stream.get()};
     };
     if (!is_enabled_experimental) { return std::pair{false, make_map(size_type{0})}; }
     // get all unique field node ids for utf8 decoding
     auto num_keys = static_cast<size_type>(key_set.size(stream));
-    rmm::device_uvector<size_type> keys(num_keys, stream);
+    cuda::device_buffer<size_type> keys(stream, mr.get_temporary_mr(), num_keys, cuda::no_init);
     key_set.retrieve_all(keys.data(), stream.get());
 
     auto [num_unique_fields, found_keys] =
-      remapped_field_nodes_after_unicode_decode(d_input, d_tree, keys, stream);
+      remapped_field_nodes_after_unicode_decode(d_input, d_tree, keys, stream, mr.as_temporary());
 
     auto is_need_remap = num_unique_fields != static_cast<std::size_t>(num_keys);
     if (!is_need_remap) { return std::pair{false, make_map(size_type{0})}; }
@@ -728,8 +754,8 @@ rmm::device_uvector<size_type> hash_node_type_with_field_name(device_span<Symbol
   };
 
   // convert field nodes to node indices, and other nodes to enum value.
-  rmm::device_uvector<size_type> node_type(num_nodes, stream);
-  thrust::tabulate(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  cuda::device_buffer<size_type> node_type(stream, mr.get_output_mr(), num_nodes, cuda::no_init);
+  thrust::tabulate(cudf::detail::exec_policy_nosync(stream, mr),
                    node_type.begin(),
                    node_type.end(),
                    [node_categories = d_tree.node_categories.data(),
@@ -743,25 +769,27 @@ rmm::device_uvector<size_type> hash_node_type_with_field_name(device_span<Symbol
   return node_type;
 }
 
-std::pair<rmm::device_uvector<NodeIndexT>, rmm::device_uvector<NodeIndexT>>
+std::pair<cuda::device_buffer<NodeIndexT>, cuda::device_buffer<NodeIndexT>>
 get_array_children_indices(TreeDepthT row_array_children_level,
                            device_span<TreeDepthT const> node_levels,
                            device_span<NodeIndexT const> parent_node_ids,
-                           cuda::stream_ref stream)
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr)
 {
   // array children level: (level 2 for values, level 1 for values-JSONLines format)
   // copy nodes id of level 1's children (level 2)
   // exclusive scan by key (on key their parent_node_id, because we need indices in each row.
   // parent_node_id for each row will be same).
   // -> return their indices and their node id
-  auto const num_nodes = node_levels.size();
-  auto num_level2_nodes =
-    thrust::count(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                  node_levels.begin(),
-                  node_levels.end(),
-                  row_array_children_level);
-  rmm::device_uvector<NodeIndexT> level2_nodes(num_level2_nodes, stream);
-  rmm::device_uvector<NodeIndexT> level2_indices(num_level2_nodes, stream);
+  auto const num_nodes  = node_levels.size();
+  auto num_level2_nodes = thrust::count(cudf::detail::exec_policy_nosync(stream, mr),
+                                        node_levels.begin(),
+                                        node_levels.end(),
+                                        row_array_children_level);
+  cuda::device_buffer<NodeIndexT> level2_nodes(
+    stream, mr.get_output_mr(), num_level2_nodes, cuda::no_init);
+  cuda::device_buffer<NodeIndexT> level2_indices(
+    stream, mr.get_output_mr(), num_level2_nodes, cuda::no_init);
   cudf::detail::copy_if_async(
     cuda::counting_iterator<std::size_t>{0},
     cuda::counting_iterator{num_nodes},
@@ -770,15 +798,15 @@ get_array_children_indices(TreeDepthT row_array_children_level,
     [row_array_children_level] __device__(auto level) -> bool {
       return level == row_array_children_level;
     },
-    stream);
+    stream,
+    mr.as_temporary());
   auto level2_parent_nodes =
     cuda::make_permutation_iterator(parent_node_ids.begin(), level2_nodes.cbegin());
-  thrust::exclusive_scan_by_key(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-    level2_parent_nodes,
-    level2_parent_nodes + num_level2_nodes,
-    cuda::make_constant_iterator(NodeIndexT{1}),
-    level2_indices.begin());
+  thrust::exclusive_scan_by_key(cudf::detail::exec_policy_nosync(stream, mr),
+                                level2_parent_nodes,
+                                level2_parent_nodes + num_level2_nodes,
+                                cuda::make_constant_iterator(NodeIndexT{1}),
+                                level2_indices.begin());
   return std::make_pair(std::move(level2_nodes), std::move(level2_indices));
 }
 
@@ -794,21 +822,21 @@ get_array_children_indices(TreeDepthT row_array_children_level,
 //   b. While creating hashmap, transform node id to unique node ids that are inserted into the
 //      hash map. This mimics set operation with hash map. This unique node ids are set ids.
 //   c. Return this converted set ids, which are the hash map keys/values, and unique set ids.
-std::pair<rmm::device_uvector<size_type>, rmm::device_uvector<size_type>> hash_node_path(
+std::pair<cuda::device_buffer<size_type>, cuda::device_buffer<size_type>> hash_node_path(
   device_span<TreeDepthT const> node_levels,
   device_span<size_type const> node_type,
   device_span<NodeIndexT const> parent_node_ids,
   bool is_array_of_arrays,
   bool is_enabled_lines,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   auto const num_nodes = parent_node_ids.size();
 
   // array of arrays
   NodeIndexT const row_array_children_level = is_enabled_lines ? 1 : 2;
-  rmm::device_uvector<size_type> list_indices(0, stream);
+  cuda::device_buffer<size_type> list_indices(stream, mr.get_temporary_mr(), 0, cuda::no_init);
   if (is_array_of_arrays) {
     // For array of arrays, level 2 nodes do not have column name (field name).
     // So, we need to generate indices for each level 2 node w.r.t to that row, to uniquely
@@ -824,12 +852,13 @@ std::pair<rmm::device_uvector<size_type>, rmm::device_uvector<size_type>> hash_n
     //   child indices:         0     1        0     1
     // These indices uniquely identify each column in each row. This is used during hashing for
     // level 2 nodes to generate unique column ids, instead of field name for level 2 nodes.
-    auto [level2_nodes, level2_indices] =
-      get_array_children_indices(row_array_children_level, node_levels, parent_node_ids, stream);
+    auto [level2_nodes, level2_indices] = get_array_children_indices(
+      row_array_children_level, node_levels, parent_node_ids, stream, mr.as_temporary());
     // memory usage could be reduced by using different data structure (hashmap)
     // or alternate method to hash it at node_type
-    list_indices.resize(num_nodes, stream);
-    thrust::scatter(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    list_indices =
+      cuda::device_buffer<size_type>(stream, mr.get_temporary_mr(), num_nodes, cuda::no_init);
+    thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
                     level2_indices.cbegin(),
                     level2_indices.cend(),
                     level2_nodes.cbegin(),
@@ -860,11 +889,10 @@ std::pair<rmm::device_uvector<size_type>, rmm::device_uvector<size_type>> hash_n
     return hash;
   };
 
-  rmm::device_uvector<hash_value_type> node_hash(num_nodes, stream);
-  thrust::tabulate(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                   node_hash.begin(),
-                   node_hash.end(),
-                   d_hasher);
+  cuda::device_buffer<hash_value_type> node_hash(
+    stream, mr.get_temporary_mr(), num_nodes, cuda::no_init);
+  thrust::tabulate(
+    cudf::detail::exec_policy_nosync(stream, mr), node_hash.begin(), node_hash.end(), d_hasher);
   auto const d_hashed_cache = [node_hash = node_hash.begin()] __device__(auto node_id) {
     return node_hash[node_id];
   };
@@ -910,17 +938,18 @@ std::pair<rmm::device_uvector<size_type>, rmm::device_uvector<size_type>> hash_n
                                   cuco::linear_probing<1, hasher_type>{d_hashed_cache},
                                   {},
                                   {},
-                                  rmm::mr::polymorphic_allocator<char>{},
+                                  rmm::mr::polymorphic_allocator<char>{mr.get_temporary_mr()},
                                   stream.get()};
 
   // insert and convert node ids to unique set ids
   auto nodes_itr         = cuda::counting_iterator<size_type>{0};
   auto const num_columns = key_set.insert(nodes_itr, nodes_itr + num_nodes, stream.get());
 
-  rmm::device_uvector<size_type> unique_keys(num_columns, stream);
-  rmm::device_uvector<size_type> col_id(num_nodes, stream, mr);
-  key_set.find_async(nodes_itr, nodes_itr + num_nodes, col_id.begin(), stream.get());
-  std::ignore = key_set.retrieve_all(unique_keys.begin(), stream.get());
+  cuda::device_buffer<size_type> unique_keys(
+    stream, mr.get_output_mr(), num_columns, cuda::no_init);
+  cuda::device_buffer<size_type> col_id(stream, mr.get_output_mr(), num_nodes, cuda::no_init);
+  key_set.find_async(nodes_itr, nodes_itr + num_nodes, col_id.begin(), stream);
+  std::ignore = key_set.retrieve_all(unique_keys.begin(), stream);
 
   return {std::move(col_id), std::move(unique_keys)};
 }
@@ -946,14 +975,14 @@ std::pair<rmm::device_uvector<size_type>, rmm::device_uvector<size_type>> hash_n
  * @param mr Device memory resource used to allocate the returned column's device memory
  * @return column_id, parent_column_id
  */
-std::pair<rmm::device_uvector<NodeIndexT>, rmm::device_uvector<NodeIndexT>> generate_column_id(
+std::pair<cuda::device_buffer<NodeIndexT>, cuda::device_buffer<NodeIndexT>> generate_column_id(
   device_span<SymbolT const> d_input,
   tree_meta_t const& d_tree,
   bool is_array_of_arrays,
   bool is_enabled_lines,
   bool is_enabled_experimental,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   auto const num_nodes = d_tree.node_categories.size();
@@ -964,8 +993,8 @@ std::pair<rmm::device_uvector<NodeIndexT>, rmm::device_uvector<NodeIndexT>> gene
   //    which is {node_level, node_type} recursively using parent_node_id
   auto [col_id, unique_keys] = [&]() {
     // Convert node_category + field_name to node_type.
-    rmm::device_uvector<size_type> node_type =
-      hash_node_type_with_field_name(d_input, d_tree, is_enabled_experimental, stream);
+    cuda::device_buffer<size_type> node_type = hash_node_type_with_field_name(
+      d_input, d_tree, is_enabled_experimental, stream, mr.as_temporary());
 
     // hash entire path from node to root.
     return hash_node_path(d_tree.node_levels,
@@ -977,18 +1006,18 @@ std::pair<rmm::device_uvector<NodeIndexT>, rmm::device_uvector<NodeIndexT>> gene
                           mr);
   }();
 
-  thrust::sort(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-               unique_keys.begin(),
-               unique_keys.end());
-  thrust::lower_bound(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::sort(
+    cudf::detail::exec_policy_nosync(stream, mr), unique_keys.begin(), unique_keys.end());
+  thrust::lower_bound(cudf::detail::exec_policy_nosync(stream, mr),
                       unique_keys.begin(),
                       unique_keys.end(),
                       col_id.begin(),
                       col_id.end(),
                       col_id.begin());
 
-  rmm::device_uvector<size_type> parent_col_id(num_nodes, stream, mr);
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  cuda::device_buffer<size_type> parent_col_id(
+    stream, mr.get_output_mr(), num_nodes, cuda::no_init);
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     d_tree.parent_node_ids.begin(),
                     d_tree.parent_node_ids.end(),
                     parent_col_id.begin(),
@@ -1019,20 +1048,20 @@ std::pair<rmm::device_uvector<NodeIndexT>, rmm::device_uvector<NodeIndexT>> gene
  * @param mr Device memory resource used to allocate the returned column's device memory.
  * @return row_offsets
  */
-rmm::device_uvector<size_type> compute_row_offsets(rmm::device_uvector<NodeIndexT>&& parent_col_id,
+cuda::device_buffer<size_type> compute_row_offsets(cuda::device_buffer<NodeIndexT>&& parent_col_id,
                                                    tree_meta_t const& d_tree,
                                                    bool is_array_of_arrays,
                                                    bool is_enabled_lines,
                                                    cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   auto const num_nodes = d_tree.node_categories.size();
 
-  rmm::device_uvector<size_type> scatter_indices(num_nodes, stream);
-  thrust::sequence(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                   scatter_indices.begin(),
-                   scatter_indices.end());
+  cuda::device_buffer<size_type> scatter_indices(
+    stream, mr.get_temporary_mr(), num_nodes, cuda::no_init);
+  thrust::sequence(
+    cudf::detail::exec_policy_nosync(stream, mr), scatter_indices.begin(), scatter_indices.end());
 
   // array of arrays
   NodeIndexT const row_array_parent_level = is_enabled_lines ? 0 : 1;
@@ -1049,7 +1078,7 @@ rmm::device_uvector<size_type> compute_row_offsets(rmm::device_uvector<NodeIndex
 
   // Extract only list children. (nodes who's parent is a list/root)
   auto const list_parent_end =
-    thrust::remove_if(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::remove_if(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::make_zip_iterator(parent_col_id.begin(), scatter_indices.begin()),
                       cuda::make_zip_iterator(parent_col_id.end(), scatter_indices.end()),
                       d_tree.parent_node_ids.begin(),
@@ -1057,25 +1086,23 @@ rmm::device_uvector<size_type> compute_row_offsets(rmm::device_uvector<NodeIndex
   auto const num_list_parent = cuda::std::distance(
     cuda::make_zip_iterator(parent_col_id.begin(), scatter_indices.begin()), list_parent_end);
 
-  thrust::stable_sort_by_key(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-    parent_col_id.begin(),
-    parent_col_id.begin() + num_list_parent,
-    scatter_indices.begin());
+  thrust::stable_sort_by_key(cudf::detail::exec_policy_nosync(stream, mr),
+                             parent_col_id.begin(),
+                             parent_col_id.begin() + num_list_parent,
+                             scatter_indices.begin());
 
-  rmm::device_uvector<size_type> row_offsets(num_nodes, stream, mr);
+  cuda::device_buffer<size_type> row_offsets(stream, mr.get_output_mr(), num_nodes, cuda::no_init);
   // TODO is it possible to generate list child_offsets too here?
   // write only 1st child offset to parent node id child_offsets?
-  thrust::exclusive_scan_by_key(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-    parent_col_id.begin(),
-    parent_col_id.begin() + num_list_parent,
-    cuda::make_constant_iterator<size_type>(1),
-    row_offsets.begin());
+  thrust::exclusive_scan_by_key(cudf::detail::exec_policy_nosync(stream, mr),
+                                parent_col_id.begin(),
+                                parent_col_id.begin() + num_list_parent,
+                                cuda::make_constant_iterator<size_type>(1),
+                                row_offsets.begin());
 
   // Using scatter instead of sort.
   auto& temp_storage = parent_col_id;  // reuse parent_col_id as temp storage
-  thrust::scatter(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
                   row_offsets.begin(),
                   row_offsets.begin() + num_list_parent,
                   scatter_indices.begin(),
@@ -1084,7 +1111,7 @@ rmm::device_uvector<size_type> compute_row_offsets(rmm::device_uvector<NodeIndex
 
   // Propagate row offsets to non-list leaves from list's immediate children node by recursion
   thrust::transform_if(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     cuda::counting_iterator<std::size_t>{0},
     cuda::counting_iterator{num_nodes},
     row_offsets.begin(),
@@ -1121,14 +1148,14 @@ rmm::device_uvector<size_type> compute_row_offsets(rmm::device_uvector<NodeIndex
 //   a. stable_sort by parent_col_id.
 //   b. scan_by_key {parent_col_id} (done only on nodes whose parent is a list)
 //   c. propagate to non-list leaves from parent list node by recursion
-std::tuple<rmm::device_uvector<NodeIndexT>, rmm::device_uvector<size_type>>
+std::tuple<cuda::device_buffer<NodeIndexT>, cuda::device_buffer<size_type>>
 records_orient_tree_traversal(device_span<SymbolT const> d_input,
                               tree_meta_t const& d_tree,
                               bool is_array_of_arrays,
                               bool is_enabled_lines,
                               bool is_enabled_experimental,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
+                              cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   auto [new_col_id, new_parent_col_id] = generate_column_id(

@@ -1,12 +1,20 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
 
 package ai.rapids.cudf;
 
+/**
+ * The default {@link HostMemoryAllocator}, which uses pinned memory when requested and
+ * available and falls back to off-heap memory when the pinned pool is uninitialized or
+ * exhausted. Non-allocation CUDA errors from {@link PinnedMemoryPool#tryAllocate(long)}
+ * (including stream synchronization errors) propagate as exceptions rather than falling back.
+ * The process-wide default allocator can be changed with
+ * {@link #set(HostMemoryAllocator)}.
+ */
 public class DefaultHostMemoryAllocator implements HostMemoryAllocator {
   private static volatile HostMemoryAllocator instance = new DefaultHostMemoryAllocator();
 

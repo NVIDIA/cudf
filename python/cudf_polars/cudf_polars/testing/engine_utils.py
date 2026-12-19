@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Helpers for :class:`polars.GPUEngine` tests."""
@@ -100,8 +100,9 @@ def warns_on_spmd(  # pragma: no cover; rapidsmpf-only path
     return contextlib.nullcontext()
 
 
+MEDIUM_MAX_ROWS_PER_PARTITION = 50
 SMALL_MAX_ROWS_PER_PARTITION = 4
-SMALL_TARGET_PARTITION_SIZE = 10
+SMALL_TARGET_PARTITION_SIZE = 500
 
 
 def create_streaming_options(
@@ -130,7 +131,7 @@ def create_streaming_options(
     match blocksize_mode:
         case "medium":
             return StreamingOptions(
-                max_rows_per_partition=50,
+                max_rows_per_partition=MEDIUM_MAX_ROWS_PER_PARTITION,
                 dynamic_planning={},
                 target_partition_size=1_000_000,
                 raise_on_fail=True,
@@ -174,7 +175,9 @@ def merge_streaming_options(
 EngineT = TypeVar("EngineT", bound="StreamingEngine")
 
 
-def configure_streaming_engine(engine: EngineT, options: StreamingOptions) -> EngineT:
+def configure_streaming_engine[EngineT: "StreamingEngine"](
+    engine: EngineT, options: StreamingOptions
+) -> EngineT:
     """
     Configure an engine with a set of options.
 

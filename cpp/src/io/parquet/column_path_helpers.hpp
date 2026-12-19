@@ -8,11 +8,11 @@
 #include <cudf/io/parquet_schema.hpp>
 
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace cudf::io::parquet::detail {
 
@@ -27,29 +27,17 @@ namespace cudf::io::parquet::detail {
                                                  int schema_idx);
 
 /**
- * @brief Returns a normalized (lowercased) column name or path when case-insensitive matching is
- * enabled
- *
- * @param col_path The column name or path to normalize
- * @param case_sensitive_names Whether to normalize the column path case-insensitively
- *
- * @return The normalized column path
- */
-[[nodiscard]] std::string normalize_column_path(std::string_view col_path,
-                                                bool case_sensitive_names);
-
-/**
- * @brief Compares two column paths with specified case sensitivity
+ * @brief Compares two column paths with specified case sensitivity (UTF8-aware)
  *
  * @param lhs The left-hand side column path
  * @param rhs The right-hand side column path
- * @param case_sensitive Whether to compare the column paths case-sensitively
+ * @param case_sensitive_names Whether to compare the column paths case-sensitively
  *
  * @return Boolean indicating if the column paths are equal
  */
 [[nodiscard]] bool are_column_paths_equal(std::string_view lhs,
                                           std::string_view rhs,
-                                          bool case_sensitive);
+                                          bool case_sensitive_names);
 
 /**
  * @brief Transparent hash for column paths that honors a case-sensitivity policy.
@@ -77,21 +65,6 @@ struct column_path_equal {
 };
 
 /**
- * @brief A set of column paths matched with a configurable case-sensitivity policy.
- */
-using column_path_set = std::unordered_set<std::string, column_path_hash, column_path_equal>;
-
-/**
- * @brief Constructs an empty `column_path_set` whose hash/equality use the given policy.
- *
- * @param case_sensitive_names Whether column-path matching is case-sensitive
- * @param bucket_hint Optional initial bucket count
- * @return An empty `column_path_set` using the requested policy
- */
-[[nodiscard]] column_path_set make_column_path_set(bool case_sensitive_names,
-                                                   std::size_t bucket_hint = 0);
-
-/**
  * @brief A map keyed by column path matched with a configurable case-sensitivity policy.
  */
 template <typename Value>
@@ -112,5 +85,41 @@ template <typename Value>
   return column_path_map<Value>(
     bucket_hint, column_path_hash{case_sensitive_names}, column_path_equal{case_sensitive_names});
 }
+
+/**
+ * @brief Resolves column paths to the exact column paths of a Parquet schema
+ *
+ * With case-insensitive matching, a column path resolves to the schema's first column path that
+ * matches it ignoring case. Resolved paths can then be matched case-sensitively.
+ */
+class column_path_resolver {
+ public:
+  /**
+   * @brief Constructs a resolver for the column paths of a schema
+   *
+   * @param schema_tree The schema tree describing the file structure
+   * @param case_sensitive_names Whether column-path matching is case-sensitive
+   */
+  column_path_resolver(std::span<SchemaElement const> schema_tree, bool case_sensitive_names);
+
+  /**
+   * @brief Returns the schema's column path matching `path`, or `path` if none matches
+   *
+   * @param path The column path to resolve
+   * @return The resolved column path
+   */
+  [[nodiscard]] std::string resolve(std::string_view path) const;
+
+  /**
+   * @brief Returns whether column paths are matched case-sensitively
+   *
+   * @return `true` if column paths are matched case-sensitively
+   */
+  [[nodiscard]] bool is_case_sensitive() const { return not _paths.has_value(); }
+
+ private:
+  // Maps each column path, ignoring case, to the first matching column path in the schema
+  std::optional<column_path_map<std::string>> _paths;
+};
 
 }  // namespace cudf::io::parquet::detail

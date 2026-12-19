@@ -9,6 +9,7 @@
 #include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
+#include <cudf/copying.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -441,6 +442,35 @@ TEST_F(RankLarge, average_large)
                            false);
   cudf::test::fixed_width_column_wrapper<double, int> expected(iter + 1, iter + 10559);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->view(), expected);
+}
+
+struct RankMemoryResourceTest : public cudf::test::BaseFixtureWithHarness {};
+
+TEST_F(RankMemoryResourceTest, Resources)
+{
+  auto const stream = this->stream();
+  auto const mr     = this->resources();
+  auto& harness     = this->harness();
+
+  cudf::test::fixed_width_column_wrapper<int32_t> input(
+    {30, 10, 20, 10}, stream, harness.setup_mr());
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> expected(
+    {4, 1, 3, 1}, stream, harness.setup_mr());
+
+  auto result = cudf::rank(input,
+                           cudf::rank_method::MIN,
+                           cudf::order::ASCENDING,
+                           cudf::null_policy::INCLUDE,
+                           cudf::null_order::BEFORE,
+                           false,
+                           stream,
+                           mr);
+  harness.synchronize(stream);
+  harness.expect_output_allocations_live(stream);
+  harness.expect_temporary_allocation_activity(stream);
+  harness.expect_temporary_allocations_released(stream);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    expected, result->view(), cudf::test::debug_output_level::FIRST_ERROR, stream, mr);
 }
 
 template <typename T>
@@ -910,4 +940,21 @@ TYPED_TEST(RankListAndStruct, min_desc_bottom_pct)
   cudf::test::fixed_width_column_wrapper<double> struct_rank{
     2.0 / 8.0, 1.0 / 8.0, 7.0 / 8.0, 5.0 / 8.0, 7.0 / 8.0, 5.0 / 8.0, 3.0 / 8.0, 4.0 / 8.0};
   this->run_all_tests(cudf::rank_method::MIN, desc_bottom, col_rank, struct_rank, true);
+}
+
+struct RankEmptyTest : public cudf::test::BaseFixture {};
+
+TEST_F(RankEmptyTest, EmptySliceOfNullableStructs)
+{
+  // https://github.com/NVIDIA/cudf/issues/25966
+  auto child         = cudf::test::fixed_width_column_wrapper<int32_t>{{0, 1}, {false, true}};
+  auto structs       = cudf::test::structs_column_wrapper{{child}, {false, true}};
+  auto const empty   = cudf::slice(structs, {0, 0}).front();
+  auto const results = cudf::rank(empty,
+                                  cudf::rank_method::DENSE,
+                                  cudf::order::ASCENDING,
+                                  cudf::null_policy::EXCLUDE,
+                                  cudf::null_order::BEFORE,
+                                  false);
+  EXPECT_EQ(results->size(), 0);
 }

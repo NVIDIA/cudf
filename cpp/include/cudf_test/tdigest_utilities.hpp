@@ -12,10 +12,9 @@
 #include <cudf/groupby.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/tdigest/tdigest_column_view.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
 #include <cuda/std/tuple>
@@ -35,14 +34,13 @@ struct tdigest_gen {
   // @cond
   template <typename T, typename Func>
   std::unique_ptr<column> operator()(Func op, column_view const& values, int delta)
-    requires(cudf::is_numeric<T>() || cudf::is_fixed_point<T>())
+    requires(cudf::concepts::arithmetic<T> or cudf::concepts::fixed_point<T>)
   {
     return op(values, delta);
   }
 
   template <typename T, typename Func>
   std::unique_ptr<column> operator()(Func op, column_view const& values, int delta)
-    requires(!cudf::is_numeric<T>() && !cudf::is_fixed_point<T>())
   {
     CUDF_FAIL("Invalid tdigest test type");
   }
@@ -80,8 +78,7 @@ inline std::unique_ptr<column> generate_typed_percentile_distribution(
   cuda::stream_ref stream   = get_default_stream(),
   cudf::memory_resources mr = get_current_device_resource_ref())
 {
-  auto const temporary_mr        = mr.get_temporary_mr();
-  auto const temporary_resources = cudf::memory_resources{temporary_mr, temporary_mr};
+  auto const temporary_resources = mr.as_temporary();
   srand(0);
 
   std::vector<double> values;
@@ -96,7 +93,7 @@ inline std::unique_ptr<column> generate_typed_percentile_distribution(
     }
   }
 
-  if (sorted) { std::sort(values.begin(), values.end()); }
+  if (sorted) { std::ranges::sort(values); }
 
   fixed_width_column_wrapper<double> src(values.begin(), values.end(), stream, temporary_resources);
   return cudf::cast(src, t, stream, mr.get_output_mr());
@@ -203,7 +200,7 @@ void tdigest_simple_aggregation(Func op,
                                 cudf::memory_resources mr = get_current_device_resource_ref())
 {
   auto const temporary_mr                     = mr.get_temporary_mr();
-  auto const temporary_resources              = cudf::memory_resources{temporary_mr, temporary_mr};
+  auto const temporary_resources              = mr.as_temporary();
   bool is_cpu_cluster_computation_disabled[2] = {true, false};
   for (int idx = 0; idx < 2; idx++) {
     cudf::tdigest::detail::is_cpu_cluster_computation_disabled =
@@ -240,7 +237,7 @@ void tdigest_simple_with_nulls_aggregation(
   cudf::memory_resources mr = get_current_device_resource_ref())
 {
   auto const temporary_mr                     = mr.get_temporary_mr();
-  auto const temporary_resources              = cudf::memory_resources{temporary_mr, temporary_mr};
+  auto const temporary_resources              = mr.as_temporary();
   bool is_cpu_cluster_computation_disabled[2] = {true, false};
   for (int idx = 0; idx < 2; idx++) {
     cudf::tdigest::detail::is_cpu_cluster_computation_disabled =
@@ -280,7 +277,7 @@ void tdigest_simple_all_nulls_aggregation(
   cudf::memory_resources mr = get_current_device_resource_ref())
 {
   auto const temporary_mr                     = mr.get_temporary_mr();
-  auto const temporary_resources              = cudf::memory_resources{temporary_mr, temporary_mr};
+  auto const temporary_resources              = mr.as_temporary();
   bool is_cpu_cluster_computation_disabled[2] = {true, false};
   for (int idx = 0; idx < 2; idx++) {
     cudf::tdigest::detail::is_cpu_cluster_computation_disabled =
@@ -312,7 +309,7 @@ void tdigest_merge_simple(Func op,
                           cudf::memory_resources mr = get_current_device_resource_ref())
 {
   auto const temporary_mr                     = mr.get_temporary_mr();
-  auto const temporary_resources              = cudf::memory_resources{temporary_mr, temporary_mr};
+  auto const temporary_resources              = mr.as_temporary();
   bool is_cpu_cluster_computation_disabled[2] = {true, false};
   for (int idx = 0; idx < 2; idx++) {
     cudf::tdigest::detail::is_cpu_cluster_computation_disabled =
@@ -334,10 +331,7 @@ void tdigest_merge_simple(Func op,
                    std::back_inserter(parts),
                    [&split_values, delta, op](int i) { return op(split_values[i], delta); });
     std::vector<column_view> part_views;
-    std::transform(parts.begin(),
-                   parts.end(),
-                   std::back_inserter(part_views),
-                   [](std::unique_ptr<column> const& col) { return col->view(); });
+    std::ranges::transform(parts, std::back_inserter(part_views), &column::view);
 
     // merge delta = 1000
     {

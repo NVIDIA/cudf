@@ -179,7 +179,7 @@ def test_cudf_json_writer(pdf, lines):
     pdf = pdf.copy()
     for col_name in pdf.columns:
         if "datetime" in col_name:
-            pdf.drop(col_name, axis=1, inplace=True)
+            pdf = pdf.drop(col_name, axis=1)
     gdf = cudf.DataFrame(pdf)
     pdf_string = pdf.to_json(orient="records", lines=lines)
     gdf_string = gdf.to_json(orient="records", lines=lines, engine="cudf")
@@ -229,7 +229,7 @@ def test_cudf_json_writer_read(gdf_writer_types):
 
     # Bug in pandas https://github.com/pandas-dev/pandas/issues/28558
     if pdf2.empty:
-        pdf2.reset_index(drop=True, inplace=True)
+        pdf2 = pdf2.reset_index(drop=True)
 
     # Pandas moved to consistent datetimes parsing format:
     # https://pandas.pydata.org/docs/dev/whatsnew/v2.0.0.html#datetimes-are-now-parsed-with-a-consistent-format
@@ -331,14 +331,29 @@ def test_cudf_json_writer_sinks(sink, tmp_path):
             assert f.read() == '[{"a":1,"b":4},{"a":2,"b":5},{"a":3,"b":6}]'
 
 
-def test_cudf_json_writer_fsspec(tmp_path):
-    path = f"memory://{tmp_path.name}/test_df.json"
+@pytest.mark.parametrize("pass_filesystem", [False, True])
+def test_cudf_json_writer_fsspec(tmp_path, pass_filesystem):
     df = cudf.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
+    expected = '[{"a":1,"b":4},{"a":2,"b":5},{"a":3,"b":6}]'
 
-    df.to_json(path, engine="cudf")
+    if pass_filesystem:
+        # No protocol in the path: the filesystem object alone must resolve it.
+        path = f"/{tmp_path.name}/test_df_fs.json"
+        kwargs = {"filesystem": fsspec.filesystem("memory")}
+    else:
+        path = f"memory://{tmp_path.name}/test_df.json"
+        kwargs = {}
 
-    with fsspec.open(path, mode="rt") as file_obj:
-        assert file_obj.read() == '[{"a":1,"b":4},{"a":2,"b":5},{"a":3,"b":6}]'
+    df.to_json(path, engine="cudf", **kwargs)
+
+    with fsspec.open(f"memory://{path.split('://')[-1]}", mode="rt") as f:
+        assert f.read() == expected
+
+    # Round-trip through the reader with the same filesystem object
+    got = cudf.read_json(
+        path, engine="cudf", orient="records", lines=False, **kwargs
+    )
+    assert_eq(df, got)
 
 
 @pytest.fixture(params=["filepath", "pathobj", "bytes_io", "string_io", "url"])

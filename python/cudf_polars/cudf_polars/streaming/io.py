@@ -21,6 +21,7 @@ from cudf_polars.containers import Column, DataFrame
 from cudf_polars.dsl.expr import NamedExpr
 from cudf_polars.dsl.ir import (
     IR,
+    CallbackSink,
     DataFrameScan,
     Empty,
     PythonScan,
@@ -31,6 +32,7 @@ from cudf_polars.dsl.ir import (
 )
 from cudf_polars.dsl.to_ast import to_parquet_filter
 from cudf_polars.dsl.tracing import nvtx_annotate_cudf_polars
+from cudf_polars.dsl.utils.lake import read_lake_files
 from cudf_polars.streaming.base import (
     IOPartitionFlavor,
     IOPartitionPlan,
@@ -41,7 +43,7 @@ from cudf_polars.streaming.dispatch import lower_ir_node
 from cudf_polars.streaming.utils import partition_range
 from cudf_polars.utils.config import Cluster
 from cudf_polars.utils.cuda_stream import get_cuda_stream
-from cudf_polars.utils.versions import POLARS_VERSION_LT_137
+from cudf_polars.utils.dtypes import make_empty_column
 
 if TYPE_CHECKING:
     from collections.abc import Hashable, Mapping, MutableMapping, Sequence
@@ -51,6 +53,7 @@ if TYPE_CHECKING:
 
     from cudf_polars.containers import DataType
     from cudf_polars.dsl.ir import CachedParquetInfo, IRExecutionContext
+    from cudf_polars.dsl.utils.lake import LakehouseScanOptions
     from cudf_polars.dsl.utils.per_path import PerPathValues
     from cudf_polars.streaming.base import (
         DataSourceInfo,
@@ -95,8 +98,11 @@ def scan_partition_plan(
         # so the hybrid reader can be used even when the file would otherwise not split.
         # The split factor is still size-based, so a large file is split into many.
         hybrid_single_file = (
-            single_file and config_options.parquet_options.use_hybrid_scan
+            single_file
+            and config_options.parquet_options.use_hybrid_scan
+            and ir.lake_options is None
         )
+        whole_files = ir.lake_options is not None
         if source := stats.scan_stats.get(ir):
             column_sizes = [
                 sz
@@ -104,6 +110,17 @@ def scan_partition_plan(
                 if (sz := source.column_storage_size(col)) is not None
             ]
             if (file_size := sum(column_sizes)) > 0:
+                if whole_files:
+                    factor = (
+                        1
+                        if file_size >= blocksize
+                        else min(blocksize // int(file_size), len(ir.paths))
+                    )
+                    return IOPartitionPlan(
+                        max(factor, 1),
+                        IOPartitionFlavor.FUSED_FILES,
+                        estimated_chunk_bytes=file_size * max(factor, 1),
+                    )
                 if file_size > blocksize:
                     k_lo = file_size // blocksize
                     k_hi = k_lo + 1
@@ -197,6 +214,7 @@ def expand_scan_for_rank(
         splits_created = 0
         for path_index, path in enumerate(local_paths, start=path_offset):
             hive_parts = ir.slice_hive_parts(path_index, path_index + 1)
+            lake_options = ir.slice_lake_options(path_index, path_index + 1)
             while sindex < plan.factor and splits_created < local_count:
                 tasks.append(
                     ParquetScanTask(
@@ -206,6 +224,7 @@ def expand_scan_for_rank(
                         plan.factor,
                         parquet_options,
                         hive_parts,
+                        lake_options,
                     )
                 )
                 sindex += 1
@@ -228,6 +247,7 @@ def expand_scan_for_rank(
                         1,
                         parquet_options,
                         ir.slice_hive_parts(offset, offset + plan.factor),
+                        ir.slice_lake_options(offset, offset + plan.factor),
                     )
                 )
             else:
@@ -241,6 +261,7 @@ def hybrid_scan_eligible(
     row_index: tuple[str, int] | None,
     include_file_paths: str | None,
     predicate: NamedExpr | None,
+    lake_options: LakehouseScanOptions | None = None,
 ) -> bool:
     """Whether scan options allow hybrid scan if metadata is available."""
     return (
@@ -248,13 +269,15 @@ def hybrid_scan_eligible(
         and row_index is None
         and include_file_paths is None
         and predicate is not None
+        # TODO: Support deletions by seeding the row mask of the hybrid reader
+        and (lake_options is None or not lake_options.has_deletions)
     )
 
 
-def _read_with_hybrid_scan(
-    schema: Schema,
+def _hybrid_scan_columns(
     paths: list[str],
-    with_columns: list[str] | None,
+    column_names: list[str] | None,
+    requested_columns: Sequence[str],
     plc_filter: plc_expr.Expression,
     row_group_indices: list[int],
     stream: Stream,
@@ -263,8 +286,13 @@ def _read_with_hybrid_scan(
     split_index: int = 0,
     total_splits: int = 1,
     stats_pruning: bool = True,
-) -> DataFrame:
-    """Two-pass parquet read via HybridScanReader for a row-group-aligned task."""
+) -> tuple[Sequence[plc.Column], list[plc.io.types.ColumnNameSpec]] | None:
+    """
+    Two-pass parquet read via HybridScanReader for a row-group-aligned task.
+
+    Returns the columns as the file stores them along with their names and
+    the names of their children, or ``None`` when every row group is pruned.
+    """
     assert len(paths) == 1, "hybrid scan only supports tasks with one physical file"
     with nvtx_annotate_cudf_polars(
         message="HybridScan", payload=(split_index + 1, total_splits)
@@ -273,8 +301,8 @@ def _read_with_hybrid_scan(
             [plc.io.types.FilepathSource(cached_info.path, cached_info.size)]
         )
         options = cached_info.default_reader_options()
-        if with_columns is not None:
-            options.set_column_names(with_columns)
+        if column_names is not None:
+            options.set_column_names(column_names)
         options.set_filter(plc_filter)
 
         reader = cached_info.hybrid_scan_reader(options)
@@ -289,31 +317,20 @@ def _read_with_hybrid_scan(
                     row_group_indices, options
                 )
                 if bloom_ranges:
-                    bloom_chunks = plc.io.parquet_io_utils.fetch_byte_ranges_to_device(
-                        source_info,
-                        bloom_ranges,
-                        plc.io.parquet_io_utils.IOSubmissionPolicy.SERIALIZE,
-                        stream=stream,
+                    bloom_chunks = (
+                        plc.io.parquet_io_utils.fetch_bloom_filters_to_device(
+                            source_info,
+                            bloom_ranges,
+                            plc.io.parquet_io_utils.IOSubmissionPolicy.SERIALIZE,
+                            stream=stream,
+                        )
                     )
                     row_group_indices = reader.filter_row_groups_with_bloom_filters(
                         bloom_chunks, row_group_indices, options, stream=stream
                     )
 
         if not row_group_indices:
-            col_names = with_columns if with_columns is not None else list(schema)
-            return DataFrame(
-                [
-                    Column(
-                        plc.column_factories.make_empty_column(
-                            schema[name].plc_type, stream=stream
-                        ),
-                        dtype=schema[name],
-                        name=name,
-                    )
-                    for name in col_names
-                ],
-                stream=stream,
-            )
+            return None
 
         # TODO: Consider implementing page-index stats pruning. For split tasks, we
         # can reuse the same page index for all splits of the same file, so the
@@ -336,17 +353,10 @@ def _read_with_hybrid_scan(
             stream=stream,
         )
 
-        filter_names = filter_tbl_w_meta.column_names(include_children=False)
-        filter_df = DataFrame.from_table(
-            filter_tbl_w_meta.tbl,
-            filter_names,
-            [schema[n] for n in filter_names],
-            stream=stream,
-        )
+        columns: Sequence[plc.Column] = filter_tbl_w_meta.tbl.columns()
+        names = filter_tbl_w_meta.column_names(include_children=True)
 
-        requested_columns = with_columns if with_columns is not None else list(schema)
-        columns = filter_df.columns
-        if set(requested_columns) - set(filter_names):
+        if set(requested_columns) - {name for name, _ in names}:
             payload_chunks = plc.io.parquet_io_utils.fetch_byte_ranges_to_device(
                 source_info,
                 reader.payload_column_chunks_byte_ranges(row_group_indices, options),
@@ -361,16 +371,58 @@ def _read_with_hybrid_scan(
                 options,
                 stream=stream,
             )
-            payload_names = payload_tbl_w_meta.column_names(include_children=False)
-            payload_df = DataFrame.from_table(
-                payload_tbl_w_meta.tbl,
-                payload_names,
-                [schema[n] for n in payload_names],
-                stream=stream,
-            )
-            columns = [*columns, *payload_df.columns]
+            columns = [*columns, *payload_tbl_w_meta.tbl.columns()]
+            names = [*names, *payload_tbl_w_meta.column_names(include_children=True)]
+        return columns, names
 
-        return DataFrame(columns, stream=stream).select(list(schema.keys()))
+
+def _read_with_hybrid_scan(
+    schema: Schema,
+    paths: list[str],
+    with_columns: list[str] | None,
+    plc_filter: plc_expr.Expression,
+    row_group_indices: list[int],
+    stream: Stream,
+    cached_info: CachedParquetInfo,
+    *,
+    split_index: int = 0,
+    total_splits: int = 1,
+    stats_pruning: bool = True,
+) -> DataFrame:
+    """Two-pass parquet read via HybridScanReader for a row-group-aligned task."""
+    requested_columns = with_columns if with_columns is not None else list(schema)
+    result = _hybrid_scan_columns(
+        paths,
+        with_columns,
+        requested_columns,
+        plc_filter,
+        row_group_indices,
+        stream,
+        cached_info,
+        split_index=split_index,
+        total_splits=total_splits,
+        stats_pruning=stats_pruning,
+    )
+    if result is None:
+        return DataFrame(
+            [
+                Column(
+                    make_empty_column(schema[name], stream),
+                    dtype=schema[name],
+                    name=name,
+                )
+                for name in requested_columns
+            ],
+            stream=stream,
+        )
+    columns, names = result
+    top_level_names = [name for name, _ in names]
+    return DataFrame.from_table(
+        plc.Table(columns),
+        top_level_names,
+        [schema[name] for name in top_level_names],
+        stream=stream,
+    ).select(list(schema.keys()))
 
 
 class ParquetScanTaskBounds(NamedTuple):
@@ -446,7 +498,7 @@ class ScanTask(IR):
         return (
             type(self),
             tuple(self.schema.items()),
-            self.base_scan.get_hashable(),
+            self.base_scan,
             tuple(self.paths),
             self.split_index,
             self.total_splits,
@@ -482,6 +534,7 @@ class ScanTask(IR):
                 base_scan.parquet_options,
                 hive_parts=None,
                 cached_parquet_info=None,
+                lake_options=None,
                 context=context,
             )
 
@@ -491,17 +544,20 @@ class ParquetScanTask(ScanTask):
 
     is_io_node: bool = True
 
-    __slots__ = ("hive_parts", "parquet_options")
+    __slots__ = ("hive_parts", "lake_options", "parquet_options")
     _non_child: ClassVar[tuple[str, ...]] = (
         *ScanTask._non_child,
         "parquet_options",
         "hive_parts",
+        "lake_options",
     )
-    _n_non_child_args = 6
+    _n_non_child_args = 7
     parquet_options: ParquetOptions
     """Parquet-specific options."""
     hive_parts: PerPathValues | None
     """Hive partition values for this task's paths."""
+    lake_options: LakehouseScanOptions | None
+    """Iceberg and Delta Lake options for this task's paths."""
 
     def __init__(
         self,
@@ -511,6 +567,7 @@ class ParquetScanTask(ScanTask):
         total_splits: int,
         parquet_options: ParquetOptions,
         hive_parts: PerPathValues | None = None,
+        lake_options: LakehouseScanOptions | None = None,
     ):
         if base_scan.typ != "parquet":
             raise ValueError(f"Expected a parquet scan, got: {base_scan.typ}")
@@ -520,10 +577,12 @@ class ParquetScanTask(ScanTask):
         super().__init__(base_scan, paths, split_index, total_splits)
         self.parquet_options = parquet_options
         self.hive_parts = hive_parts
+        self.lake_options = lake_options
         self._non_child_args = (
             *self._non_child_args,
             parquet_options,
             hive_parts,
+            lake_options,
         )
 
     def get_hashable(self) -> Hashable:
@@ -531,12 +590,13 @@ class ParquetScanTask(ScanTask):
         return (
             type(self),
             tuple(self.schema.items()),
-            self.base_scan.get_hashable(),
+            self.base_scan,
             tuple(self.paths),
             self.split_index,
             self.total_splits,
             self.parquet_options,
             self.hive_parts,
+            self.lake_options,
         )
 
     def get_task_bounds(self) -> ParquetScanTaskBounds:
@@ -672,12 +732,19 @@ class ParquetScanTask(ScanTask):
         total_splits: int,
         parquet_options: ParquetOptions,
         hive_parts: PerPathValues | None,
+        lake_options: LakehouseScanOptions | None,
         *,
         context: IRExecutionContext,
     ) -> DataFrame:
         """Evaluate a parquet scan task."""
         task = cls(
-            base_scan, paths, split_index, total_splits, parquet_options, hive_parts
+            base_scan,
+            paths,
+            split_index,
+            total_splits,
+            parquet_options,
+            hive_parts,
+            lake_options,
         )
         base_scan = task.base_scan
         paths = task.paths
@@ -691,6 +758,7 @@ class ParquetScanTask(ScanTask):
                 row_index=base_scan.row_index,
                 include_file_paths=base_scan.include_file_paths,
                 predicate=base_scan.predicate,
+                lake_options=lake_options,
             )
         )
         if task_parquet_info is None and should_try_hybrid_scan:
@@ -719,6 +787,47 @@ class ParquetScanTask(ScanTask):
                 for name, dtype in base_scan.schema.items()
                 if name not in hive_names
             }
+            if lake_options is not None:
+                cached_info = task_parquet_info[0]
+                row_group_indices = bounds.row_groups[0]
+
+                def hybrid_read(
+                    column_names: list[str], plc_filter: plc_expr.Expression
+                ) -> (
+                    tuple[Sequence[plc.Column], list[plc.io.types.ColumnNameSpec]]
+                    | None
+                ):
+                    return _hybrid_scan_columns(
+                        paths,
+                        column_names,
+                        column_names,
+                        plc_filter,
+                        row_group_indices,
+                        stream,
+                        cached_info,
+                        split_index=split_index,
+                        total_splits=total_splits,
+                        stats_pruning=parquet_options._hybrid_scan_stats_pruning,
+                    )
+
+                df, _, _, exact = read_lake_files(
+                    paths,
+                    lake_options,
+                    file_schema,
+                    base_scan.with_columns,
+                    [cached_info],
+                    base_scan.predicate.value,
+                    hybrid_read=hybrid_read,
+                    stream=stream,
+                )
+                if hive_parts is not None:
+                    df = df.with_columns(
+                        hive_parts.broadcast(df.num_rows, stream=stream), stream=stream
+                    )
+                return apply_predicate(
+                    df.select(list(base_scan.schema)),
+                    None if exact else base_scan.predicate,
+                )
             file_columns = (
                 None
                 if base_scan.with_columns is None
@@ -780,6 +889,7 @@ class ParquetScanTask(ScanTask):
                 parquet_options,
                 hive_parts=hive_parts,
                 cached_parquet_info=task_parquet_info,
+                lake_options=lake_options,
                 context=context,
             )
 
@@ -788,7 +898,7 @@ class ParquetScanTask(ScanTask):
 def _(
     ir: Empty, rec: LowerIRTransformer
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    return ir, {ir: PartitionInfo(count=1)}  # pragma: no cover
+    return ir, {ir: PartitionInfo(count=1, compact=True)}  # pragma: no cover
 
 
 @lower_ir_node.register(PythonScan)
@@ -800,9 +910,8 @@ def _(
     # This forces downstream global operators to insert the required reduction
     # instead of evaluating chunkwise.
     #
-    # TODO: Remove this workaround once dynamic planning is mandatory. Under
-    # dynamic planning the runtime adapts to the real chunk count, so this
-    # lowering estimate no longer gates correctness.
+    # TODO: Remove this placeholder after the remaining count-dependent
+    # expression lowering and fanout decisions use runtime metadata.
     return ir, {ir: PartitionInfo(count=2)}
 
 
@@ -845,7 +954,9 @@ def _(
         nranks=rec.state["nranks"],
         parquet_options=parquet_options,
     )
-    return new_ir, {new_ir: PartitionInfo(count=count, io_plan=plan)}
+    # Each task emits one table.
+    compact = rec.state["nranks"] == 1 and len(new_ir.tasks) <= 1
+    return new_ir, {new_ir: PartitionInfo(count=count, compact=compact, io_plan=plan)}
 
 
 class StreamingScan(IR):
@@ -880,7 +991,7 @@ class StreamingScan(IR):
     def get_hashable(self) -> Hashable:
         """Hashable representation of the node."""
         # We don't need to include base_scan / schema, since it's in all the scan tasks.
-        return (type(self), *tuple(task.get_hashable() for task in self.tasks))
+        return (type(self), *self.tasks)
 
     @classmethod
     def do_evaluate(
@@ -898,6 +1009,8 @@ class StreamingScan(IR):
 
 class StreamingSink(IR):
     """Sink a dataframe in streaming mode."""
+
+    drains_input_first: ClassVar[bool] = True
 
     __slots__ = ("sink", "sink_to_directory")
     _non_child = ("schema", "sink", "sink_to_directory")
@@ -924,6 +1037,16 @@ class StreamingSink(IR):
     def get_hashable(self) -> Hashable:
         """Hashable representation of the node."""
         return (type(self), self.sink, *self.children)
+
+
+@lower_ir_node.register(CallbackSink)
+def _(
+    ir: CallbackSink, rec: LowerIRTransformer
+) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
+    child, partition_info = rec(ir.children[0])
+    result = ir.reconstruct([child])
+    partition_info[result] = PartitionInfo(count=1)
+    return result, partition_info
 
 
 @lower_ir_node.register(Sink)
@@ -1048,7 +1171,7 @@ def _sink_to_file(
             # Path.open returns IO[Any] but SinkInfo needs more specific IO types
             sink = plc.io.types.SinkInfo([f])  # type: ignore[arg-type]
             Sink._write_csv(sink, use_options, df)
-    elif kind == ("Json" if POLARS_VERSION_LT_137 else "NDJson"):
+    elif kind == "NDJson":
         mode = "wb" if writer_state is None else "ab"
         with Path.open(Path(path), mode) as f:
             # Path.open returns IO[Any] but SinkInfo needs more specific IO types
@@ -1149,7 +1272,8 @@ class ParquetMetadata:
         sampled_file_count = len(self.sample_paths)
 
         sample_parquet_info = _prefetch_parquet_footers_for_paths(
-            list(self.sample_paths), parse_hybrid_metadata=parse_hybrid_metadata
+            list(self.sample_paths),
+            parse_hybrid_metadata=parse_hybrid_metadata,
         )
         sample_footers = [info.file_metadata for info in sample_parquet_info]
 
@@ -1221,7 +1345,7 @@ def _sample_rg_sizes(
     options.set_row_groups(list(samples.values()))
     stream = get_cuda_stream()
     tbl_w_meta = plc.io.parquet.read_parquet(options, stream=stream)
-    result = {
+    return {
         name: column.device_buffer_size() // n_sampled
         for name, column in zip(
             tbl_w_meta.column_names(include_children=False),
@@ -1229,8 +1353,6 @@ def _sample_rg_sizes(
             strict=True,
         )
     }
-    stream.synchronize()
-    return result
 
 
 def _is_fixed_width(dtype: DataType) -> bool:
@@ -1284,7 +1406,9 @@ class ParquetSourceInfo:
     ) -> ParquetSourceInfo:
         """Build a ParquetSourceInfo from a list of paths."""
         metadata = ParquetMetadata(
-            paths, max_footer_samples, parse_hybrid_metadata=parse_hybrid_metadata
+            paths,
+            max_footer_samples,
+            parse_hybrid_metadata=parse_hybrid_metadata,
         )
         row_count = metadata.row_count
 

@@ -16,8 +16,6 @@
 #include <cudf/io/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/mr/aligned_resource_adaptor.hpp>
-
 #include <nvtx3/nvtx3.hpp>
 
 #include <unordered_set>
@@ -179,15 +177,17 @@ std::vector<cudf::size_type> apply_row_group_filters(
   std::vector<cudf::size_type> bloom_filtered_row_group_indices;
   bloom_filtered_row_group_indices.reserve(current_row_group_indices.size());
   if (not bloom_filter_byte_ranges.empty()) {
-    // Fetch 32-byte aligned bloom filter data buffers from the input file buffer
-    auto constexpr bloom_filter_alignment = rmm::CUDA_ALLOCATION_ALIGNMENT;
-    auto aligned_mr = rmm::mr::aligned_resource_adaptor(temp_mr, bloom_filter_alignment);
     if (verbose) { std::cout << "READER: Filter row groups with bloom filters...\n"; }
     timer.reset();
     nvtxRangePush("fetch_bloom_filter_byte_ranges");
-    auto [bloom_filter_buffers, bloom_filter_data, bloom_read_tasks] =
-      fetch_byte_ranges_async(datasource, bloom_filter_byte_ranges, stream, aligned_mr);
-    bloom_read_tasks.get();
+    // Fetch the header-stripped, 32-byte aligned bloom filter bitsets from the input file
+    auto [bloom_filter_buffers, bloom_filter_data] =
+      cudf::io::parquet::fetch_bloom_filters_to_device(
+        datasource,
+        bloom_filter_byte_ranges,
+        cudf::io::parquet::io_submission_policy::SERIALIZE,
+        stream,
+        temp_mr);
     nvtxRangePop();
 
     bloom_filtered_row_group_indices = reader.filter_row_groups_with_bloom_filters(
@@ -231,7 +231,7 @@ std::unique_ptr<cudf::table> single_step_materialize(
   cudf::io::parquet_reader_options const& options,
   bool verbose,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   if (verbose) { std::cout << "READER: Single step materialize...\n"; }
 
@@ -278,7 +278,7 @@ std::unique_ptr<cudf::table> two_step_materialize(
   cudf::io::parquet_reader_options const& options,
   bool verbose,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   // Check whether to prune filter column data pages
   using cudf::io::parquet::experimental::use_data_page_mask;
@@ -384,7 +384,7 @@ std::unique_ptr<cudf::table> hybrid_scan(
   std::unordered_set<hybrid_scan_filter_type> const& filters,
   bool verbose,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -438,7 +438,7 @@ template std::unique_ptr<cudf::table> hybrid_scan<true, false>(
   std::unordered_set<hybrid_scan_filter_type> const&,
   bool,
   cuda::stream_ref,
-  rmm::device_async_resource_ref);
+  cudf::memory_resources);
 
 template std::unique_ptr<cudf::table> hybrid_scan<true, true>(
   io_source const&,
@@ -446,7 +446,7 @@ template std::unique_ptr<cudf::table> hybrid_scan<true, true>(
   std::unordered_set<hybrid_scan_filter_type> const&,
   bool,
   cuda::stream_ref,
-  rmm::device_async_resource_ref);
+  cudf::memory_resources);
 
 template std::unique_ptr<cudf::table> hybrid_scan<false, false>(
   io_source const&,
@@ -454,7 +454,7 @@ template std::unique_ptr<cudf::table> hybrid_scan<false, false>(
   std::unordered_set<hybrid_scan_filter_type> const&,
   bool,
   cuda::stream_ref,
-  rmm::device_async_resource_ref);
+  cudf::memory_resources);
 
 template std::unique_ptr<cudf::table> hybrid_scan<false, true>(
   io_source const&,
@@ -462,4 +462,4 @@ template std::unique_ptr<cudf::table> hybrid_scan<false, true>(
   std::unordered_set<hybrid_scan_filter_type> const&,
   bool,
   cuda::stream_ref,
-  rmm::device_async_resource_ref);
+  cudf::memory_resources);

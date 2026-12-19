@@ -7,13 +7,16 @@
 
 #include <cudf/aggregation.hpp>
 #include <cudf/detail/utilities/assert.cuh>
+#include <cudf/hashing/detail/hashing.hpp>
 #include <cudf/strings/string_view.hpp>
 #include <cudf/structs/struct_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/std/concepts>
 #include <cuda/std/type_traits>
 
 #include <functional>
@@ -104,6 +107,20 @@ class product_aggregation final
 };
 
 /**
+ * @brief Resolves `nan_semantics::DEFAULT` to the semantics it currently selects
+ *
+ * The MIN, MAX, ARGMIN, and ARGMAX aggregations store the resolved value, so aggregations created
+ * with `DEFAULT` and with the semantics it selects compare and hash equal.
+ *
+ * @param semantics The requested semantics
+ * @return `semantics`, or `nan_semantics::UNORDERED` if `semantics` is `DEFAULT`
+ */
+[[nodiscard]] constexpr nan_semantics resolve_nan_semantics(nan_semantics semantics)
+{
+  return semantics == nan_semantics::DEFAULT ? nan_semantics::UNORDERED : semantics;
+}
+
+/**
  * @brief Derived class for specifying a min aggregation
  */
 class min_aggregation final
@@ -114,7 +131,25 @@ class min_aggregation final
                                                    scan_aggregation,
                                                    segmented_reduce_aggregation> {
  public:
-  min_aggregation() : aggregation(MIN) {}
+  explicit min_aggregation(nan_semantics semantics = nan_semantics::DEFAULT)
+    : aggregation(MIN), _semantics{resolve_nan_semantics(semantics)}
+  {
+  }
+
+  nan_semantics _semantics;  ///< How floating-point NaN values are ordered; never DEFAULT
+
+  [[nodiscard]] bool is_equal(aggregation const& _other) const override
+  {
+    if (!this->aggregation::is_equal(_other)) { return false; }
+    auto const& other = dynamic_cast<min_aggregation const&>(_other);
+    return _semantics == other._semantics;
+  }
+
+  [[nodiscard]] size_t do_hash() const override
+  {
+    return static_cast<size_t>(cudf::hashing::detail::hash_combine(
+      static_cast<uint64_t>(this->aggregation::do_hash()), static_cast<uint64_t>(_semantics)));
+  }
 };
 
 /**
@@ -128,7 +163,25 @@ class max_aggregation final
                                                    scan_aggregation,
                                                    segmented_reduce_aggregation> {
  public:
-  max_aggregation() : aggregation(MAX) {}
+  explicit max_aggregation(nan_semantics semantics = nan_semantics::DEFAULT)
+    : aggregation(MAX), _semantics{resolve_nan_semantics(semantics)}
+  {
+  }
+
+  nan_semantics _semantics;  ///< How floating-point NaN values are ordered; never DEFAULT
+
+  [[nodiscard]] bool is_equal(aggregation const& _other) const override
+  {
+    if (!this->aggregation::is_equal(_other)) { return false; }
+    auto const& other = dynamic_cast<max_aggregation const&>(_other);
+    return _semantics == other._semantics;
+  }
+
+  [[nodiscard]] size_t do_hash() const override
+  {
+    return static_cast<size_t>(cudf::hashing::detail::hash_combine(
+      static_cast<uint64_t>(this->aggregation::do_hash()), static_cast<uint64_t>(_semantics)));
+  }
 };
 
 /**
@@ -289,7 +342,7 @@ class quantile_aggregation final
     auto const& other = dynamic_cast<quantile_aggregation const&>(_other);
 
     return _interpolation == other._interpolation &&
-           std::equal(_quantiles.begin(), _quantiles.end(), other._quantiles.begin());
+           std::ranges::equal(_quantiles, other._quantiles);
   }
 
   [[nodiscard]] size_t do_hash() const override
@@ -315,7 +368,25 @@ class argmax_aggregation final
   : public clonable<argmax_aggregation>::
       derived_from<rolling_aggregation, groupby_aggregation, reduce_aggregation> {
  public:
-  argmax_aggregation() : aggregation(ARGMAX) {}
+  explicit argmax_aggregation(nan_semantics semantics = nan_semantics::DEFAULT)
+    : aggregation(ARGMAX), _semantics{resolve_nan_semantics(semantics)}
+  {
+  }
+
+  nan_semantics _semantics;  ///< How floating-point NaN values are ordered; never DEFAULT
+
+  [[nodiscard]] bool is_equal(aggregation const& _other) const override
+  {
+    if (!this->aggregation::is_equal(_other)) { return false; }
+    auto const& other = dynamic_cast<argmax_aggregation const&>(_other);
+    return _semantics == other._semantics;
+  }
+
+  [[nodiscard]] size_t do_hash() const override
+  {
+    return static_cast<size_t>(cudf::hashing::detail::hash_combine(
+      static_cast<uint64_t>(this->aggregation::do_hash()), static_cast<uint64_t>(_semantics)));
+  }
 };
 
 /**
@@ -325,8 +396,60 @@ class argmin_aggregation final
   : public clonable<argmin_aggregation>::
       derived_from<rolling_aggregation, groupby_aggregation, reduce_aggregation> {
  public:
-  argmin_aggregation() : aggregation(ARGMIN) {}
+  explicit argmin_aggregation(nan_semantics semantics = nan_semantics::DEFAULT)
+    : aggregation(ARGMIN), _semantics{resolve_nan_semantics(semantics)}
+  {
+  }
+
+  nan_semantics _semantics;  ///< How floating-point NaN values are ordered; never DEFAULT
+
+  [[nodiscard]] bool is_equal(aggregation const& _other) const override
+  {
+    if (!this->aggregation::is_equal(_other)) { return false; }
+    auto const& other = dynamic_cast<argmin_aggregation const&>(_other);
+    return _semantics == other._semantics;
+  }
+
+  [[nodiscard]] size_t do_hash() const override
+  {
+    return static_cast<size_t>(cudf::hashing::detail::hash_combine(
+      static_cast<uint64_t>(this->aggregation::do_hash()), static_cast<uint64_t>(_semantics)));
+  }
 };
+
+/**
+ * @brief Returns the `nan_semantics` stored in `agg` if it is a `Derived`, or `UNORDERED` otherwise
+ *
+ * @tparam Derived The aggregation class that stores the semantics
+ * @param agg The aggregation
+ * @return The stored `nan_semantics`, or `UNORDERED` if `agg` is not a `Derived`
+ */
+template <typename Derived>
+[[nodiscard]] nan_semantics stored_nan_semantics(aggregation const& agg)
+{
+  auto const derived = dynamic_cast<Derived const*>(&agg);
+  return derived != nullptr ? derived->_semantics : nan_semantics::UNORDERED;
+}
+
+/**
+ * @brief Returns how a MIN, MAX, ARGMIN, or ARGMAX aggregation orders floating-point NaN values
+ *
+ * An aggregation of one of these kinds that was not created by its factory, such as a
+ * caller-defined class, uses `UNORDERED`, as it did before `nan_semantics` was added.
+ *
+ * @param agg The aggregation
+ * @return The aggregation's `nan_semantics`, never `DEFAULT`; `UNORDERED` for other kinds
+ */
+[[nodiscard]] inline nan_semantics get_nan_semantics(aggregation const& agg)
+{
+  switch (agg.kind) {
+    case aggregation::MIN: return stored_nan_semantics<min_aggregation>(agg);
+    case aggregation::MAX: return stored_nan_semantics<max_aggregation>(agg);
+    case aggregation::ARGMIN: return stored_nan_semantics<argmin_aggregation>(agg);
+    case aggregation::ARGMAX: return stored_nan_semantics<argmax_aggregation>(agg);
+    default: return nan_semantics::UNORDERED;
+  }
+}
 
 /**
  * @brief Derived class for specifying a nunique aggregation
@@ -829,7 +952,7 @@ constexpr size_type ARGMIN_SENTINEL{-1};
  * @tparam Source The type on which the aggregation is computed
  * @tparam k The aggregation performed
  */
-template <typename Source, aggregation::Kind k, typename Enable = void>
+template <typename Source, aggregation::Kind k>
 struct target_type_impl {
   using type = void;
 };
@@ -877,20 +1000,16 @@ struct target_type_impl<Source, aggregation::ALL> {
 };
 
 // Always use `double` for MEAN except for durations and fixed point types.
-template <typename Source, aggregation::Kind k>
-struct target_type_impl<
-  Source,
-  k,
-  std::enable_if_t<is_fixed_width<Source>() and not is_chrono<Source>() and
-                   not is_fixed_point<Source>() and (k == aggregation::MEAN)>> {
+template <cudf::concepts::arithmetic Source, aggregation::Kind k>
+  requires(k == aggregation::MEAN)
+struct target_type_impl<Source, k> {
   using type = double;
 };
 
 template <typename Source, aggregation::Kind k>
-struct target_type_impl<Source,
-                        k,
-                        std::enable_if_t<(is_duration<Source>() or is_fixed_point<Source>()) &&
-                                         (k == aggregation::MEAN)>> {
+  requires((cudf::concepts::duration<Source> or cudf::concepts::fixed_point<Source>) and
+           (k == aggregation::MEAN))
+struct target_type_impl<Source, k> {
   using type = Source;
 };
 
@@ -901,33 +1020,30 @@ constexpr bool is_sum_product_agg(aggregation::Kind k)
 }
 
 // Summing/Multiplying integers of any type, always use int64_t accumulator
-template <typename Source, aggregation::Kind k>
-  requires(std::is_integral_v<Source> && is_sum_product_agg(k))
+template <cuda::std::integral Source, aggregation::Kind k>
+  requires(is_sum_product_agg(k))
 struct target_type_impl<Source, k> {
   using type = int64_t;
 };
 
 // Summing fixed_point numbers
-template <typename Source, aggregation::Kind k>
-struct target_type_impl<
-  Source,
-  k,
-  std::enable_if_t<cudf::is_fixed_point<Source>() && (k == aggregation::SUM)>> {
+template <cudf::concepts::fixed_point Source, aggregation::Kind k>
+  requires(k == aggregation::SUM)
+struct target_type_impl<Source, k> {
   using type = Source;
 };
 
 // Summing/Multiplying float/doubles, use same type accumulator
-template <typename Source, aggregation::Kind k>
-  requires(std::is_floating_point_v<Source> && is_sum_product_agg(k))
+template <cuda::std::floating_point Source, aggregation::Kind k>
+  requires(is_sum_product_agg(k))
 struct target_type_impl<Source, k> {
   using type = Source;
 };
 
 // Summing duration types, use same type accumulator
-template <typename Source, aggregation::Kind k>
-struct target_type_impl<Source,
-                        k,
-                        std::enable_if_t<is_duration<Source>() && (k == aggregation::SUM)>> {
+template <cudf::concepts::duration Source, aggregation::Kind k>
+  requires(k == aggregation::SUM)
+struct target_type_impl<Source, k> {
   using type = Source;
 };
 
@@ -938,8 +1054,7 @@ struct target_type_impl<Source,
  */
 template <typename Source>
 concept sum_overflow_supported =
-  (cudf::is_integral_not_bool<Source>() && cudf::is_signed<Source>()) ||
-  cudf::is_fixed_point<Source>();
+  cuda::std::signed_integral<Source> or cudf::concepts::fixed_point<Source>;
 
 // SUM_OVERFLOW outputs a struct {sum: Source, overflow: bool} where the sum matches the input
 // type
@@ -1044,15 +1159,13 @@ struct target_type_impl<Source, aggregation::LAG> {
 };
 
 // Always use list for MERGE_LISTS
-template <typename Source>
-  requires cuda::std::is_same_v<Source, cudf::list_view>
+template <cudf::concepts::list_view Source>
 struct target_type_impl<Source, aggregation::MERGE_LISTS> {
   using type = list_view;
 };
 
 // Always use list for MERGE_SETS
-template <typename Source>
-  requires cuda::std::is_same_v<Source, cudf::list_view>
+template <cudf::concepts::list_view Source>
 struct target_type_impl<Source, aggregation::MERGE_SETS> {
   using type = list_view;
 };
@@ -1083,19 +1196,16 @@ struct target_type_impl<SourceType, aggregation::CORRELATION> {
 
 // Always use numeric types for TDIGEST
 template <typename Source>
-struct target_type_impl<Source,
-                        aggregation::TDIGEST,
-                        std::enable_if_t<(is_numeric<Source>() || is_fixed_point<Source>())>> {
+  requires(cudf::concepts::arithmetic<Source> or cudf::concepts::fixed_point<Source>)
+struct target_type_impl<Source, aggregation::TDIGEST> {
   using type = struct_view;
 };
 
 // TDIGEST_MERGE. The root column type for a tdigest column is a list_view. Strictly
 // speaking, this check is not sufficient to guarantee we are actually being given a
 // real tdigest column, but we will do further verification inside the aggregation code.
-template <typename Source>
-struct target_type_impl<Source,
-                        aggregation::MERGE_TDIGEST,
-                        std::enable_if_t<std::is_same_v<Source, cudf::struct_view>>> {
+template <cudf::concepts::struct_view Source>
+struct target_type_impl<Source, aggregation::MERGE_TDIGEST> {
   using type = struct_view;
 };
 
@@ -1106,16 +1216,13 @@ struct target_type_impl<SourceType, aggregation::HOST_UDF> {
 };
 
 // BITWISE_AGG returns the same type as input for integral types.
-template <typename Source>
-struct target_type_impl<Source,
-                        aggregation::BITWISE_AGG,
-                        std::enable_if_t<std::is_integral_v<Source>>> {
+template <cuda::std::integral Source>
+struct target_type_impl<Source, aggregation::BITWISE_AGG> {
   using type = Source;
 };
 
 // TOP_K returns a list_view
-template <typename Source>
-  requires(cudf::is_relationally_comparable<Source, Source>())
+template <cuda::std::totally_ordered Source>
 struct target_type_impl<Source, aggregation::TOP_K> {
   using type = list_view;
 };

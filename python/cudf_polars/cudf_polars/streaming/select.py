@@ -11,14 +11,16 @@ from typing import TYPE_CHECKING
 import polars as pl
 
 from cudf_polars.dsl import expr
-from cudf_polars.dsl.expr import Col, Len
+from cudf_polars.dsl.expr import Col, GroupedWindow, Len
 from cudf_polars.dsl.ir import Empty, HConcat, HStack, Projection, Scan, Select, Union
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.dsl.utils.naming import unique_names
 from cudf_polars.streaming.base import PartitionInfo
 from cudf_polars.streaming.dispatch import lower_ir_node
 from cudf_polars.streaming.expressions import (
+    align_hconcat_inputs,
     decompose_expr_graph,
+    hconcat_streaming_safe,
     make_expr_decomposer,
 )
 from cudf_polars.streaming.io import StreamingScan
@@ -26,7 +28,6 @@ from cudf_polars.streaming.over import _fuse_over_nodes
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.utils import (
     _contains_unsupported_fill_strategy,
-    _dynamic_planning_on,
     _lower_ir_fallback,
 )
 
@@ -150,12 +151,16 @@ def decompose_select(
         config_options,
         name_generator,
     )
+    hconcat_shapes = []
     for ne in select_ir.exprs:
         # Decompose this partial expression
-        new_ne, partial_input_ir, _partition_info = decompose_expr_graph(
-            ne,
-            mapper=shared_mapper,
-        )
+        (
+            new_ne,
+            partial_input_ir,
+            _partition_info,
+            hconcat_shape,
+        ) = decompose_expr_graph(ne, mapper=shared_mapper)
+        hconcat_shapes.append(hconcat_shape)
         pi = _partition_info[partial_input_ir]
         partial_input_ir = Select(
             {ne.name: ne.value.dtype},
@@ -166,23 +171,34 @@ def decompose_select(
         _partition_info[partial_input_ir] = pi
         partition_info.update(_partition_info)
         selections.append(partial_input_ir)
+    streaming_safe = hconcat_streaming_safe(hconcat_shapes)
 
     # Concatenate partial selections
-    new_ir: Select | HConcat
+    new_ir: IR
     selections, partition_info = _fuse_over_nodes(selections, partition_info)
     selections, partition_info = _fuse_simple_reductions(
         selections,
         partition_info,
+        config_options,
+        streaming_safe=streaming_safe,
     )
     if len(selections) > 1:
+        aligned_selections = align_hconcat_inputs(
+            selections,
+            partition_info,
+            config_options,
+            streaming_safe=streaming_safe,
+        )
         new_ir = HConcat(
             select_ir.schema,
             True,  # noqa: FBT003
             False,  # noqa: FBT003
-            *selections,
+            streaming_safe,
+            *aligned_selections,
         )
         partition_info[new_ir] = PartitionInfo(
-            count=max(partition_info[c].count for c in selections)
+            count=max(partition_info[c].count for c in aligned_selections),
+            compact=all(partition_info[c].compact for c in aligned_selections),
         )
     else:
         new_ir = selections[0]
@@ -193,6 +209,9 @@ def decompose_select(
 def _fuse_simple_reductions(
     decomposed_select_irs: Sequence[Select],
     pi: MutableMapping[IR, PartitionInfo],
+    config_options: ConfigOptions,
+    *,
+    streaming_safe: bool,
 ) -> tuple[list[Select], MutableMapping[IR, PartitionInfo]]:
     """
     Fuse simple reductions that are part of the same Select node.
@@ -203,6 +222,11 @@ def _fuse_simple_reductions(
         The decomposed Select nodes.
     pi
         Partition information.
+    config_options
+        GPUEngine configuration options.
+    streaming_safe
+        Whether the original decomposed selections may be concatenated
+        partition-wise.
 
     Returns
     -------
@@ -251,9 +275,7 @@ def _fuse_simple_reductions(
 
         if (
             isinstance((select_b := select_c.children[0]), Select)
-            and pi[select_b].count == 1
             and isinstance(repartition := select_b.children[0], Repartition)
-            and pi[repartition].count == 1
             and isinstance(select_a := repartition.children[0], Select)
         ):
             # We have a simple reduction that may be
@@ -323,16 +345,18 @@ def _fuse_simple_reductions(
                 True,  # noqa: FBT003
                 root_ir,
             )
-            pi[fused_select_a] = PartitionInfo(count=pi[root_ir].count)
+            pi[fused_select_a] = PartitionInfo(
+                count=pi[root_ir].count, compact=pi[root_ir].compact
+            )
             fused_repartition = Repartition(fused_select_a_schema, fused_select_a)
-            pi[fused_repartition] = PartitionInfo(count=1)
+            pi[fused_repartition] = PartitionInfo(count=1, compact=True)
             fused_select_b = Select(
                 fused_select_b_schema,
                 fused_select_b_exprs,
                 True,  # noqa: FBT003
                 fused_repartition,
             )
-            pi[fused_select_b] = PartitionInfo(count=1)
+            pi[fused_select_b] = PartitionInfo(count=1, compact=True)
             new_decomposed_select_irs.append(fused_select_b)
         else:
             # Nothing to fuse for this group, but we still need to add the
@@ -346,18 +370,27 @@ def _fuse_simple_reductions(
     # the results and apply the final (fused) "c" selection,
     # otherwise we may mess up the ordering of the columns.
     if len(new_decomposed_select_irs) < len(decomposed_select_irs):
+        aligned_irs = align_hconcat_inputs(
+            new_decomposed_select_irs,
+            pi,
+            config_options,
+            streaming_safe=streaming_safe,
+        )
         # Compute schema from actual children (intermediate columns)
         hconcat_schema: Schema = {}
-        for ir in new_decomposed_select_irs:
+        for ir in aligned_irs:
             hconcat_schema |= ir.schema
         new_hconcat = HConcat(
             hconcat_schema,
             True,  # noqa: FBT003
             False,  # noqa: FBT003
-            *new_decomposed_select_irs,
+            streaming_safe,
+            *aligned_irs,
         )
-        count = max(pi[c].count for c in new_decomposed_select_irs)
-        pi[new_hconcat] = PartitionInfo(count=count)
+        count = max(pi[c].count for c in aligned_irs)
+        pi[new_hconcat] = PartitionInfo(
+            count=count, compact=all(pi[c].compact for c in aligned_irs)
+        )
 
         final_exprs = [
             expr.NamedExpr(ne.name, Col(already_projected[ne.name], ne.name))
@@ -371,7 +404,7 @@ def _fuse_simple_reductions(
             True,  # noqa: FBT003
             new_hconcat,
         )
-        pi[fused_select_c] = PartitionInfo(count=count)
+        pi[fused_select_c] = pi[new_hconcat]
         return [fused_select_c], pi
 
     return list(decomposed_select_irs), pi
@@ -399,19 +432,6 @@ def _(
     pi = partition_info[child]
 
     config_options = rec.state["config_options"]
-    single_partition = pi.count == 1 and not _dynamic_planning_on(config_options)
-
-    if not single_partition and _contains_unsupported_fill_strategy(
-        [e.value for e in ir.exprs]
-    ):
-        return _lower_ir_fallback(
-            ir,
-            rec,
-            msg=(
-                "fill_null with strategy other than 'zero' or 'one' is not supported "
-                "for multiple partitions; falling back to in-memory evaluation."
-            ),
-        )
 
     # Fast count optimization - reads parquet metadata only, works regardless of partitioning
     scan_child: Scan | None = None
@@ -430,23 +450,27 @@ def _(
             # Legacy task-engine case
             scan_child = child
 
-    if scan_child and scan_child.predicate is None and scan_child.typ == "parquet":
-        # Special Case: Fast count.
+    if (
+        scan_child
+        and scan_child.predicate is None
+        and scan_child.typ == "parquet"
         # We can't use prefetched file metadata here, because we're in lowering,
         # not execution, so we don't have an IRExecutionContext with the prefetched
         # file metadata yet. Hybrid scan requires prefetched file metadata,
         # so disable that as well.
-        count = Scan._get_parquet_row_count_from_metadata(
-            scan_child.paths,
-            scan_child.skip_rows,
-            scan_child.n_rows,
-            dataclasses.replace(
-                scan_child.parquet_options,
-                prefetch_file_metadata=False,
-                use_hybrid_scan=False,
-            ),
-            None,
+        and (
+            count := Select._count_parquet_rows(
+                scan_child,
+                dataclasses.replace(
+                    scan_child.parquet_options,
+                    prefetch_file_metadata=False,
+                    use_hybrid_scan=False,
+                ),
+            )
         )
+        is not None
+    ):
+        # Special Case: Fast count.
         dtype = ir.exprs[0].value.dtype
 
         lit_expr = expr.LiteralColumn(
@@ -465,15 +489,20 @@ def _(
             should_broadcast=True,
             df=input_ir,
         )
-        partition_info[input_ir] = partition_info[new_node] = PartitionInfo(count=1)
+        partition_info[input_ir] = partition_info[new_node] = PartitionInfo(
+            count=1, compact=True
+        )
         return new_node, partition_info
 
     if not any(
-        isinstance(expr, (Col, Len)) for expr in traversal([e.value for e in ir.exprs])
+        isinstance(expr, (Col, GroupedWindow, Len))
+        for expr in traversal([e.value for e in ir.exprs])
     ):
         # Special Case: Selection does not depend on any columns.
         new_node = ir.reconstruct([input_ir := Empty({})])
-        partition_info[input_ir] = partition_info[new_node] = PartitionInfo(count=1)
+        partition_info[input_ir] = partition_info[new_node] = PartitionInfo(
+            count=1, compact=True
+        )
         return new_node, partition_info
 
     # Check for non-pointwise expressions (e.g., aggregations)
@@ -482,7 +511,7 @@ def _(
     )
 
     # Decompose non-pointwise expressions
-    if has_non_pointwise and not single_partition:
+    if has_non_pointwise:
         # Special Case: Non-pointwise expressions requiring global aggregation.
         try:
             # Try decomposing the underlying expressions.
@@ -494,6 +523,15 @@ def _(
                 config_options,
             )
         except NotImplementedError:
+            if _contains_unsupported_fill_strategy([e.value for e in ir.exprs]):
+                return _lower_ir_fallback(
+                    ir,
+                    rec,
+                    msg=(
+                        "fill_null with strategy other than 'zero' or 'one' is not supported "
+                        "for multiple partitions; falling back to in-memory evaluation."
+                    ),
+                )
             return _lower_ir_fallback(
                 ir, rec, msg="This selection is not supported for multiple partitions."
             )

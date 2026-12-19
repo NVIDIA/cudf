@@ -16,7 +16,7 @@
 #include <cudf/table/table_device_view.cuh>
 
 #include <cub/block/block_reduce.cuh>
-#include <cub/util_device.cuh>
+#include <cub/util_ptx.cuh>
 
 namespace cudf {
 namespace detail {
@@ -457,7 +457,6 @@ CUDF_KERNEL void conditional_join_anti_semi(
                                                        join_shared_l,
                                                        join_output_l);
     }
-    if (found_match) break;
   }
 }
 

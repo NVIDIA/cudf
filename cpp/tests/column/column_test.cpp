@@ -7,6 +7,7 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 #include <cudf_test/type_list_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
@@ -17,6 +18,7 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/iterator.cuh>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/transform.hpp>
@@ -30,6 +32,7 @@
 
 #include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
 
 template <typename T>
@@ -37,15 +40,21 @@ struct TypedColumnTest : public cudf::test::BaseFixture {
   cudf::data_type type() { return cudf::data_type{cudf::type_to_id<T>()}; }
 
   TypedColumnTest(cuda::stream_ref stream = cudf::get_default_stream())
-    : data{_num_elements * sizeof(T), stream},
+    : data{stream,
+           cudf::get_current_device_resource_ref(),
+           _num_elements * sizeof(T),
+           cuda::no_init},
       mask{cudf::create_null_mask(_num_elements, cudf::mask_state::UNINITIALIZED, stream)}
   {
-    std::vector<char> h_data(std::max(data.size(), mask.size()));
+    std::vector<char> h_data(std::max(data.size(), mask.size() * sizeof(cudf::bitmask_type)));
     std::iota(h_data.begin(), h_data.end(), 0);
     CUDF_CUDA_TRY(
       cudaMemcpyAsync(data.data(), h_data.data(), data.size(), cudaMemcpyDefault, stream.get()));
-    CUDF_CUDA_TRY(
-      cudaMemcpyAsync(mask.data(), h_data.data(), mask.size(), cudaMemcpyDefault, stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(mask.data(),
+                                  h_data.data(),
+                                  mask.size() * sizeof(cudf::bitmask_type),
+                                  cudaMemcpyDefault,
+                                  stream.get()));
   }
 
   cudf::size_type num_elements() { return _num_elements; }
@@ -54,11 +63,13 @@ struct TypedColumnTest : public cudf::test::BaseFixture {
   std::default_random_engine generator{r()};
   std::uniform_int_distribution<cudf::size_type> distribution{200, 1000};
   cudf::size_type _num_elements{distribution(generator)};
-  rmm::device_buffer data{};
-  cuda::device_buffer<std::byte> mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
-  cuda::device_buffer<std::byte> all_valid_mask =
+  cuda::device_buffer<std::byte> data{cudf::get_default_stream(),
+                                      cudf::get_current_device_resource_ref()};
+  cuda::device_buffer<cudf::bitmask_type> mask =
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
+  cuda::device_buffer<cudf::bitmask_type> all_valid_mask =
     create_null_mask(num_elements(), cudf::mask_state::ALL_VALID);
-  cuda::device_buffer<std::byte> all_null_mask =
+  cuda::device_buffer<cudf::bitmask_type> all_null_mask =
     create_null_mask(num_elements(), cudf::mask_state::ALL_NULL);
 };
 
@@ -190,6 +201,68 @@ TYPED_TEST(TypedColumnTest, SetInvalidSizeNullMaskNonZeroNullCount)
     cudf::logic_error);
 }
 
+TYPED_TEST(TypedColumnTest, CopyNullMaskMemoryResources)
+{
+  auto harness      = cudf::test::memory_resource_test_harness{};
+  auto const stream = cudf::get_default_stream();
+  cudf::column col{this->type(),
+                   this->num_elements(),
+                   std::move(this->data),
+                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                   0};
+  {
+    auto current_scope = harness.fail_on_current_device_resource_use();
+    col.set_null_mask(this->all_null_mask, this->num_elements(), stream, harness.resources());
+    harness.synchronize(stream);
+  }
+  harness.expect_resource_usage(
+    this->all_null_mask.size() * sizeof(cudf::bitmask_type), {}, stream);
+  EXPECT_NE(col.view().null_mask(), this->all_null_mask.data());
+  EXPECT_EQ(col.null_count(), this->num_elements());
+}
+
+TYPED_TEST(TypedColumnTest, NullCountRangeMemoryResources)
+{
+  auto harness      = cudf::test::memory_resource_test_harness{};
+  auto const stream = cudf::get_default_stream();
+  cudf::column col{this->type(),
+                   this->num_elements(),
+                   std::move(this->data),
+                   std::move(this->all_null_mask),
+                   this->num_elements()};
+  auto const view = col.view();
+
+  auto const [null_count, has_nulls] = [&] {
+    auto current_scope = harness.fail_on_current_device_resource_use();
+    auto result        = std::pair{view.null_count(1, 3, stream, harness.resources()),
+                            view.has_nulls(1, 3, stream, harness.resources())};
+    harness.synchronize(stream);
+    return result;
+  }();
+  harness.expect_resource_usage(0,
+                                {cudf::test::output_allocation_expectation::EXACT,
+                                 cudf::test::temporary_allocation_expectation::SOME},
+                                stream);
+  EXPECT_EQ(null_count, 2);
+  EXPECT_TRUE(has_nulls);
+}
+
+TYPED_TEST(TypedColumnTest, MoveNullMask)
+{
+  cudf::column col{this->type(),
+                   this->num_elements(),
+                   std::move(this->data),
+                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                   0};
+  auto null_mask = cudf::create_null_mask(this->num_elements(), cudf::mask_state::ALL_NULL);
+  auto const original_mask = null_mask.data();
+
+  col.set_null_mask(std::move(null_mask), this->num_elements());
+
+  EXPECT_EQ(col.view().null_mask(), original_mask);
+  EXPECT_EQ(col.null_count(), this->num_elements());
+}
+
 TYPED_TEST(TypedColumnTest, SetNullCountEmptyMask)
 {
   cudf::column col{this->type(),
@@ -284,10 +357,9 @@ TYPED_TEST(TypedColumnTest, CopyDataAndMask)
   cudf::column col{
     this->type(),
     this->num_elements(),
-    rmm::device_buffer{this->data, cudf::get_default_stream()},
-    cudf::copy_bitmask(reinterpret_cast<cudf::bitmask_type const*>(this->all_valid_mask.data()),
-                       0,
-                       this->num_elements()),
+    cuda::device_buffer<std::byte>{
+      cudf::get_default_stream(), cudf::get_current_device_resource_ref(), this->data},
+    cudf::copy_bitmask(this->all_valid_mask.data(), 0, this->num_elements()),
     0};
   EXPECT_EQ(this->type(), col.type());
   EXPECT_TRUE(col.nullable());
@@ -300,10 +372,10 @@ TYPED_TEST(TypedColumnTest, CopyDataAndMask)
   // Verify deep copy
   cudf::column_view v = col;
   EXPECT_NE(v.head(), this->data.data());
-  EXPECT_NE(v.null_mask(),
-            reinterpret_cast<cudf::bitmask_type const*>(this->all_valid_mask.data()));
+  EXPECT_NE(v.null_mask(), this->all_valid_mask.data());
   CUDF_TEST_EXPECT_EQUAL_BUFFERS(v.head(), this->data.data(), this->data.size());
-  CUDF_TEST_EXPECT_EQUAL_BUFFERS(v.null_mask(), this->all_valid_mask.data(), this->mask.size());
+  CUDF_TEST_EXPECT_EQUAL_BUFFERS(
+    v.null_mask(), this->all_valid_mask.data(), this->mask.size() * sizeof(cudf::bitmask_type));
 }
 
 TYPED_TEST(TypedColumnTest, MoveDataAndMask)
@@ -398,13 +470,18 @@ TYPED_TEST(TypedColumnTest, MoveConstructorWithMask)
   EXPECT_EQ(original_mask, moved_to_view.null_mask());
 }
 
-TYPED_TEST(TypedColumnTest, DeviceUvectorConstructorNoMask)
+template <typename T>
+struct DeviceBufferColumnTest : TypedColumnTest<T> {};
+
+TYPED_TEST_SUITE(DeviceBufferColumnTest, cudf::test::FixedWidthTypesWithoutFixedPoint);
+
+TYPED_TEST(DeviceBufferColumnTest, DeviceBufferConstructorNoMask)
 {
-  auto data = cudf::device_span<TypeParam const>(static_cast<TypeParam*>(this->data.data()),
+  auto data = cudf::device_span<TypeParam const>(reinterpret_cast<TypeParam*>(this->data.data()),
                                                  this->num_elements());
 
-  auto original = cudf::detail::make_device_uvector_async(
-    data, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  auto original = cuda::device_buffer<TypeParam>(
+    cudf::get_default_stream(), cudf::get_current_device_resource_ref(), data);
   auto original_data = original.data();
   cudf::column moved_to{
     std::move(original), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0};
@@ -413,17 +490,22 @@ TYPED_TEST(TypedColumnTest, DeviceUvectorConstructorNoMask)
   // Verify move
   cudf::column_view moved_to_view = moved_to;
   EXPECT_EQ(original_data, moved_to_view.head());
+
+  auto contents = moved_to.release();
+  auto released = std::move(*contents.data).template as_type<TypeParam>();
+  EXPECT_EQ(original_data, released.data());
+  EXPECT_EQ(this->num_elements(), released.size());
 }
 
-TYPED_TEST(TypedColumnTest, DeviceUvectorConstructorWithMask)
+TYPED_TEST(DeviceBufferColumnTest, DeviceBufferConstructorWithMask)
 {
-  auto data = cudf::device_span<TypeParam const>(static_cast<TypeParam*>(this->data.data()),
+  auto data = cudf::device_span<TypeParam const>(reinterpret_cast<TypeParam*>(this->data.data()),
                                                  this->num_elements());
 
-  auto original = cudf::detail::make_device_uvector_async(
-    data, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  auto original = cuda::device_buffer<TypeParam>(
+    cudf::get_default_stream(), cudf::get_current_device_resource_ref(), data);
   auto original_data = original.data();
-  auto original_mask = reinterpret_cast<cudf::bitmask_type const*>(this->all_valid_mask.data());
+  auto original_mask = this->all_valid_mask.data();
   cudf::column moved_to{std::move(original), std::move(this->all_valid_mask), 0};
   verify_column_views(moved_to);
 
@@ -433,6 +515,21 @@ TYPED_TEST(TypedColumnTest, DeviceUvectorConstructorWithMask)
   EXPECT_EQ(original_mask, moved_to_view.null_mask());
 }
 
+TYPED_TEST(DeviceBufferColumnTest, FactoryBufferCanBeReinterpreted)
+{
+  auto col           = cudf::make_fixed_width_column(this->type(), this->num_elements());
+  auto const* data   = col->view().head();
+  auto copy          = std::make_unique<cudf::column>(*col);
+  auto copy_contents = copy->release();
+  auto copied_buffer = std::move(*copy_contents.data).template as_type<TypeParam>();
+  EXPECT_NE(data, copied_buffer.data());
+  EXPECT_EQ(this->num_elements(), copied_buffer.size());
+  auto contents = col->release();
+  auto released = std::move(*contents.data).template as_type<TypeParam>();
+  EXPECT_EQ(data, released.data());
+  EXPECT_EQ(this->num_elements(), released.size());
+}
+
 TYPED_TEST(TypedColumnTest, ConstructWithChildren)
 {
   std::vector<std::unique_ptr<cudf::column>> children;
@@ -440,26 +537,23 @@ TYPED_TEST(TypedColumnTest, ConstructWithChildren)
   children.emplace_back(std::make_unique<cudf::column>(
     cudf::data_type{cudf::type_id::INT8},
     42,
-    rmm::device_buffer{this->data, cudf::get_default_stream()},
-    cudf::copy_bitmask(reinterpret_cast<cudf::bitmask_type const*>(this->all_valid_mask.data()),
-                       0,
-                       this->num_elements()),
+    cuda::device_buffer<std::byte>{
+      cudf::get_default_stream(), cudf::get_current_device_resource_ref(), this->data},
+    cudf::copy_bitmask(this->all_valid_mask.data(), 0, this->num_elements()),
     0));
   children.emplace_back(std::make_unique<cudf::column>(
     cudf::data_type{cudf::type_id::FLOAT64},
     314,
-    rmm::device_buffer{this->data, cudf::get_default_stream()},
-    cudf::copy_bitmask(reinterpret_cast<cudf::bitmask_type const*>(this->all_valid_mask.data()),
-                       0,
-                       this->num_elements()),
+    cuda::device_buffer<std::byte>{
+      cudf::get_default_stream(), cudf::get_current_device_resource_ref(), this->data},
+    cudf::copy_bitmask(this->all_valid_mask.data(), 0, this->num_elements()),
     0));
   cudf::column col{
     this->type(),
     this->num_elements(),
-    rmm::device_buffer{this->data, cudf::get_default_stream()},
-    cudf::copy_bitmask(reinterpret_cast<cudf::bitmask_type const*>(this->all_valid_mask.data()),
-                       0,
-                       this->num_elements()),
+    cuda::device_buffer<std::byte>{
+      cudf::get_default_stream(), cudf::get_current_device_resource_ref(), this->data},
+    cudf::copy_bitmask(this->all_valid_mask.data(), 0, this->num_elements()),
     0,
     std::move(children)};
 
@@ -480,7 +574,7 @@ TYPED_TEST(TypedColumnTest, ReleaseNoChildren)
 
   cudf::column::contents contents = col.release();
   EXPECT_EQ(original_data, contents.data->data());
-  EXPECT_EQ(original_mask, reinterpret_cast<cudf::bitmask_type const*>(contents.null_mask->data()));
+  EXPECT_EQ(original_mask, contents.null_mask->data());
   EXPECT_EQ(0u, contents.children.size());
   EXPECT_EQ(0, col.size());
   EXPECT_EQ(0, col.null_count());
@@ -494,26 +588,23 @@ TYPED_TEST(TypedColumnTest, ReleaseWithChildren)
   children.emplace_back(std::make_unique<cudf::column>(
     this->type(),
     this->num_elements(),
-    rmm::device_buffer{this->data, cudf::get_default_stream()},
-    cudf::copy_bitmask(reinterpret_cast<cudf::bitmask_type const*>(this->all_valid_mask.data()),
-                       0,
-                       this->num_elements()),
+    cuda::device_buffer<std::byte>{
+      cudf::get_default_stream(), cudf::get_current_device_resource_ref(), this->data},
+    cudf::copy_bitmask(this->all_valid_mask.data(), 0, this->num_elements()),
     0));
   children.emplace_back(std::make_unique<cudf::column>(
     this->type(),
     this->num_elements(),
-    rmm::device_buffer{this->data, cudf::get_default_stream()},
-    cudf::copy_bitmask(reinterpret_cast<cudf::bitmask_type const*>(this->all_valid_mask.data()),
-                       0,
-                       this->num_elements()),
+    cuda::device_buffer<std::byte>{
+      cudf::get_default_stream(), cudf::get_current_device_resource_ref(), this->data},
+    cudf::copy_bitmask(this->all_valid_mask.data(), 0, this->num_elements()),
     0));
   cudf::column col{
     this->type(),
     this->num_elements(),
-    rmm::device_buffer{this->data, cudf::get_default_stream()},
-    cudf::copy_bitmask(reinterpret_cast<cudf::bitmask_type const*>(this->all_valid_mask.data()),
-                       0,
-                       this->num_elements()),
+    cuda::device_buffer<std::byte>{
+      cudf::get_default_stream(), cudf::get_current_device_resource_ref(), this->data},
+    cudf::copy_bitmask(this->all_valid_mask.data(), 0, this->num_elements()),
     0,
     std::move(children)};
 
@@ -522,7 +613,7 @@ TYPED_TEST(TypedColumnTest, ReleaseWithChildren)
 
   cudf::column::contents contents = col.release();
   EXPECT_EQ(original_data, contents.data->data());
-  EXPECT_EQ(original_mask, reinterpret_cast<cudf::bitmask_type const*>(contents.null_mask->data()));
+  EXPECT_EQ(original_mask, contents.null_mask->data());
   EXPECT_EQ(2u, contents.children.size());
   EXPECT_EQ(0, col.size());
   EXPECT_EQ(0, col.null_count());
@@ -591,7 +682,7 @@ TYPED_TEST(ListsColumnTest, ListsSlicedNonNestedEmpty)
   // Column of List<int>
   LCW list{{1, 2}, {}, {3, 4}, {8, 9}};
   // Column of 1 row, an empty List<int>
-  LCW expect{LCW{}};
+  LCW expect{{}};
 
   auto sliced = cudf::slice(list, {1, 2}).front();
   auto result = std::make_unique<cudf::column>(sliced);
@@ -605,9 +696,9 @@ TYPED_TEST(ListsColumnTest, ListsSlicedNestedEmpty)
   using FWCW_SZ = cudf::test::fixed_width_column_wrapper<cudf::size_type>;
 
   // Column of List<List<int>>, with incomplete hierarchy
-  LCW list{{LCW{1}, LCW{2}},
+  LCW list{{{1}, {2}},
            {},  // < ----------- empty List<List<int>>, slice this
-           {LCW{3}, LCW{4, 5}}};
+           {{3}, {4, 5}}};
 
   // Make 1-row column of type List<List<int>>, the row data contains 0 element.
   // Well-formed memory layout:
@@ -637,7 +728,7 @@ TYPED_TEST(ListsColumnTest, ListsSlicedZeroSliceLengthNested)
   using LCW = cudf::test::lists_column_wrapper<TypeParam>;
 
   // Column of List<List<int>>, with incomplete hierarchy
-  LCW list{{LCW{1}, LCW{2}}, {}, {LCW{3}, LCW{4, 5}}};
+  LCW list{{{1}, {2}}, {}, {{3}, {4, 5}}};
 
   auto expect = cudf::empty_like(list);
 
@@ -669,12 +760,9 @@ TYPED_TEST(ListsColumnTest, ListsSlicedColumnViewConstructorWithNulls)
 
   using LCW = cudf::test::lists_column_wrapper<TypeParam>;
 
-  cudf::test::lists_column_wrapper<TypeParam> list{
-    {{{{1, 2}, {3, 4}}, valids}, LCW{}, {{{5, 6, 7}, LCW{}, {8, 9}}, valids}, LCW{}, LCW{}},
-    valids};
+  LCW list{{{{{1, 2}, {3, 4}}, valids}, {}, {{{5, 6, 7}, {}, {8, 9}}, valids}, {}, {}}, valids};
 
-  cudf::test::lists_column_wrapper<TypeParam> expect{
-    {LCW{}, {{{5, 6, 7}, LCW{}, {8, 9}}, valids}, LCW{}, LCW{}}, expect_valids};
+  LCW expect{{{}, {{{5, 6, 7}, {}, {8, 9}}, valids}, {}, {}}, expect_valids};
 
   auto sliced = cudf::slice(list, {1, 5}).front();
   auto result = std::make_unique<cudf::column>(sliced);
@@ -704,7 +792,7 @@ TEST_F(RebindStreamColumnTest, RebindStreamPreservesNestedStructData)
   std::vector<int32_t> h_ints(static_cast<std::size_t>(num_rows));
   std::iota(h_ints.begin(), h_ints.end(), int32_t{0});
 
-  auto d_ints = cudf::detail::make_device_uvector_async(
+  auto d_ints = cudf::detail::make_device_buffer_async(
     h_ints, stream_a, cudf::get_current_device_resource_ref());
   auto null_mask = cudf::create_null_mask(num_rows, cudf::mask_state::ALL_VALID, stream_a);
 
@@ -735,6 +823,27 @@ TEST_F(RebindStreamColumnTest, RebindStreamPreservesNestedStructData)
   auto idempotent_rebound =
     cudf::rebind_stream(std::move(*idempotent_col), cudf::get_default_stream());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(idempotent_expected->view(), idempotent_rebound->view());
+}
+
+struct StructsColumnCopyTest : public cudf::test::BaseFixture {};
+
+// Copying a STRUCT slices each child to the parent's rows. A child that is already a slice must
+// keep the null count of its own rows, not that of the rows at the start of its null mask.
+TEST_F(StructsColumnCopyTest, ChildWithOffset)
+{
+  auto const values = cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i; });
+  // Nulls at rows 7, 9, 11, 13 and 15: four fall in rows [0, 14), five in rows [3, 17).
+  cudf::test::fixed_width_column_wrapper<int32_t> ints(
+    values, values + 20, cudf::test::iterators::nulls_at({7, 9, 11, 13, 15}));
+  auto const child = cudf::slice(ints, {3, 17}).front();
+  ASSERT_EQ(child.null_count(), 5);
+
+  auto const parent = cudf::column_view(
+    cudf::data_type{cudf::type_id::STRUCT}, child.size(), nullptr, nullptr, 0, 0, {child});
+  auto const copy = cudf::column(parent, cudf::get_default_stream());
+
+  EXPECT_EQ(copy.child(0).null_count(), 5);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(child, copy.child(0).view());
 }
 
 CUDF_TEST_PROGRAM_MAIN()

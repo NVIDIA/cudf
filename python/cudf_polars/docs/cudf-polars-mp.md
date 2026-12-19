@@ -387,7 +387,7 @@ Conceptually the system looks like this:
 
 `DaskEngine` is imported from `cudf_polars.engine.dask`. On construction it:
 
-1. If `dask_client` is `None`, creates a `distributed.LocalCluster` (one worker per visible GPU) and a `distributed.Client`
+1. If `dask_client` is `None`, creates a `distributed.SpecCluster` (one worker per visible GPU) and a `distributed.Client`
 2. Bootstraps a UCXX communicator across all workers
 
 `DaskEngine` is a `StreamingEngine` subclass (and therefore a `pl.GPUEngine`) that can be used directly or as a context manager.
@@ -412,6 +412,23 @@ The context manager yields a `DaskEngine` with:
 
 * `engine.nranks` — number of Dask workers at bootstrap time
 * `engine.gather_cluster_info()` — cluster diagnostics
+
+To configure the cluster (e.g. to disable the Dask dashboard) on the engine-owned scheduler,
+use the `scheduler_options` keyword:
+
+```python
+with DaskEngine(
+    scheduler_options={
+        "cls": "distributed.Scheduler",
+        "options": {"dashboard": False},
+    },
+) as engine:
+    ...
+```
+
+Both `DaskEngine` and `DaskEngine.from_options()` pass `scheduler_options` to
+`distributed.SpecCluster` as its `scheduler` specification.
+When you pass an existing `dask_client`, configure its scheduler separately.
 
 ### Dask lifecycle
 

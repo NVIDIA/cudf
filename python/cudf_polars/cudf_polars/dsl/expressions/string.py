@@ -12,8 +12,11 @@ from datetime import datetime
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from polars import Struct as pl_Struct  # noqa: TC002 (used in runtime cast())
-from polars.exceptions import InvalidOperationError
+from polars import (
+    String as pl_String,
+    Struct as pl_Struct,  # noqa: TC002 (used in runtime cast())
+)
+from polars.exceptions import InvalidOperationError, ShapeError
 
 import pylibcudf as plc
 
@@ -151,6 +154,10 @@ class StringFunction(Expr):
         ToInteger = auto()
         Uppercase = auto()
         ZFill = auto()
+        # Serialized plans carry these numbers, so new members go at the end
+        # to keep the numbers of existing ones unchanged.
+        FormatWithSpecs = auto()
+        FromCodePoint = auto()
 
         @classmethod
         def from_polars(cls, obj: polars._expr_nodes.StringFunction) -> Self:
@@ -261,6 +268,15 @@ class StringFunction(Expr):
                         self._invalid_regex = True
                     else:
                         self._regex_program = self._create_regex_program(pattern)
+        elif self.name is StringFunction.Name.ContainsAny:
+            patterns = self.children[1]
+            if patterns.dtype.id() != plc.TypeId.STRING and not (
+                isinstance(patterns, LiteralColumn)
+                and patterns.value.dtype == pl_String
+            ):
+                raise NotImplementedError(
+                    "contains_any requires string patterns or a literal list of strings"
+                )
         elif self.name is StringFunction.Name.EscapeRegex:
             self._regex_program = self._create_regex_program(self._ESCAPE_REGEX_PATTERN)
         elif self.name is StringFunction.Name.Extract:
@@ -443,17 +459,19 @@ class StringFunction(Expr):
                 ).astype(self.dtype, stream=df.stream)
                 for child in self.children
             ]
+            check_output_size = len(self.options) == 3 and self.options[2]
+            non_unit_sizes = [c.size for c in columns if c.size != 1]
+            if check_output_size and len(set(non_unit_sizes)) > 1:
+                raise ShapeError("format operands have mismatched lengths")
             if len(columns) == 1:
                 return columns[0]
-
-            non_unit_sizes = [c.size for c in columns if c.size != 1]
             broadcasted = broadcast(
                 *columns,
                 target_length=max(non_unit_sizes) if non_unit_sizes else None,
                 stream=df.stream,
             )
 
-            delimiter, ignore_nulls = self.options
+            delimiter, ignore_nulls = self.options[:2]
 
             return Column(
                 plc.strings.combine.concatenate(

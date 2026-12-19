@@ -15,7 +15,7 @@ from report import parse_time
 IDENTIFIER = re.compile(
     r"\b(?:[A-Z][a-z]+[A-Z]\w*|[a-z]+[A-Z]\w*|[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+)\b"
 )
-# Package names and ubiquitous container types identify the component, not expertise.
+# Package and container names are too broad to establish topic expertise.
 GENERIC = {
     "cudf",
     "cudf_polars",
@@ -23,6 +23,7 @@ GENERIC = {
     "cupy",
     "numpy",
     "pandas",
+    "pyarrow",
     "polars",
     "dataframe",
     "series",
@@ -300,6 +301,24 @@ class RoutingEvidence:
                         },
                     )
         return (best[1] if best else None), unavailable
+
+    def native_implementation_path(self, number):
+        files = self.get(
+            f"{self.root}/pulls/{number}/files?per_page=30", "changed_files"
+        )
+        # A truncated file list cannot rule out changes in another component.
+        if not files or len(files) >= 30:
+            return None
+        paths = [
+            file["filename"]
+            for file in files
+            if not set(file["filename"].split("/")) & {"test", "tests"}
+        ]
+        if paths and all(
+            path.startswith(("cpp/src/", "cpp/include/")) for path in paths
+        ):
+            return paths[0]
+        return None
 
     def parent(self, issue):
         text = issue.get("body") or ""

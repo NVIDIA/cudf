@@ -184,3 +184,37 @@ def test_categorical_index():
         pdf.index.codes,
         gdf2.index.codes.astype(pdf.index.codes.dtype).to_numpy(),
     )
+
+
+@ignore_inplace_warning("DataFrame.set_index")
+@pytest.mark.parametrize("inplace", [True, False])
+def test_set_index_repeated_column(inplace):
+    expected = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+    actual = cudf.from_pandas(expected)
+    result = actual.set_index(["a", "a"], inplace=inplace)
+    assert_eq(expected.set_index(["a", "a"]), actual if inplace else result)
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        (2**63, 2**63 + 1),
+        (-(2**63), -(2**63) - 2, -1),
+        (-(2**63), 2**63, 2**64 - 1),
+    ],
+)
+def test_set_index_range_overflow(bounds):
+    index = cudf.RangeIndex(*bounds)
+    frame = cudf.DataFrame({"a": range(len(index))})
+    with pytest.raises(OverflowError):
+        frame.set_index(index)
+
+
+@pytest.mark.parametrize("values", [[], [5], [5, 7, 9]])
+def test_set_index_preserves_explicit_range(values):
+    expected = pd.DataFrame({"value": values})
+    index = pd.RangeIndex(5, 5 + 2 * len(values), 2, name="key")
+    result = cudf.from_pandas(expected).set_index(cudf.from_pandas(index))
+    pd.testing.assert_index_equal(
+        expected.set_index(index).index, result.index.to_pandas(), exact=True
+    )

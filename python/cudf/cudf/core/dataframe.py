@@ -3835,9 +3835,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 value = value.reindex(self.index)
             value = dict(value.items())
         elif isinstance(value, Mapping):
-            # Align value.indexes to self.index
+            # A mapping fills each column as a Series, including the
+            # Series dtype promotion and warning rules.
             value = {
-                key: value.reindex(self.index)
+                key: value.reindex(self.index)._column
                 if isinstance(value, Series)
                 else value
                 for key, value in value.items()

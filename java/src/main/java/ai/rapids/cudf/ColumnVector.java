@@ -808,9 +808,9 @@ public final class ColumnVector extends ColumnView {
    * Double.POSITIVE_INFINITY => "Inf" instead of "INFINITY"
    * Double.NEGATIVE_INFINITY => "-Inf" instead of "-INFINITY"
    *
-   * If {@code type} is this column's type and {@code mr} is {@link MemoryResources#CURRENT}, this
-   * column is returned with its reference count incremented. With any other {@code mr}, the result
-   * is a copy allocated from its output resource.
+   * If {@code type} is this column's type, {@code stream} is {@link Cuda#DEFAULT_STREAM}, and
+   * {@code mr.getOutput()} is null, this column is returned with its reference count incremented.
+   * Otherwise, the result is a copy allocated on {@code stream} from {@code mr}'s output resource.
    *
    * @param type type of the resulting ColumnVector
    * @param stream CUDA stream used for device memory operations and kernel launches
@@ -819,7 +819,9 @@ public final class ColumnVector extends ColumnView {
    */
   @Override
   public ColumnVector castTo(DType type, Cuda.Stream stream, MemoryResources mr) {
-    if (this.type.equals(type) && mr == MemoryResources.CURRENT) {
+    if (this.type.equals(type)
+        && stream.getStream() == Cuda.DEFAULT_STREAM.getStream()
+        && mr.getOutput() == null) {
       // Optimization
       return incRefCount();
     }

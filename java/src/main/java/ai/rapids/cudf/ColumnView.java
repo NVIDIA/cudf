@@ -1371,7 +1371,9 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   }
 
   /**
-   * Multiple different unary operations. The output is the same type as input.
+   * Multiple different unary operations. The output type depends on the operation (for example,
+   * {@link UnaryOp#BIT_COUNT} returns {@link DType#INT32} and {@link UnaryOp#NOT} returns
+   * {@link DType#BOOL8}).
    * @param op      the operation to perform
    * @return the result
    */
@@ -1380,7 +1382,9 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   }
 
   /**
-   * Multiple different unary operations. The output is the same type as input.
+   * Multiple different unary operations. The output type depends on the operation (for example,
+   * {@link UnaryOp#BIT_COUNT} returns {@link DType#INT32} and {@link UnaryOp#NOT} returns
+   * {@link DType#BOOL8}).
    * @param op      the operation to perform
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr device memory resources for the returned column and for temporary allocations
@@ -1648,30 +1652,47 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   }
 
   private ColumnVector logBase(int base, Cuda.Stream stream, MemoryResources mr) {
+    if (stream.getStream() == Cuda.DEFAULT_STREAM.getStream()) {
+      try (Scalar baseScalar = Scalar.fromInt(base)) {
+        return binaryOp(BinaryOp.LOG_BASE, baseScalar, getType(), stream, mr);
+      }
+    }
     // The base scalar is written and freed on the default stream, so order it with stream.
-    try (Scalar baseScalar = Scalar.fromInt(base);
-         Cuda.Event event = new Cuda.Event()) {
-      event.record(Cuda.DEFAULT_STREAM);
-      stream.waitOn(event);
-      ColumnVector result = null;
-      try {
-        result = binaryOp(BinaryOp.LOG_BASE, baseScalar, getType(), stream, mr);
-      } finally {
+    ColumnVector result = null;
+    try {
+      try (Scalar baseScalar = Scalar.fromInt(base);
+           Cuda.Event event = new Cuda.Event()) {
+        event.record(Cuda.DEFAULT_STREAM);
+        stream.waitOn(event);
+        Throwable primary = null;
         try {
-          event.record(stream);
-          Cuda.DEFAULT_STREAM.waitOn(event);
+          result = binaryOp(BinaryOp.LOG_BASE, baseScalar, getType(), stream, mr);
         } catch (Throwable t) {
-          if (result != null) {
+          primary = t;
+          throw t;
+        } finally {
+          try {
+            event.record(stream);
+            Cuda.DEFAULT_STREAM.waitOn(event);
+          } catch (Throwable handoffError) {
             try {
-              result.close();
-            } catch (Throwable s) {
-              t.addSuppressed(s);
+              // Ensure stream finishes reading baseScalar before try-with-resources closes it.
+              stream.sync();
+            } catch (Throwable syncError) {
+              handoffError.addSuppressed(syncError);
+            }
+            if (primary != null) {
+              primary.addSuppressed(handoffError);
+            } else {
+              throw handoffError;
             }
           }
-          throw t;
         }
       }
       return result;
+    } catch (Throwable t) {
+      CleanupHelpers.closeAndSuppress(result, t);
+      throw t;
     }
   }
 

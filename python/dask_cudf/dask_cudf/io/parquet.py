@@ -365,14 +365,28 @@ class CudfReadParquetPyarrowFS(ReadParquetPyarrowFS):
         # Note that ReadParquetPyarrowFS does NOT support this yet anyway.
         return df
 
+    @staticmethod
+    def _fragment_to_cudf_dataframe(
+        fragment_wrapper, filters, columns, schema
+    ):
+        # - `_fragments_to_cudf_dataframe`, which does the read, expects the
+        #   name `fragment_wrappers` (plural. Can be a list).
+        # - `_filtered_task` passes the fragment under the name
+        #   `fragment_wrapper` (singular) since dask's `FusedParquetIO._task`
+        #   needs it.
+        return CudfReadParquetPyarrowFS._fragments_to_cudf_dataframe(
+            fragment_wrapper, filters, columns, schema
+        )
+
     @functools.cached_property
     def _use_device_io(self):
         from dask.dataframe.io.utils import _is_local_fs
 
         # Use host for remote filesystem only
-        # (Unless we are using kvikio-S3)
+        # (Unless we are using kvikio-S3 or kvikio-Azure)
         return _is_local_fs(self.fs) or (
-            self.fs.type_name == "s3" and cudf.get_option("kvikio_remote_io")
+            self.fs.type_name in ("s3", "abfs")
+            and cudf.get_option("kvikio_remote_io")
         )
 
     def _filtered_task(self, name, index: int):
@@ -384,7 +398,7 @@ class CudfReadParquetPyarrowFS(ReadParquetPyarrowFS):
 
         frag_to_table = self._fragment_to_table
         if self._use_device_io:
-            frag_to_table = self._fragments_to_cudf_dataframe
+            frag_to_table = self._fragment_to_cudf_dataframe
 
         return Task(
             name,

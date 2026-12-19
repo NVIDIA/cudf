@@ -46,6 +46,7 @@ cudf = "dask_cudf.backends:CudfBackendEntrypoint"
 
 [project.optional-dependencies]
 test = [
+    "adlfs",
     "boto3>=1.21.21",
     "dask-cuda==27.2.*,>=0.0.0a0",
     "pytest-cov",

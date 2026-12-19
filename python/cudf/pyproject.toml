@@ -45,6 +45,7 @@ classifiers = [
 
 [project.optional-dependencies]
 test = [
+    "adlfs",
     "boto3>=1.21.21",
     "cramjam",
     "cuda-core[cu13]>=1.0,<2",

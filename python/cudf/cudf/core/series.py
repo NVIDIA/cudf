@@ -27,6 +27,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils
+from cudf.core._internals.affixes import _add_affix_to_index
 from cudf.core.accessors import (
     CategoricalAccessor,
     ListMethods,
@@ -3808,20 +3809,22 @@ class Series(SingleColumnFrame, IndexedFrame):
     @_performance_tracking
     def add_prefix(self, prefix, axis=None):
         if axis is not None:
-            self._get_axis_from_axis_arg(axis)
+            self._get_axis_from_axis_arg(0 if axis == "rows" else axis)
         return Series._from_data(
             data=self._data.copy(deep=False),
-            index=prefix + self.index.astype(str),
+            index=_add_affix_to_index(self.index, prefix, prefix=True),
+            name=self.name,
             attrs=self.attrs,
         )
 
     @_performance_tracking
     def add_suffix(self, suffix, axis=None):
         if axis is not None:
-            self._get_axis_from_axis_arg(axis)
+            self._get_axis_from_axis_arg(0 if axis == "rows" else axis)
         return Series._from_data(
             data=self._data.copy(deep=False),
-            index=self.index.astype(str) + suffix,
+            index=_add_affix_to_index(self.index, suffix, prefix=False),
+            name=self.name,
             attrs=self.attrs,
         )
 

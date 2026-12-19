@@ -52,6 +52,10 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._internals.affixes import (
+    _add_affix_to_columns,
+    _add_affix_to_index,
+)
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -4434,48 +4438,38 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
     @_performance_tracking
     def add_prefix(self, prefix, axis=None):
-        axis = 1 if axis is None else self._get_axis_from_axis_arg(axis)
+        if axis is None or axis in (1, "columns"):
+            axis = 1
+        elif axis == "rows":
+            axis = 0
+        else:
+            axis = self._get_axis_from_axis_arg(axis)
+
         out = self.copy(deep=False)
         if axis == 0:
-            index = self.index
-            if isinstance(index, MultiIndex):
-                out.index = MultiIndex.from_arrays(
-                    [
-                        prefix
-                        + index.get_level_values(
-                            index._column_names[i]
-                        ).astype(str)
-                        for i in range(index.nlevels)
-                    ],
-                    names=index.names,
-                )
-            else:
-                out.index = prefix + index.astype(str)
+            out.index = _add_affix_to_index(self.index, prefix, prefix=True)
         else:
-            out.columns = [prefix + col_name for col_name in self._column_names]
+            out.columns = _add_affix_to_columns(
+                self._data.to_pandas_index, prefix, prefix=True
+            )
         return out
 
     @_performance_tracking
     def add_suffix(self, suffix, axis=None):
-        axis = 1 if axis is None else self._get_axis_from_axis_arg(axis)
+        if axis is None or axis in (1, "columns"):
+            axis = 1
+        elif axis == "rows":
+            axis = 0
+        else:
+            axis = self._get_axis_from_axis_arg(axis)
+
         out = self.copy(deep=False)
         if axis == 0:
-            index = self.index
-            if isinstance(index, MultiIndex):
-                out.index = MultiIndex.from_arrays(
-                    [
-                        index.get_level_values(
-                            index._column_names[i]
-                        ).astype(str)
-                        + suffix
-                        for i in range(index.nlevels)
-                    ],
-                    names=index.names,
-                )
-            else:
-                out.index = index.astype(str) + suffix
+            out.index = _add_affix_to_index(self.index, suffix, prefix=False)
         else:
-            out.columns = [col_name + suffix for col_name in self._column_names]
+            out.columns = _add_affix_to_columns(
+                self._data.to_pandas_index, suffix, prefix=False
+            )
         return out
 
     @_performance_tracking

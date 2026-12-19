@@ -483,6 +483,7 @@
         "reductions/list_rank_test.cpp",
         "reductions/minmax_nan_tests.cpp",
         "reductions/rank_tests.cpp",
+        "reductions/reduce_lto.cpp",
         "reductions/reduction_tests.cpp",
         "reductions/reduce_lto.cpp",
         "reductions/scan_tests.cpp",

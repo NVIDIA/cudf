@@ -281,6 +281,13 @@ index : bool, default None
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.
+    With ``engine="cudf"`` and ``index=None``, signed integer keys are written
+    as a column. Use ``index=True`` to retain other labels, including
+    explicit ranges. Use ``index=False`` for data-only exports or to extend
+    a dataset that omitted the index. When mixing explicit ranges and
+    signed keys in one partition, use ``index=False`` on every write or
+    ``index=True`` with matching names and storage types. Mixing layouts
+    can make a partition unreadable.
     For remote filesystems, partition files are built in host memory and
     uploaded concurrently.
 partition_file_name : str, optional, default None

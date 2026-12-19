@@ -1668,6 +1668,14 @@ def to_parquet(
                     )
 
         if partition_cols:
+            # Grouping drops the index unless explicitly preserved. Keep the
+            # same schema for evenly and unevenly spaced signed keys.
+            if (
+                index is None
+                and not isinstance(df.index, RangeIndex)
+                and df.index.dtype.kind == "i"
+            ):
+                index = True
             if metadata_file_path is not None:
                 warnings.warn(
                     "metadata_file_path will be ignored/overwritten when "

@@ -218,6 +218,17 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return an array of child column views
    */
   public final ColumnView[] getChildColumnViews() {
+    return getChildColumnViews(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Returns the child column views for this view.
+   * Please note that it is the responsibility of the caller to close these views.
+   * @param stream CUDA stream used for non-empty null validation if enabled
+   * @param mr device memory resources (temporary resource is used for validation if enabled)
+   * @return an array of child column views
+   */
+  public final ColumnView[] getChildColumnViews(Cuda.Stream stream, MemoryResources mr) {
     int numChildren = getNumChildren();
     if (!getType().isNestedType()) {
       return null;
@@ -225,7 +236,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     ColumnView[] views = new ColumnView[numChildren];
     try {
       for (int i = 0; i < numChildren; i++) {
-        views[i] = getChildColumnView(i);
+        views[i] = getChildColumnView(i, stream, mr);
       }
       return views;
     } catch(Throwable t) {
@@ -245,13 +256,26 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return a column view
    */
   public final ColumnView getChildColumnView(int childIndex) {
+    return getChildColumnView(childIndex, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Returns the child column view at a given index.
+   * Please note that it is the responsibility of the caller to close this view.
+   * @param childIndex the index of the child
+   * @param stream CUDA stream used for non-empty null validation if enabled
+   * @param mr device memory resources (temporary resource is used for validation if enabled)
+   * @return a column view
+   */
+  public final ColumnView getChildColumnView(int childIndex, Cuda.Stream stream,
+      MemoryResources mr) {
     int numChildren = getNumChildren();
     assert childIndex < numChildren : "children index should be less than " + numChildren;
     if (!getType().isNestedType()) {
       return null;
     }
     long childColumnView = ColumnView.getChildCvPointer(viewHandle, childIndex);
-    return new ColumnView(childColumnView);
+    return new ColumnView(childColumnView, stream, mr);
   }
 
   /**
@@ -271,7 +295,18 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    *            else return the data device buffer
    */
   public final BaseDeviceMemoryBuffer getData() {
-    return getDataBuffer(viewHandle);
+    return getData(Cuda.DEFAULT_STREAM);
+  }
+
+  /**
+   * Gets the data buffer for the current column view (viewHandle) on {@code stream}.
+   * If the type is LIST, STRUCT it returns null.
+   * @param stream CUDA stream used for device memory reads (e.g., string character length)
+   * @return    If the type is LIST, STRUCT or data buffer is empty it returns null,
+   *            else return the data device buffer
+   */
+  public final BaseDeviceMemoryBuffer getData(Cuda.Stream stream) {
+    return getDataBuffer(viewHandle, stream);
   }
 
   public final BaseDeviceMemoryBuffer getOffsets() {
@@ -310,7 +345,15 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * Returns the amount of device memory used.
    */
   public long getDeviceMemorySize() {
-    return getDeviceMemorySize(getNativeView(), false);
+    return getDeviceMemorySize(Cuda.DEFAULT_STREAM);
+  }
+
+  /**
+   * Returns the amount of device memory used, reading device metadata on {@code stream}.
+   * @param stream CUDA stream used for device memory reads (e.g., string character length)
+   */
+  public long getDeviceMemorySize(Cuda.Stream stream) {
+    return getDeviceMemorySize(getNativeView(), false, stream.getStream());
   }
 
   @Override
@@ -5080,11 +5123,16 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   /////////////////////////////////////////////////////////////////////////////
 
   static DeviceMemoryBufferView getDataBuffer(long viewHandle) {
-    long address = getNativeDataAddress(viewHandle);
+    return getDataBuffer(viewHandle, Cuda.DEFAULT_STREAM);
+  }
+
+  static DeviceMemoryBufferView getDataBuffer(long viewHandle, Cuda.Stream stream) {
+    long streamHandle = stream.getStream();
+    long address = getNativeDataAddress(viewHandle, streamHandle);
     if (address == 0) {
       return null;
     }
-    long length = getNativeDataLength(viewHandle);
+    long length = getNativeDataLength(viewHandle, streamHandle);
     return new DeviceMemoryBufferView(address, length);
   }
 
@@ -5817,8 +5865,10 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   static native void deleteColumnView(long viewHandle) throws CudfException;
 
-  private static native long getNativeDataAddress(long viewHandle) throws CudfException;
-  private static native long getNativeDataLength(long viewHandle) throws CudfException;
+  private static native long getNativeDataAddress(long viewHandle, long stream)
+      throws CudfException;
+  private static native long getNativeDataLength(long viewHandle, long stream)
+      throws CudfException;
 
   private static native long getNativeOffsetsAddress(long viewHandle) throws CudfException;
   private static native long getNativeOffsetsLength(long viewHandle) throws CudfException;
@@ -5837,7 +5887,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   static native int getNativeNumChildren(long viewHandle) throws CudfException;
 
   // calculate the amount of device memory used by this column including any child columns
-  static native long getDeviceMemorySize(long viewHandle, boolean shouldPadForCpu) throws CudfException;
+  static native long getDeviceMemorySize(long viewHandle, boolean shouldPadForCpu, long stream)
+      throws CudfException;
 
   static native long copyColumnViewToCV(long viewHandle) throws CudfException;
 
@@ -6212,7 +6263,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * queued.
    */
   private static PendingHostCopy allocateHostCopyTree(
-      ColumnView cv, HostMemoryAllocator hostMemoryAllocator, boolean isRoot) {
+      ColumnView cv, Cuda.Stream stream, HostMemoryAllocator hostMemoryAllocator, boolean isRoot) {
     if (cv == null) {
       return null;
     }
@@ -6226,7 +6277,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       node.devValid = cv.getValid();
       node.devOffsets = cv.getOffsets();
       if (!isRoot || !type.isNestedType()) {
-        node.devData = cv.getData();
+        node.devData = cv.getData(stream);
       }
       if (isRoot && !type.isNestedType()) {
         if (node.devValid != null) {
@@ -6252,8 +6303,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
         int numChildren = cv.getNumChildren();
         node.children = new ArrayList<>(numChildren);
         for (int i = 0; i < numChildren; i++) {
-          try (ColumnView childDevPtr = cv.getChildColumnView(i)) {
-            node.children.add(allocateHostCopyTree(childDevPtr, hostMemoryAllocator, false));
+          try (ColumnView childDevPtr = cv.getChildColumnView(i, stream, MemoryResources.CURRENT)) {
+            node.children.add(allocateHostCopyTree(childDevPtr, stream, hostMemoryAllocator, false));
           }
         }
       }
@@ -6367,7 +6418,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   public HostColumnVector copyToHostAsync(Cuda.Stream stream,
                                           HostMemoryAllocator hostMemoryAllocator) {
     try (NvtxRange toHost = new NvtxRange("toHostAsync", NvtxColor.BLUE)) {
-      PendingHostCopy root = allocateHostCopyTree(this, hostMemoryAllocator, true);
+      PendingHostCopy root = allocateHostCopyTree(this, stream, hostMemoryAllocator, true);
       Throwable primary = null;
       try {
         queueCopies(root, stream, true);
@@ -6400,7 +6451,16 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * the alignment that the CPU requires.
    */
   public long getHostBytesRequired() {
-    return getDeviceMemorySize(getNativeView(), true);
+    return getHostBytesRequired(Cuda.DEFAULT_STREAM);
+  }
+
+  /**
+   * Calculate the total space required to copy the data to the host, reading device metadata on
+   * {@code stream}. This should be padded to the alignment that the CPU requires.
+   * @param stream CUDA stream used for device memory reads (e.g., string character length)
+   */
+  public long getHostBytesRequired(Cuda.Stream stream) {
+    return getDeviceMemorySize(getNativeView(), true, stream.getStream());
   }
 
   /**

@@ -93,7 +93,9 @@ std::size_t pad_size(std::size_t size, bool const should_pad_for_cpu)
   }
 }
 
-std::size_t calc_device_memory_size(cudf::column_view const& view, bool const pad_for_cpu)
+std::size_t calc_device_memory_size(cudf::column_view const& view,
+                                    bool const pad_for_cpu,
+                                    cuda::stream_ref stream)
 {
   std::size_t total = 0;
   auto row_count    = view.size();
@@ -107,14 +109,14 @@ std::size_t calc_device_memory_size(cudf::column_view const& view, bool const pa
     total += pad_size(cudf::size_of(dtype) * view.size(), pad_for_cpu);
   } else if (dtype.id() == cudf::type_id::STRING) {
     auto scv = cudf::strings_column_view(view);
-    total += pad_size(scv.chars_size(cudf::get_default_stream()), pad_for_cpu);
+    total += pad_size(scv.chars_size(stream), pad_for_cpu);
   }
 
   return std::accumulate(view.child_begin(),
                          view.child_end(),
                          total,
-                         [pad_for_cpu](std::size_t t, cudf::column_view const& v) {
-                           return t + calc_device_memory_size(v, pad_for_cpu);
+                         [pad_for_cpu, stream](std::size_t t, cudf::column_view const& v) {
+                           return t + calc_device_memory_size(v, pad_for_cpu, stream);
                          });
 }
 
@@ -2557,7 +2559,8 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_ColumnView_deleteColumnView(JNIEnv* e
 
 JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_getNativeDataAddress(JNIEnv* env,
                                                                             jclass,
-                                                                            jlong handle)
+                                                                            jlong handle,
+                                                                            jlong j_stream)
 {
   JNI_NULL_CHECK(env, handle, "native handle is null", 0);
   JNI_TRY
@@ -2568,7 +2571,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_getNativeDataAddress(JNIE
     if (column->type().id() == cudf::type_id::STRING) {
       if (column->size() > 0) {
         cudf::strings_column_view view = cudf::strings_column_view(*column);
-        result = reinterpret_cast<jlong>(view.chars_begin(cudf::get_default_stream()));
+        result = reinterpret_cast<jlong>(view.chars_begin(cudf::jni::get_stream(j_stream)));
       }
     } else if (column->type().id() != cudf::type_id::LIST &&
                column->type().id() != cudf::type_id::STRUCT) {
@@ -2581,7 +2584,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_getNativeDataAddress(JNIE
 
 JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_getNativeDataLength(JNIEnv* env,
                                                                            jclass,
-                                                                           jlong handle)
+                                                                           jlong handle,
+                                                                           jlong j_stream)
 {
   JNI_NULL_CHECK(env, handle, "native handle is null", 0);
   JNI_TRY
@@ -2592,7 +2596,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_getNativeDataLength(JNIEn
     if (column->type().id() == cudf::type_id::STRING) {
       if (column->size() > 0) {
         cudf::strings_column_view view = cudf::strings_column_view(*column);
-        result                         = view.chars_size(cudf::get_default_stream());
+        result                         = view.chars_size(cudf::jni::get_stream(j_stream));
       }
     } else if (column->type().id() != cudf::type_id::LIST &&
                column->type().id() != cudf::type_id::STRUCT) {
@@ -2748,17 +2752,15 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_getNativeValidityLength(J
   JNI_CATCH(env, 0);
 }
 
-JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_getDeviceMemorySize(JNIEnv* env,
-                                                                           jclass,
-                                                                           jlong handle,
-                                                                           jboolean pad_for_cpu)
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_getDeviceMemorySize(
+  JNIEnv* env, jclass, jlong handle, jboolean pad_for_cpu, jlong j_stream)
 {
   JNI_NULL_CHECK(env, handle, "native handle is null", 0);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
     auto view = reinterpret_cast<cudf::column_view const*>(handle);
-    return calc_device_memory_size(*view, pad_for_cpu);
+    return calc_device_memory_size(*view, pad_for_cpu, cudf::jni::get_stream(j_stream));
   }
   JNI_CATCH(env, 0);
 }

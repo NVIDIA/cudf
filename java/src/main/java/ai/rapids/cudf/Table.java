@@ -206,9 +206,17 @@ public final class Table implements AutoCloseable {
    * Returns the Device memory buffer size.
    */
   public long getDeviceMemorySize() {
+    return getDeviceMemorySize(Cuda.DEFAULT_STREAM);
+  }
+
+  /**
+   * Returns the Device memory buffer size, reading device metadata on {@code stream}.
+   * @param stream CUDA stream used for device memory reads (e.g., string character length)
+   */
+  public long getDeviceMemorySize(Cuda.Stream stream) {
     long total = 0;
     for (ColumnVector cv: columns) {
-      total += cv.getDeviceMemorySize();
+      total += cv.getDeviceMemorySize(stream);
     }
     return total;
   }

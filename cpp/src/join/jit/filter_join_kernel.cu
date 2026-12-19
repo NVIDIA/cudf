@@ -3,22 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <cudf/column/column_device_view_base.cuh>
-#include <cudf/detail/evaluation_status.hpp>
-#include <cudf/detail/utilities/grid_1d.cuh>
-#include <cudf/errc.hpp>
-#include <cudf/types.hpp>
+#include <jit/pch.cuh>
 
-#include <cuda/std/algorithm.min.h>
-#include <cuda/std/limits>
-
-#include <jit/column_accessor.cuh>
-#include <jit/prediction.cuh>
-#include <jit/type_list.cuh>
-
-#pragma nv_hdrstop  // The above headers are used by the kernel below and need to be included before
-                    // it. Each UDF will have a different kernel_instance.cuh generated for it, so
-                    // we need to put this pragma before including it to avoid PCH mismatch.
+// Keep per-instance definitions outside the shared PCH.
+#pragma nv_hdrstop
 
 #include <cudf/detail/kernel_instance.cuh>
 

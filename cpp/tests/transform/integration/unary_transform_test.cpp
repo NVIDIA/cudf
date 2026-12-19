@@ -1096,6 +1096,7 @@ TEST_F(TransformUdfTest, CompileUdfWithIncludes)
 {
   constexpr char source[] = R"CUDA(
 #include <cudf/udf_includes.hpp>
+#pragma nv_hdrstop
 #include "scale.cuh"
 extern "C" __device__ cudf::errc transform(float* output, float input)
 {
@@ -1114,8 +1115,7 @@ extern "C" __device__ cudf::errc transform(float* output, float input)
     SCOPED_TRACE(header);
     char const* names[]{"scale.cuh"};
     char const* headers[]{header};
-    // Header contents change under the same include name, so disable PCH reuse.
-    auto fragment   = cudf::compile_cuda_to_lto_ir(source, names, headers, {}, false);
+    auto fragment   = cudf::compile_cuda_to_lto_ir(source, names, headers);
     auto const view = fragment.view();
     auto result     = cudf::transform(
       cudf::transform_udf{"transform", {&view, 1}}, inputs, outputs, {}, std::nullopt);

@@ -1197,7 +1197,7 @@ std::tuple<std::string, null_aware, std::vector<output_nullability>> ast_convert
   }();
 
   code_sink sink;
-  sink.emit("#include <cudf/detail/row_ir/includes.hpp>\n");
+  sink.emit("#include <jit/pch.cuh>\n#pragma nv_hdrstop\n");
   declare_udfs(function_name, output_irs_, sink);
   sink.emit(std::format(R"CUDA(extern "C" __device__ cudf::errc {0}({1})
 {{

@@ -4,6 +4,8 @@
  */
 
 #include <cudf/detail/operators/operators.cuh>
+#include <cudf/strings/mutable_string_view.hpp>
+#include <cudf/strings/string_view.cuh>
 #include <cudf/udf_includes.hpp>
 
 #include <cuda/std/algorithm>

@@ -433,7 +433,8 @@ TEST_F(RowIRCudaCodeGenTest, AstConversionBasic)
             column->null_count());
 
   auto expected_udf =
-    R"***(#include <cudf/detail/row_ir/includes.hpp>
+    R"***(#include <jit/pch.cuh>
+#pragma nv_hdrstop
 extern "C" __device__ cudf::errc expression(int32_t* out_0, int32_t in_0, int32_t in_1)
 {
 int32_t tmp_0 = in_0;
@@ -517,7 +518,8 @@ TEST_F(RowIRCudaCodeGenTest, CrossOutputCSE)
     converter.generate_code(row_ir::target::CUDA, expressions, "cudf_transform");
 
   auto expected_code =
-    R"***(#include <cudf/detail/row_ir/includes.hpp>
+    R"***(#include <jit/pch.cuh>
+#pragma nv_hdrstop
 extern "C" __device__ cudf::errc cudf_transform(int32_t* out_0, int32_t* out_1, int32_t in_0)
 {
 int32_t tmp_0 = in_0;
@@ -589,7 +591,8 @@ TEST_F(RowIRCudaCodeGenTest, UdfCallCSE)
     return code;
   };
 
-  auto expected_pure = R"***(#include <cudf/detail/row_ir/includes.hpp>
+  auto expected_pure = R"***(#include <jit/pch.cuh>
+#pragma nv_hdrstop
 extern "C" __device__ cudf::errc f(int32_t* out, int32_t in_0);
 extern "C" __device__ cudf::errc cudf_transform(int32_t* out_0, int32_t in_0)
 {
@@ -601,7 +604,8 @@ int32_t tmp_3 = tmp_2;
 return cudf::errc::SUCCESS;
 })***";
 
-  auto expected_impure = R"***(#include <cudf/detail/row_ir/includes.hpp>
+  auto expected_impure = R"***(#include <jit/pch.cuh>
+#pragma nv_hdrstop
 extern "C" __device__ cudf::errc f(int32_t* out, int32_t in_0);
 extern "C" __device__ cudf::errc cudf_transform(int32_t* out_0, int32_t in_0)
 {

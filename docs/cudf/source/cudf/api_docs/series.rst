@@ -213,6 +213,7 @@ Reshaping, sorting
    Series.sort_values
    Series.sort_index
    Series.explode
+   Series.unstack
    Series.searchsorted
    Series.repeat
    Series.transpose

@@ -9,6 +9,7 @@ import json
 import math
 import os
 import pathlib
+import shutil
 import string
 from contextlib import contextmanager
 from io import BytesIO
@@ -23,7 +24,7 @@ from packaging import version
 from pyarrow import parquet as pq
 
 import cudf
-from cudf.core._compat import PYARROW_GE_26
+from cudf.core._compat import PYARROW_GE_22, PYARROW_GE_26
 from cudf.io.parquet import (
     ParquetDatasetWriter,
     ParquetWriter,
@@ -788,6 +789,78 @@ def test_parquet_file_logical_type(datadir):
         },
     )
     assert_eq(cudf.read_parquet(buffer), got)
+
+
+@pytest.mark.skipif(
+    not PYARROW_GE_22,
+    reason="pyarrow < 22 reads a footer to discover a dataset",
+)
+def test_parquet_file_logical_type_by_path(datadir, tmp_path):
+    # pyarrow cannot open FILE groups, so listing the files and finding
+    # their hive keys must not make it read a footer
+    fname = datadir / "file_logical_type.parquet"
+    expect = cudf.read_parquet(BytesIO(fname.read_bytes()))
+    assert_eq(cudf.read_parquet(fname), expect)
+
+    (tmp_path / "part=a").mkdir()
+    shutil.copy(fname, tmp_path / "part=a")
+    (tmp_path / "part=b").mkdir()
+    os.symlink(fname, tmp_path / "part=b" / fname.name)
+    partitioned = cudf.read_parquet(tmp_path)
+    parts = partitioned["part"].to_pandas().tolist()
+    assert parts == ["a"] * len(expect) + ["b"] * len(expect)
+    assert_eq(
+        partitioned.drop(columns="part").head(len(expect)),
+        expect,
+    )
+
+    one_file = cudf.read_parquet(
+        tmp_path / "part=a" / fname.name, row_groups=[0]
+    )
+    assert_eq(one_file.drop(columns="part"), expect)
+
+
+@pytest.mark.skipif(
+    not PYARROW_GE_22,
+    reason="pyarrow < 22 reads a footer to discover a dataset",
+)
+def test_parquet_file_logical_type_row_groups_by_path(tmp_path):
+    # cudf writes a RangeIndex in the pandas metadata, so the index of
+    # the selected row groups comes from the footer, which pyarrow cannot
+    # parse
+    size = 5000
+    path = tmp_path / "file.parquet"
+    df = cudf.DataFrame(
+        {
+            "a": range(3 * size),
+            "f": [{"uri": "s3://bucket/key"}] * (3 * size),
+        }
+    )
+    df.to_parquet(path, file_columns={"f"}, row_group_size_rows=size)
+
+    got = cudf.read_parquet(path, row_groups=[1, 2])
+    assert_eq(got, df.iloc[size:])
+
+    got = cudf.read_parquet([path, path], row_groups=[[0], [2]])
+    expect = cudf.concat([df.iloc[:size], df.iloc[2 * size :]])
+    assert_eq(got, expect)
+
+
+def test_parquet_hive_key_named_like_column(tmp_path):
+    (tmp_path / "s=a").mkdir()
+    cudf.DataFrame({"s": ["x", "y"], "n": [1, 2]}).to_parquet(
+        tmp_path / "s=a" / "part.parquet"
+    )
+    with pytest.raises(ValueError, match="partition key 's'"):
+        cudf.read_parquet(tmp_path)
+
+
+def test_parquet_directory_in_list_of_paths(tmp_path):
+    (tmp_path / "dir").mkdir()
+    cudf.DataFrame({"a": [1]}).to_parquet(tmp_path / "dir" / "a.parquet")
+    cudf.DataFrame({"a": [1]}).to_parquet(tmp_path / "b.parquet")
+    with pytest.raises(IsADirectoryError):
+        cudf.read_parquet([tmp_path / "dir", tmp_path / "b.parquet"])
 
 
 @pytest.mark.parametrize(

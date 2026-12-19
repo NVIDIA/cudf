@@ -740,36 +740,41 @@ def test_over_colliding_internal_agg_names(engine):
 
 
 @pytest.mark.parametrize(
-    "expr",
+    "keys",
     [
-        pl.col("x").sum().over(pl.col("g") % 2),
-        pl.col("x").sum().over("g", pl.col("x") % 2),
+        (pl.col("g") % 2,),
+        (pl.col("g"), pl.col("x") % 2),
+        (pl.col("g") % 2, pl.when(pl.col("x") % 2 == 0).then(pl.col("g"))),
     ],
-    ids=["noncol_key", "mixed_col_and_expr_key"],
+    ids=["one-computed-key", "mixed-keys", "two-computed-keys-with-nulls"],
 )
-def test_over_noncol_key_fallback(request, streaming_engine_factory, expr) -> None:
-    # Non-Col and mixed Col/expr partition-by keys are not yet supported for
-    # multi-partition streaming and should fall back to single-partition.
+def test_over_computed_partition_keys(streaming_engine_factory, keys) -> None:
     engine = streaming_engine_factory(
-        StreamingOptions(max_rows_per_partition=2, fallback_mode="warn"),
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="raise"),
     )
-    if not isinstance(engine, SPMDEngine):
-        # On Dask/Ray the fallback warning fires on worker processes and is
-        # invisible to ``pytest.warns``.
-        request.applymarker(
-            pytest.mark.xfail(
-                reason="https://github.com/NVIDIA/cudf/issues/22405",
-                strict=False,
-            )
-        )
-    df = pl.LazyFrame(
-        {
-            "g": [1, 1, 2, 2, 2, 1],
-            "x": [1, 2, 3, 4, 5, 6],
-        }
+    df = pl.LazyFrame({"g": [1, 1, 2, 2, 2, 1], "x": [1, 2, 3, 4, 5, 6]})
+    query = df.with_columns(
+        group_sum=pl.col("x").sum().over(*keys),
+        group_rank=pl.col("x").rank().over(*keys),
     )
-    with pytest.warns(UserWarning, match=r"not supported for multiple partitions"):
-        assert_gpu_result_equal(df.select(expr), engine=engine)
+    assert_gpu_result_equal(query, engine=engine, check_row_order=True)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [pl.col("g").drop_nulls(), pl.lit(pl.Series([1, 2, 1, 2, 1, 2]))],
+    ids=["non-pointwise", "literal-series"],
+)
+def test_over_partition_keys_requiring_full_input(spmd_engine_factory, key) -> None:
+    engine = spmd_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="raise"),
+    )
+    df = pl.LazyFrame({"g": [1, 1, 2, 2, 2, 1], "x": [1, 2, 3, 4, 5, 6]})
+    with pytest.raises(
+        NotImplementedError,
+        match="This selection is not supported for multiple partitions",
+    ):
+        df.select(pl.col("x").sum().over(key)).collect(engine=engine)
 
 
 def test_over_mixed_keys(streaming_engine_factory) -> None:

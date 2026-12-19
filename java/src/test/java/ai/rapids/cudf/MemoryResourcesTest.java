@@ -15,6 +15,8 @@ import java.util.function.Supplier;
 import static ai.rapids.cudf.AssertUtils.assertColumnsAreEqual;
 import static ai.rapids.cudf.AssertUtils.assertTablesAreEqual;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -23,9 +25,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Checks that the overloads taking a stream and {@link MemoryResources} allocate their results
  * from the output resource and their scratch memory from the temporary resource, and that they
- * match the deprecated overloads.
+ * match the existing overloads.
  */
-@SuppressWarnings("deprecation")
 public class MemoryResourcesTest extends CudfTestBase {
   private RmmTrackingResourceAdaptor<RmmCudaMemoryResource> output;
   private RmmTrackingResourceAdaptor<RmmCudaMemoryResource> temporary;
@@ -226,6 +227,8 @@ public class MemoryResourcesTest extends CudfTestBase {
       checkColumn(() -> doubles.sin(), () -> doubles.sin(stream, mr));
       checkColumn(() -> doubles.ceil(), () -> doubles.ceil(stream, mr));
       checkColumn(() -> doubles.log2(), () -> doubles.log2(stream, mr));
+      checkColumn(() -> doubles.log10(), () -> doubles.log10(stream, mr));
+      checkColumn(() -> doubles.log2(), () -> doubles.log2(Cuda.DEFAULT_STREAM, mr));
       checkColumn(() -> ints.bitInvert(), () -> ints.bitInvert(stream, mr));
       checkColumn(() -> ints.add(others), () -> ints.add(others, stream, mr));
       checkColumn(() -> ints.mul(two), () -> ints.mul(two, stream, mr));
@@ -239,10 +242,93 @@ public class MemoryResourcesTest extends CudfTestBase {
   @Test
   void testCastToSameType() {
     try (ColumnVector ints = ColumnVector.fromInts(1, 2, 3)) {
-      try (ColumnVector same = ints.castTo(DType.INT32, stream, MemoryResources.CURRENT)) {
+      try (ColumnVector same = ints.castTo(DType.INT32, Cuda.DEFAULT_STREAM,
+          MemoryResources.CURRENT)) {
         assertSame(ints, same);
       }
+      MemoryResources tempOnly = new MemoryResources(null, temporary);
+      try (ColumnVector same = ints.castTo(DType.INT32, Cuda.DEFAULT_STREAM, tempOnly)) {
+        assertSame(ints, same);
+      }
+      Cuda.DEFAULT_STREAM.sync();
+      try (ColumnVector copied = ints.castTo(DType.INT32, stream, MemoryResources.CURRENT)) {
+        assertNotSame(ints, copied);
+        stream.sync();
+        assertColumnsAreEqual(ints, copied);
+      }
       checkColumn(() -> ints.castTo(DType.INT32), () -> ints.castTo(DType.INT32, stream, mr));
+    }
+  }
+
+  @Test
+  void testZeroKeySortAndOrderBy() {
+    try (Table table = new Table.TestBuilder()
+             .column(3, 1, 2, 1)
+             .column("c", "a", "b", "a")
+             .build()) {
+      OrderByArg[] emptyOrder = new OrderByArg[0];
+      temporary.resetScopedMaxTotalBytesAllocated(0);
+      checkColumn(() -> table.sortOrder(emptyOrder),
+          () -> table.sortOrder(emptyOrder, stream, mr));
+      assertTrue(temporary.getScopedMaxTotalBytesAllocated() > 0,
+          "the sequence initializer scalar was not allocated from the temporary resource");
+      checkTable(() -> table.orderBy(emptyOrder), () -> table.orderBy(emptyOrder, stream, mr));
+    }
+  }
+
+  @Test
+  void testHasNonEmptyNullsUsesTemporaryResource() {
+    HostColumnVector.DataType type =
+        new HostColumnVector.ListType(true, new HostColumnVector.BasicType(true, DType.INT32));
+    try (ColumnVector lists = ColumnVector.fromLists(type, Arrays.asList(1, 2), null,
+        Arrays.asList(3))) {
+      long currentBefore = beforeRun();
+      temporary.resetScopedMaxTotalBytesAllocated(0);
+      assertFalse(lists.hasNonEmptyNulls(stream, mr));
+      stream.sync();
+      assertEquals(currentBefore, Rmm.getTotalBytesAllocated(),
+          "hasNonEmptyNulls allocated from the current device resource");
+      assertEquals(0, output.getTotalBytesAllocated(),
+          "hasNonEmptyNulls allocated from the output resource");
+      assertTrue(temporary.getScopedMaxTotalBytesAllocated() > 0,
+          "hasNonEmptyNulls did not use the temporary resource");
+      assertEquals(0, temporary.getTotalBytesAllocated(),
+          "temporary memory was not freed");
+    }
+  }
+
+  @Test
+  void testStreamAwareAccessorsAndCopyToHostAsync() {
+    HostColumnVector.DataType listStringType =
+        new HostColumnVector.ListType(true, new HostColumnVector.BasicType(true, DType.STRING));
+    try (ColumnVector strings = ColumnVector.fromStrings("ab", null, "cde");
+         ColumnVector pred = ColumnVector.fromBooleans(true, true, true);
+         ColumnVector nested = ColumnVector.fromLists(listStringType,
+             Arrays.asList("a", "bc"), null, Arrays.asList("def"))) {
+      Cuda.DEFAULT_STREAM.sync();
+      try (ColumnVector castStrings = strings.castTo(DType.STRING, stream, mr);
+           ColumnVector copiedNested = pred.ifElse(nested, nested, stream, mr)) {
+        long devBytes = castStrings.getDeviceMemorySize(stream);
+        long hostBytes = castStrings.getHostBytesRequired(stream);
+        try (BaseDeviceMemoryBuffer data = castStrings.getData(stream);
+             Table t = new Table(castStrings);
+             ColumnView child = copiedNested.getChildColumnView(0, stream, mr);
+             HostColumnVector hostStrings = castStrings.copyToHostAsync(stream);
+             HostColumnVector hostNested = copiedNested.copyToHostAsync(stream)) {
+          long tableBytes = t.getDeviceMemorySize(stream);
+          stream.sync();
+          assertEquals(5, data.getLength());
+          assertEquals(castStrings.getDeviceMemorySize(), devBytes);
+          assertEquals(castStrings.getHostBytesRequired(), hostBytes);
+          assertEquals(t.getDeviceMemorySize(), tableBytes);
+          assertEquals(DType.STRING, child.getType());
+          try (HostColumnVector expectedStrings = strings.copyToHost();
+               HostColumnVector expectedNested = nested.copyToHost()) {
+            assertColumnsAreEqual(expectedStrings, hostStrings);
+            assertColumnsAreEqual(expectedNested, hostNested);
+          }
+        }
+      }
     }
   }
 

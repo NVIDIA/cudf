@@ -314,6 +314,9 @@ cdef class HybridScanReader:
     >>> row_groups = reader.all_row_groups(options)
     """
 
+    def __cinit__(self):
+        self._setup_mrs = []
+
     def __init__(
         self,
         const uint8_t[::1] footer_bytes: Buffer,
@@ -813,6 +816,8 @@ cdef class HybridScanReader:
 
         cdef mutable_column_view mask_view = row_mask.mutable_view()
         cdef table_with_metadata c_result
+        cdef MemoryResources setup_mr = _as_memory_resources(mr)
+        self._setup_mrs.append(setup_mr)
         with nogil:
             c_result = move(self.c_obj.get()[0].materialize_filter_columns(
                 std_span[const_size_type](indices_vec.data(), indices_vec.size()),
@@ -823,8 +828,10 @@ cdef class HybridScanReader:
                 mask_data_pages,
                 options.c_obj,
                 _stream.view().get(),
-                _get_memory_resources(mr)
+                _get_memory_resources(setup_mr)
             ))
+        self.mr = setup_mr
+        self._setup_mrs.clear()
         row_mask.set_null_count(mask_view.null_count())
         return TableWithMetadata.from_libcudf(c_result, _stream, mr)
 
@@ -942,6 +949,8 @@ cdef class HybridScanReader:
 
         cdef column_view mask_view = row_mask.view()
         cdef table_with_metadata c_result
+        cdef MemoryResources setup_mr = _as_memory_resources(mr)
+        self._setup_mrs.append(setup_mr)
         with nogil:
             c_result = move(self.c_obj.get()[0].materialize_payload_columns(
                 std_span[const_size_type](indices_vec.data(), indices_vec.size()),
@@ -952,8 +961,10 @@ cdef class HybridScanReader:
                 mask_data_pages,
                 options.c_obj,
                 _stream.view().get(),
-                _get_memory_resources(mr)
+                _get_memory_resources(setup_mr)
             ))
+        self.mr = setup_mr
+        self._setup_mrs.clear()
         return TableWithMetadata.from_libcudf(c_result, _stream, mr)
 
     def all_column_chunks_byte_ranges(
@@ -1020,6 +1031,8 @@ cdef class HybridScanReader:
         for span in column_chunk_data:
             spans_vec.push_back(_get_device_span(span))
         cdef table_with_metadata c_result
+        cdef MemoryResources setup_mr = _as_memory_resources(mr)
+        self._setup_mrs.append(setup_mr)
         with nogil:
             c_result = move(self.c_obj.get()[0].materialize_all_columns(
                 std_span[const_size_type](indices_vec.data(), indices_vec.size()),
@@ -1028,8 +1041,10 @@ cdef class HybridScanReader:
                 ),
                 options.c_obj,
                 _stream.view().get(),
-                _get_memory_resources(mr)
+                _get_memory_resources(setup_mr)
             ))
+        self.mr = setup_mr
+        self._setup_mrs.clear()
         return TableWithMetadata.from_libcudf(c_result, _stream, mr)
 
     def setup_chunking_for_filter_columns(
@@ -1077,8 +1092,6 @@ cdef class HybridScanReader:
         # Native state can reference self.mr and every attempted resource until a
         # setup call succeeds.
         cdef MemoryResources setup_mr = _as_memory_resources(_get_memory_resource(mr))
-        if self._setup_mrs is None:
-            self._setup_mrs = []
         self._setup_mrs.append(setup_mr)
         # keep references to avoid use-after-free of device spans and filter
         self._filter_chunk_data = column_chunk_data
@@ -1178,8 +1191,6 @@ cdef class HybridScanReader:
         # Native state can reference self.mr and every attempted resource until a
         # setup call succeeds.
         cdef MemoryResources setup_mr = _as_memory_resources(_get_memory_resource(mr))
-        if self._setup_mrs is None:
-            self._setup_mrs = []
         self._setup_mrs.append(setup_mr)
         self._payload_chunk_data = column_chunk_data
 
@@ -1254,8 +1265,6 @@ cdef class HybridScanReader:
         # Native state can reference self.mr and every attempted resource until a
         # setup call succeeds.
         cdef MemoryResources setup_mr = _as_memory_resources(_get_memory_resource(mr))
-        if self._setup_mrs is None:
-            self._setup_mrs = []
         self._setup_mrs.append(setup_mr)
         # Released by materialize_payload_columns_chunk after the last chunk
         self._payload_chunk_data = page_data

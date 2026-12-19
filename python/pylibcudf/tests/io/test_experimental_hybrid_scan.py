@@ -30,6 +30,7 @@ from pylibcudf.expressions import (
     Operation,
 )
 from pylibcudf.io.experimental import (
+    HybridScanMultiFile,
     HybridScanReader,
     ReadColumnsMode,
     UseDataPageMask,
@@ -884,6 +885,59 @@ def test_hybrid_scan_has_next_table_chunk(
     # Now has_next_table_chunk should work
     has_next = simple_hybrid_scan_reader.has_next_table_chunk()
     assert isinstance(has_next, bool)
+
+
+@pytest.mark.parametrize(
+    "reader_type", [HybridScanReader, HybridScanMultiFile]
+)
+@pytest.mark.parametrize("fail", [False, True])
+def test_hybrid_scan_one_shot_keeps_temporary_resource_alive(
+    simple_parquet_bytes: bytes,
+    simple_parquet_options: plc.io.parquet.ParquetReaderOptions,
+    reader_type,
+    fail: bool,
+) -> None:
+    options = simple_parquet_options
+    metadata = plc.io.experimental.HybridScanMetadata.from_footer_bytes(
+        extract_parquet_footer(simple_parquet_bytes)
+    )
+    reader = reader_type.from_metadata(metadata, options)
+    groups = reader.all_row_groups(options)
+    ranges = reader.all_column_chunks_byte_ranges(groups, options)
+    if reader_type is HybridScanMultiFile:
+        ranges, _ = ranges
+    chunks = [
+        simple_parquet_bytes[r.offset : r.offset + r.size] for r in ranges
+    ]
+    data = [
+        plc.gpumemoryview(
+            rmm.DeviceBuffer.to_device(src, plc.utils._get_stream())
+        )
+        for src in chunks
+    ]
+    synchronize_stream()
+
+    temporary = _WeakReferenceableResource()
+    temporary_ref = weakref.ref(temporary)
+    if fail:
+        # Fail the output allocation after the reader has installed its pass.
+        output = rmm.mr.LimitingResourceAdaptor(rmm.mr.CudaMemoryResource(), 0)
+        with pytest.raises(MemoryError):
+            reader.materialize_all_columns(
+                groups,
+                data,
+                options,
+                mr=plc.MemoryResources(output, temporary),
+            )
+    else:
+        result = reader.materialize_all_columns(
+            groups, data, options, mr=plc.MemoryResources(temporary=temporary)
+        )
+        del result
+    del temporary
+    assert temporary_ref() is not None
+    reader.materialize_all_columns(groups, data, options)
+    assert temporary_ref() is None
 
 
 @pytest.mark.parametrize("pass_memory_resources", [True, False])

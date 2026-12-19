@@ -123,6 +123,9 @@ cdef class HybridScanMultiFile:
     >>> row_groups = reader.all_row_groups(options)
     """
 
+    def __cinit__(self):
+        self._setup_mrs = []
+
     def __init__(self):
         raise ValueError(
             "HybridScanMultiFile cannot be constructed directly. "
@@ -580,6 +583,8 @@ cdef class HybridScanMultiFile:
         for span in column_chunk_data:
             spans_vec.push_back(_get_device_span(span))
         cdef table_with_metadata c_result
+        cdef MemoryResources setup_mr = _as_memory_resources(mr)
+        self._setup_mrs.append(setup_mr)
         with nogil:
             c_result = self.c_obj.get()[0].materialize_all_columns(
                 host_span[const_vector_size_type](
@@ -592,8 +597,10 @@ cdef class HybridScanMultiFile:
                 ),
                 options.c_obj,
                 _stream.view().get(),
-                _get_memory_resources(mr)
+                _get_memory_resources(setup_mr)
             )
+        self.mr = setup_mr
+        self._setup_mrs.clear()
         return TableWithMetadata.from_libcudf(c_result, _stream, mr)
 
     def payload_pages_byte_ranges(
@@ -694,8 +701,6 @@ cdef class HybridScanMultiFile:
         # Native state can reference self.mr and every attempted resource until a
         # setup call succeeds.
         cdef MemoryResources setup_mr = _as_memory_resources(_get_memory_resource(mr))
-        if self._setup_mrs is None:
-            self._setup_mrs = []
         self._setup_mrs.append(setup_mr)
         # keep reference to avoid use-after-free of device spans
         self._payload_page_data = page_data

@@ -143,10 +143,13 @@ std::unique_ptr<column> findall(strings_column_view const& input,
       });
     }
     if (regex_device_builder::glushkov_fast_path_supported(prog)) {
-      auto d_prog = regex_device_builder::create_gkprog_device(prog, stream, mr.as_temporary());
-      return build_matches(*d_prog, [&](size_type const* d_offsets, string_index_pair* d_indices) {
-        return findall_fn{*d_strings, d_offsets, d_indices};
-      });
+      return regex_device_builder::visit_gkprog_device(
+        prog, stream, mr.as_temporary(), [&](auto& d_prog) {
+          return build_matches(d_prog,
+                               [&](size_type const* d_offsets, string_index_pair* d_indices) {
+                                 return findall_fn{*d_strings, d_offsets, d_indices};
+                               });
+        });
     }
     auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
     return build_matches(*d_prog, [&](size_type const* d_offsets, string_index_pair* d_indices) {
@@ -208,13 +211,14 @@ std::unique_ptr<column> find_re_impl(strings_column_view const& input,
   auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   if (regex_device_builder::glushkov_fast_path_supported(prog)) {
-    auto d_prog = regex_device_builder::create_gkprog_device(prog, stream, mr.as_temporary());
-    launch_transform_kernel(find_re_fn<as_bytes>{*d_strings},
-                            *d_prog,
-                            d_results,
-                            input.size(),
-                            stream,
-                            mr.as_temporary());
+    regex_device_builder::visit_gkprog_device(prog, stream, mr.as_temporary(), [&](auto& d_prog) {
+      launch_transform_kernel(find_re_fn<as_bytes>{*d_strings},
+                              d_prog,
+                              d_results,
+                              input.size(),
+                              stream,
+                              mr.as_temporary());
+    });
   } else {
     auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
     launch_transform_kernel(find_re_fn<as_bytes>{*d_strings},

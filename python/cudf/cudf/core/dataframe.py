@@ -7679,6 +7679,36 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 or (common_dtype is not None and common_dtype.kind == "M")
                 else None
             )
+            if (
+                PANDAS_GE_31
+                and common_dtype is not None
+                and common_dtype.kind == "M"
+                and method in {"std", "nanstd"}
+            ):
+                # pandas checks finite NumPy results before casting. The
+                # float64 limit rounds up to 2**63, which casts to NaT.
+                limit = float(np.iinfo(np.int64).max)
+                if (
+                    isinstance(common_dtype, np.dtype)
+                    and ((result > limit) & cupy.isfinite(result)).any()
+                ):
+                    raise pd.errors.OutOfBoundsTimedelta(
+                        "overflow in timedelta operation"
+                    )
+                # Arrow and timezone-aware timestamps produce missing
+                # durations on overflow, as do infinite results for ddof.
+                cupy.copyto(result, cupy.nan, where=result >= limit)
+                if isinstance(common_dtype, pd.ArrowDtype):
+                    result_dtype = pd.ArrowDtype(
+                        pa.duration(common_dtype.pyarrow_dtype.unit)
+                    )
+                else:
+                    unit = (
+                        common_dtype.unit
+                        if isinstance(common_dtype, pd.DatetimeTZDtype)
+                        else np.datetime_data(common_dtype)[0]
+                    )
+                    result_dtype = np.dtype(f"timedelta64[{unit}]")
 
             if result_dtype is None and is_pandas_nullable_extension_dtype(
                 common_dtype
@@ -7718,8 +7748,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             result = as_column(result, dtype=result_dtype)
             if mask is not None:
-                mask_buff, null_count = mask._column.as_mask()
-                result = result.set_mask(mask_buff, null_count)
+                # Keep undefined durations null even for fully valid rows.
+                valid = mask._column
+                if result.dtype.kind == "m" and result.nullable:
+                    valid = valid & result._get_mask_as_column()
+                result = result.set_mask(*valid.as_mask())
             return Series._from_column(
                 result, index=self.index, attrs=self.attrs
             )

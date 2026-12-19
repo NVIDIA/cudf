@@ -1696,3 +1696,25 @@ def test_loc_one_level_multiindex_keeps_frame():
     )
     gdf = cudf.from_pandas(pdf)
     assert_eq(pdf.loc["a"], gdf.loc["a"])
+
+
+@pytest.mark.parametrize("step", [-1, -2])
+def test_loc_descending_scalar_assignment_is_atomic(step):
+    expected = pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
+    actual = cudf.from_pandas(expected)
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(TypeError),
+    ):
+        actual.loc[2:0:step] = 7
+    assert_eq(actual, expected)
+
+
+def test_loc_descending_scalar_assignment_selected_columns():
+    expected = pd.DataFrame(
+        {"a": [1, 2, 3], "b": ["x", "y", "z"], "c": [4, 5, 6]}
+    )
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.loc[2:0:-2, ["a", "c"]] = 7
+    assert_eq(actual, expected)

@@ -3251,7 +3251,7 @@ class IndexedFrame(Frame):
         stop = min(stop, num_rows)
 
         if stride != 1:
-            return self._gather(
+            result = self._gather(
                 GatherMap.from_column_unchecked(
                     cast(
                         "cudf.core.column.numerical.NumericalColumn",
@@ -3262,8 +3262,11 @@ class IndexedFrame(Frame):
                     len(self),
                     nullify=False,
                 ),
-                keep_index=keep_index,
+                keep_index=keep_index and not has_range_index,
             )
+            if keep_index and has_range_index:
+                result.index = index[arg]
+            return result
 
         cols_list = list(
             itertools.chain(self.index._columns, self._columns)

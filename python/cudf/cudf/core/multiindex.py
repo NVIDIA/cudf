@@ -644,7 +644,7 @@ class MultiIndex(Index):
             for col in self._codes  # type: ignore[union-attr]
         )
 
-    def get_slice_bound(self, label, side):
+    def _get_slice_bound(self, label, side):
         raise NotImplementedError(
             "get_slice_bound is not currently implemented."
         )

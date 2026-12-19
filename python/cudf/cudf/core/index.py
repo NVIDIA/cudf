@@ -7,6 +7,7 @@ import datetime
 import itertools
 import operator
 import warnings
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Hashable, MutableMapping
 from functools import cache, cached_property
@@ -650,16 +651,17 @@ class Index(SingleColumnFrame):
         istart = (
             None
             if start is None
-            else self.get_slice_bound(start, side=start_side)
+            else self._get_slice_bound(start, side=start_side)
         )
         istop = (
             None
             if stop is None
-            else self.get_slice_bound(stop, side=stop_side)
+            else self._get_slice_bound(stop, side=stop_side)
         )
         if step < 0:
-            # Fencepost
-            istart = None if istart is None else max(istart - 1, 0)
+            if istart == 0:
+                return slice(0, 0, step)
+            istart = None if istart is None else istart - 1
             istop = None if (istop is None or istop == 0) else istop - 1
         return slice(istart, istop, step)
 
@@ -667,7 +669,7 @@ class Index(SingleColumnFrame):
         self,
         label: Hashable,
         side: Literal["left", "right"],
-    ) -> int:
+    ) -> int | np.integer:
         """
         Calculate slice bound that corresponds to given label.
         Returns leftmost (one-past-the-rightmost if ``side=='right'``) position
@@ -680,11 +682,23 @@ class Index(SingleColumnFrame):
 
         Returns
         -------
-        int
+        int or numpy integer
             Index of label.
         """
         if side not in {"left", "right"}:
             raise ValueError(f"Invalid side argument {side}")
+        bound = self._get_slice_bound(label, side)
+        if isinstance(bound, np.integer) and not isinstance(self, RangeIndex):
+            # pandas returns a Python get_loc result for hits, and the
+            # searchsorted scalar for misses. Slicing needs only the position.
+            pos = int(bound) - (side == "right")
+            if 0 <= pos < len(self) and self[pos] == label:
+                return int(bound)
+        return bound
+
+    def _get_slice_bound(
+        self, label: Hashable, side: Literal["left", "right"]
+    ):
         if self.is_monotonic_increasing or self.is_monotonic_decreasing:
             return self.searchsorted(
                 label, side=side, ascending=self.is_monotonic_increasing
@@ -3288,10 +3302,22 @@ class RangeIndex(Index):
         else:
             return cupy.arange(len(self))
 
+    def _get_slice_bound(
+        self, label: Hashable, side: Literal["left", "right"]
+    ):
+        # Distinct integer labels can round to the same float. Exact labels
+        # take precedence over the insertion position for a label slice.
+        try:
+            return self.get_loc(label) + (side == "right")
+        except KeyError:
+            return self.searchsorted(
+                label, side=side, ascending=self.is_monotonic_increasing
+            )
+
     @_performance_tracking
     def searchsorted(
         self,
-        value: int,
+        value,
         side: Literal["left", "right"] = "left",
         ascending: bool = True,
         na_position: Literal["first", "last"] = "last",
@@ -3301,17 +3327,50 @@ class RangeIndex(Index):
         )
         if side not in {"left", "right"}:
             raise ValueError("side must be 'left' or 'right'")
-        ri = self._range
-        if flip := (ri.step < 0):
-            ri = ri[::-1]
-            shift = int(side == "right")
-        else:
-            shift = int(side == "left")
+        flip = self.step < 0
+        ri = self._range[::-1] if flip else self._range
+        if is_integer(value) or (
+            isinstance(value, (np.ndarray, cupy.ndarray))
+            and value.dtype.kind in "iu"
+        ):
+            # Preserve the probe dtype for pandas' unsigned wraparound.
+            if isinstance(value, np.integer):
+                value = np.asarray([value])
+            elif isinstance(value, np.ndarray):
+                value = cupy.asarray(value)
+            shift = int((side == "left") != flip)
+            offset = (value - ri.start - shift) // ri.step + 1
+            if flip:
+                offset = len(ri) - offset
+            if isinstance(offset, cupy.ndarray) and offset.ndim:
+                return offset.clip(0, len(ri)).astype(cupy.intp, copy=False)
+            if not isinstance(offset, int):
+                offset = offset.item()
+            return self._searchsorted_scalar(max(min(len(ri), offset), 0))
 
-        offset = (value - ri.start - shift) // ri.step + 1
-        if flip:
-            offset = len(ri) - offset
-        return max(min(len(ri), offset), 0)
+        if not is_scalar(value):
+            return super().searchsorted(
+                value, side=side, ascending=ascending, na_position=na_position
+            )
+        # pandas uses the requested order for non-integers, even when the
+        # step of a singleton range points in the other direction.
+        search = bisect_left if (side == "left") == ascending else bisect_right
+        if isinstance(value, (float, np.floating)):
+            if not np.isfinite(value):
+                offset = 0 if value == -np.inf else len(ri)
+            else:
+                # Search in the common float dtype without materializing the range.
+                common = (
+                    np.longdouble
+                    if isinstance(value, np.longdouble)
+                    else float
+                )
+                offset = search(ri, common(value), key=common)
+        else:
+            offset = search(ri, value)
+        return self._searchsorted_scalar(
+            offset if ascending else len(ri) - offset
+        )
 
     @_performance_tracking
     def _factorize(

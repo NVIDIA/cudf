@@ -54,7 +54,6 @@ public abstract class AstExpression {
 
   /**
    * Compile this expression for explicit execution with the libcudf JIT backend.
-   * The returned expression cannot be used as a join or scan predicate.
    *
    * @return expression specialized for JIT execution
    * @throws ai.rapids.cudf.CudfException if compilation fails

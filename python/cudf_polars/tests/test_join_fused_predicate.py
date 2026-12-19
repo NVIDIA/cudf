@@ -103,7 +103,11 @@ def test_predicate_on_suffixed_columns(engine: pl.GPUEngine):
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
+# SQL adds an ordered join whose input is not guaranteed compact.
 @pytest.mark.parametrize("negate", [False, True], ids=["exists", "not-exists"])
+@pytest.mark.filterwarnings(
+    r"ignore:^Join\(maintain_order='left'\) not supported for multiple partitions\.$:UserWarning"
+)
 def test_correlated_exists(engine: pl.GPUEngine, orders, customers, negate):
     # The shape used by TPC-H queries 21 and 22 and similar.
     not_ = "NOT " if negate else ""

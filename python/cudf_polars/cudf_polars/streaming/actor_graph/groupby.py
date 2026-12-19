@@ -68,7 +68,6 @@ from cudf_polars.streaming.groupby import (
     combine,
     decompose,
 )
-from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.utils import partition_range
 from cudf_polars.utils.cuda_stream import stream_ordered_after
 
@@ -1311,12 +1310,14 @@ async def groupby_actor(
     ch_in: Channel[TableChunk],
     target_partition_size: int,
     collective_ids: list[int],
+    *,
+    compact_input: bool,
 ) -> None:
     """
     Dynamic GroupBy or Distinct actor that selects the best strategy at runtime.
 
     Strategy selection uses input metadata and observed data:
-    - Chunk-wise: Data already partitioned on the necessary keys
+    - Chunk-wise: Compact input or data already partitioned on the necessary keys
     - Strictify: Ordered input with flat boundaries
     - Tree reduction: Small estimated output (< target_partition_size)
     - Ordered cursor: Large output with an ordered grouping-key prefix
@@ -1340,6 +1341,8 @@ async def groupby_actor(
         The target partition size.
     collective_ids
         The collective IDs.
+    compact_input
+        Whether lowering guarantees compact input.
     """
     async with shutdown_on_error(
         context,
@@ -1370,15 +1373,7 @@ async def groupby_actor(
         ordered_keys = _OrderedGroupBy.ordered_prefix(
             ir, metadata_in, partitioning, group_keys, inter_rank_ordering, nranks
         )
-        fallback_case = (
-            # NOTE: This criteria means that we fell back
-            # to one partition at lowering time.
-            metadata_in.local_count == 1
-            and (metadata_in.duplicated or nranks == 1)
-            and isinstance(ir.children[0], Repartition)
-        )
-
-        if fully_partitioned or fallback_case:
+        if fully_partitioned or compact_input:
             if tracer is not None:
                 tracer.decision = "chunkwise"
             output_partitioning = maybe_remap_partitioning(
@@ -1566,6 +1561,7 @@ def _(
             channels[ir.children[0]].reserve_output_slot(),
             config_options.executor.target_partition_size,
             collective_ids,
+            compact_input=rec.state["partition_info"][ir.children[0]].compact,
         )
     ]
 

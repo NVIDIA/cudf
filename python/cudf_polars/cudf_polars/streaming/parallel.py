@@ -49,6 +49,7 @@ from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.streaming.utils import (
     _contains_over,
     _lower_ir_fallback,
+    _lower_ir_pwise,
 )
 
 if TYPE_CHECKING:
@@ -353,39 +354,6 @@ def _(
     )
 
 
-def _lower_ir_pwise(
-    ir: IR, rec: LowerIRTransformer, *, preserve_partitioning: bool = False
-) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    # Lower a partition-wise (i.e. embarrassingly-parallel) IR node
-
-    # Lower children
-    children, _partition_info = zip(*(rec(c) for c in ir.children), strict=True)
-    partition_info = reduce(operator.or_, _partition_info)
-    counts = {partition_info[c].count for c in children}
-
-    # Check that child partitioning is supported
-    if len(counts) > 1:  # pragma: no cover
-        return _lower_ir_fallback(
-            ir,
-            rec,
-            msg=f"Class {type(ir)} does not support children with mismatched partition counts.",
-        )
-
-    # Preserve child partition_info if possible
-    if preserve_partitioning and len(children) == 1:
-        partition = partition_info[children[0]]
-    else:
-        partition = PartitionInfo(
-            count=max(counts),
-            compact=all(partition_info[c].compact for c in children),
-        )
-
-    # Return reconstructed node and partition-info dict
-    new_node = ir.reconstruct(children)
-    partition_info[new_node] = partition
-    return new_node, partition_info
-
-
 @lower_ir_node.register(HConcat)
 def _(
     ir: HConcat, rec: LowerIRTransformer
@@ -403,7 +371,7 @@ def _(
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
     child, partition_info = rec(ir.children[0])
 
-    if partition_info[child].count > 1 and _contains_over([ir.mask.value]):
+    if not partition_info[child].compact and _contains_over([ir.mask.value]):
         # mask contains .over(...), collapse to single partition
         return _lower_ir_fallback(
             ir,
@@ -414,7 +382,7 @@ def _(
             ),
         )
 
-    if partition_info[child].count > 1 and not all(
+    if not partition_info[child].compact and not all(
         expr.is_pointwise for expr in traversal([ir.mask.value])
     ):
         # TODO: Use expression decomposition to lower Filter

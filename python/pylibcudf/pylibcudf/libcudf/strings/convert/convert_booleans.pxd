@@ -7,7 +7,7 @@ from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.scalar.scalar cimport string_scalar
 
 from cuda.bindings.cyruntime cimport cudaStream_t
-from rmm.librmm.memory_resource cimport device_resource_ref
+from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
 
 
 cdef extern from "cudf/strings/convert/convert_booleans.hpp" namespace \
@@ -16,11 +16,11 @@ cdef extern from "cudf/strings/convert/convert_booleans.hpp" namespace \
         column_view input,
         string_scalar true_string,
         cudaStream_t stream,
-        device_resource_ref mr) except +libcudf_exception_handler
+        memory_resources mr) except +libcudf_exception_handler
 
     cdef unique_ptr[column] from_booleans(
         column_view booleans,
         string_scalar true_string,
         string_scalar false_string,
         cudaStream_t stream,
-        device_resource_ref mr) except +libcudf_exception_handler
+        memory_resources mr) except +libcudf_exception_handler

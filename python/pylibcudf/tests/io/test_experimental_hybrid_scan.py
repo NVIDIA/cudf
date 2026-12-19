@@ -3,6 +3,7 @@
 import decimal
 import io
 import struct
+import weakref
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -882,6 +883,124 @@ def test_hybrid_scan_has_next_table_chunk(
     # Now has_next_table_chunk should work
     has_next = simple_hybrid_scan_reader.has_next_table_chunk()
     assert isinstance(has_next, bool)
+
+
+# A Python subclass supports weak references; rmm's resource types do not.
+class _WeakReferenceableResource(rmm.mr.CudaMemoryResource):
+    pass
+
+
+@pytest.mark.parametrize("pass_memory_resources", [True, False])
+def test_hybrid_scan_chunking_keeps_temporary_resource_alive(
+    simple_parquet_bytes: bytes,
+    simple_hybrid_scan_reader: HybridScanReader,
+    simple_parquet_options: plc.io.parquet.ParquetReaderOptions,
+    num_rows: int,
+    pass_memory_resources: bool,
+) -> None:
+    reader = simple_hybrid_scan_reader
+    row_groups = reader.all_row_groups(simple_parquet_options)
+    row_mask = plc.Column.from_arrow(pa.array([True] * num_rows))
+    # Keep the host slices alive until synchronize_stream() runs
+    payload_bytes = [
+        simple_parquet_bytes[r.offset : r.offset + r.size]
+        for r in reader.payload_column_chunks_byte_ranges(
+            row_groups, simple_parquet_options
+        )
+    ]
+    payload_data = [
+        plc.gpumemoryview(
+            rmm.DeviceBuffer.to_device(src, plc.utils._get_stream())
+        )
+        for src in payload_bytes
+    ]
+    synchronize_stream()
+
+    def setup(mr):
+        reader.setup_chunking_for_payload_columns(
+            256,
+            0,
+            row_groups,
+            row_mask,
+            UseDataPageMask.NO,
+            payload_data,
+            simple_parquet_options,
+            mr=mr,
+        )
+
+    temporary = _WeakReferenceableResource()
+    temporary_ref = weakref.ref(temporary)
+    if pass_memory_resources:
+        setup(plc.MemoryResources(temporary=temporary))
+    else:
+        previous = rmm.mr.get_current_device_resource()
+        rmm.mr.set_current_device_resource(temporary)
+        try:
+            setup(rmm.mr.CudaMemoryResource())
+        finally:
+            rmm.mr.set_current_device_resource(previous)
+    del temporary
+    assert temporary_ref() is not None
+    rows = 0
+    while reader.has_next_table_chunk():
+        rows += reader.materialize_payload_columns_chunk(
+            row_mask
+        ).tbl.num_rows()
+    assert rows == num_rows
+    setup(None)
+    assert temporary_ref() is None
+
+
+def test_hybrid_scan_failed_setup_keeps_previous_resources_alive(
+    simple_parquet_bytes: bytes,
+    simple_hybrid_scan_reader: HybridScanReader,
+    simple_parquet_options: plc.io.parquet.ParquetReaderOptions,
+    num_rows: int,
+) -> None:
+    reader = simple_hybrid_scan_reader
+    row_groups = reader.all_row_groups(simple_parquet_options)
+    row_mask = plc.Column.from_arrow(pa.array([True] * num_rows))
+    # Keep the host slices alive until synchronize_stream() runs
+    payload_bytes = [
+        simple_parquet_bytes[r.offset : r.offset + r.size]
+        for r in reader.payload_column_chunks_byte_ranges(
+            row_groups, simple_parquet_options
+        )
+    ]
+    payload_data = [
+        plc.gpumemoryview(
+            rmm.DeviceBuffer.to_device(src, plc.utils._get_stream())
+        )
+        for src in payload_bytes
+    ]
+    synchronize_stream()
+
+    def setup(mask, mr):
+        reader.setup_chunking_for_payload_columns(
+            256,
+            0,
+            row_groups,
+            mask,
+            UseDataPageMask.NO,
+            payload_data,
+            simple_parquet_options,
+            mr=mr,
+        )
+
+    temporary = _WeakReferenceableResource()
+    temporary_ref = weakref.ref(temporary)
+    setup(row_mask, plc.MemoryResources(temporary=temporary))
+    del temporary
+    bad_mask = plc.Column.from_arrow(pa.array([True]))
+    with pytest.raises(Exception):
+        setup(bad_mask, plc.MemoryResources())
+    assert temporary_ref() is not None
+    rows = 0
+    while reader.has_next_table_chunk():
+        rows += reader.materialize_payload_columns_chunk(
+            row_mask
+        ).tbl.num_rows()
+    assert rows == num_rows
 
 
 @pytest.mark.parametrize("stream", [None, Stream()])

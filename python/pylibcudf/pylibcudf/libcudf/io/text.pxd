@@ -7,7 +7,7 @@ from libcpp.string cimport string
 from pylibcudf.exception_handler cimport libcudf_exception_handler
 from pylibcudf.libcudf.column.column cimport column
 from cuda.bindings.cyruntime cimport cudaStream_t
-from rmm.librmm.memory_resource cimport device_resource_ref
+from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
 
 
 cdef extern from "cudf/io/text/byte_range_info.hpp" \
@@ -64,5 +64,5 @@ cdef extern from "cudf/io/text/multibyte_split.hpp" \
         string delimiter,
         parse_options options,
         cudaStream_t stream,
-        device_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler

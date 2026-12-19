@@ -42,7 +42,9 @@ from pylibcudf.libcudf.io.text cimport byte_range_info
 from pylibcudf.libcudf.io.types cimport table_with_metadata
 from pylibcudf.libcudf.types cimport size_type
 from pylibcudf.libcudf.utilities.span cimport device_span, host_span
-from pylibcudf.utils cimport _get_memory_resource, _get_stream
+from pylibcudf.utils cimport _get_memory_resource, _get_memory_resources, _get_stream
+from pylibcudf.utils cimport _as_memory_resources
+from pylibcudf.memory_resources cimport MemoryResources
 
 from typing import TYPE_CHECKING
 
@@ -465,7 +467,7 @@ cdef class HybridScanMultiFile:
                     row_group_indices.c_obj.size()
                 ),
                 _stream.view().get(),
-                mr.get_mr()
+                _get_memory_resources(mr)
             )
         return Column.from_libcudf(move(c_result), _stream, mr)
 
@@ -505,7 +507,7 @@ cdef class HybridScanMultiFile:
                 ),
                 options.c_obj,
                 _stream.view().get(),
-                mr.get_mr()
+                _get_memory_resources(mr)
             )
         return Column.from_libcudf(move(c_result), _stream, mr)
 
@@ -590,7 +592,7 @@ cdef class HybridScanMultiFile:
                 ),
                 options.c_obj,
                 _stream.view().get(),
-                mr.get_mr()
+                _get_memory_resources(mr)
             )
         return TableWithMetadata.from_libcudf(c_result, _stream, mr)
 
@@ -689,7 +691,12 @@ cdef class HybridScanMultiFile:
                 spans_vec.push_back(_get_device_span(page))
 
         self._stream = _get_stream(stream)
-        self.mr = _get_memory_resource(mr)
+        # Native state can reference self.mr and every attempted resource until a
+        # setup call succeeds.
+        cdef MemoryResources setup_mr = _as_memory_resources(_get_memory_resource(mr))
+        if self._setup_mrs is None:
+            self._setup_mrs = []
+        self._setup_mrs.append(setup_mr)
         # keep reference to avoid use-after-free of device spans
         self._payload_page_data = page_data
 
@@ -709,8 +716,10 @@ cdef class HybridScanMultiFile:
                 ),
                 options.c_obj,
                 self._stream.view().get(),
-                self.mr.get_mr()
+                _get_memory_resources(setup_mr)
             )
+        self.mr = setup_mr
+        self._setup_mrs.clear()
 
     def materialize_payload_columns_chunk(
         self,

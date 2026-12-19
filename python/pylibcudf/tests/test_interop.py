@@ -1,7 +1,8 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import decimal
+import weakref
 
 import cupy as cp
 import nanoarrow
@@ -149,6 +150,25 @@ def test_round_trip_dlpack_array(array, patch_cupy_stream):
     result = plc.interop.from_dlpack(arr.__dlpack__())
     expected = pa.table({"a": [1, 2, 3]})
     assert_table_eq(expected, result)
+
+
+# A Python subclass supports weak references; rmm's resource types do not.
+class _WeakReferenceableResource(rmm.mr.CudaMemoryResource):
+    pass
+
+
+@pytest.mark.parametrize("consume", [True, False])
+def test_to_dlpack_keeps_memory_resource_alive(consume):
+    expected = pa.table({"a": [1, 2, 3]})
+    mr = _WeakReferenceableResource()
+    mr_ref = weakref.ref(mr)
+    capsule = plc.interop.to_dlpack(plc.Table.from_arrow(expected), mr=mr)
+    del mr
+    assert mr_ref() is not None
+    if consume:
+        assert_table_eq(expected, plc.interop.from_dlpack(capsule))
+    del capsule
+    assert mr_ref() is None
 
 
 def test_to_dlpack_error():

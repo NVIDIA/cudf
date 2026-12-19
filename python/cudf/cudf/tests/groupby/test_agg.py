@@ -886,6 +886,26 @@ def test_groupby_idxminmax_all_na_group_raises(op):
         getattr(gdf.groupby("key"), op)()
 
 
+@pytest.mark.parametrize("op", ["idxmin", "idxmax"])
+def test_groupby_idxminmax_ties_deterministic(op):
+    # Ensure groupby idxmin/idxmax deterministically breaks ties by first
+    # occurrence (matching pandas) across repeated runs.
+    rng = np.random.default_rng(42)
+    pdf = pd.DataFrame(
+        {
+            "a": rng.integers(0, 5, size=10_000),
+            "b": rng.integers(0, 3, size=10_000),
+            "c": rng.integers(0, 3, size=10_000),
+        }
+    )
+    gdf = cudf.DataFrame(pdf)
+
+    expected = getattr(pdf.groupby("a", sort=True), op)()
+    for _ in range(20):
+        got = getattr(gdf.groupby("a", sort=True), op)()
+        assert_groupby_results_equal(expected, got)
+
+
 def test_agg_multiindex_columns_preserved():
     # aggregating a MultiIndex-column frame keeps hierarchical columns
     pdf = pd.DataFrame(

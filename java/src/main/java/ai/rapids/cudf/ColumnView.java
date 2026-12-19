@@ -71,8 +71,14 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       nullCount = ColumnView.getNativeNullCount(viewHandle);
       AssertEmptyNulls.assertNullsAreEmpty(this);
     } catch (Throwable t) {
-      // cleanup offHeap
-      offHeap.clean(false);
+      // cleanup offHeap, without letting a cleanup failure hide the original one
+      try {
+        offHeap.clean(false);
+      } catch (Throwable s) {
+        if (s != t) {
+          t.addSuppressed(s);
+        }
+      }
       viewHandle = 0;
       throw t;
     }

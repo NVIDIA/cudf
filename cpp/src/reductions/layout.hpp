@@ -4,9 +4,6 @@
  */
 #pragma once
 
-#include <cuda/cmath>
-
-#include <algorithm>
 #include <cstddef>
 
 namespace cudf::detail {
@@ -21,14 +18,27 @@ struct [[nodiscard]] layout {
   /// @brief Returns this layout with `other` appended at its next aligned offset.
   constexpr layout extend(layout const& other) const
   {
-    return {.alignment = std::max(alignment, other.alignment),
-            .size      = cuda::round_up(size, other.alignment) + other.size};
+    return {.alignment = alignment > other.alignment ? alignment : other.alignment,
+            .size      = realign(size, other.alignment) + other.size};
   }
 
   /// @brief Returns this layout with tail padding added.
   constexpr layout aligned() const
   {
-    return {.alignment = alignment, .size = cuda::round_up(size, alignment)};
+    return {.alignment = alignment, .size = realign(size, alignment)};
+  }
+
+  constexpr bool operator==(layout const& other) const
+  {
+    return alignment == other.alignment && size == other.size;
+  }
+
+  constexpr bool operator!=(layout const& other) const { return !(*this == other); }
+
+ private:
+  static constexpr std::size_t realign(std::size_t size, std::size_t alignment)
+  {
+    return (size + alignment - 1) & ~(alignment - 1);
   }
 };
 

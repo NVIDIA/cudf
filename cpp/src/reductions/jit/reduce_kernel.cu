@@ -9,6 +9,7 @@
 
 #include <cudf/column/column_device_view_base.cuh>
 #include <cudf/errc.hpp>
+#include <cudf/layout.hpp>
 #include <cudf/types.hpp>
 
 #pragma nv_hdrstop  // Generated kernel configuration and UDF declarations vary per compilation.
@@ -19,24 +20,16 @@ namespace cudf {
 
 extern "C" {
 
-using reduce_init_udf_type = CUDF_REDUCE_INIT_UDF_TYPE;
-
-__device__ reduce_init_udf_type __cudf_reduce_init;
-
-using reduce_filter_udf_type = CUDF_REDUCE_FILTER_UDF_TYPE;
-
-__device__ reduce_filter_udf_type __cudf_reduce_filter;
-
-using reduce_update_udf_type = CUDF_REDUCE_UPDATE_UDF_TYPE;
-
-__device__ reduce_update_udf_type __cudf_reduce_update;
-
-using reduce_merge_udf_type = CUDF_REDUCE_MERGE_UDF_TYPE;
-
-__device__ reduce_merge_udf_type __cudf_reduce_merge;
-
+using reduce_init_udf_type     = CUDF_REDUCE_INIT_UDF_TYPE;
+using reduce_filter_udf_type   = CUDF_REDUCE_FILTER_UDF_TYPE;
+using reduce_update_udf_type   = CUDF_REDUCE_UPDATE_UDF_TYPE;
+using reduce_merge_udf_type    = CUDF_REDUCE_MERGE_UDF_TYPE;
 using reduce_finalize_udf_type = CUDF_REDUCE_FINALIZE_UDF_TYPE;
 
+__device__ reduce_init_udf_type __cudf_reduce_init;
+__device__ reduce_filter_udf_type __cudf_reduce_filter;
+__device__ reduce_update_udf_type __cudf_reduce_update;
+__device__ reduce_merge_udf_type __cudf_reduce_merge;
 __device__ reduce_finalize_udf_type __cudf_reduce_finalize;
 
 __device__ errc __cudf_all_true(bool* selected)
@@ -50,20 +43,20 @@ __device__ errc __cudf_all_true_indexed(size_type, bool* selected)
   return __cudf_all_true(selected);
 }
 
-static_assert(sizeof(CUDF_REDUCE_STATE) == CUDF_REDUCE_STATE_SIZE &&
-                alignof(CUDF_REDUCE_STATE) == CUDF_REDUCE_STATE_ALIGNMENT,
+static_assert(layout_of<CUDF_REDUCE_STATE> ==
+                layout{.alignment = CUDF_REDUCE_STATE_ALIGNMENT, .size = CUDF_REDUCE_STATE_SIZE},
               "Fatal error: reduction state layout mismatch");
 
-__global__ void cudf_kernel_entry(jit::reduce::phase phase,
-                                  bool finalize_inline,
-                                  size_type num_rows,
-                                  column_device_view_core const* __restrict__ inputs,
-                                  column_device_view_core const* __restrict__ filter_inputs,
-                                  mutable_column_device_view_core const* __restrict__ outputs,
-                                  void const* __restrict__ partials,
-                                  void* __restrict__ results,
-                                  void* __restrict__ scratch,
-                                  detail::packed_evaluation_status* __restrict__ status)
+__global__ void __cudf_kernel(jit::reduce::phase phase,
+                              bool finalize_inline,
+                              size_type num_rows,
+                              column_device_view_core const* __restrict__ inputs,
+                              column_device_view_core const* __restrict__ filter_inputs,
+                              mutable_column_device_view_core const* __restrict__ outputs,
+                              void const* __restrict__ partials,
+                              void* __restrict__ results,
+                              void* __restrict__ scratch,
+                              detail::packed_evaluation_status* __restrict__ status)
 {
   CUDF_KERNEL_INSTANCE(
     phase,

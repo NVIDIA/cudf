@@ -532,7 +532,9 @@ class streaming_groupby {
    * it is safe to call while other host threads are calling `aggregate()` on this object. The
    * source object must not be mutated concurrently.
    * Both objects must have been constructed with compatible aggregation requests,
-   * and this object must have had at least one `aggregate()` call.
+   * and this object must have had at least one `aggregate()` call. Compatible requests have the
+   * same aggregation kinds on the same value columns and, for MIN and MAX, the same
+   * `nan_semantics`, even for input types where the setting does not change the result.
    *
    * @param other The streaming_groupby whose partial state to merge
    * @param stream CUDA stream used for device memory operations and kernel launches
@@ -541,6 +543,8 @@ class streaming_groupby {
    *
    * @throws std::invalid_argument if the other object has more distinct keys than
    * `max_distinct_keys`
+   * @throws std::invalid_argument if the aggregation requests of the two objects are not
+   * compatible
    * @throws cudf::logic_error if this object has not been initialized via `aggregate()`
    * @throws cudf::logic_error if distinct keys exceed `max_distinct_keys` after merge
    */

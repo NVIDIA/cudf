@@ -1740,10 +1740,19 @@ class Index(SingleColumnFrame):
     @classmethod
     @_performance_tracking
     def _concat(cls, objs):
+        result = None
         if all(isinstance(obj, RangeIndex) for obj in objs):
             result = _concat_range_index(objs)
-        else:
-            data = concat_columns([o._column for o in objs])
+        if result is None:
+            columns = [o._column for o in objs]
+            # Ranges can be wider than the other integer keys.
+            if any(isinstance(o, RangeIndex) for o in objs) and all(
+                isinstance(col.dtype, np.dtype) and col.dtype.kind == "i"
+                for col in columns
+            ):
+                common = find_common_type([col.dtype for col in columns])
+                columns = [col.astype(common) for col in columns]
+            data = concat_columns(columns)
             if cls is IntervalIndex:
                 data = ColumnBase.create(
                     data.plc_column, objs[0]._column.dtype
@@ -2799,10 +2808,18 @@ class RangeIndex(Index):
         `dtype` of the range of values in RangeIndex.
 
         By default the dtype is 64 bit signed integer. This is configurable
-        via `default_integer_bitwidth` as 32 bit in `cudf.options`
+        via `default_integer_bitwidth` as 32 bit in `cudf.options` when all
+        labels fit in 32 bits.
         """
-        dtype: np.dtype = np.dtype(np.int64)
-        return _maybe_convert_to_default_type(dtype)
+        dtype = _maybe_convert_to_default_type(np.dtype(np.int64))
+        if dtype == np.dtype(np.int32) and self._range:
+            limits = np.iinfo(np.int32)
+            if not all(
+                limits.min <= value <= limits.max
+                for value in (self.start, self._range[-1])
+            ):
+                return np.dtype(np.int64)
+        return dtype
 
     @property
     def _dtypes(self) -> Generator[tuple[Hashable, np.dtype], None, None]:
@@ -5941,10 +5958,8 @@ def _getdefault_name(values, name):
 
 
 @_performance_tracking
-def _concat_range_index(indexes: list[RangeIndex]) -> Index:
-    """
-    An internal Utility function to concat RangeIndex objects.
-    """
+def _concat_range_index(indexes: list[RangeIndex]) -> RangeIndex | None:
+    """Return a single range if the labels form a progression."""
     start = step = next_ = None
 
     # Filter the empty indexes
@@ -5964,25 +5979,21 @@ def _concat_range_index(indexes: list[RangeIndex]) -> Index:
         elif step is None:
             # First non-empty index had only one element
             if obj.start == start:
-                result = Index._from_column(
-                    concat_columns([x._column for x in indexes])
-                )
-                return result
+                return None
             step = obj.start - start
 
         non_consecutive = (step != obj.step and len(obj) > 1) or (
             next_ is not None and obj.start != next_
         )
         if non_consecutive:
-            result = Index._from_column(
-                concat_columns([x._column for x in indexes])
-            )
-            return result
+            return None
         if step is not None:
             next_ = obj[-1] + step
 
-    stop = non_empty_indexes[-1].stop if next_ is None else next_
-    return RangeIndex(start, stop, step)
+    if next_ is None:
+        # A lone singleton has no second label to infer the step from.
+        return non_empty_indexes[0].copy()
+    return RangeIndex(start, next_, step)
 
 
 @_performance_tracking

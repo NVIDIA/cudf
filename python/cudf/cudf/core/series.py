@@ -1607,10 +1607,15 @@ class Series(SingleColumnFrame, IndexedFrame):
     def _concat(cls, objs, axis: Axis = 0, index: bool = True) -> Self:
         # Concatenate index if not provided
         if index is True:
-            if isinstance(objs[0].index, cudf.MultiIndex):
-                result_index = cudf.MultiIndex._concat([o.index for o in objs])
+            indexes = [o.index for o in objs]
+            # An empty flat index contributes no labels and must not
+            # select the flat concat path for nonempty MultiIndexes.
+            if len({idx.nlevels for idx in indexes}) > 1:
+                indexes = [idx for idx in indexes if len(idx)] or indexes
+            if isinstance(indexes[0], cudf.MultiIndex):
+                result_index = cudf.MultiIndex._concat(indexes)
             else:
-                result_index = Index._concat([o.index for o in objs])
+                result_index = Index._concat(indexes)
         elif index is False:
             result_index = None
         else:

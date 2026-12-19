@@ -99,6 +99,44 @@ def _align_decimal_float_for_comparison(
     return operands
 
 
+def _translate_nested_inputs(
+    name: object,
+    node: plrs._expr_nodes.Function,
+    translator: Translator,
+    schema: Schema,
+    *,
+    allow_first_passthrough: bool = False,
+    blocked_literal_contexts: tuple[ExecutionContext, ...] = (
+        ExecutionContext.GROUPBY,
+        ExecutionContext.ROLLING,
+    ),
+) -> list[expr.Expr]:
+    # Unwrapping an implode in group_by or rolling turns its list input
+    # into the element-wise column, so nested functions above it would
+    # operate on the wrong values.
+    num_unwrapped_implodes = translator._num_unwrapped_implodes
+    inputs = [
+        translator.translate_expr(
+            n=n,
+            schema=schema,
+            allow_passthrough=(allow_first_passthrough and i == 0),
+        )
+        for i, n in enumerate(node.input)
+    ]
+    if translator._num_unwrapped_implodes != num_unwrapped_implodes:
+        raise NotImplementedError(
+            f"{name} is not supported for implode in group_by or rolling"
+        )
+    if translator._expr_context in blocked_literal_contexts and any(
+        isinstance(e, expr.LiteralColumn) for e in traversal(inputs)
+    ):
+        raise NotImplementedError(
+            f"{name} is not supported for list literals in "
+            f"{translator._expr_context.name.lower()}"
+        )
+    return inputs
+
+
 def _contains_array_input(expression: expr.Expr) -> bool:
     """Return whether an expression consumes an Array-typed input."""
     # Array columns that are direct inputs of an ArrayFunction are consumed by it.
@@ -1674,34 +1712,26 @@ def _translate_function(
             *(translator.translate_expr(n=n, schema=schema) for n in node.input),
         )
     elif isinstance(name, plrs._expr_nodes.ArrayFunction):
+        array_inputs = _translate_nested_inputs(
+            name,
+            node,
+            translator,
+            schema,
+            allow_first_passthrough=True,
+            blocked_literal_contexts=(
+                ExecutionContext.GROUPBY,
+                ExecutionContext.ROLLING,
+                ExecutionContext.WINDOW,
+            ),
+        )
         return expr.ArrayFunction(
             dtype,
             expr.ArrayFunction.Name.from_polars(name),
             options,
-            *(
-                translator.translate_expr(n=n, schema=schema, allow_passthrough=True)
-                for n in node.input
-            ),
+            *array_inputs,
         )
     elif isinstance(name, plrs._expr_nodes.ListFunction):
-        # Unwrapping an implode in group_by or rolling turns its list input
-        # into the element-wise column, so list functions above it would
-        # operate on the wrong values.
-        num_unwrapped_implodes = translator._num_unwrapped_implodes
-        list_inputs = [
-            translator.translate_expr(n=n, schema=schema) for n in node.input
-        ]
-        if translator._num_unwrapped_implodes != num_unwrapped_implodes:
-            raise NotImplementedError(
-                f"{name} is not supported for implode in group_by or rolling"
-            )
-        if translator._expr_context in (
-            ExecutionContext.GROUPBY,
-            ExecutionContext.ROLLING,
-        ) and any(isinstance(e, expr.LiteralColumn) for e in traversal(list_inputs)):
-            raise NotImplementedError(
-                f"{name} is not supported for list literals in group_by or rolling"
-            )
+        list_inputs = _translate_nested_inputs(name, node, translator, schema)
         return expr.ListFunction(
             dtype,
             expr.ListFunction.Name.from_polars(name),

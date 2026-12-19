@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from enum import IntEnum, auto
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import polars as pl
 
@@ -13,15 +13,74 @@ import pylibcudf as plc
 
 from cudf_polars.containers import Column, DataType
 from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
+from cudf_polars.dsl.expressions.literal import Literal, LiteralColumn
+from cudf_polars.dsl.traversal import traversal
+from cudf_polars.dsl.utils.reshape import broadcast
+from cudf_polars.utils.dtypes import make_all_null_column
 
 if TYPE_CHECKING:
     from typing import Self
 
     from polars import _plr as polars
 
+    from rmm.pylibrmm.stream import Stream
+
     from cudf_polars.containers import DataFrame
 
 __all__ = ["ArrayFunction"]
+
+_INT64_MAX = (1 << 63) - 1
+
+
+def _check_column_index_bounds(indices: plc.Column, width: int, stream: Stream) -> None:
+    """
+    Validate that all indices are non-null and lie within ``[-width, width)``.
+
+    ``indices`` must be valid on ``stream``. Synchronizes to the host to read
+    the reduction result and raises ``pl.exceptions.ComputeError`` if any index
+    is null or out of bounds.
+    """
+    if indices.null_count() > 0:
+        raise pl.exceptions.ComputeError("get index is out of bounds")
+    lo, hi = plc.reduce.minmax(indices, stream=stream)
+    if lo.to_py(stream=stream) < -width or hi.to_py(stream=stream) >= width:  # type: ignore[operator]
+        raise pl.exceptions.ComputeError("get index is out of bounds")
+
+
+def _to_int32_indices(
+    indices: Column, width: int, *, null_on_oob: bool, stream: Stream
+) -> plc.Column:
+    """
+    Convert integer indices to ``INT32`` without wrapping out-of-bounds values.
+
+    ``indices.obj`` must be valid on ``stream``. Returns an ``INT32`` column
+    valid on ``stream`` without host synchronization.
+    """
+    idx_type = indices.obj.type()
+    if null_on_oob and idx_type.id() in {
+        plc.TypeId.INT64,
+        plc.TypeId.UINT32,
+        plc.TypeId.UINT64,
+    }:
+        hi = plc.Scalar.from_py(width, idx_type, stream=stream)
+        if idx_type.id() == plc.TypeId.INT64:
+            clamped = plc.replace.clamp(
+                indices.obj,
+                plc.Scalar.from_py(-width, idx_type, stream=stream),
+                hi,
+                lo_replace=hi,
+                hi_replace=hi,
+                stream=stream,
+            )
+        else:
+            clamped = plc.replace.clamp(
+                indices.obj,
+                plc.Scalar.from_py(None, idx_type, stream=stream),
+                hi,
+                stream=stream,
+            )
+        indices = Column(clamped, dtype=indices.dtype)
+    return indices.astype(DataType(pl.Int32()), stream=stream).obj
 
 
 class ArrayFunction(Expr):
@@ -63,6 +122,7 @@ class ArrayFunction(Expr):
 
     _valid_ops: ClassVar[frozenset[Name]] = frozenset(
         {
+            Name.Get,
             Name.Length,
         }
     )
@@ -83,6 +143,95 @@ class ArrayFunction(Expr):
             raise NotImplementedError(
                 f"ArrayFunction.{self.name.name} is not supported"
             )
+        if self.name is ArrayFunction.Name.Get:
+            _, index = children
+            if isinstance(self.dtype.polars_type, pl.Null):
+                raise NotImplementedError(
+                    "ArrayFunction.Get is not supported for Null inner dtype"
+                )
+            if not (
+                index.dtype.polars_type.is_integer()
+                or isinstance(index.dtype.polars_type, pl.Null)
+            ):
+                raise NotImplementedError(
+                    f"ArrayFunction.Get is not supported for {index.dtype.polars_type} index"
+                )
+            if any(
+                isinstance(node, LiteralColumn) and len(node.value) != 1
+                for node in traversal([index])
+            ):
+                self.is_pointwise = False
+
+    def _evaluate_get(self, df: DataFrame, *, context: ExecutionContext) -> Column:
+        """
+        Evaluate ``ArrayFunction.Name.Get`` on ``df``.
+
+        Evaluates children on ``df.stream`` and returns a column valid on
+        ``df.stream``. Synchronizes to the host when validating bounds for a
+        column index with ``null_on_oob=False``.
+        """
+        arrays_expr, index_expr = self.children
+        arrays = arrays_expr.evaluate(df, context=context)
+        width = cast("pl.Array", arrays.dtype.polars_type).size
+        (null_on_oob,) = self.options
+        # Only literal scalars (and length-1 literal series) take the
+        # single-index path so 1-row streaming partitions of a column
+        # index keep strict vector validation.
+        if isinstance(index_expr, Literal) or (
+            isinstance(index_expr, LiteralColumn) and len(index_expr.value) == 1
+        ):
+            val = (
+                index_expr.value
+                if isinstance(index_expr, Literal)
+                else index_expr.value[0]
+            )
+            if (
+                arrays.size == 0
+                or val is None
+                or (index_expr.dtype.id() == plc.TypeId.UINT64 and val > _INT64_MAX)
+            ):
+                return Column(
+                    make_all_null_column(self.dtype, arrays.size, df.stream),
+                    dtype=self.dtype,
+                )
+            if -width <= val < width:
+                return Column(
+                    plc.lists.extract_list_element(arrays.obj, val, stream=df.stream),
+                    dtype=self.dtype,
+                )
+            if not null_on_oob:
+                raise pl.exceptions.ComputeError(
+                    f"get index {val} is out of bounds for array of width {width}"
+                )
+            return Column(
+                make_all_null_column(self.dtype, arrays.size, df.stream),
+                dtype=self.dtype,
+            )
+        indices = index_expr.evaluate(df, context=context)
+        if arrays.size != indices.size and arrays.size != 1 and indices.size != 1:
+            raise pl.exceptions.ShapeError(
+                f"Cannot broadcast arrays of length {arrays.size} "
+                f"with indices of length {indices.size}"
+            )
+        if arrays.size == 0 or indices.size == 0:
+            return Column(
+                make_all_null_column(self.dtype, 0, df.stream), dtype=self.dtype
+            )
+        arrays, indices = broadcast(arrays, indices, stream=df.stream)
+        if not null_on_oob:
+            _check_column_index_bounds(indices.obj, width, df.stream)
+        elif width == 0 or indices.null_count == indices.size:
+            return Column(
+                make_all_null_column(self.dtype, arrays.size, df.stream),
+                dtype=self.dtype,
+            )
+        idx_i32 = _to_int32_indices(
+            indices, width, null_on_oob=null_on_oob, stream=df.stream
+        )
+        return Column(
+            plc.lists.extract_list_element(arrays.obj, idx_i32, stream=df.stream),
+            dtype=self.dtype,
+        )
 
     def do_evaluate(
         self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME
@@ -95,6 +244,8 @@ class ArrayFunction(Expr):
                 plc.lists.count_elements(column.obj, stream=df.stream),
                 dtype=DataType(pl.Int32()),
             ).astype(self.dtype, stream=df.stream)
+        if self.name is ArrayFunction.Name.Get:
+            return self._evaluate_get(df, context=context)
         raise NotImplementedError(
             f"ArrayFunction.{self.name.name} is not supported"
         )  # pragma: no cover

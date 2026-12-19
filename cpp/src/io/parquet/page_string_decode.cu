@@ -528,7 +528,7 @@ __device__ cuda::std::pair<size_t, size_t> totalDeltaByteArraySize(uint8_t const
  * @param chunks All chunks to be decoded
  * @param min_rows crop all rows below min_row
  * @param num_rows Maximum number of rows to read
- * @param all_rows If true, all rows will be read, regardless of `min_row` and `num_rows`
+ * @param all_rows If true, rows before `min_row` are also read
  * @tparam level_t Type used to store decoded repetition and definition levels
  */
 template <typename level_t>
@@ -563,8 +563,10 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
   }
 
   if (all_rows) {
-    min_row  = chunks[pp->chunk_idx].start_row + pp->chunk_row;
-    num_rows = pp->num_rows;
+    auto const page_start_row = chunks[pp->chunk_idx].start_row + pp->chunk_row;
+    auto const end_row        = min(page_start_row + pp->num_rows, min_row + num_rows);
+    min_row                   = page_start_row;
+    num_rows                  = end_row > page_start_row ? end_row - page_start_row : 0;
   }
 
   // whether or not we have repetition levels (lists)

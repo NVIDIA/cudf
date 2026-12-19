@@ -24,12 +24,15 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/traits.hpp>
 
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/stream>
 #include <thrust/transform.h>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -153,7 +156,7 @@ std::unique_ptr<column> quantile(column_view const& input,
   auto const need_d_input =
     need_device_work && (cudf::is_dictionary(input.type()) || input.nullable());
   auto d_input_ptr =
-    need_d_input ? column_device_view::create(input, stream)
+    need_d_input ? column_device_view::create(input, stream, mr.as_temporary())
                  : std::unique_ptr<column_device_view, std::function<void(column_device_view*)>>{};
 
   auto const* q_device_ptr = q_device.has_value() ? &(*q_device) : nullptr;

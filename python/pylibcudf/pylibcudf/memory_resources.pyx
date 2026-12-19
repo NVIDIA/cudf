@@ -12,6 +12,7 @@ from rmm.pylibrmm.memory_resource cimport (
 __all__ = ["MemoryResources"]
 
 
+# Required so _get_memory_resources can check ob_type directly under nogil.
 @cython.final
 cdef class MemoryResources(DeviceMemoryResource):
     """Separate device memory resources for output and temporary allocations.

@@ -698,8 +698,8 @@ cdef class HybridScanMultiFile:
                 spans_vec.push_back(_get_device_span(page))
 
         self._stream = _get_stream(stream)
-        # Native state can reference self.mr and every attempted resource until a
-        # setup call succeeds.
+        # Kept on self so an exception after partial native allocation retains
+        # setup_mr alongside self.mr until a later call succeeds and clears it.
         cdef MemoryResources setup_mr = _as_memory_resources(_get_memory_resource(mr))
         self._setup_mrs.append(setup_mr)
         # keep reference to avoid use-after-free of device spans

@@ -842,6 +842,24 @@ TYPED_TEST(MultiStepReductionTest, Mean)
             expected_value_nulls);
 }
 
+TEST(ReductionMeanTest, Large64BitNoOverflow)
+{
+  auto const agg = cudf::make_mean_aggregation<reduce_aggregation>();
+  auto const dt  = cudf::data_type{cudf::type_id::FLOAT64};
+
+  constexpr auto max_i64 = std::numeric_limits<int64_t>::max();
+  auto const i64_col     = cudf::test::fixed_width_column_wrapper<int64_t>{max_i64, max_i64};
+  auto const i64_res     = cudf::reduce(i64_col, *agg, dt);
+  EXPECT_DOUBLE_EQ(static_cast<cudf::numeric_scalar<double> const&>(*i64_res).value(),
+                   static_cast<double>(max_i64));
+
+  constexpr auto big_u64 = uint64_t{1} << 63;
+  auto const u64_col     = cudf::test::fixed_width_column_wrapper<uint64_t>{big_u64, big_u64};
+  auto const u64_res     = cudf::reduce(u64_col, *agg, dt);
+  EXPECT_DOUBLE_EQ(static_cast<cudf::numeric_scalar<double> const&>(*u64_res).value(),
+                   static_cast<double>(big_u64));
+}
+
 template <typename T>
 double calc_var(std::vector<T> const& v, int ddof, std::vector<bool> const& mask = {})
 {

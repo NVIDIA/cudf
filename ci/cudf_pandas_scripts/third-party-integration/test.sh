@@ -45,9 +45,9 @@ main() {
     fi
     # Partition this list when libraries require incompatible dependencies or isolation.
     local test_groups=("${libraries[*]}")
-    local test_timeout=45m
+    local test_timeout=15m
     if [[ $RAPIDS_BUILD_TYPE == pull-request ]]; then
-        test_timeout=15m
+        test_timeout=10m
         CPP_CHANNEL=$(rapids-download-from-github "$(rapids-artifact-name conda_cpp libcudf cudf --cuda "$RAPIDS_CUDA_VERSION")")
         PYTHON_CHANNEL=$(rapids-download-from-github "$(rapids-artifact-name conda_python cudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")
         PYTHON_NOARCH_CHANNEL=$(rapids-download-from-github "$(rapids-artifact-name conda_python cudf cudf --pure --cuda "$RAPIDS_CUDA_VERSION" --arch any)")

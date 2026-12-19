@@ -212,8 +212,34 @@ enum class ewm_history : int32_t { INFINITE, FINITE };
 template <typename Base = aggregation>
 std::unique_ptr<Base> make_sum_aggregation();
 
-/// Factory to create a SUM_OVERFLOW aggregation
-/// @return A SUM_OVERFLOW aggregation object
+/**
+ * @brief Factory to create a SUM_OVERFLOW aggregation
+ *
+ * Sums a signed integer or decimal column and reports how many times the sum overflowed the range
+ * of the input's storage type. The result is a `STRUCT` with two children:
+ *
+ * - `sum`: the input type, with the same scale for decimals. It holds the sum modulo 2^W, where W
+ *   is the bit width of the input's storage type.
+ * - `overflow`: `INT64`, the net number of times the sum wrapped around 2^W. It is positive for
+ *   upward wraps and negative for downward wraps.
+ *
+ * The exact total is `overflow * 2^W + sum`, and the sum fits in the input type when `overflow` is
+ * 0. The count is `INT64` so that callers can merge partial results across calls or batches
+ * without widening it.
+ *
+ * @code{.pseudo}
+ * INT8 values = [100, 100, 100, -50]   // exact total 250
+ * result      = {sum: -6, overflow: 1}  // 1 * 2^8 + (-6) = 250
+ * @endcode
+ *
+ * Null rows are skipped. A groupby group with no valid rows produces a null row. A reduction with
+ * no valid rows produces a null `sum` with `overflow` 0.
+ *
+ * Supported by groupby and by reductions. Not supported by streaming groupby, scans, or segmented
+ * reductions.
+ *
+ * @return A SUM_OVERFLOW aggregation object
+ */
 template <typename Base = aggregation>
 std::unique_ptr<Base> make_sum_overflow_aggregation();
 

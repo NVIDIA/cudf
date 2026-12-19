@@ -12,12 +12,13 @@ from typing import TYPE_CHECKING, Any
 import cupy as cp
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 import pylibcudf as plc
 
 import cudf
 from cudf.api.extensions import no_default
-from cudf.api.types import is_integer, is_list_like, is_scalar
+from cudf.api.types import infer_dtype, is_integer, is_list_like, is_scalar
 from cudf.core._internals import sorting
 from cudf.core.algorithms import factorize
 from cudf.core.column.column import ColumnBase, as_column
@@ -51,8 +52,6 @@ from cudf.utils.utils import (
 if TYPE_CHECKING:
     from collections.abc import Generator, Hashable, Iterable, MutableMapping
     from typing import Self
-
-    import pyarrow as pa
 
     from cudf._typing import DataFrameOrSeries, Dtype
     from cudf.core.dataframe import DataFrame
@@ -1759,6 +1758,14 @@ class MultiIndex(Index):
         for array in arrays:
             if not (is_list_like(array) or is_column_like(array)):
                 raise TypeError(error_msg)
+            if (
+                isinstance(array, (list, tuple))
+                and cudf.get_option("mode.pandas_compatible")
+                and infer_dtype(array) == "integer"
+            ):
+                # Missing MultiIndex labels use code -1. Keep the integer
+                # level instead of promoting the sequence to float64.
+                array = as_column(pa.array(array, from_pandas=True))
             code, level = factorize(array, sort=True)
             codes.append(code)
             levels.append(level)

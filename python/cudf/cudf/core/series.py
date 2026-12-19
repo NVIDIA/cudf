@@ -1165,6 +1165,109 @@ class Series(SingleColumnFrame, IndexedFrame):
         return res
 
     @_performance_tracking
+    def unstack(self, level=-1, fill_value=None, sort: bool = True):
+        """
+        Unstack, also known as pivot, Series with MultiIndex to produce
+        DataFrame.
+
+        Parameters
+        ----------
+        level : int, str, or list of these, default last level
+            Level(s) to unstack, can pass level name.
+        fill_value
+            Only ``None`` is supported.
+        sort : bool, default True
+            Only ``True`` is supported.
+
+        Returns
+        -------
+        DataFrame or Series
+            Unstacked data, or the Series if no levels were selected.
+
+        Examples
+        --------
+        >>> import cudf
+        >>> s = cudf.Series(
+        ...     [1, 2, 3, 4],
+        ...     index=cudf.MultiIndex.from_product([["one", "two"], ["a", "b"]]),
+        ... )
+        >>> s
+        one  a    1
+             b    2
+        two  a    3
+             b    4
+        dtype: int64
+        >>> s.unstack(level=-1)
+             a  b
+        one  1  2
+        two  3  4
+        """
+        if not is_scalar(level) and len(level) == 0:
+            # pandas returns the Series unchanged when no level is selected.
+            return self.copy(deep=False)
+        if not isinstance(self.index, cudf.MultiIndex):
+            raise ValueError(
+                "index must be a MultiIndex to unstack, "
+                f"{type(self.index)} was passed"
+            )
+        if self.empty:
+            if fill_value is not None:
+                raise NotImplementedError("fill_value is not supported.")
+            if sort is False:
+                raise NotImplementedError(f"{sort=} is not supported.")
+            # DataFrame.unstack rejects empty inputs. Build the two axes
+            # directly, preserving unused levels on MultiIndex columns.
+            keys = [level] if is_scalar(level) else level
+            selected = [self.index._level_index_from_level(k) for k in keys]
+            remaining = [
+                i for i in range(self.index.nlevels) if i not in selected
+            ]
+            labels = self.index.levels
+
+            def empty_axis(positions, *, keep_unused=False):
+                levels = [labels[i] for i in positions]
+                if len(levels) == 1:
+                    return levels[0][:0]
+                return cudf.MultiIndex(
+                    levels=levels if keep_unused else [x[:0] for x in levels],
+                    codes=[[] for _ in positions],
+                    names=[self.index.names[i] for i in positions],
+                )
+
+            return cudf.DataFrame(
+                index=empty_axis(remaining),
+                columns=empty_axis(selected, keep_unused=True),
+            )
+        if not self.index.is_unique:
+            raise ValueError(
+                "Index contains duplicate entries, cannot reshape"
+            )
+        # A tuple Series name would add multiple column levels.
+        result = self.to_frame(name=0).unstack(
+            level=level, fill_value=fill_value, sort=sort
+        )
+        # droplevel(0) would match an index level named 0 before position 0.
+        columns = result._data.to_pandas_index
+        value_level = object()
+        result.columns = columns.set_names(
+            [value_level, *columns.names[1:]]
+        ).droplevel(value_level)
+        if result.size > self.size and cudf.get_option(
+            "mode.pandas_compatible"
+        ):
+            if self.dtype == np.dtype("bool"):
+                # pandas promotes the entire block when unstack leaves gaps.
+                return result.astype(object)
+            if self.dtype == np.dtype("object"):
+                from cudf.errors import MixedTypeError
+
+                # The new gaps are NaN, distinct from existing None values.
+                raise MixedTypeError(
+                    "Cannot mix strings and NaN in an object column"
+                )
+        return result
+
+    @_performance_tracking
     def memory_usage(self, index: bool = True, deep: bool = False) -> int:
         """
         Return the memory usage of the Series.

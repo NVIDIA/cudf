@@ -49,6 +49,7 @@ from ..fast_slow_proxy import (
     _FastSlowAttribute,
     _FunctionProxy,
     _maybe_wrap_result,
+    _MethodProxy,
     _setattr_fsproxy_no_mirror,
     _State,
     _Unusable,
@@ -483,6 +484,23 @@ def Index__new__(cls, *args, **kwargs):
     return self
 
 
+class _IndexJoin(_MethodProxy):
+    def __call__(self, index, other, *args, **kwargs):
+        result = super().__call__(index, other, *args, **kwargs)
+        joined = result[0] if isinstance(result, tuple) else result
+        if not is_proxy_object(joined):
+            return result
+        for original in (index, other):
+            if (
+                is_proxy_object(original)
+                and joined._fsproxy_wrapped is original._fsproxy_wrapped
+            ):
+                if isinstance(result, tuple):
+                    return original, result[1], result[2]
+                return original
+        return result
+
+
 def Index__setattr__(self, name, value):
     if name.startswith("_"):
         object.__setattr__(self, name, value)
@@ -527,6 +545,7 @@ Index = make_final_proxy_type(
         "_engine": _FastSlowAttribute("_engine", private=True),
         "_cache": _FastSlowAttribute("_cache", private=True),
         "name": _FastSlowAttribute("name"),
+        "join": _FastSlowAttribute("join", method_proxy=_IndexJoin),
         "nbytes": _FastSlowAttribute("nbytes", private=True),
         "array": _FastSlowAttribute("array", private=True),
         "values": property(_Index_values),
@@ -544,6 +563,7 @@ RangeIndex = make_final_proxy_type(
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "name": _FastSlowAttribute("name"),
+        "join": _FastSlowAttribute("join", method_proxy=_IndexJoin),
         "nbytes": _FastSlowAttribute("nbytes", private=True),
         "array": _FastSlowAttribute("array", private=True),
         "_range": _FastSlowAttribute("_range"),

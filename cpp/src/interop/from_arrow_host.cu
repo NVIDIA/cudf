@@ -9,6 +9,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/detail/copy.hpp>
 #include <cudf/detail/interop.hpp>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
@@ -37,6 +38,7 @@
 #include <nanoarrow/nanoarrow.hpp>
 #include <nanoarrow/nanoarrow_device.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -433,6 +435,86 @@ std::tuple<std::unique_ptr<column>, int64_t, int64_t> copy_offsets_column(
   return std::tuple{std::move(result), offset, length};
 }
 
+/**
+ * @brief Purge non-empty nulls from a copied top-level column
+ *
+ * Arrow lets null lists and strings span child values. libcudf requires them to be empty,
+ * so this function provides a mechanism to produce libcudf-compatible columns.
+ * Purging the top-level column also purges its descendants. Gather does not support `EMPTY`
+ * columns yet, see https://github.com/NVIDIA/cudf/issues/12477, so a struct with `EMPTY`
+ * descendants purges its other children around them, and other columns with `EMPTY` descendants
+ * keep their non-empty nulls.
+ */
+std::unique_ptr<column> sanitize_nulls(std::unique_ptr<column>&& col,
+                                       cuda::stream_ref stream,
+                                       cudf::memory_resources mr)
+{
+  // Whether the column or any of its descendants is `EMPTY`
+  auto const has_empty_type = [](auto const& self, column_view const& c) -> bool {
+    return c.type().id() == type_id::EMPTY ||
+           std::ranges::any_of(
+             c.child_begin(), c.child_end(), [&](auto const& child) { return self(self, child); });
+  };
+
+  // Gather drops all-valid masks of list children, so restore the nullability of the input
+  auto const restore_masks = [&](auto const& self, column_view const& in, column& out) -> void {
+    if (in.nullable() and not out.nullable()) {
+      out.set_null_mask(
+        cudf::detail::create_null_mask(out.size(), mask_state::ALL_VALID, stream, mr), 0);
+    }
+    for (size_type i = 0; i < out.num_children(); ++i) {
+      self(self, in.child(i), out.child(i));
+    }
+  };
+
+  if (not cudf::detail::has_nonempty_nulls(col->view(), stream, mr.as_temporary())) {
+    return std::move(col);
+  }
+
+  // Purge only dirty columns that gather can handle
+  if (not has_empty_type(has_empty_type, col->view())) {
+    auto result = cudf::detail::purge_nonempty_nulls(col->view(), stream, mr);
+    restore_masks(restore_masks, col->view(), *result);
+    return result;
+  }
+
+  // A struct sets aside its children with `EMPTY` descendants, purges the others together as
+  // one struct, then puts the set aside children back in their slots
+  if (col->type().id() == type_id::STRUCT) {
+    auto const size       = col->size();
+    auto const null_count = col->null_count();
+    auto contents         = col->release();
+    std::vector<std::unique_ptr<column>> others;
+    for (auto& child : contents.children) {
+      if (child->type().id() == type_id::EMPTY) { continue; }
+      if (has_empty_type(has_empty_type, child->view())) {
+        child = sanitize_nulls(std::move(child), stream, mr);
+        continue;
+      }
+      others.push_back(std::move(child));
+    }
+    auto others_struct =
+      std::make_unique<column>(data_type{type_id::STRUCT},
+                               size,
+                               cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
+                               cudf::create_null_mask(0, mask_state::UNALLOCATED),
+                               0,
+                               std::move(others));
+    auto purged       = sanitize_nulls(std::move(others_struct), stream, mr)->release();
+    auto purged_child = purged.children.begin();
+    for (auto& child : contents.children) {
+      if (child == nullptr) { child = std::move(*purged_child++); }
+    }
+    return std::make_unique<column>(data_type{type_id::STRUCT},
+                                    size,
+                                    std::move(*contents.data),
+                                    std::move(*contents.null_mask),
+                                    null_count,
+                                    std::move(contents.children));
+  }
+  return std::move(col);
+}
+
 }  // namespace
 
 std::unique_ptr<column> make_fixed_size_list_offsets(size_type num_offsets,
@@ -533,7 +615,8 @@ std::unique_ptr<table> from_arrow_host(ArrowSchema const* schema,
                    ArrowSchemaView view;
                    NANOARROW_THROW_NOT_OK(ArrowSchemaViewInit(&view, child_schema, nullptr));
                    auto type = arrow_to_cudf_type(&view);
-                   return get_column_copy(&view, child, type, false, stream, mr);
+                   return sanitize_nulls(
+                     get_column_copy(&view, child, type, false, stream, mr), stream, mr);
                  });
 
   // A zero-column struct still has a length, preserve it as the table row count.
@@ -559,8 +642,9 @@ std::unique_ptr<column> from_arrow_host_column(ArrowSchema const* schema,
   ArrowSchemaView view;
   NANOARROW_THROW_NOT_OK(ArrowSchemaViewInit(&view, schema, nullptr));
 
-  auto type   = arrow_to_cudf_type(&view);
-  auto result = get_column_copy(&view, &input->array, type, false, stream, mr);
+  auto type = arrow_to_cudf_type(&view);
+  auto result =
+    sanitize_nulls(get_column_copy(&view, &input->array, type, false, stream, mr), stream, mr);
   cudf::detail::sync_stream(stream);
   return result;
 }

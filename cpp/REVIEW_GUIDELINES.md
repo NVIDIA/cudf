@@ -107,12 +107,13 @@
 - Operations incorrectly ordered on different streams without events or explicit dependencies
 
 ### Binary Size & Compile Time
-Flag only in code the PR adds or changes; request or cite a measured fatbin/library size delta rather than inferring one from source.
-- Duplicate heavy device-template instantiations from `.cuh` headers (e.g., `<cudf/detail/gather.cuh>`, sorting/hashing/reduction implementations) when an existing pre-compiled overload in `<cudf/detail/*.hpp>` or an explicitly instantiated function in a `.cu` file applies — unless materializing an intermediate buffer would regress a narrow bandwidth-bound path
-- New compile-time template axes on device kernels for boolean/enum state that is uniform across the launch grid (e.g., column vs scalar operand, direction flags, sorted vs indirect index iterator) where a runtime flag can collapse the kernel matrix with measured binary-size/compile-time savings and no measured runtime regression
-- Type-independent kernels (e.g., `valid_if` null-mask selection) instantiated inside `type_dispatcher` instead of hoisted outside it, or value-ignoring aggregations (e.g., `COUNT_VALID`, `COUNT_ALL`, `ROW_NUMBER`) instantiated per input type instead of forwarded to a single narrow type
-- Unreachable compile-time type/operator instantiations (e.g., rescaling paths when scales are validated equal, or operator/type pairs rejected by host checks); put the dead path in the `else` branch of `if constexpr` (or constrain with `requires`) so it is not instantiated
-- Large per-row device functors (e.g., cryptographic hashes) passed to `thrust::for_each`, where CUB emits duplicated full-tile and partial-tile kernel bodies; a compact grid-stride kernel is justified when it yields a measured binary-size win
+Flag these only in code the PR adds or changes. Ask for a measured change in library size instead of guessing one from the source.
+- Code that includes a heavy `.cuh` header (e.g., `<cudf/detail/gather.cuh>`, sort, hash or reduction implementations) and instantiates its templates again when a precompiled overload in `<cudf/detail/*.hpp>` or an explicitly instantiated function in a `.cu` file already does the job. Exception: a bandwidth-bound path where the precompiled version would need an extra temporary buffer
+- New kernel template parameters for a flag or enum that has the same value for every thread (e.g., column vs scalar operand, sort direction, sorted vs indirect indices). A runtime flag can often replace them and cut the number of instantiations; ask for binary size and runtime numbers
+- Column type independent kernels (e.g., `valid_if` null-mask work) called inside `type_dispatcher` instead of once outside it
+- Aggregations that ignore values (e.g., `COUNT_VALID`, `COUNT_ALL`, `ROW_NUMBER`) instantiated for every input type instead of one fixed type
+- Template code compiled for type or operator combinations that can never run (e.g., rescaling when scales are already checked equal, or pairs rejected by host checks). Constrain that path with `if constexpr` (putting the dead path in `else`) or a `requires` clause so it is not compiled
+- Large per-row functors (e.g., cryptographic hashes) passed to `thrust::for_each`, which inlines the functor twice (full and partial tiles). A simple grid-stride kernel is fine if it measurably shrinks the binary
 
 ### Type Dispatch Patterns
 - New code using `CUDF_ENABLE_IF` or `std::enable_if_t` instead of C++20 concepts and `requires` clauses
@@ -136,7 +137,7 @@ Flag only in code the PR adds or changes; request or cite a measured fatbin/libr
 - Deprecated CUDA API usage
 - Missing Doxygen `@brief`, `@param`, `@return`, `@throw`, `@tparam` tags on public API functions
 - Missing `static_assert` with clear message to prevent template misuse
-- Missing brief `why` comment on non-obvious template collapses (runtime switches, unified operands, shared launchers) explaining the binary-size/compile-time trade-off
+- Missing short comment explaining why a template parameter was replaced with a runtime switch, a merged operand path, or a shared launcher to save binary size or compile time
 - Includes that violate "include what you use": a symbol used without directly including its header (relying on a transitive include), an unused header left behind, or incorrect bracket style (`<>` vs `""`)
 
 ## Best Practices to Encourage
@@ -229,8 +230,8 @@ Suggested fix:
 - "Memory Management: Proper cleanup of GPU resources is important..."
 
 **Unsafe or regressive binary-size suggestions** (avoid):
-- Suggesting ad-hoc `cudf::bit_cast` forwarding of strong types (e.g., `timestamp_*`/`duration_*` to integer `rep`) that bypasses compile-time operator constraints, or `reinterpret_cast` on strong-type storage that violates strict aliasing
-- Suggesting `nullate::DYNAMIC` or `make_optional_iterator` on non-null plain columns where it disables CUB vectorized loads on raw `T const*`
+- Suggesting `cudf::bit_cast` to treat timestamp or duration columns as their integer type to share instantiations. This skips the compile-time checks on which operators those types allow. Likewise, never suggest `reinterpret_cast` on their storage, which breaks strict aliasing
+- Suggesting a null-aware iterator (`nullate::DYNAMIC`, `make_optional_iterator`) for a column with no nulls. CUB can vectorize loads from a raw `T const*` but not through such an iterator
 
 **Subjective style** (ignore):
 - "Consider using auto here instead of explicit type"

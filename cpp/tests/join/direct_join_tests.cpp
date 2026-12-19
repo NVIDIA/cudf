@@ -85,6 +85,22 @@ TEST_F(DirectJoinTest, AllOrNoMatches)
   compare_to_reference({5, 4, 3, 5}, {2, 0, 1}, 6);  // Sparse right domain, no left rows match
 }
 
+TEST_F(DirectJoinTest, BeyondProbeGridLimit)
+{
+  // The probe grid is capped at 4096 blocks of 256 threads. With a period of three,
+  // the seven threads that probe twice see a different key on their second iteration.
+  std::uint32_t constexpr num_rows = (1 << 20) + 7;
+  auto left_keys                   = std::vector<std::uint32_t>(num_rows);
+  for (std::uint32_t i = 0; i < num_rows; ++i) {
+    left_keys[i] = i % 3;
+  }
+
+  compare_to_reference(left_keys, {2, 0, 1}, 3);  // Full right domain
+  compare_to_reference(left_keys, {2, 0, 1}, 4);  // Sparse right domain, all left rows match
+  compare_to_reference(left_keys, {2, 1}, 4);     // Sparse right domain, some left rows match
+  compare_to_reference(left_keys, {3}, 4);        // Sparse right domain, no left rows match
+}
+
 TEST_F(DirectJoinTest, EmptyInputs)
 {
   auto const empty    = key_wrapper{};

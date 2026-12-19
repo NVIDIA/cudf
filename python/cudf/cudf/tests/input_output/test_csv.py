@@ -16,6 +16,7 @@ import pytest
 
 import cudf
 from cudf import read_csv
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal
 
@@ -2008,10 +2009,80 @@ def test_csv_reader_category(dtype):
     df = cudf.DataFrame({"a": [1, 2, 3, None], "b": ["a", "b", None, "c"]})
     csv_buf = df.to_csv()
 
-    actual = cudf.read_csv(StringIO(csv_buf), dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(csv_buf), dtype=dtype)
     expected = pd.read_csv(StringIO(csv_buf), dtype=dtype)
 
     assert_eq(expected, actual, check_dtype=True)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize(
+    "rows, options",
+    [
+        ("10\n2\n02\nNA\n10", {}),
+        ("1.0\n1\nNA\n2.5", {}),
+        ("001\n1.2-\nNA", {}),
+        ("1e\n01", {}),
+        ("0.0\n-0.0", {}),
+        ('""\n01', {"keep_default_na": False}),
+        ("NA\nNA", {}),
+        ("1.000\n2.000", {"thousands": "."}),
+        ("1\n2", {"true_values": ["1"], "false_values": ["2"]}),
+        ("TRUE\ntRuE\nFalse\nNA", {"false_values": ["tRuE"]}),
+        ("Y\nN\nY", {"true_values": ["Y"], "false_values": ["N"]}),
+        ("-1\n18446744073709551615", {}),
+        ("9007199254740992\n9007199254740993", {}),
+        (
+            "9007199254740992\n9007199254740993",
+            {"quoting": csv.QUOTE_NONNUMERIC},
+        ),
+    ],
+)
+def test_csv_inferred_categories(rows, options):
+    data = f"a\n{rows}\n"
+    dtype = {"a": pd.CategoricalDtype(ordered=True)}
+    expected = pd.read_csv(StringIO(data), dtype=dtype, **options)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(data), dtype=dtype, **options)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("usecols", [None, [2, 1], ["a", "b"]])
+@pytest.mark.parametrize("broadcast", [True, False])
+def test_csv_category_single_read(monkeypatch, usecols, broadcast):
+    import pylibcudf as plc
+
+    data = "n,a,b\n1,001,True\n2,1.2-,TRUE\n3,,False\n"
+    reader = plc.io.csv.read_csv
+    calls = 0
+
+    def count_reads(options):
+        nonlocal calls
+        calls += 1
+        return reader(options)
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", count_reads)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(
+            StringIO(data),
+            dtype=["category"] if broadcast else [int, "category", "category"],
+            usecols=usecols,
+        )
+    assert calls == 1
+    expected = pd.read_csv(
+        StringIO(data),
+        dtype="category" if broadcast else {"a": "category", "b": "category"},
+        usecols=usecols,
+    )
+    assert_eq(expected, actual)
+
+
+def test_csv_category_retains_string_labels():
+    actual = cudf.read_csv(StringIO("a\n001\n1\n"), dtype="category")
+    assert actual["a"].cat.categories.to_arrow().to_pylist() == ["001", "1"]
 
 
 def test_csv_writer_datetime_sep():

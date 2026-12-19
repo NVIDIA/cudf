@@ -15,32 +15,46 @@ cdef extern from * nogil:
 
     #include <optional>
 
+    namespace {
+
     struct pylibcudf_memory_resources {
-        std::optional<cudf::memory_resources> mrs;
+        std::optional<cuda::mr::device_resource_ref> output_mr;
+        std::optional<cuda::mr::device_resource_ref> temporary_mr;
 
         pylibcudf_memory_resources() noexcept = default;
 
         pylibcudf_memory_resources(
-            cuda::mr::device_resource_ref output_mr) noexcept
-          : mrs(std::in_place, output_mr) {}
+            cuda::mr::device_resource_ref output) noexcept
+          : output_mr(output) {}
 
         pylibcudf_memory_resources(
-            cuda::mr::device_resource_ref output_mr,
-            cuda::mr::device_resource_ref temporary_mr) noexcept
-          : mrs(std::in_place, output_mr, temporary_mr) {}
+            cuda::mr::device_resource_ref output,
+            cuda::mr::device_resource_ref temporary) noexcept
+          : output_mr(output), temporary_mr(temporary) {}
 
         operator cudf::memory_resources() const {
-            return mrs.value();
+            if (temporary_mr.has_value()) {
+                return cudf::memory_resources{
+                    output_mr.value(), temporary_mr.value()
+                };
+            }
+            return cudf::memory_resources{output_mr.value()};
         }
 
         cuda::mr::device_resource_ref get_output_mr() const {
-            return mrs.value().get_output_mr();
+            return output_mr.value();
         }
 
         cuda::mr::device_resource_ref get_temporary_mr() const {
-            return mrs.value().get_temporary_mr();
+            if (temporary_mr.has_value()) {
+                return temporary_mr.value();
+            }
+            (void)output_mr.value();
+            return cudf::get_current_device_resource_ref();
         }
     };
+
+    }  // namespace
     """
     cdef cppclass memory_resources "pylibcudf_memory_resources":
         memory_resources() noexcept

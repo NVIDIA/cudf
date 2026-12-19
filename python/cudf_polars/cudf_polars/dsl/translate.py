@@ -1495,7 +1495,10 @@ def _prepare_atan2_operand(operand: expr.Expr, dtype: DataType) -> expr.Expr:
     if (
         plc.traits.is_fixed_point(plc_type)
         or plc.traits.is_chrono(plc_type)
-        or (dtype.id() == plc.TypeId.FLOAT32 and plc_type.id() == plc.TypeId.FLOAT64)
+        or (
+            plc.traits.is_floating_point(plc_type)
+            and plc.types.size_of(plc_type) > plc.types.size_of(dtype.plc_type)
+        )
     ):
         if isinstance(operand, expr.Literal):
             return operand.astype(dtype)

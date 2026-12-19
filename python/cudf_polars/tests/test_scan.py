@@ -634,10 +634,9 @@ def chunked_slice(request):
 
 @pytest.fixture(scope="module")
 def chunked_df(df, tmpdir_factory, chunked_slice):
-    # Many small row groups so that ``pass_read_limit`` (one pass per row
-    # group) and ``chunk_read_limit`` (one output chunk per page within a
-    # pass) can force the libcudf chunked reader to return multiple chunks.
-    df = pl.concat([df] * 100)
+    # Keep the short middle slice spanning multiple row groups so the tiny
+    # pass and chunk limits can still exercise repeated reads.
+    df = pl.concat([df] * 12)
     path = str(tmpdir_factory.mktemp("data") / "chunked.pq")
     make_partitioned_source(df, path, "parquet", row_group_size=10)
     n_rows = len(df)

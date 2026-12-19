@@ -48,7 +48,7 @@ class BitwiseFunction(Expr):
     _non_child = ("dtype", "name", "options")
 
     _valid_ops: ClassVar[frozenset[Name]] = frozenset(
-        {Name.CountOnes, Name.CountZeros, Name.LeadingOnes}
+        {Name.CountOnes, Name.CountZeros, Name.LeadingOnes, Name.LeadingZeros}
     )
 
     def __init__(
@@ -81,16 +81,30 @@ class BitwiseFunction(Expr):
         """Evaluate this expression given a dataframe for context."""
         (child,) = self.children
         column = child.evaluate(df, context=context)
-        if self.name == self.Name.LeadingOnes:
+        if self.name in {self.Name.LeadingOnes, self.Name.LeadingZeros}:
             input_type = child.dtype.polars_type
             if isinstance(input_type, pl.Boolean):
                 result = plc.unary.unary_operation(
                     column.obj, plc.unary.UnaryOperator.BIT_COUNT, stream=df.stream
                 )
+                if self.name == self.Name.LeadingZeros:
+                    result = plc.binaryop.binary_operation(
+                        plc.Scalar.from_py(
+                            1, plc.DataType(plc.TypeId.INT32), stream=df.stream
+                        ),
+                        result,
+                        plc.binaryop.BinaryOperator.SUB,
+                        plc.DataType(plc.TypeId.INT32),
+                        stream=df.stream,
+                    )
             else:
                 bit_width = 8 * plc.types.size_of(child.dtype.plc_type)
-                result = plc.unary.unary_operation(
-                    column.obj, plc.unary.UnaryOperator.BIT_INVERT, stream=df.stream
+                result = (
+                    plc.unary.unary_operation(
+                        column.obj, plc.unary.UnaryOperator.BIT_INVERT, stream=df.stream
+                    )
+                    if self.name == self.Name.LeadingOnes
+                    else column.obj
                 )
                 result_type = child.dtype.plc_type
                 for shift in (1 << i for i in range(bit_width.bit_length() - 1)):

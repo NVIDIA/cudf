@@ -74,13 +74,8 @@ public final class Table implements AutoCloseable {
       // This validates the row count against the columns
       nativeHandle = createCudfTableView(viewPointers, rowCount);
     } catch (Throwable t) {
-      for (int i = 0; i < referenced; i++) {
-        try {
-          this.columns[i].close();
-        } catch (Throwable s) {
-          t.addSuppressed(s);
-        }
-      }
+      // The slots from referenced on are still null.
+      CleanupHelpers.closeAllAndSuppress(this.columns, t);
       throw t;
     }
     rows = rowCount;
@@ -123,13 +118,7 @@ public final class Table implements AutoCloseable {
       this.rows = rowCount.isPresent() ? rowCount.getAsLong() : columns[0].getRowCount();
       nativeHandle = createCudfTableView(views, rows);
     } catch (Throwable t) {
-      for (ColumnVector column : columns) {
-        try {
-          column.close();
-        } catch (Throwable s) {
-          t.addSuppressed(s);
-        }
-      }
+      CleanupHelpers.closeAllAndSuppress(columns, t);
       throw t;
     }
   }

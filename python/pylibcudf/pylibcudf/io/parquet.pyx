@@ -390,12 +390,14 @@ cdef class ParquetReaderOptions:
         """
         Sets names of top-level string columns to read as DICTIONARY32 columns.
 
-        An empty list reads all flat string columns as DICTIONARY32 columns.
-        Reading raises a ``TypeError`` if a name matches a selected column
-        that is not a flat string column. Names that do not match a column
-        selected for output, including a column used only by the filter, are
-        ignored unless ``ignore_missing_columns`` is set to ``False``, in
-        which case reading raises a ``ValueError``.
+        Specified column names are matched against the selected column names
+        and read as DICTIONARY32-encoded iff there is exactly one eligible
+        (flat string column) match. Names are matched case-sensitively or not
+        according to ``case_sensitive_names``. Names with no matches follow the
+        ``ignore_missing_columns`` option, and names with multiple matches or
+        only non-string matches raise.
+        Specifying an empty list simply reads all eligible columns as
+        DICTIONARY32-encoded.
 
         Parameters
         ----------
@@ -720,12 +722,14 @@ cdef class ParquetReaderOptionsBuilder:
         """
         Sets names of top-level string columns to read as DICTIONARY32 columns.
 
-        An empty list reads all flat string columns as DICTIONARY32 columns.
-        Reading raises a ``TypeError`` if a name matches a selected column
-        that is not a flat string column. Names that do not match a column
-        selected for output, including a column used only by the filter, are
-        ignored unless ``ignore_missing_columns`` is set to ``False``, in
-        which case reading raises a ``ValueError``.
+        Specified column names are matched against the selected column names
+        and read as DICTIONARY32-encoded iff there is exactly one eligible
+        (flat string column) match. Names are matched case-sensitively or not
+        according to ``case_sensitive_names``. Names with no matches follow the
+        ``ignore_missing_columns`` option, and names with multiple matches or
+        only non-string matches raise.
+        Specifying an empty list simply reads all eligible columns as
+        DICTIONARY32-encoded.
 
         Parameters
         ----------

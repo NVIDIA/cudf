@@ -3,39 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <cudf/column/column_device_view_base.cuh>
-#include <cudf/detail/evaluation_status.hpp>
-#include <cudf/detail/row_ir/opcode.hpp>
-#include <cudf/detail/utilities/grid_1d.cuh>
-#include <cudf/errc.hpp>
-#include <cudf/types.hpp>
+#include <jit/pch.cuh>
 
-#include <cuda/std/algorithm>  // UDFs may use any algorithm without including it
-#include <cuda/std/cstddef>
-#include <cuda/std/limits>
-#include <cuda/std/type_traits>
+// Keep per-instance definitions outside the shared PCH.
+#pragma nv_hdrstop
 
-#include <jit/column_accessor.cuh>
-#include <jit/type_list.cuh>
-
-#pragma nv_hdrstop  // The above headers are used by the kernel below and need to be included before
-                    // it. Each UDF will have a different operation_udf.cuh generated for it, so we
-                    // need to put this pragma before including it to avoid PCH mismatch.
-
-// clang-format off
-// This header is an inlined header that defines the GENERIC_JOIN_FILTER_OP function. It is placed here
-// so the symbols in the headers above can be used by it.
 #include <cudf/detail/kernel_instance.cuh>
-#include <cudf/detail/operation_udf.cuh>
-// clang-format on
-
-#ifdef CUDF_LTO_MODE
-namespace cudf::join::jit::lto {
-using transform_type = CUDF_UDF_TYPE;
-extern "C" __device__ transform_type transform;
-}  // namespace cudf::join::jit::lto
-#define GENERIC_JOIN_FILTER_OP(...) ::cudf::join::jit::lto::transform(__VA_ARGS__)
-#endif
 
 namespace cudf::join::jit {
 
@@ -43,34 +16,14 @@ namespace cudf::join::jit {
 // This must match the definition in cudf/join/join.hpp
 constexpr cudf::size_type JoinNoMatch = cuda::std::numeric_limits<cudf::size_type>::min();
 
-template <bool has_user_data, typename... T>
-__device__ errc
-execute_predicate_op(void* user_data, size_type left_row, size_type right_row, T... args)
-{
-  auto func = [&](auto... a) {
-    if constexpr (!cuda::std::is_void_v<decltype(GENERIC_JOIN_FILTER_OP(a...))>) {
-      return static_cast<errc>(GENERIC_JOIN_FILTER_OP(a...));
-    } else {
-      (void)GENERIC_JOIN_FILTER_OP(a...);
-      return errc::SUCCESS;
-    }
-  };
-
-  if constexpr (has_user_data) {
-    return func(user_data, left_row, right_row, args...);
-  } else {
-    return func(args...);
-  }
-}
-
-template <bool has_user_data, bool is_null_aware, typename OutputType, typename Accessors>
+template <bool is_null_aware, typename Accessors, typename RowOperation>
 __device__ void filter_join_kernel(cudf::thread_index_type num_pairs,
                                    cudf::size_type const* __restrict__ left_indices,
                                    cudf::size_type const* __restrict__ right_indices,
                                    cudf::column_device_view_core const* __restrict__ columns,
                                    bool* __restrict__ predicate_results,
-                                   void* __restrict__ user_data,
-                                   detail::packed_evaluation_status* __restrict__ status)
+                                   detail::packed_evaluation_status* __restrict__ status,
+                                   RowOperation&& operation)
 {
   auto const start  = cudf::detail::grid_1d::global_thread_id();
   auto const stride = cudf::detail::grid_1d::grid_stride();
@@ -89,55 +42,66 @@ __device__ void filter_join_kernel(cudf::thread_index_type num_pairs,
     // Row of each accessor's table: left (0), right (1), or the pair index for extra inputs (2).
     size_type const indices[]{left_row, right_row, static_cast<size_type>(i)};
 
-    if constexpr (is_null_aware) {
-      // Null-aware path: pass optional<T> inputs, get optional<bool> result
-      cuda::std::optional<OutputType> result{false};
-      auto row_status = Accessors::map([&]<typename... A>() {
-        return execute_predicate_op<has_user_data>(
-          user_data,
-          left_row,
-          right_row,
-          &result,
-          A::nullable_element(columns, indices[A::table_index])...);
-      });
-      thread_status =
-        cuda::std::min(thread_status, detail::evaluation_status::make(row_status, left_row));
-      predicate_results[i] = result.has_value() && result.value();
-    } else {
-      // Non-null-aware path: if any input is null, predicate is false
-      auto any_null = Accessors::map(
-        [&]<typename... A>() { return (A::is_null(columns, indices[A::table_index]) || ...); });
+    if constexpr (!is_null_aware) {
+      auto any_null =
+        Accessors::any([&]<typename A> { return A::is_null(columns, indices[A::table_index]); });
       if (any_null) {
         predicate_results[i] = false;
         continue;
       }
-      OutputType result = false;
-      auto row_status   = Accessors::map([&]<typename... A>() {
-        return execute_predicate_op<has_user_data>(
-          user_data, left_row, right_row, &result, A::element(columns, indices[A::table_index])...);
-      });
-      thread_status =
-        cuda::std::min(thread_status, detail::evaluation_status::make(row_status, left_row));
-      predicate_results[i] = result;
     }
+
+    cudf::jit::predication<is_null_aware, uint8_t> result;
+    auto row_status = Accessors::map([&]<typename... A>() {
+      return operation(left_row,
+                       right_row,
+                       &result.value,
+                       A::template get<is_null_aware>(columns, indices[A::table_index])...);
+    });
+    thread_status =
+      cuda::std::min(thread_status, detail::evaluation_status::make(row_status, left_row));
+    predicate_results[i] = result.unwrap();
   }
 
   if (thread_status == detail::evaluation_status::success) { return; }
 
-  atomicMin(reinterpret_cast<unsigned long long*>(status), thread_status);
+  atomicMin(status, thread_status);
 }
 
 }  // namespace cudf::join::jit
 
-extern "C" __global__ void cudf_kernel_entry(
-  cudf::thread_index_type num_pairs,
-  cudf::size_type const* __restrict__ left_indices,
-  cudf::size_type const* __restrict__ right_indices,
-  cudf::column_device_view_core const* __restrict__ columns,
-  bool* __restrict__ predicate_results,
-  void* __restrict__ user_data,
-  cudf::detail::packed_evaluation_status* __restrict__ status)
+namespace cudf {
+
+extern "C" {
+
+using transform_udf_type = CUDF_TRANSFORM_UDF_TYPE;
+
+/// @brief UDF entry point for the kernel.
+__device__ transform_udf_type __cudf_transform;
+
+/// @brief The entry point for the kernel. C-ABI is used to reference the kernel independent of ABI
+/// mangling.
+__global__ void __cudf_kernel(thread_index_type num_pairs,
+                              size_type const* __restrict__ left_indices,
+                              size_type const* __restrict__ right_indices,
+                              column_device_view_core const* __restrict__ columns,
+                              bool* __restrict__ predicate_results,
+                              detail::packed_evaluation_status* __restrict__ status)
 {
-  CUDF_KERNEL_INSTANCE(
-    num_pairs, left_indices, right_indices, columns, predicate_results, user_data, status);
+  CUDF_KERNEL_INSTANCE(num_pairs,
+                       left_indices,
+                       right_indices,
+                       columns,
+                       predicate_results,
+                       status,
+                       [](size_type left_index, size_type right_index, auto... args) {
+#if CUDF_TRANSFORM_UDF_INDEXED
+                         return __cudf_transform(left_index, right_index, args...);
+#else
+                         return __cudf_transform(args...);
+#endif
+                       });
 }
+}
+
+}  // namespace cudf

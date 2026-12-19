@@ -16,6 +16,11 @@ from cudf_polars.containers import DataFrame
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph.io import _find_rank_aware_source
 from cudf_polars.streaming.rank_aware_source import RankAwareSource, SizedChunks
+from cudf_polars.testing.engine_utils import (
+    configure_streaming_engine,
+    create_streaming_options,
+    merge_streaming_options,
+)
 from cudf_polars.utils.cuda_stream import get_cuda_stream
 
 # The scan-source classes below are defined in this test module. When shipped to
@@ -123,9 +128,8 @@ def test_rank_aware_source_multi_chunk(engine: pl.GPUEngine):
     assert_frame_equal(q.collect(engine=engine), pl.DataFrame({"a": [1, 2, 3, 4]}))
 
 
-@pytest.mark.engine_params(["ray"])
-@pytest.mark.parametrize("ray_num_ranks", [2, 3], scope="session")
-def test_set_sorted_uneven_rank_chunks(streaming_engine_factory) -> None:
+@pytest.mark.parametrize("ray_engine_for_rank_count", [2, 3], indirect=True)
+def test_set_sorted_uneven_rank_chunks(ray_engine_for_rank_count) -> None:
     class UnevenSource(RankAwareSource):
         def __call__(
             self, with_columns, predicate, n_rows, batch_size, rank=0, nranks=1
@@ -144,8 +148,12 @@ def test_set_sorted_uneven_rank_chunks(streaming_engine_factory) -> None:
             for chunk in chunks:
                 yield chunk.select(with_columns) if with_columns is not None else chunk
 
-    engine = streaming_engine_factory(
-        StreamingOptions(target_partition_size=1, fallback_mode="raise")
+    engine = configure_streaming_engine(
+        ray_engine_for_rank_count,
+        merge_streaming_options(
+            create_streaming_options("medium"),
+            StreamingOptions(target_partition_size=1, fallback_mode="raise"),
+        ),
     )
     source = register_io_source(UnevenSource(), schema={"a": pl.Int64, "v": pl.Int64})
     q = source.set_sorted("a").group_by("a", maintain_order=True).agg(pl.col("v").sum())

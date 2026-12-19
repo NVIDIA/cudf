@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "strings/regex/literal_set.cuh"
 #include "strings/regex/regex_program_impl.hpp"
 #include "strings/regex/utilities.cuh"
 
@@ -12,6 +13,7 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/strings/detail/replace.hpp>
+#include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/utilities.cuh>
 #include <cudf/strings/replace_re.hpp>
 #include <cudf/strings/string_view.cuh>
@@ -21,6 +23,7 @@
 
 #include <cuda/buffer>
 #include <cuda/stream>
+#include <thrust/copy.h>
 
 namespace cudf {
 namespace strings {
@@ -88,6 +91,49 @@ struct replace_regex_fn {
   }
 };
 
+/**
+ * @brief Replaces the leftmost-first matches of a set of literals
+ *
+ * This is replace_regex_fn for a pattern that is only literals separated by `|`.
+ */
+struct replace_literal_set_fn {
+  column_device_view const d_strings;
+  literal_set_device const d_set;
+  string_view const d_repl;
+  size_type const maxrepl;
+  size_type* d_sizes{};
+  char* d_chars{};
+  cudf::detail::input_offsetalator d_offsets;
+
+  __device__ void operator()(size_type const idx) const
+  {
+    if (d_strings.is_null(idx)) {
+      if (!d_chars) { d_sizes[idx] = 0; }
+      return;
+    }
+    auto const d_str  = d_strings.element<string_view>(idx);
+    auto const in_ptr = d_str.data();
+    auto out_ptr      = d_chars ? d_chars + d_offsets[idx] : nullptr;
+    auto nbytes       = d_str.size_bytes();
+    size_type last    = 0;  // end of the last match
+    for (auto count = 0; maxrepl < 0 || count < maxrepl; ++count) {
+      auto const [pos, size] = d_set.find(d_str, last);
+      if (size == 0) { break; }
+      nbytes += d_repl.size_bytes() - size;
+      if (out_ptr) {
+        out_ptr = copy_and_increment(out_ptr, in_ptr + last, pos - last);
+        out_ptr = copy_string(out_ptr, d_repl);
+      }
+      last = pos + size;
+    }
+    if (out_ptr) {
+      thrust::copy_n(thrust::seq, in_ptr + last, d_str.size_bytes() - last, out_ptr);
+    } else {
+      d_sizes[idx] = nbytes;
+    }
+  }
+};
+
 }  // namespace
 
 //
@@ -111,10 +157,18 @@ std::unique_ptr<column> replace_re(strings_column_view const& input,
   }
 
   auto const d_repl    = string_view(replacement.data(), replacement.size());
-  auto const d_prog    = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
   auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   auto [offsets_column, chars] = [&] {
+    if (auto const& literals = regex_device_builder::literal_alternatives(prog);
+        !literals.empty()) {
+      auto const d_set = literal_set(literals, stream, mr);
+      return make_strings_children(
+        replace_literal_set_fn{*d_strings, d_set.view(), d_repl, maxrepl},
+        input.size(),
+        stream,
+        mr);
+    }
     if (regex_device_builder::glushkov_fast_path_supported(prog)) {
       auto d_prog = regex_device_builder::create_gkprog_device(prog, stream, mr.as_temporary());
       return make_strings_children(

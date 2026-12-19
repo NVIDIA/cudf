@@ -9,7 +9,6 @@
 #include <cudf/types.hpp>
 
 #include <cuda/std/optional>
-#include <cuda/std/type_traits>
 
 namespace cudf {
 namespace jit {
@@ -66,6 +65,16 @@ struct column_accessor {
     mask[word_index] = word;
   }
 
+  template <bool Nullable>
+  static __device__ auto get(auto const* __restrict__ columns, size_type row)
+  {
+    if constexpr (Nullable) {
+      return nullable_element(columns, row);
+    } else {
+      return element(columns, row);
+    }
+  }
+
   static __device__ void assign(auto const* __restrict__ columns, size_type row, auto value)
     requires(!as_scalar)
   {
@@ -93,6 +102,17 @@ struct column_accessor {
       return cuda::std::optional<typename element_type::value_type>{};
     } else {
       return cuda::std::optional<element_type>{};
+    }
+  }
+
+  template <bool Nullable>
+  static __device__ auto get_output_arg(auto const* __restrict__ columns, size_type row)
+    requires(!as_scalar)
+  {
+    if constexpr (Nullable) {
+      return nullable_output_arg(columns, row);
+    } else {
+      return output_arg(columns, row);
     }
   }
 };

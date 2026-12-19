@@ -22,15 +22,15 @@
 
 namespace cudf::jit {
 
+enum class reduce_phase : int8_t {
+  REDUCE     = 0,  ///< Update input rows and reduce them into block partials.
+  GRID_MERGE = 1   ///< Merge block partials into the final reduction state.
+};
+
 namespace reduce {
 
 template <typename... T>
 using state = cuda::std::tuple<T...>;
-
-enum class phase : int8_t {
-  REDUCE     = 0,  ///< Update input rows and reduce them into block partials.
-  GRID_MERGE = 1   ///< Merge block partials into the final reduction state.
-};
 
 template <bool NullAware,
           typename Inputs,
@@ -189,7 +189,7 @@ template <bool NullAware,
           typename Update,
           typename Merge,
           typename Finalize>
-__device__ void reduce_kernel(reduce::phase phase,
+__device__ void reduce_kernel(reduce_phase phase,
                               bool finalize_inline,
                               size_type num_rows,
                               column_device_view_core const* __restrict__ inputs,
@@ -220,7 +220,7 @@ __device__ void reduce_kernel(reduce::phase phase,
   };
 
   for (auto row = start; row < num_rows; row += stride) {
-    if (phase == reduce::phase::GRID_MERGE) {
+    if (phase == reduce_phase::GRID_MERGE) {
       local = do_merge(local, partials[row]);
       continue;
     }
@@ -260,7 +260,7 @@ __device__ void reduce_kernel(reduce::phase phase,
 
   if (thread_status == detail::evaluation_status::success) { return; }
 
-  atomicMin(reinterpret_cast<unsigned long long*>(status), thread_status);
+  atomicMin(status, thread_status);
 }
 
 }  // namespace cudf::jit

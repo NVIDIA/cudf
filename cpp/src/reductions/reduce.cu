@@ -646,7 +646,7 @@ void launch_reduce(kernel_ref kernel,
   auto result   = make_states(1);
   auto scratch  = make_states(config.warp_reduce ? 0 : grid * config.block_size);
 
-  auto launch = [&](jit::reduce::phase phase,
+  auto launch = [&](reduce_phase phase,
                     bool finalize_inline,
                     size_type rows,
                     int32_t blocks,
@@ -668,10 +668,10 @@ void launch_reduce(kernel_ref kernel,
                        scope.errors.data());
   };
 
-  launch(jit::reduce::phase::REDUCE, grid == 1, num_rows, grid, nullptr, partials.data());
+  launch(reduce_phase::REDUCE, grid == 1, num_rows, grid, nullptr, partials.data());
 
   if (grid > 1) {
-    launch(jit::reduce::phase::GRID_MERGE, true, grid, 1, partials.data(), result.data());
+    launch(reduce_phase::GRID_MERGE, true, grid, 1, partials.data(), result.data());
   }
 }
 

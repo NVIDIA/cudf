@@ -47,7 +47,7 @@ static_assert(layout_of<CUDF_REDUCE_STATE> ==
                 layout{.alignment = CUDF_REDUCE_STATE_ALIGNMENT, .size = CUDF_REDUCE_STATE_SIZE},
               "Fatal error: reduction state layout mismatch");
 
-__global__ void __cudf_kernel(jit::reduce::phase phase,
+__global__ void __cudf_kernel(reduce_phase phase,
                               bool finalize_inline,
                               size_type num_rows,
                               column_device_view_core const* __restrict__ inputs,

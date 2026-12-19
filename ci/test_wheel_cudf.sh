@@ -95,6 +95,8 @@ if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" ]]; th
       --cache-clear \
       --numprocesses=8 \
       --dist=worksteal \
+      --durations=50 \
+      --durations-min=1 \
       .
     popd
 
@@ -126,6 +128,8 @@ if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" ]]; th
         --cache-clear \
         --numprocesses=8 \
         --dist=worksteal \
+        --durations=50 \
+        --durations-min=1 \
         .
       popd
     fi
@@ -137,6 +141,8 @@ if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" ]]; th
       --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf.xml" \
       --numprocesses=8 \
       --dist=worksteal \
+      --durations=50 \
+      --durations-min=1 \
       .
     popd
   fi
@@ -183,6 +189,8 @@ if [[ "${RUN_CUDF_STREAMING_TESTS}" == "true" ]]; then
     --cache-clear \
     --numprocesses=8 \
     --dist=worksteal \
+    --durations=50 \
+    --durations-min=1 \
     . || EXITCODE=$?
 
   # Exit code 5 means no tests were collected (all skipped); acceptable when

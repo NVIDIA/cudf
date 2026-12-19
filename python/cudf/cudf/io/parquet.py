@@ -1869,6 +1869,61 @@ def _get_groups_and_offsets(
     return part_names, grouped_df, part_offsets
 
 
+def _parquet_index_type(dtype):
+    from cudf.utils.dtypes import cudf_dtype_to_pa_type
+
+    # Converting Arrow timestamps through their NumPy dtype drops the zone.
+    if isinstance(dtype, pd.ArrowDtype) and dtype.kind == "M":
+        return dtype.pyarrow_dtype
+    return cudf_dtype_to_pa_type(dtype)
+
+
+def _signed_index_dtype(idx, index=True):
+    # A later explicit range may exceed the default integer width.
+    if isinstance(idx, RangeIndex) and not getattr(idx, "_is_inferred", False):
+        if index is None and idx.name is None:
+            return None
+        return np.dtype("int64")
+    return idx.dtype if idx.dtype.kind == "i" else None
+
+
+def _normalize_signed_index(table, dtype, partitions_info=None):
+    if dtype is None:
+        return table
+    idx = table.index
+    if idx.dtype.kind != "i":
+        raise TypeError(
+            f"Incompatible index dtype {idx.dtype}, expected {dtype}"
+        )
+    col = idx._column
+    if col.dtype == dtype:
+        if isinstance(idx, RangeIndex):
+            # The stored range is a physical index in the file schema.
+            return DataFrame._from_data(table._data, index=idx._as_int_index())
+        return table
+
+    def fits(values):
+        return values.null_count == len(values) or values.can_cast_safely(
+            dtype
+        )
+
+    # A standalone writer may consume only selected slices of the table.
+    if not fits(col) and (
+        not partitions_info
+        or any(
+            not fits(col.slice(start, start + size))
+            for start, size in partitions_info
+            if size
+        )
+    ):
+        raise OverflowError(f"Index values do not fit in {dtype}")
+
+    # Cast physical storage directly. astype to a NumPy integer rejects
+    # nullable labels in pandas-compatible mode, but Parquet stores a mask.
+    index = Index._from_column(col.cast(dtype), name=idx.name)
+    return DataFrame._from_data(table._data, index=index)
+
+
 class ParquetWriter:
     """
     ParquetWriter lets you incrementally write out a Parquet file from a series
@@ -1925,6 +1980,17 @@ class ParquetWriter:
     See Also
     --------
     cudf.io.parquet.write_parquet
+
+    Notes
+    -----
+    The first table fixes the schema, including any stored index names.
+    When a signed integer index is stored, all later indexes must be
+    signed integers that fit its storage dtype. An explicit RangeIndex
+    establishes an int64 width.
+
+    Writes are incremental. If an append fails, exiting the context manager
+    can still finalize a readable file containing only earlier tables.
+    Treat that file as incomplete and rebuild it before use.
     """
 
     def __init__(
@@ -1963,6 +2029,14 @@ class ParquetWriter:
 
     def write_table(self, table, partitions_info=None) -> None:
         """Writes a single table to the file"""
+        if self.index is not False:
+            if not self.initialized:
+                self._index_dtype = _signed_index_dtype(
+                    table.index, self.index
+                )
+            table = _normalize_signed_index(
+                table, self._index_dtype, partitions_info
+            )
         if not self.initialized:
             idx = table.index
             self._write_index = self.index
@@ -2139,10 +2213,23 @@ class ParquetDatasetWriter:
     partition_cols : list
         Column names by which to partition the dataset
         Columns are partitioned in the order they are given
-    index : bool, default None
-        If ``True``, include the dataframe's index(es) in the file output.
-        If ``False``, they will not be written to the file. If ``None``,
-        index(es) other than RangeIndex will be saved as columns.
+    index : bool or None, default None
+        With ``True``, use the dataframe's index for each partition.
+        With ``False`` or ``None``, omit the index.
+        With ``index=True``, the first nonempty table sets the index level
+        names and storage types for all files written by this instance.
+        For a single signed integer index, later labels must fit the first
+        table's width. An explicit RangeIndex establishes an int64 width.
+
+        Name the index before writing to retain both labels and partition
+        columns on a default cuDF Hive read. Reading with
+        ``dataset_kwargs={"partitioning": None}`` preserves stored unnamed
+        labels without reconstructing the directory partition columns.
+
+        This writer does not inspect existing files. When adding files to
+        a dataset, match its index columns and their physical types. Older
+        files may omit an unnamed index even with ``index=True``. Write to
+        a new location when changing the schema.
     compression : {'snappy', 'ZSTD', 'LZ4', 'GZIP', None}, default 'snappy'
         Name of the compression to use. Use ``None`` for no compression.
     statistics : {'ROWGROUP', 'PAGE', 'COLUMN', 'NONE'}, default 'ROWGROUP'
@@ -2286,6 +2373,25 @@ class ParquetDatasetWriter:
             partition_cols=self.partition_cols,
             preserve_index=self.common_args["index"],
         )
+        if self.common_args["index"] and len(grouped_df):
+            # Validate and cast the entire batch before appending or rotating
+            # any file. Every child must share the same physical index schema.
+            if not self._chunked_writers:
+                self._index_dtype = _signed_index_dtype(df.index)
+            grouped_df = _normalize_signed_index(grouped_df, self._index_dtype)
+            index = grouped_df.index
+            schema = (
+                tuple(index.names),
+                tuple(_parquet_index_type(c.dtype) for c in index._columns),
+            )
+            if not self._chunked_writers:
+                self._index_schema = schema
+            elif schema != self._index_schema:
+                raise TypeError(
+                    "Incompatible index schema. Index level names and storage "
+                    "types must match the first table."
+                )
+
         if self.fs_meta.get("is_remote", False):
             # `self.path` is the local staging dir (see `__init__`)
             fs = ioutils._ensure_filesystem(None, self.path, None)

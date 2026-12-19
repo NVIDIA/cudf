@@ -13,6 +13,7 @@
 #include <cudf/errc.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
+#include <cudf/utilities/concepts.hpp>
 
 #include <cuda/std/algorithm.min.h>
 
@@ -21,10 +22,6 @@
 #include <jit/type_list.cuh>
 
 namespace cudf::detail {
-
-template <typename T>
-inline constexpr bool is_fixed_width_repr_compatible =
-  cudf::is_fixed_width<T>() && cudf::is_rep_layout_compatible<T>();
 
 /**
  * @brief Applies a row operation using transform input and output accessors.
@@ -42,11 +39,11 @@ __device__ void transform_kernel(size_type row_size,
                                  packed_evaluation_status* __restrict__ status,
                                  RowOperation&& operation)
 {
-  constexpr auto all_fixed_width_repr_compatible = []<typename... A>() {
-    return (is_fixed_width_repr_compatible<typename A::element_type> && ...);
+  constexpr auto rep_layout_compatible = [&]<typename A>() {
+    return concepts::rep_layout_compatible<typename A::element_type>;
   };
-  constexpr bool direct_access = InputAccessors::map(all_fixed_width_repr_compatible) &&
-                                 OutputAccessors::map(all_fixed_width_repr_compatible);
+  constexpr bool direct_access =
+    InputAccessors::all(rep_layout_compatible) && OutputAccessors::all(rep_layout_compatible);
 
   auto const start   = grid_1d::global_thread_id();
   auto const stride  = grid_1d::grid_stride();
@@ -116,7 +113,7 @@ __device__ void transform_kernel(size_type row_size,
 
   if (thread_status == evaluation_status::success) { return; }
 
-  atomicMin(reinterpret_cast<unsigned long long*>(status), thread_status);
+  atomicMin(status, thread_status);
 }
 
 }  // namespace cudf::detail

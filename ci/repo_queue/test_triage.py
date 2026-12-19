@@ -20,8 +20,9 @@ from triage import (
     main,
     propose,
     review_report,
+    send_previews,
 )
-from triage_activity import RoutingEvidence, log_quota
+from triage_activity import RoutingEvidence, log_quota, topic_terms
 
 REPOSITORY = "NVIDIA/cudf"
 
@@ -70,7 +71,7 @@ class IssueEventTests(unittest.TestCase):
                 main()
                 return get, post
 
-    def test_event_only_sends_to_primary_contact_and_uses_plain_text(self):
+    def test_event_sends_primary_and_observer_previews_as_plain_text(self):
         get, post = self.run_event(
             REPOSITORY,
             {
@@ -94,8 +95,9 @@ class IssueEventTests(unittest.TestCase):
                 ),
             ],
         )
-        post.assert_called_once()
-        token, message = post.call_args.args
+        self.assertEqual(post.call_count, 2)
+        token, message = post.call_args_list[0].args
+        post.assert_called_with(token, {**message, "channel": "U03GMCC3VNF"})
         self.assertEqual(token, "test-token")
         self.assertEqual(message["channel"], "U01PXPJ5741")
         self.assertFalse(message["mrkdwn"])
@@ -116,11 +118,12 @@ class IssueEventTests(unittest.TestCase):
             },
             roster_error=TimeoutExpired("gh", 30),
         )
-        post.assert_called_once()
-        _, message = post.call_args.args
+        self.assertEqual(post.call_count, 2)
+        _, message = post.call_args_list[0].args
         self.assertEqual(message["channel"], "U01PXPJ5741")
         self.assertIn("Proposed label: Python", message["text"])
-        self.assertIn("Suggested first contact: vyasr", message["text"])
+        self.assertIn("Suggested first contact: None", message["text"])
+        self.assertIn("Routing decision: vyasr to confirm", message["text"])
         self.assertIn(
             "Unable to read the codeowner team roster", message["text"]
         )
@@ -155,8 +158,8 @@ class IssueEventTests(unittest.TestCase):
                 [{"state": "APPROVED", "user": {"login": "maintainer"}}],
             ),
         )
-        post.assert_called_once()
-        _, message = post.call_args.args
+        self.assertEqual(post.call_count, 2)
+        _, message = post.call_args_list[0].args
         self.assertIn("Suggested first contact: maintainer", message["text"])
         self.assertIn("Eligible reviewer on linked PR #123", message["text"])
 
@@ -190,8 +193,8 @@ class IssueEventTests(unittest.TestCase):
                         [],
                     ),
                 )
-                post.assert_called_once()
-                _, message = post.call_args.args
+                self.assertEqual(post.call_count, 2)
+                _, message = post.call_args_list[0].args
                 self.assertEqual(message["channel"], "U01PXPJ5741")
                 self.assertIn(
                     f"Suggested first contact: {expected}", message["text"]
@@ -203,6 +206,42 @@ class IssueEventTests(unittest.TestCase):
     def test_issue_closed_before_fetch_does_not_send(self):
         _, post = self.run_event(REPOSITORY, {"state": "closed"})
         post.assert_not_called()
+
+    def test_observer_rejection_does_not_prevent_other_private_copies(self):
+        config = {
+            "repository": REPOSITORY,
+            "primary_contact": "primary",
+            "issue_triage": {
+                "observers": ["PRIMARY", "observer", "alias", "other"]
+            },
+            "slack": {
+                "users": {
+                    "primary": "U123",
+                    "observer": "U456",
+                    "alias": "U456",
+                    "other": "U789",
+                },
+            },
+        }
+        proposal = {
+            "issue": 42,
+            "component": "libcudf",
+            "suggested_label": "libcudf",
+            "first_contact": "codeowner",
+            "reason": "Eligible codeowner selected by rotation",
+        }
+        with patch(
+            "triage.post",
+            side_effect=[None, RuntimeError("Slack error"), None],
+        ) as post:
+            with self.assertRaisesRegex(
+                RuntimeError, "observer previews failed"
+            ):
+                send_previews(config, proposal, "test-token")
+        self.assertEqual(
+            [item.args[1]["channel"] for item in post.call_args_list],
+            ["U123", "U456", "U789"],
+        )
 
 
 class ComponentEvidenceTests(unittest.TestCase):
@@ -258,6 +297,116 @@ class ComponentEvidenceTests(unittest.TestCase):
             evidence["signal_source"], "problem or requested behavior"
         )
 
+    def test_caller_generated_filter_column_points_to_polars(self):
+        owners = {"libcudf": "cpp", "cudf-polars": "polars"}
+        issue = {
+            "labels": [],
+            "title": "cudf-polars passes a filter to the libcudf Parquet reader",
+            "body": (
+                "## Describe the bug\n"
+                "cudf-polars then passes the whole predicate to the libcudf "
+                "reader. The file path column is generated by cudf-polars "
+                "after the read."
+            ),
+        }
+        self.assertEqual(classify(issue, owners)[0], ["cudf-polars"])
+        for wording in (
+            "is not generated",
+            "is never generated",
+            "isn't generated",
+        ):
+            with self.subTest(wording=wording):
+                negated = {
+                    **issue,
+                    "body": issue["body"].replace("is generated", wording),
+                }
+                self.assertEqual(
+                    classify(negated, owners)[0], ["cudf-polars", "libcudf"]
+                )
+        issue["body"] = "The libcudf reader raises an exception."
+        self.assertEqual(
+            classify(issue, owners)[0], ["cudf-polars", "libcudf"]
+        )
+
+    def test_native_narrowing_beats_polars_title_when_output_is_forwarded(
+        self,
+    ):
+        owners = {"libcudf": "cpp", "cudf-polars": "polars"}
+        issue = {
+            "labels": [],
+            "title": "cudf-polars returns a wrapped year",
+            "body": (
+                "## Describe the bug\n"
+                "The function returns each component as `INT16` "
+                "(cpp/src/datetime/datetime_ops.cu), and cudf-polars returns "
+                "that column as is. A year beyond the range wraps."
+            ),
+        }
+        self.assertEqual(classify(issue, owners)[0], ["libcudf"])
+        for wording in ("never wraps", "does not wrap", "doesn't overflow"):
+            with self.subTest(wording=wording):
+                negated = {
+                    **issue,
+                    "body": issue["body"].replace("wraps", wording),
+                }
+                self.assertEqual(classify(negated, owners)[0], ["cudf-polars"])
+        issue["labels"] = [{"name": "cudf-polars"}]
+        self.assertEqual(classify(issue, owners)[0], ["cudf-polars"])
+
+    def test_native_failure_beats_mentions_of_python_error_mapping(self):
+        owners = {
+            "libcudf": "cpp",
+            "cudf-polars": "polars",
+            "pylibcudf": "plc",
+        }
+        issue = {
+            "labels": [],
+            "title": "Regex compiler fails during expansion",
+            "body": (
+                "`cudf::strings::regex_program::create` can exhaust host memory. "
+                "The failure occurs in cpp/src/strings/regex/regcomp.cpp. "
+                "std::bad_alloc maps to MemoryError in Python for pylibcudf "
+                "and cudf-polars callers."
+            ),
+        }
+        self.assertEqual(classify(issue, owners)[0], ["libcudf"])
+        issue["body"] = issue["body"].replace(
+            "maps to MemoryError in Python", "is handled"
+        )
+        self.assertEqual(
+            classify(issue, owners)[0], ["cudf-polars", "libcudf", "pylibcudf"]
+        )
+
+    def test_standalone_libcudf_reproduction_disambiguates_binding_report(
+        self,
+    ):
+        owners = {"libcudf": "cpp", "pylibcudf": "python"}
+        issue = {
+            "labels": [],
+            "title": "Parquet reader silently returns incorrect strings",
+            "body": (
+                "## Describe the bug\n"
+                "With either codec, pylibcudf returns empty strings. "
+                "This reproduces in libcudf independently of Spark."
+            ),
+        }
+        components, evidence = classify(issue, owners)
+        self.assertEqual(components, ["libcudf"])
+        self.assertEqual(
+            evidence["signal_source"], "standalone libcudf reproduction"
+        )
+        self.assertEqual(
+            classify({**issue, "title": "pylibcudf API issue"}, owners)[0],
+            ["pylibcudf"],
+        )
+        ambiguous = {
+            **issue,
+            "body": "pylibcudf calls libcudf. This never reproduces in libcudf without the wrapper.",
+        }
+        self.assertEqual(
+            classify(ambiguous, owners)[0], ["libcudf", "pylibcudf"]
+        )
+
     def test_problem_heading_supplies_component_evidence(self):
         components, evidence = classify(
             {
@@ -288,6 +437,14 @@ class ComponentEvidenceTests(unittest.TestCase):
 
 
 class RoutingEvidenceTests(unittest.TestCase):
+    def test_reference_library_is_not_a_topic(self):
+        self.assertEqual(
+            topic_terms(
+                "Incorrect output from read_parquet", "PyArrow reads it."
+            ),
+            ["read_parquet"],
+        )
+
     def test_recent_expertise_requires_matching_work_before_the_issue(self):
         search = Mock()
         search.get.side_effect = [
@@ -404,6 +561,45 @@ class RoutingEvidenceTests(unittest.TestCase):
                     expected is None,
                 )
 
+    def test_native_followup_outranks_python_import_but_requires_native_changes(
+        self,
+    ):
+        issue = {
+            "number": 42,
+            "state": "open",
+            "title": "ORC timestamp values are incorrect",
+            "body": (
+                "## Describe the bug\n"
+                f"This follows up on [the review](https://github.com/{REPOSITORY}/pull/10#discussion_r100).\n"
+                "## Steps to reproduce\n"
+                "```python\nimport cudf\n```"
+            ),
+            "labels": [],
+            "user": {"login": "reporter"},
+            "html_url": f"https://github.com/{REPOSITORY}/issues/42",
+        }
+        owners = {"Python": "python", "libcudf": "cpp"}
+        for extra_path, expected in (
+            ("python/cudf/cudf/tests/test_orc.py", "libcudf"),
+            ("python/cudf/cudf/io/orc.py", "Python"),
+        ):
+            with self.subTest(extra_path=extra_path):
+                github = Mock()
+                github.get.return_value = [
+                    {"filename": "cpp/src/io/orc/stripe_data.cu"},
+                    {"filename": extra_path},
+                ]
+                proposal = propose(
+                    issue,
+                    owners,
+                    lambda team: [],
+                    routing_evidence=RoutingEvidence(github, REPOSITORY),
+                )
+                self.assertEqual(proposal["component"], expected)
+                github.get.assert_called_once_with(
+                    f"repos/{REPOSITORY}/pulls/10/files?per_page=30", timeout=6
+                )
+
     def test_unknown_component_requires_agreement_across_matching_prs(self):
         cpp = [{"filename": "cpp/src/reductions/reduce.cu"}]
         java = [{"filename": "java/src/ColumnView.java"}]
@@ -459,21 +655,32 @@ class RoutingEvidenceTests(unittest.TestCase):
             "issue": 42,
             "title": "A | B",
             "first_contact": None,
-            "component": None,
-            "reason": "No strong component evidence",
+            "component": "Java",
+            "reason": "No topic-specific match found",
         }
-        config = {"primary_contact": "vyasr"}
-        duty = {"repository": ["reporter", "backup"]}
-        p = apply_triage_duty(issue, proposal, config, duty)
+        duty = {"Java": ["outsider"], "repository": ["reporter", "backup"]}
+        owners = {"Java": "org/java"}
+        team_members = Mock(
+            return_value=[
+                {"login": "reporter", "type": "User"},
+                {"login": "backup", "type": "User"},
+            ]
+        )
+        p = apply_triage_duty(issue, proposal, duty, owners, team_members)
         self.assertEqual(p["first_contact"], "backup")
         self.assertIn("Repository triage duty", p["reason"])
         assigned = apply_triage_duty(
             {**issue, "assignees": [{"login": "current"}]},
             {**proposal, "suppress_dm": True},
-            config,
             duty,
+            owners,
+            team_members,
         )
         self.assertIsNone(assigned["first_contact"])
+        unresolved = apply_triage_duty(
+            issue, {**proposal, "component": None}, duty, owners, team_members
+        )
+        self.assertIsNone(unresolved["first_contact"])
         report = review_report(REPOSITORY, [p, assigned])
         self.assertIn(
             "[#42](https://github.com/NVIDIA/cudf/issues/42)", report

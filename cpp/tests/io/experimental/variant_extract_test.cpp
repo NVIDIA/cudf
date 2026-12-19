@@ -12,6 +12,7 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/io/experimental/variant.hpp>
 #include <cudf/io/experimental/variant_spec.hpp>
@@ -1412,12 +1413,44 @@ TEST_F(GetVariantFieldsTest, TrieTooLargeForSharedMemory)
   // Enough paths that the trie arrays no longer fit the shared memory the walk stages them in, so
   // they are read from global memory instead. The fields that resolve sit at both ends, so the
   // output mapping is checked across the whole of the larger arrays
-  auto paths = std::vector<std::string>{"x", "y", "z"};
-  for (int i = 0; i < 4000; ++i) {
+  constexpr int num_missing_paths = 4000;
+  auto paths                      = std::vector<std::string>{"x", "y", "z"};
+  auto const first_missing        = paths.size();
+  for (int i = 0; i < num_missing_paths; ++i) {
     paths.push_back(std::format("$.field_{}", i));
   }
+  auto const last_missing = paths.size();
   paths.push_back("$.y");
-  expect_matches_looped_get(make_xyz_three_row_variant(), paths);
+
+  auto const variant = make_xyz_three_row_variant();
+  auto const stream  = cudf::test::get_default_stream();
+  auto const nrows   = cudf::column_view{variant}.size();
+  std::vector<std::string_view> const path_views(paths.begin(), paths.end());
+  status_buffers status{paths.size(), nrows};
+  auto const got = expns::get_variant_fields(variant, path_views, status.views, stream);
+  ASSERT_EQ(got->num_columns(), static_cast<cudf::size_type>(paths.size()));
+  ASSERT_EQ(got->num_rows(), nrows);
+
+  // The filler keys are absent from every row. Check them together to avoid thousands of
+  // single-path reference reads and GPU comparisons.
+  std::vector<cudf::column_view> missing_statuses;
+  missing_statuses.reserve(num_missing_paths);
+  for (std::size_t i = first_missing; i < last_missing; ++i) {
+    EXPECT_EQ(got->get_column(static_cast<cudf::size_type>(i)).null_count(), nrows) << paths[i];
+    missing_statuses.push_back(status.columns[i]->view());
+  }
+  auto const actual_statuses = cudf::concatenate(missing_statuses, stream);
+  expect_status_values(*actual_statuses,
+                       std::vector<uint8_t>(num_missing_paths * nrows, ST_MISSING));
+
+  for (auto const i : {std::size_t{0}, std::size_t{1}, std::size_t{2}, last_missing}) {
+    SCOPED_TRACE(paths[i]);
+    auto const expected_status = make_status_buffer(nrows);
+    auto const expected =
+      expns::get_variant_field(variant, paths[i], expected_status->mutable_view(), stream);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(got->get_column(static_cast<cudf::size_type>(i)), *expected);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*status.columns[i], *expected_status);
+  }
 }
 
 TEST_F(GetVariantFieldsTest, WideAndDeepTrieUsesGlobalScratch)

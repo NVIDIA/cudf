@@ -182,10 +182,7 @@ struct GzipDecompressTest : public DecompressTest<GzipDecompressTest> {
     CUDF_EXPECTS(comp_type == cudf::io::compression_type::AUTO ||
                    comp_type == cudf::io::compression_type::GZIP,
                  "Invalid compression type");
-    std::vector<uint8_t> output(uncompressed_size);
-    output.resize(
-      cudf::io::detail::decompress(cudf::io::compression_type::GZIP, compressed, output));
-    return output;
+    return cudf::io::detail::decompress(comp_type, compressed);
   }
 };
 
@@ -572,25 +569,28 @@ TEST_P(GzipDecompressTest, MultipleMembersInvalid)
 {
   auto const gzip   = cudf::io::compression_type::GZIP;
   auto const prefix = cudf::io::detail::compress(gzip, vector_from_string("xyz"));
-  auto const world  = cudf::io::detail::compress(gzip, vector_from_string("world"));
-  struct invalid_case {
-    std::vector<uint8_t> second_member;
-    size_t output_size;
-  };
-  std::vector<invalid_case> const cases{
+  std::vector<std::vector<uint8_t>> const second_members{
     // A member that starts with a match of length 3 at distance 3, into the previous member
-    {{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 3, 0x22, 0, 0x67, 0xba, 0x8e, 0xeb, 3, 0, 0, 0}, 9},
+    {0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 3, 0x22, 0, 0x67, 0xba, 0x8e, 0xeb, 3, 0, 0, 0},
     // The same match in a block that is not the last one, followed by an empty last block
-    {{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 2, 0x22, 0xc0, 0, 0x67, 0xba, 0x8e, 0xeb, 3, 0, 0, 0},
-     9},
+    {0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 2, 0x22, 0xc0, 0, 0x67, 0xba, 0x8e, 0xeb, 3, 0, 0, 0},
     // The same match followed by a match that copies the bytes the first one could not write
-    {{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 3, 0x22, 0x20, 2, 0, 0, 0, 0, 0, 6, 0, 0, 0}, 9},
-    // A valid member that no longer fits once the output is full
-    {world, 3}};
-  for (auto const& [second_member, output_size] : cases) {
+    {0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 3, 0x22, 0x20, 2, 0, 0, 0, 0, 0, 6, 0, 0, 0}};
+  for (auto const& second_member : second_members) {
     auto compressed = prefix;
     compressed.insert(compressed.end(), second_member.begin(), second_member.end());
-    EXPECT_THROW(Decompress(GetParam(), compressed, output_size), cudf::logic_error);
+    EXPECT_THROW(Decompress(GetParam(), compressed, 9), cudf::logic_error);
+  }
+
+  // A valid member that no longer fits once the output is full fails on the device, while the
+  // host decoder grows its output to fit it
+  auto compressed  = prefix;
+  auto const world = cudf::io::detail::compress(gzip, vector_from_string("world"));
+  compressed.insert(compressed.end(), world.begin(), world.end());
+  if (std::get<0>(GetParam()) == hw::CPU) {
+    EXPECT_EQ(Decompress(GetParam(), compressed, 3), vector_from_string("xyzworld"));
+  } else {
+    EXPECT_THROW(Decompress(GetParam(), compressed, 3), cudf::logic_error);
   }
 }
 

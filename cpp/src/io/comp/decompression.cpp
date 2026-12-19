@@ -263,9 +263,12 @@ void cpu_inflate_vector(std::vector<uint8_t>& dst, uint8_t const* comp_data, siz
  *
  * @param src Compressed input
  * @param dst Output buffer
+ * @param stop_when_full Whether to return the bytes written instead of throwing when `dst` fills up
  * @return Number of input bytes read and output bytes written
  */
-inflate_result decompress_zlib(host_span<uint8_t const> src, host_span<uint8_t> dst)
+inflate_result decompress_zlib(host_span<uint8_t const> src,
+                               host_span<uint8_t> dst,
+                               bool stop_when_full = false)
 {
   if (src.empty() and dst.empty()) { return {}; }
 
@@ -279,9 +282,11 @@ inflate_result decompress_zlib(host_span<uint8_t const> src, host_span<uint8_t> 
   auto zerr      = inflateInit2(&strm, -MAX_WBITS);  // for raw data without GZIP headers
   CUDF_EXPECTS(zerr == 0, "Error in DEFLATE stream: inflateInit2 failed");
 
-  zerr = inflate(&strm, Z_FINISH);
+  zerr               = inflate(&strm, Z_FINISH);
+  auto const is_full = zerr == Z_BUF_ERROR and strm.total_out == dst.size();
   inflateEnd(&strm);
-  CUDF_EXPECTS(zerr == Z_STREAM_END, "Error in DEFLATE stream: Z_STREAM_END not encountered");
+  CUDF_EXPECTS(zerr == Z_STREAM_END or (stop_when_full and is_full),
+               "Error in DEFLATE stream: Z_STREAM_END not encountered");
 
   return {strm.total_in, strm.total_out};
 }
@@ -290,17 +295,21 @@ inflate_result decompress_zlib(host_span<uint8_t const> src, host_span<uint8_t> 
  * @brief GZIP host decompressor (includes header)
  *
  * Decompresses every member of a multi-member GZIP stream into `dst`.
+ *
+ * @param stop_when_full Whether to return the bytes written instead of throwing when `dst` fills up
  */
-size_t decompress_gzip(host_span<uint8_t const> src, host_span<uint8_t> dst)
+size_t decompress_gzip(host_span<uint8_t const> src,
+                       host_span<uint8_t> dst,
+                       bool stop_when_full = false)
 {
   gz_archive_s gz{};
   CUDF_EXPECTS(ParseGZArchive(&gz, src.data(), src.size()), "Failed to parse GZIP header");
 
   size_t total_out = 0;
-  bool has_member  = true;
-  while (has_member) {
-    auto const [bytes_read, bytes_written] =
-      decompress_zlib({gz.comp_data, gz.comp_len}, dst.subspan(total_out, dst.size() - total_out));
+  // With `stop_when_full`, stop once `dst` is full so the caller can grow it and try again
+  for (bool has_member = true; has_member and not(stop_when_full and total_out == dst.size());) {
+    auto const [bytes_read, bytes_written] = decompress_zlib(
+      {gz.comp_data, gz.comp_len}, dst.subspan(total_out, dst.size() - total_out), stop_when_full);
     total_out += bytes_written;
     // The next member, if any, starts after the trailer of this one
     auto const next_member_offset =
@@ -689,9 +698,8 @@ void host_decompress(compression_type compression,
   for (size_t i = 0; i < num_chunks; ++i) {
     auto const cur_stream = streams[i % streams.size()];
     auto task = [d_in = h_inputs[i], d_out = h_outputs[i], cur_stream, compression]() -> size_t {
-      auto h_in = cudf::detail::make_pinned_vector_async<uint8_t>(d_in, cur_stream);
-
-      auto h_out             = cudf::detail::make_pinned_vector<uint8_t>(d_out.size(), cur_stream);
+      auto h_out = cudf::detail::make_pinned_vector_async<uint8_t>(d_out.size(), cur_stream);
+      auto h_in  = cudf::detail::make_pinned_vector<uint8_t>(d_in, cur_stream);
       auto const uncomp_size = decompress(compression, h_in, h_out);
       h_in.clear();  // Free pinned memory as soon as possible
 
@@ -810,9 +818,14 @@ std::vector<uint8_t> decompress(compression_type compression, host_span<uint8_t 
   }
 
   if (srcprops.compression == compression_type::GZIP) {
-    // INFLATE
-    std::vector<uint8_t> dst(srcprops.uncomp_len);
-    detail::decompress_gzip(src, dst);
+    // The trailer only holds the size of the last member, so grow the buffer until all members fit
+    std::vector<uint8_t> dst(srcprops.uncomp_len + 1);
+    auto bytes_written = detail::decompress_gzip(src, dst, true);
+    while (bytes_written == dst.size()) {
+      dst.resize(2 * dst.size());
+      bytes_written = detail::decompress_gzip(src, dst, true);
+    }
+    dst.resize(bytes_written);
     return dst;
   }
   if (srcprops.compression == compression_type::ZSTD) {

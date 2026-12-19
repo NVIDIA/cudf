@@ -18,12 +18,12 @@ package ai.rapids.cudf;
  */
 public class AssertEmptyNulls {
   public static void assertNullsAreEmpty(ColumnView cv) {
-    assertNullsAreEmpty(cv, Cuda.DEFAULT_STREAM);
+    assertNullsAreEmpty(cv, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
 
-  static void assertNullsAreEmpty(ColumnView cv, Cuda.Stream stream) {
+  static void assertNullsAreEmpty(ColumnView cv, Cuda.Stream stream, MemoryResources mr) {
     if (cv.type.isNestedType() || cv.type.hasOffsets()) {
-      assert !cv.hasNonEmptyNulls(stream) : "Column has non-empty nulls";
+      assert !cv.hasNonEmptyNulls(stream, mr) : "Column has non-empty nulls";
     }
   }
 }

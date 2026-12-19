@@ -3118,17 +3118,16 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_applyRetentionMask(
   JNI_CATCH(env, 0);
 }
 
-JNIEXPORT jboolean JNICALL Java_ai_rapids_cudf_ColumnView_hasNonEmptyNulls(JNIEnv* env,
-                                                                           jclass,
-                                                                           jlong column_view_handle,
-                                                                           jlong j_stream)
+JNIEXPORT jboolean JNICALL Java_ai_rapids_cudf_ColumnView_hasNonEmptyNulls(
+  JNIEnv* env, jclass, jlong column_view_handle, jlong j_stream, jlong j_temp_mr)
 {
   JNI_NULL_CHECK(env, column_view_handle, "column_view handle is null", 0);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
     auto const* cv = reinterpret_cast<cudf::column_view const*>(column_view_handle);
-    return cudf::has_nonempty_nulls(*cv, cudf::jni::get_stream(j_stream));
+    auto const mr  = cudf::jni::get_memory_resources(j_temp_mr, j_temp_mr);
+    return cudf::has_nonempty_nulls(*cv, cudf::jni::get_stream(j_stream), mr);
   }
   JNI_CATCH(env, 0);
 }

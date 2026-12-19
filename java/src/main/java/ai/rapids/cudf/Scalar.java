@@ -687,7 +687,7 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
       Cuda.Stream stream, MemoryResources mr) {
     if (rhs instanceof ColumnView) {
       ColumnView cvRhs = (ColumnView) rhs;
-      return new ColumnVector(binaryOp(this, cvRhs, op, outType, stream, mr), stream);
+      return new ColumnVector(binaryOp(this, cvRhs, op, outType, stream, mr), stream, mr);
     } else {
       throw new IllegalArgumentException(rhs.getClass() + " is not supported as a binary op with " +
           "Scalar");

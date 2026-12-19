@@ -63,15 +63,15 @@ public final class ColumnVector extends ColumnView {
    *                      owned by this instance.
    */
   public ColumnVector(long nativePointer) {
-    this(nativePointer, Cuda.DEFAULT_STREAM);
+    this(nativePointer, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
 
   /**
-   * Like {@link #ColumnVector(long)}, but checks for non-empty nulls on {@code stream}, the stream
-   * the column was produced on.
+   * Like {@link #ColumnVector(long)}, but checks for non-empty nulls on {@code stream} using
+   * {@code mr}'s temporary resource.
    */
-  ColumnVector(long nativePointer, Cuda.Stream stream) {
-    this(new OffHeapState(nativePointer), stream);
+  ColumnVector(long nativePointer, Cuda.Stream stream, MemoryResources mr) {
+    this(new OffHeapState(nativePointer), stream, mr);
     assert nativePointer != 0;
   }
 
@@ -79,8 +79,8 @@ public final class ColumnVector extends ColumnView {
    * Wrap the cudf::column owned by {@code offHeap}. If this throws, the caller still owns
    * {@code offHeap} and must clean it; cleaning it again after this constructor did is a no-op.
    */
-  private ColumnVector(OffHeapState offHeap, Cuda.Stream stream) {
-    super(offHeap, stream);
+  private ColumnVector(OffHeapState offHeap, Cuda.Stream stream, MemoryResources mr) {
+    super(offHeap, stream, mr);
     MemoryCleaner.register(this, offHeap);
     this.refCount = 0;
     incRefCountInternal(true);
@@ -1749,10 +1749,11 @@ public final class ColumnVector extends ColumnView {
   }
 
   static ColumnVector[] getColumnVectorsFromPointers(long[] nativeHandles) {
-    return getColumnVectorsFromPointers(nativeHandles, Cuda.DEFAULT_STREAM);
+    return getColumnVectorsFromPointers(nativeHandles, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
   }
 
-  static ColumnVector[] getColumnVectorsFromPointers(long[] nativeHandles, Cuda.Stream stream) {
+  static ColumnVector[] getColumnVectorsFromPointers(long[] nativeHandles, Cuda.Stream stream,
+      MemoryResources mr) {
     Objects.requireNonNull(nativeHandles, "nativeHandles");
     ColumnVector[] columns = null;
     // Each column always has exactly one owner on the failure path: its slot in nativeHandles
@@ -1764,7 +1765,7 @@ public final class ColumnVector extends ColumnView {
       for (int i = 0; i < nativeHandles.length; i++) {
         pending = new OffHeapState(nativeHandles[i]);
         nativeHandles[i] = 0;
-        columns[i] = new ColumnVector(pending, stream);
+        columns[i] = new ColumnVector(pending, stream, mr);
         pending = null;
       }
       return columns;

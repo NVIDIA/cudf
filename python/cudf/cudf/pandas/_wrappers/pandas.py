@@ -18,6 +18,7 @@ import pandas as pd
 import pyarrow.dataset as ds  # noqa: F401
 from pandas._libs.tslibs import offsets as liboffsets
 from pandas._testing import at, getitem, iat, iloc, loc, setitem
+from pandas.api.extensions import no_default
 from pandas.compat._optional import import_optional_dependency
 from pandas.io.excel._openpyxl import OpenpyxlWriter as pd_OpenpyxlWriter
 from pandas.io.excel._xlsxwriter import XlsxWriter as pd_XlsxWriter
@@ -268,6 +269,59 @@ def _DataFrame_columns(self):
     return result
 
 
+def _fast_astype(frame, dtype, errors="raise"):
+    if not len(frame) and frame._num_columns:
+        mapping = cudf.api.types.is_dict_like(dtype)
+        # Empty columns bypass StringColumn.as_timedelta_column.
+        if mapping and any(name not in frame._data for name in dtype.keys()):
+            # Let astype validate the entire mapping before any source lookup.
+            targets = ()
+        else:
+            targets = dtype.items() if mapping else ((None, dtype),)
+        for name, target in targets:
+            target = cudf.dtype(target)
+            if isinstance(target, pd.ArrowDtype) and target.kind == "m":
+                columns = (frame._data[name],) if mapping else frame._columns
+                if any(
+                    isinstance(col, cudf.core.column.StringColumn)
+                    and not col._supports_arrow_duration_source(target)
+                    for col in columns
+                ):
+                    raise NotImplementedError(
+                        "Use the pandas Arrow duration parser"
+                    )
+    if isinstance(frame, cudf.DataFrame):
+        # Share buffers for unchanged dtypes without sharing mutable columns.
+        frame = frame.copy(deep=False)
+    # Let pandas apply "ignore" if the GPU cannot complete the cast. This
+    # also lets pandas handle partially convertible DataFrame dtype mappings.
+    result = frame.astype(
+        dtype, copy=False, errors="raise" if errors == "ignore" else errors
+    )
+    if result.attrs is frame.attrs:
+        frame._propagate_metadata(result)
+    return result
+
+
+_pandas_astype = _FunctionProxy(_fast_astype, pd.DataFrame.astype)
+
+
+@functools.wraps(pd.DataFrame.astype)
+def _astype(self, dtype, copy=no_default, errors="raise"):
+    if copy is not no_default:
+        import warnings
+
+        warnings.warn(
+            "The copy keyword is deprecated and will be removed in a future "
+            "version. Copy-on-Write is active in pandas since 3.0 which utilizes "
+            "a lazy copy mechanism that defers copies until necessary. Use "
+            ".copy() to make an eager copy if necessary.",
+            pd.errors.Pandas4Warning,
+            stacklevel=2,
+        )
+    return _pandas_astype(self, dtype, errors=errors)
+
+
 def _to_xarray(self):
     # Call xarray conversion functions directly with self (the proxy object).
     # We must pass the proxy (self), not the slow pandas object, because xarray
@@ -345,6 +399,7 @@ DataFrame = make_final_proxy_type(
         "memory_usage": _FastSlowAttribute("memory_usage"),
         "__sizeof__": _FastSlowAttribute("__sizeof__"),
         "to_xarray": _to_xarray,
+        "astype": _astype,
     },
 )
 
@@ -436,6 +491,7 @@ Series = make_final_proxy_type(
         "_accessors": set(),
         "dtype": property(_Series_dtype),
         "to_xarray": _to_xarray,
+        "astype": _astype,
         "attrs": _FastSlowAttribute("attrs"),
         "_mgr": _FastSlowAttribute("_mgr", private=True),
         "array": _FastSlowAttribute("array", private=True),

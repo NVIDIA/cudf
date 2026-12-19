@@ -5448,9 +5448,9 @@ class IndexedFrame(Frame):
 
         try:
             return super().astype(dtype, copy)
-        except Exception as e:
+        except Exception:
             if errors == "raise":
-                raise e
+                raise
             return self
 
     @_performance_tracking

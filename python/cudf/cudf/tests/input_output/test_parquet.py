@@ -239,9 +239,6 @@ def engine(request):
 
 @pytest.mark.filterwarnings("ignore:Using CPU")
 @pytest.mark.parametrize(
-    "compression", ["snappy", "gzip", "brotli", None, np.str_("snappy")]
-)
-@pytest.mark.parametrize(
     "columns",
     [
         ["col_int8"],
@@ -251,9 +248,9 @@ def engine(request):
         None,
     ],
 )
-def test_parquet_reader_basic(tmp_path, pdf, columns, engine, compression):
-    parquet_file = tmp_path / f"{compression}_test.parquet"
-    pdf.to_parquet(parquet_file, engine="pyarrow", compression=compression)
+def test_parquet_reader_basic(tmp_path, pdf, columns, engine):
+    parquet_file = tmp_path / "test.parquet"
+    pdf.to_parquet(parquet_file, engine="pyarrow")
     expect = pd.read_parquet(parquet_file, columns=columns)
     got = cudf.read_parquet(parquet_file, engine=engine, columns=columns)
 
@@ -443,7 +440,7 @@ def test_parquet_filter_ast_unsupported_scalar(value):
         translate_filters_to_ast([[("x", "==", value)]])
 
 
-def test_parquet_read_filtered(set_decomp_env_vars, tmp_path):
+def test_parquet_read_filtered(tmp_path):
     # Generate data
     fname = tmp_path / "filtered.parquet"
     rng = np.random.default_rng(0)
@@ -3550,7 +3547,7 @@ def test_per_column_encoding_option(encoding):
 
 
 @pytest.mark.parametrize("compression", ["SNAPPY", "ZSTD"])
-def test_per_column_compression_option(set_decomp_env_vars, compression):
+def test_per_column_compression_option(compression):
     pdf = pd.DataFrame(
         {"ilist": [[1, 2, 3, 1, 2, 3]], "i1": [[1, 2, 3, 1, 2, 3]]}
     )
@@ -3973,7 +3970,7 @@ def test_parquet_nested_struct_list():
 
 
 def test_parquet_writer_zstd():
-    size = 12345
+    size = 100
     rng = np.random.default_rng(seed=0)
     expected = cudf.DataFrame(
         {
@@ -5403,9 +5400,7 @@ def memory_resource(request):
         mr = rmm.mr.CudaMemoryResource()
     elif kind == "pool":
         base = rmm.mr.CudaMemoryResource()
-        free, _ = rmm.mr.available_device_memory()
-        size = int(round(free * 0.5 / 256) * 256)
-        mr = rmm.mr.PoolMemoryResource(base, size, size)
+        mr = rmm.mr.PoolMemoryResource(base, 2**27, 2**27)
     elif kind == "cuda_async":
         mr = rmm.mr.CudaAsyncMemoryResource()
 

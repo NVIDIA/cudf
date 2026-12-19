@@ -90,6 +90,22 @@ cdef vector[std_span_const_uint8_t] _byte_spans(list buffers) except *:
     return spans
 
 
+cdef class _RetainedMemoryResource(DeviceMemoryResource):
+    cdef tuple _retained
+
+    def __cinit__(self, DeviceMemoryResource primary, tuple retained):
+        self.c_ref = primary.c_ref
+        self._retained = retained
+
+
+cdef DeviceMemoryResource _chunk_mr(DeviceMemoryResource mr, list setup_mrs):
+    if not setup_mrs:
+        return mr
+    if mr is None:
+        return _RetainedMemoryResource(setup_mrs[-1], tuple(setup_mrs))
+    return _RetainedMemoryResource(mr, (mr, *setup_mrs))
+
+
 cdef class HybridScanMetadata:
     """Pre-parsed Parquet metadata, shareable by hybrid scan readers.
 
@@ -1143,7 +1159,7 @@ cdef class HybridScanReader:
             self._filter_chunk_data = None
             self._filter = None
         return TableWithMetadata.from_libcudf(
-            c_result, self._stream, self.mr
+            c_result, self._stream, _chunk_mr(self.mr, self._setup_mrs)
         )
 
     def setup_chunking_for_payload_columns(
@@ -1312,7 +1328,7 @@ cdef class HybridScanReader:
         if not more_chunks:
             self._payload_chunk_data = None
         return TableWithMetadata.from_libcudf(
-            c_result, self._stream, self.mr
+            c_result, self._stream, _chunk_mr(self.mr, self._setup_mrs)
         )
 
     def construct_row_group_passes(

@@ -29,6 +29,9 @@ cdef device_span[const_uint8_t] _get_device_span(object obj) except *
 cdef vector[std_span_const_uint8_t] _byte_spans(list buffers) except *
 
 
+cdef DeviceMemoryResource _chunk_mr(DeviceMemoryResource mr, list setup_mrs)
+
+
 cdef class HybridScanMetadata:
     cdef unique_ptr[cpp_hybrid_scan_metadata] c_obj
 

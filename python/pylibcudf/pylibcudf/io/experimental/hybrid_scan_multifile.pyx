@@ -17,6 +17,7 @@ from pylibcudf.column cimport Column
 from pylibcudf.io.experimental.hybrid_scan cimport (
     HybridScanMetadata,
     _byte_spans,
+    _chunk_mr,
     _get_device_span,
 )
 from pylibcudf.io.parquet cimport ParquetReaderOptions
@@ -752,7 +753,9 @@ cdef class HybridScanMultiFile:
             more_chunks = self.c_obj.get()[0].has_next_table_chunk()
         if not more_chunks:
             self._payload_page_data = None
-        return TableWithMetadata.from_libcudf(c_result, self._stream, self.mr)
+        return TableWithMetadata.from_libcudf(
+            c_result, self._stream, _chunk_mr(self.mr, self._setup_mrs)
+        )
 
     def construct_row_group_passes(
         self,

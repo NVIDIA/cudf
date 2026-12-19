@@ -1053,6 +1053,69 @@ def test_hybrid_scan_failed_setup_keeps_previous_resources_alive(
     assert rows == num_rows
 
 
+def test_hybrid_scan_failed_setup_chunk_retains_resources(
+    simple_parquet_bytes: bytes,
+    simple_parquet_options: plc.io.parquet.ParquetReaderOptions,
+    num_rows: int,
+) -> None:
+    metadata = plc.io.experimental.HybridScanMetadata.from_footer_bytes(
+        extract_parquet_footer(simple_parquet_bytes)
+    )
+    reader = HybridScanReader.from_metadata(metadata, simple_parquet_options)
+    row_groups = reader.all_row_groups(simple_parquet_options)
+    row_mask = plc.Column.from_arrow(pa.array([True] * num_rows))
+    payload_bytes = [
+        simple_parquet_bytes[r.offset : r.offset + r.size]
+        for r in reader.payload_column_chunks_byte_ranges(
+            row_groups, simple_parquet_options
+        )
+    ]
+    payload_data = [
+        plc.gpumemoryview(
+            rmm.DeviceBuffer.to_device(src, plc.utils._get_stream())
+        )
+        for src in payload_bytes
+    ]
+    synchronize_stream()
+
+    def setup(target_reader, mask, mr):
+        target_reader.setup_chunking_for_payload_columns(
+            256,
+            0,
+            row_groups,
+            mask,
+            UseDataPageMask.NO,
+            payload_data,
+            simple_parquet_options,
+            mr=mr,
+        )
+
+    previous_output = _WeakReferenceableResource()
+    previous_ref = weakref.ref(previous_output)
+    setup(reader, row_mask, plc.MemoryResources(output=previous_output))
+    del previous_output
+
+    failed_output = _WeakReferenceableResource()
+    failed_ref = weakref.ref(failed_output)
+    bad_mask = plc.Column.from_arrow(pa.array([True]))
+    with pytest.raises(Exception):
+        setup(reader, bad_mask, plc.MemoryResources(output=failed_output))
+    del failed_output
+
+    chunks = []
+    while reader.has_next_table_chunk():
+        chunks.append(reader.materialize_payload_columns_chunk(row_mask))
+    assert sum(chunk.tbl.num_rows() for chunk in chunks) == num_rows
+
+    del reader
+    assert previous_ref() is not None
+    assert failed_ref() is not None
+
+    del chunks
+    assert previous_ref() is None
+    assert failed_ref() is None
+
+
 @pytest.mark.parametrize("stream", [None, Stream()])
 def test_hybrid_scan_chunked_reading(
     simple_parquet_bytes: bytes,

@@ -36,7 +36,7 @@
 /// LargeListView.
 /// Version 1.5 - Add 32-bit and 64-bit as allowed bit widths for Decimal
 
-namespace cudf.io.parquet.flatbuf;
+namespace cudf.io.arrow_ipc.flatbuf;
 
 enum MetadataVersion:short {
   /// 0.1.0 (October 2016).

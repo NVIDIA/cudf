@@ -203,7 +203,12 @@ def _get_unique_drop_labels(array):
 def _indices_from_labels(obj, labels):
     if not isinstance(labels, cudf.MultiIndex):
         labels = as_column(labels)
-        labels = labels.astype(obj.index.dtype)
+        if not (
+            PANDAS_GE_31
+            and labels.dtype.kind == obj.index.dtype.kind == "f"
+            and labels.dtype.itemsize > obj.index.dtype.itemsize
+        ):
+            labels = labels.astype(obj.index.dtype)
         idx_labels = cudf.Index._from_column(labels)
     else:
         idx_labels = labels
@@ -2216,7 +2221,8 @@ class IndexedFrame(Frame):
                 )
             )
 
-        if method == "linear":
+        # Column interpolation uses positions for the known range samples.
+        if method == "linear" or isinstance(data.index, RangeIndex):
             interp_index = RangeIndex(self._num_rows)
         else:
             interp_index = data.index

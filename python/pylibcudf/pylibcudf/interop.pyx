@@ -49,10 +49,10 @@ cdef extern from * nogil:
     {
       auto context        = static_cast<pylibcudf_dlpack_owner_context*>(tensor->manager_ctx);
       PyObject* owner     = context->owner;
+      // libcudf's deleter casts manager_ctx to the context that owns the device buffer.
       tensor->manager_ctx = context->manager_ctx;
-      tensor->deleter     = context->deleter;
+      context->deleter(tensor);
       delete context;
-      tensor->deleter(tensor);
       if (!Py_IsInitialized()) { return; }
       PyGILState_STATE state = PyGILState_Ensure();
       Py_DECREF(owner);

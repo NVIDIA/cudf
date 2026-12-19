@@ -843,6 +843,9 @@ transform_program::transform_program(transform_udf const& udf,
                                      std::span<transform_output const> outputs,
                                      std::span<std::unique_ptr<column> const> string_offsets)
 {
+  CUDF_EXPECTS(!udf.symbol.empty() && !udf.fragments.empty(),
+               "A transform program requires an exported symbol and device modules",
+               std::invalid_argument);
   impl_ = std::make_unique<impl>(
     udf,
     kernel_reflection::make(

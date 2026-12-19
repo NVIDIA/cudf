@@ -105,8 +105,8 @@ void validate_mapping(size_t count,
   CUDF_EXPECTS(table_sources.empty() || table_sources.size() == count,
                std::format("{} table sources size must match or be empty", kind),
                std::runtime_error);
-  CUDF_EXPECTS(table_sources.size() == table_indices.size(),
-               std::format("{} table sources and indices size must match", kind),
+  CUDF_EXPECTS(table_indices.empty() || table_indices.size() == count,
+               std::format("{} table indices size must match or be empty", kind),
                std::runtime_error);
 }
 

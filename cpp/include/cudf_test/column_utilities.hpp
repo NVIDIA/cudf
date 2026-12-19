@@ -108,6 +108,26 @@ bool expect_columns_equal(cudf::column_view const& lhs,
                           cudf::memory_resources mr    = cudf::get_current_device_resource_ref());
 
 /**
+ * @brief Verifies the element-wise equality of two columns, printing only the first error.
+ *
+ * Treats null elements as equivalent.
+ *
+ * @note This function should not be used directly. Use
+ * `CUDF_TEST_EXPECT_COLUMNS_EQUAL` instead.
+ *
+ * @param lhs The first column
+ * @param rhs The second column
+ * @param stream CUDA stream used for device memory operations
+ * @param mr Memory resources used for temporary device allocations
+ *
+ * @returns True if the columns (and their properties) are equal, false otherwise
+ */
+bool expect_columns_equal(cudf::column_view const& lhs,
+                          cudf::column_view const& rhs,
+                          cuda::stream_ref stream,
+                          cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
  * @brief Verifies the element-wise equivalence of two columns.
  *
  * Compares floating point types by ULP (units in the last place) distance:

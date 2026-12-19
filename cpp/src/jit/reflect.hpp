@@ -7,141 +7,80 @@
 
 #include <cudf/transform.hpp>
 
-#include <jit/output_columns.hpp>
-
-#include <cstddef>
 #include <memory>
 #include <span>
 #include <string>
-#include <variant>
 #include <vector>
 
-namespace cudf::jit {
+namespace CUDF_EXPORT cudf {
+namespace jit {
 
-/// @brief Describes a column's logical type, children and scalar broadcasting.
-transform_input_spec make_input_spec(column_view const& column, bool is_scalar);
+/// @brief Logical and physical specifications and reflections for a kernel and its UDF.
+struct kernel_reflection {
+  /// @brief Specifications and reflected names for one representation.
+  struct type_reflection {
+    std::vector<transform_input_spec> inputs{};    ///< Input storage specifications.
+    std::vector<transform_output_spec> outputs{};  ///< Output storage specifications.
+    std::string
+      input_accessors{};  ///< Reflected input accessor list (`cudf::jit::column_accessor`).
+    std::string
+      output_accessors{};  ///< Reflected output accessor list (`cudf::jit::column_accessor`).
+    std::vector<std::string> parameters{};  ///< UDF argument types.
+    std::string udf_signature{};            ///< UDF signature for the selected null awareness.
+  };
 
-/// @brief Reflects accessor storage types, including dictionary indices and keys.
-std::string reflect_input_element(transform_input_spec const& spec, bool use_physical_type);
+  type_reflection logical{};   ///< Original cuDF element types.
+  type_reflection physical{};  ///< Normalized storage types (e.g. u32 can represent int32_t and
+                               ///< float across ABI boundaries)
+  null_aware is_null_aware = null_aware::NO;  ///< Whether UDF value parameters use optional types.
+  int32_t index_count      = 0;  ///< Number of leading row indices in the UDF signature.
 
-/// @brief Reflects decoded values, using dictionary keys rather than their indices.
-std::string reflect_input_value_type(transform_input_spec const& spec, bool use_physical_type);
+  /** @brief Derives kernel reflections from kernel input and output specifications.
+   *
+   * @param is_null_aware Whether the UDF is null-aware.
+   * @param inputs The owned input type specifications.
+   * @param outputs The owned output type specifications.
+   * @param index_count Number of indices: zero if unindexed, one for transform, two for join.
+   * @param input_table_sources Input table sources, or empty for table zero.
+   * @param input_table_indices Input column indices, or empty for positional indices.
+   * @param output_table_sources Output table sources, or empty for table zero.
+   * @param output_table_indices Output column indices, or empty for positional indices.
+   *
+   * @return Logical and physical specifications, accessors, parameters, and UDF signatures.
+   */
+  [[nodiscard]] static kernel_reflection make(null_aware is_null_aware,
+                                              std::vector<transform_input_spec> inputs,
+                                              std::vector<transform_output_spec> outputs,
+                                              int32_t index_count,
+                                              std::span<int32_t const> input_table_sources  = {},
+                                              std::span<int32_t const> input_table_indices  = {},
+                                              std::span<int32_t const> output_table_sources = {},
+                                              std::span<int32_t const> output_table_indices = {});
 
-struct transform_reflection {
-  std::string input_accessors;
-  std::string output_accessors;
-
-  [[nodiscard]] bool operator==(transform_reflection const& other) const = default;
+  /** @brief Derives kernel specifications and reflections directly from input and output columns.
+   *
+   * @param is_null_aware Whether the UDF is null-aware.
+   * @param inputs The input columns, scalars, or user data.
+   * @param outputs The requested output types.
+   * @param string_offsets Preallocated string offsets, or empty if none are supplied.
+   * @param index_count Number of leading row indices in the UDF signature.
+   * @param input_table_sources Input table sources, or empty for table zero.
+   * @param input_table_indices Input column indices, or empty for positional indices.
+   * @param output_table_sources Output table sources, or empty for table zero.
+   * @param output_table_indices Output column indices, or empty for positional indices.
+   * @return Logical and physical specifications, accessors, parameters, and UDF signatures.
+   */
+  [[nodiscard]] static kernel_reflection make(
+    null_aware is_null_aware,
+    std::span<transform_input const> inputs,
+    std::span<transform_output const> outputs,
+    std::span<std::unique_ptr<column> const> string_offsets,
+    int32_t index_count,
+    std::span<int32_t const> input_table_sources  = {},
+    std::span<int32_t const> input_table_indices  = {},
+    std::span<int32_t const> output_table_sources = {},
+    std::span<int32_t const> output_table_indices = {});
 };
 
-/**
- * @brief Reflects input/output accessors.
- *
- * @param source_type The type of the UDF source (either CUDA source or LTO binary).
- * @param inputs The input type specifications.
- * @param outputs The output type specifications.
- * @param input_table_sources Optional mapping of input table sources. If empty, the default table
- * source `0` is used.
- * @param input_table_indices Optional mapping of input table indices. If empty, the index at
- * position `i` is used.
- * @param output_table_sources Optional mapping of output table sources. If empty, the default table
- * source `0` is used.
- * @param output_table_indices Optional mapping of output table indices. If empty, the index at
- * position `i` is used.
- *
- * @return A transform_reflection containing the reflected accessors.
- */
-transform_reflection reflect(std::variant<udf_source_type, lto_binary_type> source_type,
-                             std::span<transform_input_spec const> inputs,
-                             std::span<transform_output_spec const> outputs,
-                             std::span<int32_t const> input_table_sources  = {},
-                             std::span<int32_t const> input_table_indices  = {},
-                             std::span<int32_t const> output_table_sources = {},
-                             std::span<int32_t const> output_table_indices = {});
-
-/** @brief Reflects accessors from column storage.
- *
- * @param source_type The type of the UDF source (either CUDA source or LTO binary).
- * @param inputs The input columns or scalars.
- * @param outputs The output columns.
- * @param input_table_sources Optional mapping of input table sources. If empty, the default table
- * source `0` is used.
- * @param input_table_indices Optional mapping of input table indices. If empty, the index at
- * position `i` is used.
- * @param output_table_sources Optional mapping of output table sources. If empty, the default table
- * source `0` is used.
- * @param output_table_indices Optional mapping of output table indices. If empty, the index at
- * position `i` is used.
- *
- * @return A transform_reflection containing the reflected accessors.
- */
-transform_reflection reflect(std::variant<udf_source_type, lto_binary_type> source_type,
-                             std::span<transform_input const> inputs,
-                             std::span<output_column const> outputs,
-                             std::span<int32_t const> input_table_sources  = {},
-                             std::span<int32_t const> input_table_indices  = {},
-                             std::span<int32_t const> output_table_sources = {},
-                             std::span<int32_t const> output_table_indices = {});
-
-/** @brief Derives input type specifications from columns or scalars.
- *
- * @param inputs The input columns or scalars.
- *
- * @return A vector of transform_input_spec representing the input type specifications.
- */
-std::vector<transform_input_spec> make_input_specs(std::span<transform_input const> inputs);
-
-/** @brief Derives output type specifications from column storage.
- *
- * @param outputs The output columns.
- *
- * @return A vector of transform_output_spec representing the output type specifications.
- */
-std::vector<transform_output_spec> make_output_specs(std::span<output_column const> outputs);
-
-/** @brief Derives output type specifications from requested types and offsets.
- *
- * @param outputs The requested output types.
- * @param string_offsets The string offset columns corresponding to the outputs.
- *
- * @return A vector of transform_output_spec representing the output type specifications.
- */
-std::vector<transform_output_spec> make_output_specs(
-  std::span<transform_output const> outputs,
-  std::span<std::unique_ptr<column> const> string_offsets);
-
-/** @brief Reflects the UDF function signature from type specifications.
- *
- * @param is_null_aware Whether the UDF is null-aware.
- * @param has_user_data Whether the UDF has user data.
- * @param inputs The input type specifications.
- * @param outputs The output type specifications.
- * @param use_physical_types Whether to use physical types in the signature.
- * @param num_row_indices Number of `cudf::size_type` row indices following the user data.
- *
- * @return A string representing the UDF function signature.
- */
-std::string reflect_udf_signature(bool is_null_aware,
-                                  bool has_user_data,
-                                  std::span<transform_input_spec const> inputs,
-                                  std::span<transform_output_spec const> outputs,
-                                  bool use_physical_types,
-                                  std::size_t num_row_indices = 1);
-
-/** @brief Reflects the UDF function signature from column storage.
- *
- * @param is_null_aware Whether the UDF is null-aware.
- * @param has_user_data Whether the UDF has user data.
- * @param inputs The input columns or scalars.
- * @param outputs The output columns.
- * @param use_physical_types Whether to use physical types in the signature.
- *
- * @return A string representing the UDF function signature.
- */
-std::string reflect_udf_signature(bool is_null_aware,
-                                  bool has_user_data,
-                                  std::span<transform_input const> inputs,
-                                  std::span<output_column const> outputs,
-                                  bool use_physical_types);
-
-}  // namespace cudf::jit
+}  // namespace jit
+}  // namespace CUDF_EXPORT cudf

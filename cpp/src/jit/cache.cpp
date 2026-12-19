@@ -4,6 +4,7 @@
  */
 
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/strings.hpp>
 #include <cudf/udf.hpp>
 #include <cudf/utilities/error.hpp>
 
@@ -11,6 +12,7 @@
 
 #include <cudf_cuda_embed.hpp>
 #include <jit/cache.hpp>
+#include <jit/helpers.hpp>
 #include <rtcx/rtcx.hpp>
 #include <runtime/context.hpp>
 
@@ -27,6 +29,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -306,79 +309,6 @@ void append_cccl_options(std::vector<std::string>& options)
   options.emplace_back("-D_CCCL_META_UNROLL_LIMIT=1");
 }
 
-std::tuple<rtcx::library, rtcx::blob> compile_library(
-  char const* name,
-  char const* cuda_code,
-  std::span<char const* const> extra_header_include_names,
-  std::span<char const* const> extra_headers,
-  std::span<char const* const> name_expressions)
-{
-  CUDF_FUNC_RANGE();
-
-  auto& ctx               = cudf::get_context();
-  auto& cfg               = ctx.config();
-  auto& bundle            = ctx.jit_bundle();
-  auto& device_properties = ctx.get_device_properties();
-  auto sm                 = device_properties.compute_capability;
-  auto nvrtc_version      = ctx.nvrtc_version().value();
-
-  auto include_dirs = bundle.get_include_directories();
-  auto use_minimal  = nvrtc_version >= MIN_NVRTC_VERSION_MINIMAL;
-
-  std::vector<std::string> options;
-
-  for (auto const& include_dir : include_dirs) {
-    options.emplace_back(std::format("-I{}", include_dir));
-  }
-
-  options.emplace_back(std::format("--gpu-architecture=sm_{}", sm));
-
-  options.emplace_back("--diag-suppress=47");
-  options.emplace_back("--device-int128");
-
-  if (sm >= 100) { options.emplace_back("--device-float128"); }
-
-  options.emplace_back("-std=c++20");
-  append_cccl_options(options);
-  options.emplace_back("--device-as-default-execution-space");
-  options.emplace_back("--generate-line-info");
-  options.emplace_back("--dopt=on");
-
-  if (use_minimal) { options.emplace_back("--minimal"); }
-
-  // suppress warnings if not in verbose mode
-  if (!cfg.jit_verbose) { options.emplace_back("--disable-warnings"); }
-
-  append_pch_options(options, nvrtc_version);
-
-  if (cfg.disable_cuda_cache) { options.emplace_back("--no-cache"); }
-
-  if (cfg.dump_jit_trace) { options.emplace_back("--time=-"); }
-
-  if (cfg.dump_jit_time_profile) {
-    options.emplace_back(std::format("--fdevice-time-trace=cudf_kernel_{}_trace", name));
-  }
-
-  std::vector<char const*> options_cstr;
-  for (auto const& option : options) {
-    options_cstr.emplace_back(option.c_str());
-  }
-
-  auto params = rtcx::compile_params{.name                 = name,
-                                     .source               = cuda_code,
-                                     .header_include_names = extra_header_include_names,
-                                     .headers              = extra_headers,
-                                     .options              = options_cstr,
-                                     .name_expressions     = name_expressions,
-                                     .target_type          = rtcx::binary_type::CUBIN};
-
-  auto cubin   = rtcx::compile(params);
-  auto library = rtcx::load_library(cubin);
-  auto blob    = rtcx::blob_t::from_buffer(std::move(cubin));
-
-  return std::make_tuple(library, std::make_shared<rtcx::blob_t>(std::move(blob)));
-}
-
 std::vector<std::string> make_lto_compile_options(char const* name,
                                                   std::span<char const* const> include_paths,
                                                   bool use_pch)
@@ -485,6 +415,15 @@ rtcx::blob compile_user_fragment(char const* name,
 
 }  // namespace
 
+void kernel_ref::launch(rtcx::cuda_dim3 grid_dim,
+                        rtcx::cuda_dim3 block_dim,
+                        uint32_t shared_mem_bytes,
+                        cuda::stream_ref stream,
+                        void** kernel_params) const
+{
+  _kernel.launch(grid_dim, block_dim, shared_mem_bytes, stream.get(), kernel_params);
+}
+
 lto_fragment compiled_fragment::view() const noexcept
 {
   return lto_fragment{.type = lto_binary_type::LTO_IR, .data = blob_->view()};
@@ -560,65 +499,37 @@ compiled_fragment compile_cuda_to_lto_ir(char const* source_code,
     "cudf_user_fragment.cu", source_code, include_names, includes, include_paths, use_pch));
 }
 
-kernel get_kernel(std::string const& name,
-                  std::string const& source_file_id,
-                  std::span<char const* const> header_include_names,
-                  std::span<char const* const> headers,
-                  std::string const& kernel_instance)
+rtcx::blob get_udf_adapter(std::string_view symbol,
+                           std::string_view target_symbol,
+                           std::span<std::string const> parameters)
 {
-  CUDF_FUNC_RANGE();
+  // Skip the adapter if the UDF already exports the entry point.
+  if (symbol == target_symbol) { return {}; }
 
-  auto& ctx               = cudf::get_context();
-  auto& cache             = ctx.rtcx_cache();
-  auto& bundle            = ctx.jit_bundle();
-  auto& device_properties = ctx.get_device_properties();
-  auto sm                 = device_properties.compute_capability;
-  auto runtime            = device_properties.runtime_version;
-  auto driver             = device_properties.driver_version;
-  auto bundle_hash        = bundle.get_hash();
+  auto indices      = std::views::iota(size_t{0}, parameters.size());
+  auto declarations = detail::string_join(
+    indices, [&](auto i) { return std::format("{} arg_{}", parameters[i], i); }, ", ");
+  auto arguments =
+    detail::string_join(indices, [](auto i) { return std::format("arg_{}", i); }, ", ");
 
-  auto source_file = std::format("{}/{}", bundle.get_directory(), source_file_id);
+  // Forward the UDF arguments to the adapted function.
+  auto source = std::format(R"CUDA(
+#include <jit/udf_abi.cuh>
+#pragma nv_hdrstop
 
-  auto spec = std::format(R"***(cuLibrary
-name={}
-binary_type=CUBIN
-cuda_runtime={}
-cuda_driver={}
-arch={}
-bundle={}
-source_file={}
-kernel_instance={}
-)***",
-                          name,
-                          runtime,
-                          driver,
-                          sm,
-                          bundle_hash,
-                          source_file,
-                          kernel_instance);
+namespace cudf::jit::abi::adapted {{
+extern "C" __device__ cudf::errc {0}({1});
+}}
 
-  XXH3_state_t state;
-  XXH3_INITSTATE(&state);
-  XXH3_128bits_reset(&state);
-  hash(&state, spec);
-  hash(&state, "header_include_names: ");
-  hash(&state, header_include_names);
-  hash(&state, "headers: ");
-  hash(&state, headers);
-
-  auto digest = XXH3_128bits_digest(&state);
-  auto key    = rtcx::hash128{digest.high64, digest.low64};
-
-  auto compile = [&] {
-    auto bundle_dir = cudf::get_context().jit_bundle().get_directory();
-    auto source     = read_file_string(source_file.c_str());
-    return compile_library(name.c_str(), source.c_str(), header_include_names, headers, {});
-  };
-
-  auto fut = cache.get_or_add_library(key, rtcx::library_compile_func::from_functor(compile));
-
-  auto lib = fut.get();
-  return kernel{lib, lib->get_kernel("cudf_kernel_entry")};
+namespace cudf::jit::abi {{
+extern "C" __device__ cudf::errc {3}({1}) {{ return ::cudf::jit::abi::adapted::{0}({2}); }}
+}}
+)CUDA",
+                            symbol,
+                            declarations,
+                            arguments,
+                            target_symbol);
+  return get_user_fragment("cudf_udf_adapter.cu", source.c_str(), {}, {}, {}, true);
 }
 
 rtcx::blob get_kernel_fragment(std::string const& name,
@@ -695,6 +606,8 @@ std::tuple<rtcx::library, rtcx::blob> link_library_uncached(
   std::vector<std::string> options;
 
   options.emplace_back("-lto");
+  options.emplace_back(std::format("-kernels-used={}", jit::kernel_entry_point));
+  options.emplace_back("-optimize-unused-variables");
   options.emplace_back(std::format("-arch=sm_{}", sm));
 
   if (cfg.disable_cuda_cache) { options.emplace_back("--no-cache"); }
@@ -709,10 +622,23 @@ std::tuple<rtcx::library, rtcx::blob> link_library_uncached(
     options_cstr.emplace_back(option.c_str());
   }
 
+  std::vector<rtcx::memory_fragment> link_fragments(memory_fragments.begin(),
+                                                    memory_fragments.end());
+  std::vector<std::vector<uint8_t>> ptx_buffers;
+  for (auto& fragment : link_fragments) {
+    // nvJitLink requires null-terminated PTX strings
+    if (fragment.type == rtcx::binary_type::PTX &&
+        (fragment.data.empty() || fragment.data.back() != 0)) {
+      auto& ptx = ptx_buffers.emplace_back(fragment.data.begin(), fragment.data.end());
+      ptx.push_back(0);
+      fragment.data = ptx;
+    }
+  }
+
   auto params = rtcx::link_params{.name             = name,
                                   .output_type      = rtcx::binary_type::CUBIN,
                                   .file_fragments   = file_fragments,
-                                  .memory_fragments = memory_fragments,
+                                  .memory_fragments = link_fragments,
                                   .link_options     = options_cstr};
 
   auto cubin   = rtcx::link_library(params);
@@ -770,7 +696,7 @@ bundle={}
   auto fut = cache.get_or_add_library(key, rtcx::library_compile_func::from_functor(compile));
 
   auto lib = fut.get();
-  return kernel{lib, lib->get_kernel("cudf_kernel_entry")};
+  return kernel{lib, lib->get_kernel(jit::kernel_entry_point.data())};
 }
 
 }  // namespace CUDF_EXPORT cudf

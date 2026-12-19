@@ -21,6 +21,7 @@
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/optional>
 #include <cuda/stream>
 #include <thrust/execution_policy.h>
 #include <thrust/fill.h>
@@ -32,12 +33,82 @@ namespace detail {
 namespace {
 
 /**
+ * @brief Finds the first match in each row
+ *
+ * Null rows and rows without a match return {-1, -1}.
+ */
+struct find_match_fn {
+  column_device_view const d_strings;
+
+  template <typename ProgDevice>
+  __device__ match_pair operator()(size_type const idx,
+                                   ProgDevice const d_prog,
+                                   int32_t const prog_idx) const
+  {
+    if (d_strings.is_null(idx)) { return {-1, -1}; }
+    auto const d_str = d_strings.element<string_view>(idx);
+    auto const match = d_prog.find(prog_idx, d_str, d_str.begin());
+    return match ? *match : match_pair{-1, -1};
+  }
+};
+
+/**
+ * @brief Returns the first match in each row using the Glushkov program
+ *
+ * The capture groups only need the general regex program within the matched range.
+ * Finding that range with the Glushkov program is much faster when it supports the pattern.
+ *
+ * @return The match positions for each row or an empty buffer if the Glushkov program
+ *         does not support the pattern
+ */
+cuda::device_buffer<match_pair> find_matches(regex_program const& prog,
+                                             column_device_view const& d_strings,
+                                             cuda::stream_ref stream,
+                                             cudf::memory_resources mr)
+{
+  auto const size = d_strings.size();
+  if (size == 0 || !regex_device_builder::glushkov_fast_path_supported(prog)) {
+    return cuda::device_buffer<match_pair>(stream, mr.get_temporary_mr(), 0, cuda::no_init);
+  }
+  auto d_gkprog = regex_device_builder::create_gkprog_device(prog, stream, mr.as_temporary());
+  auto matches =
+    cuda::device_buffer<match_pair>(stream, mr.get_temporary_mr(), size, cuda::no_init);
+  launch_transform_kernel(
+    find_match_fn{d_strings}, *d_gkprog, matches.data(), size, stream, mr.as_temporary());
+  return matches;
+}
+
+/**
+ * @brief Returns the first match for the row from the precomputed matches if available
+ *
+ * @tparam HasMatches True if `d_matches` holds the first match for each row.
+ *         This is a template parameter so the kernel without precomputed matches is
+ *         the same as one that only uses the general regex program.
+ */
+template <bool HasMatches>
+__device__ inline match_result first_match(match_pair const* d_matches,
+                                           reprog_device const& d_prog,
+                                           int32_t const prog_idx,
+                                           string_view const d_str,
+                                           size_type const idx)
+{
+  if constexpr (!HasMatches) {
+    return d_prog.find(prog_idx, d_str, d_str.begin());
+  } else {
+    auto const match = d_matches[idx];
+    return match.first < 0 ? match_result{} : match_result{match};
+  }
+}
+
+/**
  * @brief This functor handles extracting strings by applying the compiled regex pattern
  * and creating string_index_pairs for all the substrings.
  */
+template <bool HasMatches>
 struct extract_fn {
   column_device_view const d_strings;
   cudf::detail::device_2dspan<string_index_pair> d_indices;
+  match_pair const* d_matches;  ///< first match per row if HasMatches
 
   __device__ void operator()(size_type const idx,
                              reprog_device const d_prog,
@@ -48,7 +119,7 @@ struct extract_fn {
 
     if (d_strings.is_valid(idx)) {
       auto const d_str = d_strings.element<string_view>(idx);
-      auto const match = d_prog.find(prog_idx, d_str, d_str.begin());
+      auto const match = first_match<HasMatches>(d_matches, d_prog, prog_idx, d_str, idx);
       if (match) {
         auto const itr = d_str.begin() + match->first;
         auto last_pos  = itr;
@@ -91,8 +162,20 @@ std::unique_ptr<table> extract(strings_column_view const& input,
   auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   if (!input.is_empty()) {
-    launch_for_each_kernel(
-      extract_fn{*d_strings, d_indices}, *d_prog, input.size(), stream, mr.as_temporary());
+    auto const matches = find_matches(prog, *d_strings, stream, mr);
+    if (matches.size() > 0) {
+      launch_for_each_kernel(extract_fn<true>{*d_strings, d_indices, matches.data()},
+                             *d_prog,
+                             input.size(),
+                             stream,
+                             mr.as_temporary());
+    } else {
+      launch_for_each_kernel(extract_fn<false>{*d_strings, d_indices, nullptr},
+                             *d_prog,
+                             input.size(),
+                             stream,
+                             mr.as_temporary());
+    }
   }
 
   // build a result column for each group
@@ -117,9 +200,11 @@ std::unique_ptr<table> extract(strings_column_view const& input,
 }
 
 namespace {
+template <bool HasMatches>
 struct extract_single_fn {
   column_device_view const d_strings;
   size_type group_id;
+  match_pair const* d_matches;  ///< first match per row if HasMatches
 
   __device__ string_index_pair operator()(size_type const idx,
                                           reprog_device const d_prog,
@@ -128,7 +213,7 @@ struct extract_single_fn {
     auto result = string_index_pair{nullptr, 0};
     if (d_strings.is_valid(idx)) {
       auto const d_str = d_strings.element<string_view>(idx);
-      auto const match = d_prog.find(prog_idx, d_str, d_str.begin());
+      auto const match = first_match<HasMatches>(d_matches, d_prog, prog_idx, d_str, idx);
       if (match) {
         auto const itr       = d_str.begin() + match->first;
         auto const extracted = d_prog.extract(prog_idx, d_str, itr, match->second, group_id);
@@ -166,12 +251,22 @@ std::unique_ptr<column> extract_single(strings_column_view const& input,
 
   auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
-  launch_transform_kernel(extract_single_fn{*d_strings, group},
-                          *d_prog,
-                          indices.data(),
-                          input.size(),
-                          stream,
-                          mr.as_temporary());
+  auto const matches = find_matches(prog, *d_strings, stream, mr);
+  if (matches.size() > 0) {
+    launch_transform_kernel(extract_single_fn<true>{*d_strings, group, matches.data()},
+                            *d_prog,
+                            indices.data(),
+                            input.size(),
+                            stream,
+                            mr.as_temporary());
+  } else {
+    launch_transform_kernel(extract_single_fn<false>{*d_strings, group, nullptr},
+                            *d_prog,
+                            indices.data(),
+                            input.size(),
+                            stream,
+                            mr.as_temporary());
+  }
 
   return cudf::make_strings_column(indices, stream, mr);
 }

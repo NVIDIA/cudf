@@ -60,7 +60,7 @@ cdef class UnicodeNormalizer:
     ):
         cdef table_view c_data = unicode_data.view()
         cdef Stream _stream = _get_stream(stream)
-        cdef cudaStream_t _cs = _stream.view().value()
+        cdef cudaStream_t _cs = _stream.view().get()
         cdef DeviceMemoryResource _mr = _get_memory_resource(mr)
         with nogil:
             self.c_obj = move(
@@ -80,6 +80,9 @@ cpdef Column normalize_unicode(
 
     Input and output are UTF-8 encoded. Each string is normalized
     independently; null entries produce null output entries.
+
+    The temporary device memory required is approximately 5x the
+    input data size.
 
     For details, see :cpp:func:`nvtext::normalize_unicode`.
 
@@ -103,7 +106,7 @@ cpdef Column normalize_unicode(
         raise TypeError("normalizer must not be None")
     cdef unique_ptr[column] c_result
     cdef Stream _stream = _get_stream(stream)
-    cdef cudaStream_t _cs = _stream.view().value()
+    cdef cudaStream_t _cs = _stream.view().get()
     cdef DeviceMemoryResource _mr = _get_memory_resource(mr)
 
     cdef column_view c_input = input.view()

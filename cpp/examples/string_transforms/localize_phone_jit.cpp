@@ -8,9 +8,9 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/transform.hpp>
+#include <cudf/udf.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <array>
@@ -23,9 +23,10 @@ std::tuple<std::unique_ptr<cudf::column>, std::vector<int32_t>> transform(
   auto mr     = cudf::get_current_device_resource_ref();
 
   auto const udf = R"***(
-__device__ void format_phone(void* scratch,
-                             cudf::size_type row,
+#include <cudf/udf_includes.hpp>
+extern "C" __device__ cudf::errc format_phone(cudf::size_type row,
                              cudf::string_view* out,
+                             void* scratch,
                              cudf::string_view const country_code,
                              cudf::string_view const area_code,
                              cudf::string_view const phone_number,
@@ -125,15 +126,19 @@ __device__ void format_phone(void* scratch,
   }
 
   *out = cudf::string_view{begin, static_cast<cudf::size_type>(it - begin)};
+  return cudf::errc::SUCCESS;
 }
   )***";
+
+  auto compiled = cudf::compile_cuda_to_lto_ir(udf);
+  auto fragment = compiled.view();
 
   constexpr cudf::size_type MAX_ENTRY_LENGTH = 24;  // Enough space for "(123) 123-4567" or "n/a"
 
   auto const num_rows = table.num_rows();
-  rmm::device_uvector<char> scratch(MAX_ENTRY_LENGTH * static_cast<std::size_t>(num_rows),
-                                    stream,
-                                    mr);  // allocate scratch space for the outputs
+  // allocate scratch space for the outputs
+  cuda::device_buffer<char> scratch(
+    stream, mr, MAX_ENTRY_LENGTH * static_cast<std::size_t>(num_rows), cuda::no_init);
 
   auto size = cudf::make_column_from_scalar(
     cudf::numeric_scalar<int32_t>(MAX_ENTRY_LENGTH, true, stream, mr), 1, stream, mr);
@@ -142,14 +147,14 @@ __device__ void format_phone(void* scratch,
   auto area_code                 = table.column(3);
   auto phone_number              = table.column(4);
   auto transformed               = std::vector<int32_t>{2, 3, 4};
-  cudf::transform_input inputs[] = {
-    country_code, area_code, phone_number, cudf::scalar_column_view(*size)};
+  cudf::transform_input inputs[] = {cudf::user_data{scratch.data()},
+                                    country_code,
+                                    area_code,
+                                    phone_number,
+                                    cudf::scalar_column_view(*size)};
 
   auto result = std::move(
-    cudf::transform(udf,
-                    cudf::udf_source_type::CUDA,
-                    cudf::null_aware::NO,
-                    scratch.data(),
+    cudf::transform(cudf::transform_udf{"format_phone", {&fragment, 1}, cudf::null_aware::NO, true},
                     inputs,
                     std::array{cudf::transform_output{cudf::data_type{cudf::type_id::STRING},
                                                       cudf::output_nullability::PRESERVE}},

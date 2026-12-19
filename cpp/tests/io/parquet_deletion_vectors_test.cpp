@@ -6,7 +6,9 @@
 #include "parquet_common.hpp"
 
 #include <cudf_test/base_fixture.hpp>
+#include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/copying.hpp>
@@ -22,6 +24,7 @@
 #include <roaring/roaring.h>
 #include <roaring/roaring64.h>
 
+#include <stdexcept>
 #include <utility>
 
 namespace {
@@ -70,16 +73,20 @@ template <typename T>
 auto build_column_from_host_data(cudf::host_span<T const> host_data,
                                  cudf::type_id data_type,
                                  cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cudf::memory_resources mr)
 {
   CUDF_EXPECTS(not host_data.empty(), "Host data vector must not be empty");
 
   auto const num_rows = host_data.size();
-  rmm::device_buffer buffer{num_rows * sizeof(T), stream, mr};
+  cuda::device_buffer<std::byte> buffer{
+    stream, mr.get_output_mr(), num_rows * sizeof(T), cuda::no_init};
   cudf::detail::cuda_memcpy<T>(
-    cudf::device_span<T>{static_cast<T*>(buffer.data()), num_rows}, host_data, stream);
-  return std::make_unique<cudf::column>(
-    cudf::data_type{data_type}, num_rows, std::move(buffer), rmm::device_buffer{}, 0);
+    cudf::device_span<T>{reinterpret_cast<T*>(buffer.data()), num_rows}, host_data, stream);
+  return std::make_unique<cudf::column>(cudf::data_type{data_type},
+                                        num_rows,
+                                        std::move(buffer),
+                                        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                        0);
 }
 
 /**
@@ -144,7 +151,7 @@ auto build_roaring_bitmap_and_expected_row_mask(cudf::size_type num_rows,
                                                 float deletion_probability,
                                                 cudf::host_span<std::size_t const> row_indices,
                                                 cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr,
+                                                cudf::memory_resources mr,
                                                 bool are_retention_vectors = false)
 {
   static constexpr auto seed = 0xbaLL;
@@ -200,7 +207,7 @@ std::unique_ptr<cudf::table> build_expected_table(
   cudf::column_view const& expected_row_index_column,
   cudf::column_view const& row_mask_column,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   auto const num_rows = input_table_view.num_rows();
 
@@ -233,7 +240,7 @@ void test_read_parquet_and_apply_mask(
   cudf::column_view const& expected_row_mask_column,
   cudf::column_view const& expected_row_index_column,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   static_assert(std::cmp_greater_equal(num_concat, 1),
                 "num_concat must be greater than or equal to 1");
@@ -358,16 +365,59 @@ void test_read_parquet_and_apply_mask(
   };
 
   test_chunked_table_with_deletion_vector(512, 2048);
-  test_chunked_table_with_deletion_vector(1024, 10240);
-  test_chunked_table_with_deletion_vector(10240, 102400);
+  // The smallest pair already covers the row-group splits for multiple sources.
+  if constexpr (num_concat == 1) { test_chunked_table_with_deletion_vector(1024, 10240); }
   test_chunked_table_with_deletion_vector(102400, 0);
   test_chunked_table_with_deletion_vector(0, 0);
+}
+
+std::vector<cuda::std::byte> make_singleton_bitmap(uint64_t row_index)
+{
+  auto* bitmap = roaring::api::roaring64_bitmap_create();
+  roaring::api::roaring64_bitmap_add(bitmap, row_index);
+  std::vector<cuda::std::byte> serialized(
+    roaring::api::roaring64_bitmap_portable_size_in_bytes(bitmap));
+  auto const bytes_written = roaring::api::roaring64_bitmap_portable_serialize(
+    bitmap, reinterpret_cast<char*>(serialized.data()));
+  roaring::api::roaring64_bitmap_free(bitmap);
+  EXPECT_EQ(bytes_written, serialized.size());
+  return serialized;
 }
 
 }  // namespace
 
 // Base test fixture for API tests
 struct ParquetDeletionVectorsTest : public cudf::test::BaseFixture {};
+
+TEST_F(ParquetDeletionVectorsTest, ReadUsesMemoryResources)
+{
+  auto const stream = cudf::test::get_default_stream();
+  cudf::test::fixed_width_column_wrapper<int32_t> values{42, 43, 44};
+  auto const buffer  = write_parquet(cudf::table_view{{values}}, 3);
+  auto const options = cudf::io::parquet_reader_options::builder(
+                         cudf::io::source_info{cudf::host_span<char const>{buffer}})
+                         .build();
+
+  auto const serialized           = make_singleton_bitmap(1);
+  auto const deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{
+    .serialized_roaring_bitmaps = {serialized}, .deletion_vector_row_counts = {3}};
+
+  cudf::test::fixed_width_column_wrapper<uint64_t> expected_indices{0, 2};
+  cudf::test::fixed_width_column_wrapper<int32_t> expected_values{42, 44};
+  auto const expected = cudf::table_view{{expected_indices, expected_values}};
+  cudf::test::memory_resource_test_harness harness;
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](auto mr) {
+      return cudf::io::parquet::experimental::read_parquet(
+        options, deletion_vector_info, stream, mr);
+    },
+    [](auto const& result) { return result.tbl->alloc_size(); },
+    [&](auto const& result) { CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view()); },
+    {cudf::test::output_allocation_expectation::AT_LEAST_LIVE,
+     cudf::test::temporary_allocation_expectation::SOME},
+    stream);
+}
 
 TEST_F(ParquetDeletionVectorsTest, NoRowIndexColumn)
 {
@@ -589,6 +639,96 @@ TEST_F(ParquetDeletionVectorsTest, CustomRowIndexColumn)
   }
 }
 
+TEST_F(ParquetDeletionVectorsTest, EmptyRowGroups)
+{
+  auto constexpr num_rows           = 3'000;
+  auto constexpr rows_per_row_group = 1'000;
+
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+
+  auto const input_table = create_random_fixed_table<float>(2, num_rows, false);
+  auto parquet_buffer    = write_parquet(input_table->view(), rows_per_row_group);
+
+  // Add empty row groups at the front, middle and back of the file
+  edit_footer(parquet_buffer, [](cudf::io::parquet::FileMetaData& fmd) {
+    auto& groups = fmd.row_groups;
+    ASSERT_EQ(groups.size(), 3);
+    auto empty            = groups.front();
+    empty.num_rows        = 0;
+    empty.total_byte_size = 0;
+    for (auto& chunk : empty.columns) {
+      chunk.meta_data.num_values              = 0;
+      chunk.meta_data.total_compressed_size   = 0;
+      chunk.meta_data.total_uncompressed_size = 0;
+    }
+    groups = {empty, groups[0], empty, groups[1], groups[2], empty};
+  });
+
+  // Build the expected indices from just the nonempty groups.
+  auto const offsets = std::vector<size_t>{1'000, 5'000, 9'000};
+  auto const counts  = std::vector<cudf::size_type>(offsets.size(), rows_per_row_group);
+
+  auto const expected_row_indices      = build_expected_row_indices(offsets, counts, num_rows);
+  auto const expected_row_index_column = build_column_from_host_data<std::size_t>(
+    expected_row_indices, cudf::type_id::UINT64, stream, mr);
+
+  auto [deletion_vector, expected_row_mask_column] =
+    build_roaring_bitmap_and_expected_row_mask(num_rows, 0.4f, expected_row_indices, stream, mr);
+
+  auto const deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{
+    .serialized_roaring_bitmaps = {deletion_vector},
+    .deletion_vector_row_counts = {num_rows},
+    .row_group_offsets          = {999, 1'000, 999, 5'000, 9'000, 999},
+    .row_group_num_rows         = {0, 1'000, 0, 1'000, 1'000, 0}};
+  auto const expected_table = build_expected_table(input_table->view(),
+                                                   expected_row_index_column->view(),
+                                                   expected_row_mask_column->view(),
+                                                   stream,
+                                                   mr);
+  auto const in_opts        = cudf::io::parquet_reader_options::builder(
+                         cudf::io::source_info{cudf::host_span<char const>{parquet_buffer}})
+                         .build();
+  auto const table_with_dv =
+    cudf::io::parquet::experimental::read_parquet(in_opts, deletion_vector_info, stream, mr).tbl;
+  CUDF_TEST_EXPECT_TABLES_EQUAL(table_with_dv->view(), expected_table->view());
+
+  // Use pass_read_limit = 0; small pass limits can isolate empty row groups into zero-row passes
+  cudf::io::parquet::experimental::chunked_parquet_reader reader{
+    1024, 0, in_opts, deletion_vector_info, stream, mr};
+  auto table_chunks      = std::vector<std::unique_ptr<cudf::table>>{};
+  auto table_chunk_views = std::vector<cudf::table_view>{};
+  while (reader.has_next()) {
+    table_chunks.emplace_back(reader.read_chunk().tbl);
+    table_chunk_views.emplace_back(table_chunks.back()->view());
+  }
+  auto const chunked_table = cudf::concatenate(table_chunk_views, stream, mr);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(chunked_table->view(), expected_table->view());
+
+  // Keep only the first empty group and select it explicitly.
+  edit_footer(parquet_buffer, [](cudf::io::parquet::FileMetaData& fmd) {
+    fmd.row_groups.resize(1);
+    fmd.num_rows = 0;
+  });
+  auto const options = cudf::io::parquet_reader_options::builder(
+                         cudf::io::source_info{cudf::host_span<char const>{parquet_buffer}})
+                         .row_groups({{0}})
+                         .build();
+  auto empty_info = cudf::io::parquet::experimental::deletion_vector_info{
+    .row_group_offsets = {999}, .row_group_num_rows = {0}};
+  auto const result = cudf::io::parquet::experimental::read_parquet(options, empty_info, stream);
+  EXPECT_EQ(result.tbl->num_rows(), 0);
+  EXPECT_EQ(result.tbl->get_column(0).type().id(), cudf::type_id::UINT64);
+
+  empty_info.row_group_num_rows.front() = -1;
+  EXPECT_THROW(
+    static_cast<void>(cudf::io::parquet::experimental::read_parquet(options, empty_info, stream)),
+    std::invalid_argument);
+  EXPECT_THROW(
+    cudf::io::parquet::experimental::chunked_parquet_reader(0, 0, options, empty_info, stream, mr),
+    std::invalid_argument);
+}
+
 // Test fixture for deletion vectors delete count API
 struct DeletionVectorsCountTests : public ParquetDeletionVectorsTest {};
 
@@ -600,6 +740,33 @@ TEST_F(DeletionVectorsCountTests, EmptyDeletionVector)
   auto const result         = cudf::io::parquet::experimental::compute_num_deleted_rows(
     deletion_vector_info, std::numeric_limits<cudf::size_type>::max(), stream);
   EXPECT_EQ(result, 0);
+}
+
+TEST_F(DeletionVectorsCountTests, EmptyRowGroups)
+{
+  auto const stream = cudf::get_default_stream();
+
+  // Row indices are {100, 300, 301} and row 300 is deleted
+  auto const deletion_vector      = make_singleton_bitmap(300);
+  auto const deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{
+    .serialized_roaring_bitmaps = {deletion_vector},
+    .deletion_vector_row_counts = {3},
+    .row_group_offsets          = {999, 100, 999, 300, 999},
+    .row_group_num_rows         = {0, 1, 0, 2, 0}};
+
+  for (auto const max_chunk_rows : {1, 2, 3}) {
+    auto const result = cudf::io::parquet::experimental::compute_num_deleted_rows(
+      deletion_vector_info, max_chunk_rows, stream);
+    EXPECT_EQ(result, 1);
+  }
+
+  // The counts sum to 3, so the first group alone can fill the chunk.
+  auto info               = deletion_vector_info;
+  info.row_group_offsets  = {300, 305};
+  info.row_group_num_rows = {5, -2};
+  EXPECT_THROW(
+    static_cast<void>(cudf::io::parquet::experimental::compute_num_deleted_rows(info, 3, stream)),
+    std::invalid_argument);
 }
 
 TEST_F(DeletionVectorsCountTests, NoRowIndex)

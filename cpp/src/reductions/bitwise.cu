@@ -5,6 +5,10 @@
 
 #include "simple.cuh"
 
+#include <cudf/utilities/traits.hpp>
+
+#include <cuda/std/type_traits>
+
 namespace cudf::reduction::detail {
 
 namespace {
@@ -17,7 +21,7 @@ namespace {
  */
 template <type_id t>
 struct dispatch_void_if_non_integral {
-  using type = std::conditional_t<std::is_integral_v<id_to_type<t>>, id_to_type<t>, void>;
+  using type = std::conditional_t<cuda::std::is_integral_v<id_to_type<t>>, id_to_type<t>, void>;
 };
 
 }  // namespace
@@ -25,13 +29,14 @@ struct dispatch_void_if_non_integral {
 std::unique_ptr<scalar> bitwise_reduction(bitwise_op bit_op,
                                           column_view const& col,
                                           cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr)
+                                          cudf::memory_resources mr)
 {
-  auto const dtype =
-    cudf::is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type();
+  CUDF_EXPECTS(cudf::is_integral(col.type()),
+               "Bitwise reductions are only supported for integral columns",
+               cudf::data_type_error);
   auto const do_reduction = [&](auto const op) {
     return cudf::type_dispatcher<dispatch_void_if_non_integral>(
-      dtype, op, col, std::nullopt, stream, mr);
+      col.type(), op, col, std::nullopt, stream, mr);
   };
 
   switch (bit_op) {

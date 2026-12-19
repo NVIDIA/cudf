@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -10,11 +10,16 @@
 
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/groupby.hpp>
+#include <cudf/sorting.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/unary.hpp>
 
 #include <limits>
+#include <memory>
+#include <utility>
+#include <vector>
 
 using namespace cudf::test::iterators;
 
@@ -42,7 +47,7 @@ using vcol_views  = std::vector<cudf::column_view>;
 
 /**
  * @brief Compute `COUNT_VALID`, `MEAN`, `M2` aggregations for the given values columns.
- * @return A pair of unique keys column and a structs column containing the computed values of
+ * @return A pair of distinct keys column and a structs column containing the computed values of
  *         (`COUNT_VALID`, `MEAN`, `M2`).
  */
 auto compute_partial_results(cudf::column_view const& keys, cudf::column_view const& values)
@@ -62,32 +67,44 @@ auto compute_partial_results(cudf::column_view const& keys, cudf::column_view co
                                               cudf::data_type(cudf::type_id::INT64),
                                               cudf::get_default_stream());
   auto const num_output_rows     = out_keys->num_rows();
-  return std::pair(std::move(out_keys->release()[0]),
-                   cudf::make_structs_column(
-                     num_output_rows, std::move(out_results[0].results), 0, rmm::device_buffer{}));
+  return std::pair(
+    std::move(out_keys->release()[0]),
+    cudf::make_structs_column(num_output_rows,
+                              std::move(out_results[0].results),
+                              0,
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
 }
 
 /**
  * @brief Perform merging for partial results of M2 aggregations.
  *
- * @return A pair of unique keys column and a structs column containing the merged values of
+ * @return A pair of distinct keys column and a structs column containing the merged values of
  *         (`COUNT_VALID`, `MEAN`, `M2`).
  */
 auto merge_M2(vcol_views const& keys_cols, vcol_views const& values_cols)
 {
-  // Append all the keys and values together.
-  auto const keys   = cudf::concatenate(keys_cols);
-  auto const values = cudf::concatenate(values_cols);
+  // Append all the keys and values together when multiple views are provided.
+  auto const concat_keys =
+    keys_cols.size() == 1 ? std::unique_ptr<cudf::column>{} : cudf::concatenate(keys_cols);
+  auto const concat_values =
+    values_cols.size() == 1 ? std::unique_ptr<cudf::column>{} : cudf::concatenate(values_cols);
+  auto const keys   = concat_keys ? concat_keys->view() : keys_cols.front();
+  auto const values = concat_values ? concat_values->view() : values_cols.front();
 
   std::vector<cudf::groupby::aggregation_request> requests;
   requests.emplace_back();
-  requests[0].values = *values;
+  requests[0].values = values;
   requests[0].aggregations.emplace_back(
     cudf::make_merge_m2_aggregation<cudf::groupby_aggregation>());
 
-  auto gb_obj = cudf::groupby::groupby(cudf::table_view({*keys}));
+  auto gb_obj = cudf::groupby::groupby(cudf::table_view({keys}));
   auto result = gb_obj.aggregate(requests);
-  return std::pair(std::move(result.first->release()[0]), std::move(result.second[0].results[0]));
+  auto ordered =
+    cudf::sort_by_key(
+      cudf::table_view{{result.first->view().column(0), result.second[0].results[0]->view()}},
+      result.first->view())
+      ->release();
+  return std::pair(std::move(ordered[0]), std::move(ordered[1]));
 }
 
 template <typename CountType>
@@ -194,6 +211,65 @@ void test_nan_mean_merged_with_finite()
   auto const expected_values = structs_col{expected_counts, expected_means, expected_m2s};
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_keys, *out_keys, verbosity);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_values, *out_vals, verbosity);
+}
+
+template <typename CountType>
+void test_large_and_mixed_groups()
+{
+  // Exercise all three hash::reduce_groups paths in one call:
+  // key 0: 5 partials (small <= 32), key 1: 64 partials (warp <= 1024),
+  // key 2: 2500 partials (multi-block chunked > 1024). The keys are interleaved, and each key has
+  // an empty partial (count == 0) with sentinel values that must be skipped.
+  constexpr int32_t small_n = 5;
+  constexpr int32_t warp_n  = 64;
+  constexpr int32_t block_n = 2500;
+  std::vector<int32_t> keys_h;
+  std::vector<CountType> counts_h;
+  std::vector<double> means_h;
+  std::vector<double> m2s_h;
+  auto push_partial = [&](int32_t key, CountType count, double mean, double m2) {
+    keys_h.push_back(key);
+    counts_h.push_back(count);
+    means_h.push_back(mean);
+    m2s_h.push_back(m2);
+  };
+  for (int32_t i = 0; i < block_n; ++i) {
+    for (auto const& [key, n] :
+         {std::pair{0, small_n}, std::pair{1, warp_n}, std::pair{2, block_n}}) {
+      if (i < n) { push_partial(key, CountType{1}, static_cast<double>(i), 0.0); }
+      if (i == n / 2) {
+        push_partial(key, CountType{0}, NaN, std::numeric_limits<double>::infinity());
+      }
+    }
+  }
+
+  auto const keys = keys_col<int32_t>(keys_h.begin(), keys_h.end());
+  auto counts = cudf::test::fixed_width_column_wrapper<CountType>(counts_h.begin(), counts_h.end());
+  auto means  = means_col<double>(means_h.begin(), means_h.end());
+  auto m2s    = M2s_col<double>(m2s_h.begin(), m2s_h.end());
+  auto const vals = structs_col{counts, means, m2s};
+
+  // For {0, 1, ..., n-1}: mean = (n - 1) / 2, M2 = n * (n^2 - 1) / 12.
+  auto expected_mean = [](int32_t n) { return 0.5 * static_cast<double>(n - 1); };
+  auto expected_m2   = [](int32_t n) {
+    auto const d = static_cast<double>(n);
+    return d * (d * d - 1.0) / 12.0;
+  };
+
+  auto const [out_keys, out_vals] = merge_M2({keys}, {vals});
+  auto const exp_keys             = keys_col<int32_t>{0, 1, 2};
+  auto exp_counts =
+    cudf::test::fixed_width_column_wrapper<CountType>{static_cast<CountType>(small_n),
+                                                      static_cast<CountType>(warp_n),
+                                                      static_cast<CountType>(block_n)};
+  auto exp_means =
+    means_col<double>{expected_mean(small_n), expected_mean(warp_n), expected_mean(block_n)};
+  auto exp_m2s = M2s_col<double>{expected_m2(small_n), expected_m2(warp_n), expected_m2(block_n)};
+  auto const exp_vals = structs_col{exp_counts, exp_means, exp_m2s};
+  // Multi-block parallel reduction over 2500 partials accumulates minor floating-point rounding.
+  constexpr cudf::size_type ulp_tolerance{64};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(exp_keys, *out_keys, verbosity);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(exp_vals, *out_vals, verbosity, ulp_tolerance);
 }
 }  // namespace
 
@@ -303,6 +379,79 @@ TEST_F(GroupbyMergeM2ExtremeTest, NanMeanMergedWithFiniteInt64Count)
 TEST_F(GroupbyMergeM2ExtremeTest, NanMeanMergedWithFiniteDoubleCount)
 {
   test_nan_mean_merged_with_finite<double>();
+}
+
+TEST_F(GroupbyMergeM2ExtremeTest, InfMeanMergedWithFiniteOrderIndependent)
+{
+  auto constexpr inf = std::numeric_limits<double>::infinity();
+  // Group 1: (10, inf, 0) + (20, 5, 20); Group 2: (20, 5, 20) + (10, inf, 0).
+  auto const keys   = keys_col<int32_t>{1, 1, 2, 2};
+  auto counts       = cudf::test::fixed_width_column_wrapper<int64_t>{10, 20, 20, 10};
+  auto means        = means_col<double>{inf, 5.0, 5.0, inf};
+  auto m2s          = M2s_col<double>{0.0, 20.0, 20.0, 0.0};
+  auto const vals   = structs_col{counts, means, m2s};
+  auto const [k, v] = merge_M2({keys}, {vals});
+
+  auto exp_keys   = keys_col<int32_t>{1, 2};
+  auto exp_counts = cudf::test::fixed_width_column_wrapper<int64_t>{30, 30};
+  auto exp_means  = means_col<double>{inf, inf};
+  auto exp_m2s    = M2s_col<double>{NaN, NaN};
+  auto exp_vals   = structs_col{exp_counts, exp_means, exp_m2s};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(exp_keys, *k, verbosity);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(exp_vals, *v, verbosity);
+}
+
+TEST_F(GroupbyMergeM2ExtremeTest, OverflowingMeanDifferenceOrderIndependent)
+{
+  auto constexpr max = std::numeric_limits<double>::max();
+  auto constexpr inf = std::numeric_limits<double>::infinity();
+  // Group 1: (1, max, 0) + (1, -max, 0); Group 2: (1, -max, 0) + (1, max, 0).
+  auto const keys   = keys_col<int32_t>{1, 1, 2, 2};
+  auto counts       = cudf::test::fixed_width_column_wrapper<int64_t>{1, 1, 1, 1};
+  auto means        = means_col<double>{max, -max, -max, max};
+  auto m2s          = M2s_col<double>{0.0, 0.0, 0.0, 0.0};
+  auto const vals   = structs_col{counts, means, m2s};
+  auto const [k, v] = merge_M2({keys}, {vals});
+
+  auto exp_keys   = keys_col<int32_t>{1, 2};
+  auto exp_counts = cudf::test::fixed_width_column_wrapper<int64_t>{2, 2};
+  auto exp_means  = means_col<double>{0.0, 0.0};
+  auto exp_m2s    = M2s_col<double>{inf, inf};
+  auto exp_vals   = structs_col{exp_counts, exp_means, exp_m2s};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(exp_keys, *k, verbosity);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(exp_vals, *v, verbosity);
+}
+
+TEST_F(GroupbyMergeM2ExtremeTest, LargeAndMixedGroupsInt64Count)
+{
+  test_large_and_mixed_groups<int64_t>();
+}
+
+TEST_F(GroupbyMergeM2ExtremeTest, LargeAndMixedGroupsDoubleCount)
+{
+  test_large_and_mixed_groups<double>();
+}
+
+TEST_F(GroupbyMergeM2ExtremeTest, SlicedInput)
+{
+  // The first and last partials are outside the slice and must not be read.
+  auto const keys_original = keys_col<int32_t>{1, 1, 1, 1};
+  auto counts              = cudf::test::fixed_width_column_wrapper<int64_t>{100, 2, 3, 100};
+  auto means               = means_col<double>{1000.0, 1.0, 6.0, 1000.0};
+  auto m2s                 = M2s_col<double>{1000.0, 2.0, 5.0, 1000.0};
+  auto const vals_original = structs_col{counts, means, m2s};
+  auto const keys          = cudf::slice(keys_original, {1, 3})[0];
+  auto const vals          = cudf::slice(vals_original, {1, 3})[0];
+
+  auto const [out_keys, out_vals] = merge_M2({keys}, {vals});
+
+  auto const exp_keys = keys_col<int32_t>{1};
+  auto exp_counts     = cudf::test::fixed_width_column_wrapper<int64_t>{5};
+  auto exp_means      = means_col<double>{4.0};
+  auto exp_m2s        = M2s_col<double>{37.0};
+  auto const exp_vals = structs_col{exp_counts, exp_means, exp_m2s};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(exp_keys, *out_keys, verbosity);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(exp_vals, *out_vals, verbosity);
 }
 
 TYPED_TEST(GroupbyMergeM2TypedTest, SimpleInput)

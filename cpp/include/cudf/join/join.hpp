@@ -7,13 +7,15 @@
 
 #include <cudf/ast/expressions.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/transform.hpp>
 #include <cudf/types.hpp>
+#include <cudf/udf.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/std/limits>
 #include <cuda/stream>
 
@@ -21,6 +23,8 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
+#include <string>
 #include <utility>
 
 /**
@@ -29,6 +33,9 @@
  */
 
 namespace CUDF_EXPORT cudf {
+namespace detail {
+struct join_match_state;
+}  // namespace detail
 
 /**
  * @addtogroup column_join
@@ -77,42 +84,71 @@ enum class nullable_join : bool { YES = true, NO = false };
  * The value is set to the minimum possible value for `size_type` to ensure it's easily
  * distinguishable from valid row indices, which are always non-negative.
  */
-CUDF_HOST_DEVICE constexpr size_type JoinNoMatch = cuda::std::numeric_limits<size_type>::min();
+constexpr size_type JoinNoMatch = cuda::std::numeric_limits<size_type>::min();
 
 /**
  * @brief Holds context information about matches between tables during a join operation.
  *
- * This structure stores the left table view and a device vector containing the count of
- * matching rows in the right table for each row in the left table. Used primarily by
- * inner_join_match_context() to track join match information.
+ * Returned by the `*_join_match_context()` factories of join objects. Besides the per-row match
+ * counts, the context caches the state a join object needs to retrieve partitions without
+ * probing again. It is valid only with the join object and join kind that created it, and the
+ * join object and left table must outlive it.
  */
 struct join_match_context {
-  table_view _left_table;  ///< View of the left table involved in the join operation
-  std::unique_ptr<rmm::device_uvector<size_type>>
-    _match_counts;  ///< A device vector containing the count of matching rows in the right table
-                    ///< for each row in left table
-
-  /**
-   * @brief Construct a join_match_context
-   *
-   * @param left_table View of the left table involved in the join operation
-   * @param match_counts Device vector containing the count of matching rows in the right table
-   *                     for each row in the left table
-   */
-  join_match_context(table_view const& left_table,  // NOLINT(modernize-pass-by-value)
-                     std::unique_ptr<rmm::device_uvector<size_type>> match_counts)
-    : _left_table{left_table}, _match_counts{std::move(match_counts)}
-  {
-  }
   join_match_context(join_match_context const&)            = delete;
   join_match_context& operator=(join_match_context const&) = delete;
-  join_match_context(join_match_context&&)                 = default;  ///< Move constructor
+  join_match_context(join_match_context&&) noexcept;  ///< Move constructor
   /**
    * @brief Move assignment operator
    * @return Reference to this object
    */
-  join_match_context& operator=(join_match_context&&) = default;
-  virtual ~join_match_context() = default;  ///< Virtual destructor for proper polymorphic deletion
+  join_match_context& operator=(join_match_context&&) noexcept;
+  ~join_match_context();  ///< Destructor
+
+  /**
+   * @brief Returns the left table involved in the join operation
+   *
+   * @return View of the left table
+   */
+  [[nodiscard]] table_view left_table() const;
+
+  /**
+   * @brief Returns the count of matching right rows for each left row
+   *
+   * Left and full join counts are at least one per left row.
+   *
+   * @throw std::invalid_argument If the context has no match counts
+   *
+   * @return Per-row match counts
+   */
+  [[nodiscard]] device_span<size_type const> match_counts() const;
+
+  /**
+   * @brief Returns the number of row index pairs a retrieval of the whole left table produces
+   *
+   * Sums the match counts and synchronizes `stream`. For full joins, it excludes the unmatched
+   * right rows added by finalize_partitioned_full_join().
+   *
+   * @throw std::invalid_argument If the context has no match counts
+   *
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
+   * @return Number of row index pairs
+   */
+  [[nodiscard]] std::size_t output_size(
+    cuda::stream_ref stream   = cudf::get_default_stream(),
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
+
+ private:
+  friend struct detail::join_match_state;
+
+  join_match_context(table_view left_table,
+                     std::unique_ptr<cuda::device_buffer<size_type>> match_counts,
+                     std::unique_ptr<detail::join_match_state> state);
+
+  table_view _left_table;                                         ///< Left table of the join
+  std::unique_ptr<cuda::device_buffer<size_type>> _match_counts;  ///< Per-row match counts
+  std::unique_ptr<detail::join_match_state> _state;               ///< Join-specific cached state
 };
 
 /**
@@ -165,13 +201,13 @@ struct join_partition_context {
  * the result of performing an inner join between two tables with `left_keys` and `right_keys`
  * as the join keys .
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 inner_join(cudf::table_view const& left_keys,
            cudf::table_view const& right_keys,
-           null_equality compare_nulls       = null_equality::EQUAL,
-           cuda::stream_ref stream           = cudf::get_default_stream(),
-           rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+           null_equality compare_nulls = null_equality::EQUAL,
+           cuda::stream_ref stream     = cudf::get_default_stream(),
+           cudf::memory_resources mr   = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a pair of row index vectors corresponding to a
@@ -206,13 +242,13 @@ inner_join(cudf::table_view const& left_keys,
  * the result of performing a left join between two tables with `left_keys` and `right_keys`
  * as the join keys .
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 left_join(cudf::table_view const& left_keys,
           cudf::table_view const& right_keys,
-          null_equality compare_nulls       = null_equality::EQUAL,
-          cuda::stream_ref stream           = cudf::get_default_stream(),
-          rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+          null_equality compare_nulls = null_equality::EQUAL,
+          cuda::stream_ref stream     = cudf::get_default_stream(),
+          cudf::memory_resources mr   = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a pair of row index vectors corresponding to a
@@ -247,13 +283,13 @@ left_join(cudf::table_view const& left_keys,
  * the result of performing a full join between two tables with `left_keys` and `right_keys`
  * as the join keys .
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 full_join(cudf::table_view const& left_keys,
           cudf::table_view const& right_keys,
-          null_equality compare_nulls       = null_equality::EQUAL,
-          cuda::stream_ref stream           = cudf::get_default_stream(),
-          rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+          null_equality compare_nulls = null_equality::EQUAL,
+          cuda::stream_ref stream     = cudf::get_default_stream(),
+          cudf::memory_resources mr   = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Performs a cross join on two tables (`left`, `right`)
@@ -286,8 +322,8 @@ full_join(cudf::table_view const& left_keys,
 std::unique_ptr<cudf::table> cross_join(
   cudf::table_view const& left,
   cudf::table_view const& right,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Filters join result indices based on a conditional predicate and join type.
@@ -298,14 +334,16 @@ std::unique_ptr<cudf::table> cross_join(
  *
  * The behavior depends on the join type:
  * - INNER_JOIN: Only pairs that satisfy the predicate and have valid indices are kept.
- * - LEFT_JOIN: All left rows are preserved. Failed predicates nullify right indices.
- * - FULL_JOIN: All rows from both sides are preserved. Failed predicates create separate pairs.
+ * - LEFT_JOIN: Keeps passing pairs and adds exactly one unmatched pair for each left row
+ *   with no passing match.
+ * - FULL_JOIN: Keeps passing pairs and adds exactly one unmatched pair for each row on either
+ *   side with no passing match.
  *
- * Note on JoinNoMatch pairs: If an input pair already contains `JoinNoMatch` in either
- * position, the predicate cannot be evaluated and the pair passes through unchanged. The
- * "separate pairs" splitting only occurs when both indices are valid but the predicate fails.
- * For example, a FULL_JOIN pair `(5, 10)` that fails the predicate becomes two pairs:
- * `(5, JoinNoMatch)` and `(JoinNoMatch, 10)`, ensuring both rows appear in the output.
+ * The input maps must come from an equality join of the requested kind, with row indices
+ * corresponding to the supplied conditional tables. Null predicate results are nonmatches.
+ * Unmatched rows in valid outer-join maps are preserved without evaluating the predicate.
+ * A failed candidate does not create an unmatched row if another candidate for that row passes.
+ * Empty input maps produce empty output maps, without completing an outer join.
  *
  * ## Usage Pattern
  *
@@ -358,11 +396,11 @@ std::unique_ptr<cudf::table> cross_join(
  * @param stream CUDA stream used for kernel launches and memory operations.
  * @param mr Device memory resource used to allocate output indices.
  *
- * @return A pair of device vectors [filtered_left_indices, filtered_right_indices]
+ * @return A pair of device buffers [filtered_left_indices, filtered_right_indices]
  *         corresponding to rows that satisfy the join semantics and predicate.
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices(cudf::table_view const& left,
                     cudf::table_view const& right,
                     cudf::device_span<size_type const> left_indices,
@@ -371,7 +409,7 @@ filter_join_indices(cudf::table_view const& left,
                     cudf::join_kind join_kind,
                     std::optional<std::size_t> output_size = std::nullopt,
                     cuda::stream_ref stream                = cudf::get_default_stream(),
-                    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+                    cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns the exact output size of `filter_join_indices` without materializing
@@ -382,15 +420,17 @@ filter_join_indices(cudf::table_view const& left,
  * per-output contribution counts whose sum is that total. The counts are laid out per `join_kind`
  * so that each entry records how many output rows the corresponding input contributes:
  * - INNER_JOIN: indexed per input pair; entry `i` is `1` if the predicate passes and `0` otherwise.
- * - FULL_JOIN: indexed per input pair; entry `i` is `1` for a preserved pair (predicate passes or
- *   the pair already contains a `JoinNoMatch`) and `2` for a failed valid pair (which splits into
- *   `(left, JoinNoMatch)` and `(JoinNoMatch, right)`).
+ * - FULL_JOIN: one entry per left row followed by one per right row. Left entries count passing
+ *   valid pairs, floored to `1`; right entries are `1` for rows with no passing match and `0`
+ *   otherwise. Empty input maps return empty counts.
  * - LEFT_JOIN: indexed per left row; each entry holds the number of passing pairs for that left
  *   row, floored to `1` to account for the synthetic `(left, JoinNoMatch)` entry.
  *
  * The returned size and contribution counts may be passed as a precomputed hint to APIs that
  * compose `filter_join_indices` (for example, the mixed join APIs). The layout above is an
  * implementation detail that callers should treat as opaque rather than rely upon.
+ * The input-map contract is the same as `filter_join_indices`. Empty maps return zero size and
+ * empty counts.
  *
  * @throw std::invalid_argument if `join_kind` is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
  * @throw std::invalid_argument if `left_indices` and `right_indices` have different sizes.
@@ -408,7 +448,7 @@ filter_join_indices(cudf::table_view const& left,
  * @return A pair containing the exact number of pairs that `filter_join_indices` would produce
  *         and the per-output contribution counts that sum to that number.
  */
-[[nodiscard]] std::pair<std::size_t, std::unique_ptr<rmm::device_uvector<size_type>>>
+[[nodiscard]] std::pair<std::size_t, std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_output_size(
   cudf::table_view const& left,
   cudf::table_view const& right,
@@ -416,19 +456,22 @@ filter_join_indices_output_size(
   cudf::device_span<size_type const> right_indices,
   cudf::ast::expression const& predicate,
   cudf::join_kind join_kind,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
- * @brief JIT-based filtering of join result indices using string predicate.
+ * @brief Filters join result indices using a user-defined-function.
  *
- * This function provides a JIT-compiled alternative to filter_join_indices(),
- * taking a string-based predicate that gets compiled to optimized GPU code.
+ * This function provides a JIT-compiled alternative to filter_join_indices(), taking a predicate
+ * UDF that gets compiled to optimized GPU code. The input-map contract is the same as
+ * `filter_join_indices`.
  *
  * The behavior depends on the join type (same as filter_join_indices):
  * - INNER_JOIN: Only pairs that satisfy the predicate and have valid indices are kept.
- * - LEFT_JOIN: All left rows are preserved. Failed predicates nullify right indices.
- * - FULL_JOIN: All rows from both sides are preserved. Failed predicates create separate pairs.
+ * - LEFT_JOIN: Keeps passing pairs and adds exactly one unmatched pair for each left row
+ *   with no passing match.
+ * - FULL_JOIN: Keeps passing pairs and adds exactly one unmatched pair for each row on either
+ *   side with no passing match.
  *
  * ## Usage Pattern
  *
@@ -439,66 +482,83 @@ filter_join_indices_output_size(
  * auto hash_joiner = cudf::hash_join(right_equality_table, null_equality::EQUAL);
  * auto [left_indices, right_indices] = hash_joiner.inner_join(left_equality_table);
  *
- * // Step 2: Apply JIT-compiled conditional filter
- * std::string predicate_code = R"(
- *   __device__ void predicate(bool* output, double left_val, double right_val) {
+ * auto compiled = cudf::compile_cuda_to_lto_ir(R"CUDA(
+ *   #include <cudf/udf_includes.hpp>
+ *   extern "C" __device__ cudf::errc predicate(
+ *     bool* output, double left_val, double right_val)
+ *   {
  *     *output = left_val > right_val;
+ *     return cudf::errc::SUCCESS;
  *   }
- * )";
+ * )CUDA");
+ * auto fragment = compiled.view();
+ * auto predicate = cudf::transform_udf{"predicate", {&fragment, 1}};
+ *
+ * // Step 2: Apply JIT-compiled conditional filter
  * auto [filtered_left, filtered_right] = cudf::filter_join_indices_jit(
  *   left_conditional_table,   // Table with columns referenced by predicate
  *   right_conditional_table,  // Table with columns referenced by predicate
- *   *left_indices,           // Indices from hash join
- *   *right_indices,          // Indices from hash join
- *   predicate_code,          // JIT-compiled predicate function
+ *   *left_indices,            // Indices from hash join
+ *   *right_indices,           // Indices from hash join
+ *   predicate,                // JIT-compiled predicate function
  *   cudf::join_kind::INNER_JOIN);
  * @endcode
  *
  * ## Predicate Function Requirements
  *
- * The predicate_code must define a device function with signature:
- * ```cpp
- * __device__ void predicate(bool* output, T1 left_col0, T2 left_col1, ..., T1 right_col0, T2
- * right_col1, ...)
- * ```
- * The first parameter is a pointer to a bool that the function must set to `true` or `false`.
- * The remaining parameters correspond to columns in the left table followed by the right table.
+ * See @ref transform_udf for the CUDF UDF ABI, including argument order, indexing, null-aware
+ * parameter types, and error reporting. The predicate produces one Boolean output and must
+ * assign it on every execution path. An evaluation error identifies the row in `left`.
+ * Inputs are passed in order: all left-table columns, all right-table columns, then `extra_inputs`.
+ * When `predicate.is_null_aware` is `null_aware::NO`, a candidate with any null input is a nonmatch
+ * and its predicate is not called.
+ *
+ * Extra scalars are broadcast; extra columns are read at the candidate pair's position in the
+ * index maps and must have one row per pair. User-data inputs are raw `void*` values, including
+ * for null-aware predicates. Extra inputs do not contribute rows or columns to join semantics.
  *
  * @throw std::invalid_argument if join_kind is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
  * @throw std::invalid_argument if left_indices and right_indices have different sizes.
- * @throw cudf::jit_compilation_error if predicate_code fails to compile.
+ * @throw std::invalid_argument if an extra input column has a different size than the index maps.
+ * @throw std::invalid_argument if an extra column or scalar has a nested or dictionary type.
+ * @throw std::runtime_error if JIT compilation or linking fails.
+ * @throw cudf::evaluation_error if the predicate reports an evaluation error.
  *
  * @param left The left table for predicate evaluation (conditional columns only).
  * @param right The right table for predicate evaluation (conditional columns only).
  * @param left_indices Device span of row indices in the left table from hash join.
  * @param right_indices Device span of row indices in the right table from hash join.
- * @param predicate_code String containing CUDA device code for predicate function.
+ * @param predicate The user-defined function predicate to call.
  * @param join_kind The type of join operation. Must be INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
- * @param is_ptx Whether predicate_code contains PTX assembly instead of CUDA C++.
+ * @param extra_inputs Additional columns, scalars, and user data
  * @param stream CUDA stream used for kernel launches and memory operations.
  * @param mr Device memory resource used to allocate output indices.
  *
- * @return A pair of device vectors [filtered_left_indices, filtered_right_indices]
+ * @return A pair of device buffers [filtered_left_indices, filtered_right_indices]
  *         corresponding to rows that satisfy the join semantics and predicate.
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
-filter_join_indices_jit(
-  cudf::table_view const& left,
-  cudf::table_view const& right,
-  cudf::device_span<size_type const> left_indices,
-  cudf::device_span<size_type const> right_indices,
-  std::string const& predicate_code,
-  cudf::join_kind join_kind,
-  bool is_ptx                       = false,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
+filter_join_indices_jit(table_view const& left,
+                        table_view const& right,
+                        device_span<size_type const> left_indices,
+                        device_span<size_type const> right_indices,
+                        transform_udf const& predicate,
+                        join_kind join_kind,
+                        std::span<transform_input const> extra_inputs = {},
+                        cuda::stream_ref stream                       = cudf::get_default_stream(),
+                        cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Filters join indices using a JIT-compiled predicate from an AST expression.
  *
  * This overload converts an AST expression referencing columns from both left and right
  * tables into JIT-compiled CUDA code and uses it to filter the join index pairs.
+ * The input-map contract and join semantics are the same as `filter_join_indices`.
+ * Evaluation errors identify a row in `left`.
+ *
+ * @throw std::invalid_argument if join_kind is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
+ * @throw cudf::evaluation_error if the predicate reports an evaluation error.
  *
  * @param left The left table for predicate evaluation
  * @param right The right table for predicate evaluation
@@ -506,21 +566,22 @@ filter_join_indices_jit(
  * @param right_indices Device span of row indices in right table from join
  * @param predicate An AST expression that returns a boolean for each pair of rows
  * @param join_kind The type of join operation (INNER_JOIN, LEFT_JOIN, or FULL_JOIN)
+ * @param fragments Device modules defining the called functions; linked together
  * @param stream CUDA stream for operations
  * @param mr Device memory resource
- * @return A pair of device vectors [filtered_left_indices, filtered_right_indices]
+ * @return A pair of device buffers [filtered_left_indices, filtered_right_indices]
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
-filter_join_indices_jit(
-  cudf::table_view const& left,
-  cudf::table_view const& right,
-  cudf::device_span<size_type const> left_indices,
-  cudf::device_span<size_type const> right_indices,
-  cudf::ast::expression const& predicate,
-  cudf::join_kind join_kind,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
+filter_join_indices_jit(cudf::table_view const& left,
+                        cudf::table_view const& right,
+                        cudf::device_span<size_type const> left_indices,
+                        cudf::device_span<size_type const> right_indices,
+                        cudf::ast::expression const& predicate,
+                        cudf::join_kind join_kind,
+                        cudf::lto_fragments fragments = {},
+                        cuda::stream_ref stream       = cudf::get_default_stream(),
+                        cudf::memory_resources mr     = cudf::get_current_device_resource_ref());
 
 /** @} */  // end of group
 

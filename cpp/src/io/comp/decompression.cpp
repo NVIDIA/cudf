@@ -12,20 +12,26 @@
 #include "unbz2.hpp"  // bz2 uncompress
 
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/getenv_or.hpp>
 #include <cudf/detail/utilities/host_worker_pool.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/io/detail/codec.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
+
+#include <cuda/buffer>
 
 #include <zlib.h>  // uncompress
 #include <zstd.h>
 
+#include <array>
 #include <cstdint>
 #include <cstring>  // memset
 #include <future>
+#include <optional>
 #include <sstream>
 
 namespace cudf::io::detail {
@@ -117,6 +123,14 @@ struct zip_archive_s {
   zip_eocd_s const* eocd;    // end of central directory
   zip64_eocdl const* eocdl;  // end of central dir locator (optional)
   zip_cdfh_s const* cdfh;    // start of central directory file headers
+};
+
+/**
+ * @brief Result of decoding one raw DEFLATE stream
+ */
+struct inflate_result {
+  size_t bytes_read;     ///< Number of compressed bytes read
+  size_t bytes_written;  ///< Number of decompressed bytes written
 };
 
 bool ParseGZArchive(gz_archive_s* dst, uint8_t const* raw, size_t len)
@@ -246,35 +260,56 @@ void cpu_inflate_vector(std::vector<uint8_t>& dst, uint8_t const* comp_data, siz
 
 /**
  * @brief ZLIB host decompressor (no header)
+ *
+ * @param src Compressed input
+ * @param dst Output buffer
+ * @return Number of input bytes read and output bytes written
  */
-size_t decompress_zlib(host_span<uint8_t const> src, host_span<uint8_t> dst)
+inflate_result decompress_zlib(host_span<uint8_t const> src, host_span<uint8_t> dst)
 {
-  if (dst.empty()) { return 0; }
+  if (src.empty() and dst.empty()) { return {}; }
 
+  // zlib rejects a null output pointer, so an empty output still points at a valid byte
+  uint8_t empty_dst{};
   z_stream strm{};
   strm.next_in   = const_cast<Bytef*>(src.data());
   strm.avail_in  = src.size();
-  strm.next_out  = dst.data();
+  strm.next_out  = dst.empty() ? &empty_dst : dst.data();
   strm.avail_out = dst.size();
   auto zerr      = inflateInit2(&strm, -MAX_WBITS);  // for raw data without GZIP headers
   CUDF_EXPECTS(zerr == 0, "Error in DEFLATE stream: inflateInit2 failed");
 
   zerr = inflate(&strm, Z_FINISH);
+  inflateEnd(&strm);
   CUDF_EXPECTS(zerr == Z_STREAM_END, "Error in DEFLATE stream: Z_STREAM_END not encountered");
 
-  inflateEnd(&strm);
-  return strm.total_out;
+  return {strm.total_in, strm.total_out};
 }
 
 /**
  * @brief GZIP host decompressor (includes header)
+ *
+ * Decompresses every member of a multi-member GZIP stream into `dst`.
  */
 size_t decompress_gzip(host_span<uint8_t const> src, host_span<uint8_t> dst)
 {
   gz_archive_s gz{};
-  auto const parse_succeeded = ParseGZArchive(&gz, src.data(), src.size());
-  CUDF_EXPECTS(parse_succeeded, "Failed to parse GZIP header");
-  return decompress_zlib({gz.comp_data, gz.comp_len}, dst);
+  CUDF_EXPECTS(ParseGZArchive(&gz, src.data(), src.size()), "Failed to parse GZIP header");
+
+  size_t total_out = 0;
+  bool has_member  = true;
+  while (has_member) {
+    auto const [bytes_read, bytes_written] =
+      decompress_zlib({gz.comp_data, gz.comp_len}, dst.subspan(total_out, dst.size() - total_out));
+    total_out += bytes_written;
+    // The next member, if any, starts after the trailer of this one
+    auto const next_member_offset =
+      static_cast<size_t>(gz.comp_data - src.data()) + bytes_read + gzip_trailer_size;
+    has_member =
+      next_member_offset < src.size() and
+      ParseGZArchive(&gz, src.data() + next_member_offset, src.size() - next_member_offset);
+  }
+  return total_out;
 }
 
 /**
@@ -520,7 +555,8 @@ void device_decompress(compression_type compression,
                        device_span<codec_exec_result> results,
                        size_t max_uncomp_chunk_size,
                        size_t max_total_uncomp_size,
-                       cuda::stream_ref stream)
+                       cuda::stream_ref stream,
+                       cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   if (compression == compression_type::NONE or inputs.empty()) { return; }
@@ -530,12 +566,18 @@ void device_decompress(compression_type compression,
                                         ? nvcomp::is_decompression_disabled(*nvcomp_type)
                                         : "invalid compression type";
   if (not nvcomp_disabled_reason) {
-    return nvcomp::batched_decompress(
-      *nvcomp_type, inputs, outputs, results, max_uncomp_chunk_size, max_total_uncomp_size, stream);
+    return nvcomp::batched_decompress(*nvcomp_type,
+                                      inputs,
+                                      outputs,
+                                      results,
+                                      max_uncomp_chunk_size,
+                                      max_total_uncomp_size,
+                                      stream,
+                                      mr);
   }
 
   switch (compression) {
-    case compression_type::BROTLI: return gpu_debrotli(inputs, outputs, results, stream);
+    case compression_type::BROTLI: return gpu_debrotli(inputs, outputs, results, stream, mr);
     case compression_type::GZIP:
       return gpuinflate(inputs, outputs, results, gzip_header_included::YES, stream);
     case compression_type::SNAPPY: return gpu_unsnap(inputs, outputs, results, stream);
@@ -544,6 +586,86 @@ void device_decompress(compression_type compression,
     default: CUDF_FAIL("Compression error: " + nvcomp_disabled_reason.value());
   }
 }
+
+[[nodiscard]] host_engine_state get_host_engine_state(compression_type compression)
+{
+  auto const has_host_support   = is_host_decompression_supported(compression);
+  auto const has_device_support = is_device_decompression_supported(compression);
+  CUDF_EXPECTS(has_host_support or has_device_support,
+               "Unsupported compression type: " + compression_type_name(compression));
+  if (not has_host_support) { return host_engine_state::OFF; }
+  if (not has_device_support) { return host_engine_state::ON; }
+
+  // If both host and device compression are supported, dispatch based on the environment variable
+  auto const env_var = cudf::detail::getenv_or("LIBCUDF_HOST_DECOMPRESSION", std::string{"OFF"});
+
+  if (env_var == "AUTO") {
+    return host_engine_state::AUTO;
+  } else if (env_var == "HYBRID") {
+    return host_engine_state::HYBRID;
+  } else if (env_var == "OFF") {
+    return host_engine_state::OFF;
+  } else if (env_var == "ON") {
+    return host_engine_state::ON;
+  }
+  CUDF_FAIL("Invalid LIBCUDF_HOST_DECOMPRESSION value: " + env_var);
+}
+
+/**
+ * @brief Device decompression path for a compression type, which determines the scratch size
+ */
+enum class device_decompressor : uint8_t {
+  NONE,           ///< No device decompression: uncompressed data or host decompression forced ON
+  NVCOMP,         ///< nvCOMP batched decompression
+  BROTLI_KERNEL,  ///< nvCOMP disabled; libcudf Brotli kernel, which needs scratch space
+  OTHER_KERNEL,   ///< nvCOMP disabled; a libcudf kernel that does not need scratch space
+};
+
+/**
+ * @brief Resolves which device decompression path is used for the given compression type.
+ *
+ * Reads environment variables and queries (mutex-protected) nvCOMP feature status, so callers
+ * that handle many elements should resolve this once per compression type.
+ */
+[[nodiscard]] device_decompressor get_device_decompressor(compression_type compression)
+{
+  if (compression == compression_type::NONE or
+      get_host_engine_state(compression) == host_engine_state::ON) {
+    return device_decompressor::NONE;
+  }
+
+  auto const nvcomp_type     = to_nvcomp_compression(compression);
+  auto const nvcomp_disabled = nvcomp_type.has_value()
+                                 ? nvcomp::is_decompression_disabled(*nvcomp_type)
+                                 : "invalid compression type";
+  if (not nvcomp_disabled) { return device_decompressor::NVCOMP; }
+  return compression == compression_type::BROTLI ? device_decompressor::BROTLI_KERNEL
+                                                 : device_decompressor::OTHER_KERNEL;
+}
+
+/**
+ * @brief Computes the scratch space for `di` given its resolved device decompression path.
+ */
+[[nodiscard]] size_t compute_scratch_size(device_decompressor decompressor,
+                                          decompression_info const& di,
+                                          cuda::stream_ref stream)
+{
+  switch (decompressor) {
+    case device_decompressor::NVCOMP:
+      return nvcomp::batched_decompress_temp_size(*to_nvcomp_compression(di.type),
+                                                  di.num_pages,
+                                                  di.max_page_decompressed_size,
+                                                  di.total_decompressed_size,
+                                                  stream);
+    case device_decompressor::BROTLI_KERNEL: return get_gpu_debrotli_scratch_size(di.num_pages);
+    // Only the Brotli kernel requires scratch memory
+    case device_decompressor::NONE:
+    case device_decompressor::OTHER_KERNEL: return 0;
+  }
+  CUDF_FAIL("Invalid device decompressor");
+}
+
+}  // namespace
 
 void host_decompress(compression_type compression,
                      device_span<device_span<uint8_t const> const> inputs,
@@ -560,6 +682,7 @@ void host_decompress(compression_type compression,
   stream.sync();
 
   std::vector<std::future<size_t>> tasks;
+  cudf::detail::futures_wait_guard tasks_guard{tasks};
   auto const num_streams =
     std::min<std::size_t>(num_chunks, cudf::detail::host_worker_pool().get_thread_count());
   auto const streams = cudf::detail::fork_streams(stream, num_streams);
@@ -588,56 +711,38 @@ void host_decompress(compression_type compression,
   cudf::detail::cuda_memcpy<codec_exec_result>(results, h_results, stream);
 }
 
-[[nodiscard]] host_engine_state get_host_engine_state(compression_type compression)
-{
-  auto const has_host_support   = is_host_decompression_supported(compression);
-  auto const has_device_support = is_device_decompression_supported(compression);
-  CUDF_EXPECTS(has_host_support or has_device_support,
-               "Unsupported compression type: " + compression_type_name(compression));
-  if (not has_host_support) { return host_engine_state::OFF; }
-  if (not has_device_support) { return host_engine_state::ON; }
-
-  // If both host and device compression are supported, dispatch based on the environment variable
-  auto const env_var = cudf::detail::getenv_or("LIBCUDF_HOST_DECOMPRESSION", std::string{"OFF"});
-
-  if (env_var == "AUTO") {
-    return host_engine_state::AUTO;
-  } else if (env_var == "HYBRID") {
-    return host_engine_state::HYBRID;
-  } else if (env_var == "OFF") {
-    return host_engine_state::OFF;
-  } else if (env_var == "ON") {
-    return host_engine_state::ON;
-  }
-  CUDF_FAIL("Invalid LIBCUDF_HOST_DECOMPRESSION value: " + env_var);
-}
-
-}  // namespace
-
 size_t get_uncompressed_size(compression_type compression, host_span<uint8_t const> src)
 {
   return get_source_properties(compression, src).uncomp_len;
 }
 
-[[nodiscard]] size_t get_decompression_scratch_size(decompression_info const& di)
+[[nodiscard]] size_t get_decompression_scratch_size(decompression_info const& di,
+                                                    cuda::stream_ref stream)
 {
-  if (di.type == compression_type::NONE or
-      get_host_engine_state(di.type) == host_engine_state::ON) {
-    return 0;
-  }
+  return compute_scratch_size(get_device_decompressor(di.type), di, stream);
+}
 
-  auto const nvcomp_type     = to_nvcomp_compression(di.type);
-  auto const nvcomp_disabled = nvcomp_type.has_value()
-                                 ? nvcomp::is_decompression_disabled(*nvcomp_type)
-                                 : "invalid compression type";
-  if (not nvcomp_disabled) {
-    return nvcomp::batched_decompress_temp_size(
-      nvcomp_type.value(), di.num_pages, di.max_page_decompressed_size, di.total_decompressed_size);
+void get_decompression_scratch_sizes(host_span<decompression_info const> infos,
+                                     host_span<size_t> sizes,
+                                     cuda::stream_ref stream)
+{
+  CUDF_EXPECTS(infos.size() == sizes.size(), "infos and sizes must have the same size");
+  // Resolve the decompression path once per compression type; doing it for every page of a large
+  // file is far too expensive (see `get_device_decompressor`).
+  std::array<std::optional<device_decompressor>,
+             static_cast<std::size_t>(compression_type::ZSTD) + 1>
+    decompressors;
+  auto const decompressor_of = [&](compression_type type) {
+    auto const idx = static_cast<std::size_t>(type);
+    CUDF_EXPECTS(idx < decompressors.size(), "Invalid compression type");
+    auto& cached = decompressors[idx];
+    if (not cached.has_value()) { cached = get_device_decompressor(type); }
+    return *cached;
+  };
+  for (size_t i = 0; i < infos.size(); ++i) {
+    auto const& di = infos[i];
+    sizes[i] = di.num_pages == 0 ? 0 : compute_scratch_size(decompressor_of(di.type), di, stream);
   }
-
-  if (di.type == compression_type::BROTLI) return get_gpu_debrotli_scratch_size(di.num_pages);
-  // only Brotli kernel requires scratch memory
-  return 0;
 }
 
 [[nodiscard]] size_t get_decompression_scratch_size_ex(
@@ -645,22 +750,20 @@ size_t get_uncompressed_size(compression_type compression, host_span<uint8_t con
   device_span<device_span<uint8_t const> const> inputs,
   size_t max_uncomp_chunk_size,
   size_t max_total_uncomp_size,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
-  if (compression == compression_type::NONE or
-      get_host_engine_state(compression) == host_engine_state::ON) {
-    return 0;
-  }
-
-  auto const nvcomp_type     = to_nvcomp_compression(compression);
-  auto const nvcomp_disabled = nvcomp_type.has_value()
-                                 ? nvcomp::is_decompression_disabled(*nvcomp_type)
-                                 : "invalid compression type";
+  auto const decompressor = get_device_decompressor(compression);
+  if (decompressor == device_decompressor::NONE) { return 0; }
   CUDF_EXPECTS(
-    !nvcomp_disabled,
+    decompressor == device_decompressor::NVCOMP,
     "Cannot compute decompression scratch size for " + compression_type_name(compression));
-  return nvcomp::batched_decompress_temp_size_ex(
-    nvcomp_type.value(), inputs, max_uncomp_chunk_size, max_total_uncomp_size, stream);
+  return nvcomp::batched_decompress_temp_size_ex(*to_nvcomp_compression(compression),
+                                                 inputs,
+                                                 max_uncomp_chunk_size,
+                                                 max_total_uncomp_size,
+                                                 stream,
+                                                 mr);
 }
 
 [[nodiscard]] bool is_decompression_scratch_size_ex_supported(compression_type compression)
@@ -681,7 +784,7 @@ size_t decompress(compression_type compression,
 
   switch (compression) {
     case compression_type::GZIP: return detail::decompress_gzip(src, dst);
-    case compression_type::ZLIB: return detail::decompress_zlib(src, dst);
+    case compression_type::ZLIB: return detail::decompress_zlib(src, dst).bytes_written;
     case compression_type::SNAPPY: return detail::decompress_snappy(src, dst);
     case compression_type::ZSTD: return detail::decompress_zstd(src, dst);
     default:
@@ -765,15 +868,17 @@ void decompress(compression_type compression,
                 device_span<detail::codec_exec_result> results,
                 size_t max_uncomp_chunk_size,
                 size_t max_total_uncomp_size,
-                cuda::stream_ref stream)
+                cuda::stream_ref stream,
+                cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
+  auto const temp_mr = mr.get_temporary_mr();
 
   if (inputs.empty()) { return; }
 
   // sort inputs by size, largest first
   auto const [sorted_inputs, sorted_outputs, order] =
-    sort_decompression_tasks(inputs, outputs, stream, cudf::get_current_device_resource_ref());
+    sort_decompression_tasks(inputs, outputs, stream, {temp_mr, temp_mr});
   device_span<device_span<uint8_t const> const> inputs_view = sorted_inputs;
   device_span<device_span<uint8_t> const> outputs_view      = sorted_outputs;
 
@@ -787,8 +892,7 @@ void decompress(compression_type compression,
                                                       default_host_device_decompression_cost_ratio),
                               stream);
 
-  auto tmp_results = cudf::detail::make_device_uvector_async<detail::codec_exec_result>(
-    results, stream, cudf::get_current_device_resource_ref());
+  auto tmp_results = cuda::device_buffer<codec_exec_result>(stream, temp_mr, results);
   device_span<codec_exec_result> results_view = tmp_results;
 
   // Chunks [0, split_idx) go to the host engine, [split_idx, end) to the device engine.
@@ -798,18 +902,29 @@ void decompress(compression_type compression,
   // Only fork/join when both host and device have work.
   if (has_host_work and has_device_work) {
     auto const streams = cudf::detail::fork_streams(stream, 2);
-    detail::device_decompress(compression,
-                              inputs_view.subspan(split_idx, inputs_view.size() - split_idx),
-                              outputs_view.subspan(split_idx, outputs_view.size() - split_idx),
-                              results_view.subspan(split_idx, results_view.size() - split_idx),
-                              max_uncomp_chunk_size,
-                              max_total_uncomp_size,
-                              streams[0]);
-    detail::host_decompress(compression,
-                            inputs_view.subspan(0, split_idx),
-                            outputs_view.subspan(0, split_idx),
-                            results_view.subspan(0, split_idx),
-                            streams[1]);
+    try {
+      detail::device_decompress(compression,
+                                inputs_view.subspan(split_idx, inputs_view.size() - split_idx),
+                                outputs_view.subspan(split_idx, outputs_view.size() - split_idx),
+                                results_view.subspan(split_idx, results_view.size() - split_idx),
+                                max_uncomp_chunk_size,
+                                max_total_uncomp_size,
+                                streams[0],
+                                mr);
+      detail::host_decompress(compression,
+                              inputs_view.subspan(0, split_idx),
+                              outputs_view.subspan(0, split_idx),
+                              results_view.subspan(0, split_idx),
+                              streams[1]);
+    } catch (...) {
+      // Buffers are freed in `stream` order, so it must wait for work already queued on the forks
+      try {
+        cudf::detail::join_streams(streams, stream);
+      } catch (...) {
+        // A join failure means the context is already faulted; it must not replace the original
+      }
+      throw;
+    }
     cudf::detail::join_streams(streams, stream);
   } else if (has_device_work) {
     detail::device_decompress(compression,
@@ -818,12 +933,13 @@ void decompress(compression_type compression,
                               results_view,
                               max_uncomp_chunk_size,
                               max_total_uncomp_size,
-                              stream);
+                              stream,
+                              mr);
   } else {
     detail::host_decompress(compression, inputs_view, outputs_view, results_view, stream);
   }
 
-  copy_results_to_original_order(results_view, results, order, stream);
+  copy_results_to_original_order(results_view, results, order, stream, mr);
 }
 
 [[nodiscard]] bool is_host_decompression_supported(compression_type compression)

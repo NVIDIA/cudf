@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace CUDF_EXPORT cudf {
@@ -32,7 +33,9 @@ class CompactProtocolWriter {
   size_t write(TimeType const&);
   size_t write(TimestampType const&);
   size_t write(IntType const&);
-  size_t write(LogicalType const&);
+  size_t write(VariantType const&);
+  size_t write(GeographyType const&);
+  size_t write(LogicalType const&, LogicalTypePayload const&);
   size_t write(SchemaElement const&);
   size_t write(RowGroup const&);
   size_t write(KeyValue const&);
@@ -68,7 +71,9 @@ class CompactProtocolFieldWriter {
 
   void put_byte(uint8_t v);
 
-  void put_byte(uint8_t const* raw, uint32_t len);
+  void put_bytes(uint8_t const* raw, uint32_t len);
+
+  void put_bytes(std::string_view str);
 
   uint32_t put_uint(uint64_t v);
 
@@ -96,8 +101,8 @@ class CompactProtocolFieldWriter {
   template <typename Enum>
   inline void field_int_list(int field, std::vector<Enum> const& val);
 
-  template <typename T>
-  inline void field_struct(int field, T const& val);
+  template <typename T, typename... Args>
+  inline void field_struct(int field, T const& val, Args const&... args);
 
   inline void field_empty_struct(int field);
 

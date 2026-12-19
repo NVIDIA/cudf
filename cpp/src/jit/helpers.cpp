@@ -5,49 +5,34 @@
 
 #include "helpers.hpp"
 
-#include <cudf/column/column_device_view_base.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
-#include <cudf/utilities/type_dispatcher.hpp>
+#include <cudf/utilities/error.hpp>
+#include <cudf/utilities/export.hpp>
 
 #include <cuda/iterator>
 
 #include <jit/cache.hpp>
 #include <rtcx/rtcx.hpp>
-#include <runtime/context.hpp>
 
+#include <algorithm>
+#include <array>
 #include <format>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace cudf {
 namespace jit {
-
-bool is_scalar(cudf::size_type base_column_size, cudf::size_type column_size)
-{
-  return column_size == 1 && column_size != base_column_size;
-}
-
-typename std::vector<column_view>::const_iterator get_transform_base_column(
-  std::vector<column_view> const& inputs)
-{
-  if (inputs.empty()) { return inputs.end(); }
-
-  auto [smallest, largest] = std::minmax_element(
-    inputs.begin(), inputs.end(), [](auto const& a, auto const& b) { return a.size() < b.size(); });
-
-  /// when the largest size is 1, the size-1 column could be a scalar or an actual column, it would
-  /// be a scalar if it has columns that are zero-sized
-  if (largest->size() != 1) { return largest; }
-
-  if (smallest->size() == 0) { return smallest; }
-
-  return largest;
-}
 
 size_type get_projection_size(column_view const& col) { return col.size(); }
 
 /// @brief Scalar columns don't contribute to the row-size of a transform.
 size_type get_projection_size(scalar_column_view const& col) { return 0; }
 
-size_type get_projection_size(std::span<std::variant<column_view, scalar_column_view> const> inputs)
+/// @brief Opaque pointers do not contribute to the row count.
+size_type get_projection_size(user_data const&) { return 0; }
+
+size_type get_projection_size(std::span<transform_input const> inputs)
 {
   CUDF_EXPECTS(
     !inputs.empty(), "Transform must have at least 1 input column", std::invalid_argument);
@@ -60,61 +45,46 @@ size_type get_projection_size(std::span<std::variant<column_view, scalar_column_
                            cuda::transform_iterator(inputs.end(), get_size));
 }
 
-std::map<uint32_t, std::string> build_ptx_params(std::span<std::string const> output_typenames,
-                                                 std::span<std::string const> input_typenames,
-                                                 bool has_user_data)
+CUDF_EXPORT rtcx::blob get_udf_kernel_fragment(std::string const& source_file,
+                                               std::string const& kernel_name,
+                                               std::string const& udf_type,
+                                               bool indexed)
 {
-  std::map<uint32_t, std::string> params;
-  uint32_t index = 0;
-
-  if (has_user_data) {
-    params.emplace(index++, "void *");
-    params.emplace(index++, "cudf::size_type");
-  }
-
-  for (auto& name : output_typenames) {
-    params.emplace(index++, name + "*");
-  }
-
-  for (auto& name : input_typenames) {
-    params.emplace(index++, name);
-  }
-
-  return params;
-}
-
-kernel get_udf_kernel(std::string const& source_file,
-                      std::string const& kernel_name,
-                      std::string const& cuda_source)
-{
-  CUDF_FUNC_RANGE();
-
-  auto kernel_instance_source = std::format(R"***(
- #define CUDF_KERNEL_INSTANCE {}
- )***",
-                                            kernel_name);
-  char const* include_names[] =  // NOLINT(modernize-avoid-c-arrays)
-    {"cudf/detail/operation_udf.cuh", "cudf/detail/kernel_instance.cuh"};
-  char const* include_headers[] =  // NOLINT(modernize-avoid-c-arrays)
-    {cuda_source.c_str(), kernel_instance_source.c_str()};
-
-  return get_kernel(source_file, source_file, include_names, include_headers, kernel_name);
-}
-
-rtcx::blob get_udf_kernel_fragment(std::string const& source_file,
-                                   std::string const& kernel_name,
-                                   std::string const& udf_type)
-{
-  auto kernel_instance_source = std::format(R"***(#define CUDF_KERNEL_INSTANCE {}
- #define CUDF_LTO_MODE)***",
-                                            kernel_name);
-  auto kernel_udf_source      = std::format(R"***(#define CUDF_UDF_TYPE {})***", udf_type);
-  char const* include_names[] =  // NOLINT(modernize-avoid-c-arrays)
-    {"cudf/detail/kernel_instance.cuh", "cudf/detail/operation_udf.cuh"};
-  char const* include_headers[] =  // NOLINT(modernize-avoid-c-arrays)
-    {kernel_instance_source.c_str(), kernel_udf_source.c_str()};
+  auto kernel_instance_source = std::format(R"CUDA(
+#define CUDF_KERNEL_INSTANCE {}
+#define CUDF_TRANSFORM_UDF_TYPE {}
+#define CUDF_TRANSFORM_UDF_INDEXED {})CUDA",
+                                            kernel_name,
+                                            udf_type,
+                                            indexed ? 1 : 0);
+  std::array include_names{"cudf/detail/kernel_instance.cuh"};
+  std::array include_headers{kernel_instance_source.c_str()};
 
   return get_kernel_fragment(source_file, source_file, include_names, include_headers, kernel_name);
+}
+
+std::string udf_kernel_fragment_name(std::string_view kernel_name,
+                                     std::string_view udf_type,
+                                     bool indexed)
+{
+  return std::format("{}\n{}\nindexed={}", kernel_name, udf_type, indexed);
+}
+
+rtcx::binary_type as_rtcx_binary_type(lto_binary_type type)
+{
+  switch (type) {
+    case lto_binary_type::LTO_IR: return rtcx::binary_type::LTO_IR;
+    case lto_binary_type::FATBIN: return rtcx::binary_type::FATBIN;
+    case lto_binary_type::PTX: return rtcx::binary_type::PTX;
+    default:
+      CUDF_FAIL(std::format("Unrecognized LTO binary type {}", static_cast<int>(type)),
+                std::invalid_argument);
+  }
+}
+
+CUDF_EXPORT rtcx::memory_fragment as_rtcx_fragment(lto_fragment const& fragment)
+{
+  return {.data = fragment.data, .type = as_rtcx_binary_type(fragment.type), .name = nullptr};
 }
 
 }  // namespace jit

@@ -5,20 +5,15 @@
 # cmake-format: on
 # =============================================================================
 
-cmake_minimum_required(VERSION 4.0 FATAL_ERROR)
+cmake_minimum_required(VERSION 4.3 FATAL_ERROR)
 
 include(../../cmake/rapids_config.cmake)
-include(rapids-cpm)
-rapids_cpm_init()
-include(rapids-cuda)
 include(rapids-find)
-
-rapids_cuda_init_architectures(cudf-streaming-python)
 
 project(
   cudf-streaming-python
   VERSION "${RAPIDS_VERSION}"
-  LANGUAGES CXX CUDA
+  LANGUAGES CXX
 )
 
 # For now, disable CMake's automatic module scanning for C++ files. There is an sccache bug in the
@@ -31,15 +26,9 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set_property(GLOBAL PROPERTY FIND_LIBRARY_USE_LIB64_PATHS TRUE)
 
 find_package(cudf_streaming "${RAPIDS_VERSION}" REQUIRED)
-find_package(CUDAToolkit REQUIRED)
 
 include(rapids-cython-core)
 rapids_cython_init()
-
-# Enable Cython's translation cache when CI supplies a persistent cache directory.
-if(DEFINED ENV{CYTHON_CACHE_DIR} AND NOT "$ENV{CYTHON_CACHE_DIR}" STREQUAL "")
-  list(PREPEND CYTHON_FLAGS "--cache")
-endif()
 
 set(cython_sources
     cudf_streaming/approx_distinct_count.pyx

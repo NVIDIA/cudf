@@ -6,18 +6,26 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-from typing import TYPE_CHECKING, Generic
-
-from cudf_polars.typing import (
-    StateT_co,
-    U_contra,
-    V_co,
-)
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping, MutableMapping, Sequence
+    from collections.abc import (
+        Callable,
+        Generator,
+        Hashable,
+        Iterator,
+        Mapping,
+        MutableMapping,
+        Sequence,
+    )
 
-    from cudf_polars.typing import GenericTransformer, NodeT
+    from cudf_polars.typing import (
+        GenericTransformer,
+        NodeT,
+        StateT_co,
+        U_contra,
+        V_co,
+    )
 
 
 __all__: list[str] = [
@@ -26,6 +34,7 @@ __all__: list[str] = [
     "make_recursive",
     "post_traversal",
     "reuse_if_unchanged",
+    "reverse_post_traversal",
     "traversal",
 ]
 
@@ -62,6 +71,10 @@ def traversal(nodes: Sequence[NodeT]) -> Generator[NodeT, None, None]:
     ------
     Unique nodes in the expressions, parent before child, children
     in-order from left to right.
+
+    A shared child can be visited before some of its parents. Use
+    ``reverse_post_traversal`` when all consumers of a shared producer
+    must be processed before the producer.
     """
     seen: set[NodeT] = set()
     lifo: deque[NodeT] = deque()
@@ -112,6 +125,28 @@ def post_traversal(nodes: Sequence[NodeT]) -> Generator[NodeT, None, None]:
         else:
             yield node
             lifo.pop()
+
+
+def reverse_post_traversal(nodes: Sequence[NodeT]) -> Iterator[NodeT]:
+    """
+    Traverse nodes in reverse post-order.
+
+    Parameters
+    ----------
+    nodes
+        Roots of expressions to traverse.
+
+    Returns
+    -------
+    Iterator over unique nodes in reverse post-order. For a DAG reached
+    from one root, every parent precedes its children, including shared
+    children. This visits consumers before their producers.
+
+    Notes
+    -----
+    Materializes the post-order traversal before returning the iterator.
+    """
+    return reversed(list(post_traversal(nodes)))
 
 
 def reuse_if_unchanged(
@@ -190,7 +225,7 @@ def make_recursive(
     return rec  # type: ignore[return-value]
 
 
-class CachingVisitor(Generic[U_contra, V_co, StateT_co]):
+class CachingVisitor[U: Hashable, V, S]:
     """
     Caching wrapper for recursive visitors.
 
@@ -218,15 +253,15 @@ class CachingVisitor(Generic[U_contra, V_co, StateT_co]):
 
     def __init__(
         self,
-        fn: Callable[[U_contra, GenericTransformer[U_contra, V_co, StateT_co]], V_co],
+        fn: Callable[[U, GenericTransformer[U, V, S]], V],
         *,
-        state: StateT_co,
+        state: S,
     ) -> None:
         self.fn = fn
-        self.cache: MutableMapping[U_contra, V_co] = {}
+        self.cache: MutableMapping[U, V] = {}
         self.state = state
 
-    def __call__(self, value: U_contra) -> V_co:
+    def __call__(self, value: U) -> V:
         """
         Apply the function to a value.
 

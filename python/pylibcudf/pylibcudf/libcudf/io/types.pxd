@@ -58,6 +58,11 @@ cdef extern from "cudf/io/types.hpp" \
         STATISTICS_PAGE
         STATISTICS_COLUMN
 
+    cpdef enum class overflow_policy(int32_t):
+        WRAP
+        SATURATE
+        THROW
+
     cpdef enum class dictionary_policy(int32_t):
         NEVER
         ADAPTIVE
@@ -99,6 +104,7 @@ cdef extern from "cudf/io/types.hpp" \
         column_in_metadata& set_name(const string& name)
         column_in_metadata& set_nullability(bool nullable)
         column_in_metadata& set_list_column_as_map()
+        column_in_metadata& set_struct_column_as_file()
         column_in_metadata& set_int96_timestamps(bool req)
         column_in_metadata& set_decimal_precision(uint8_t precision)
         column_in_metadata& child(size_type i)

@@ -179,17 +179,27 @@ cdef class OrcColumnStatistics:
                 self.column_stats["sum"] = None
         elif date_stats := get_if[date_statistics](&type_specific_stats):
             if date_stats.minimum.has_value():
-                self.column_stats["minimum"] = datetime.datetime.fromtimestamp(
-                    datetime.timedelta(date_stats.minimum.value()).total_seconds(),
-                    datetime.timezone.utc,
-                )
+                try:
+                    self.column_stats["minimum"] = datetime.datetime.fromtimestamp(
+                        datetime.timedelta(date_stats.minimum.value()).total_seconds(),
+                        datetime.timezone.utc,
+                    )
+                except (ValueError, OverflowError):
+                    # DATE spans more years than Python datetime. Treat an
+                    # unrepresentable bound like a missing statistic.
+                    self.column_stats["minimum"] = None
             else:
                 self.column_stats["minimum"] = None
             if date_stats.maximum.has_value():
-                self.column_stats["maximum"] = datetime.datetime.fromtimestamp(
-                    datetime.timedelta(date_stats.maximum.value()).total_seconds(),
-                    datetime.timezone.utc,
-                )
+                try:
+                    self.column_stats["maximum"] = datetime.datetime.fromtimestamp(
+                        datetime.timedelta(date_stats.maximum.value()).total_seconds(),
+                        datetime.timezone.utc,
+                    )
+                except (ValueError, OverflowError):
+                    # DATE spans more years than Python datetime. Treat an
+                    # unrepresentable bound like a missing statistic.
+                    self.column_stats["maximum"] = None
             else:
                 self.column_stats["maximum"] = None
         elif bin_stats := get_if[binary_statistics](&type_specific_stats):
@@ -474,7 +484,7 @@ cpdef TableWithMetadata read_orc(
     """
     cdef table_with_metadata c_result
     cdef Stream s = _get_stream(stream)
-    cdef cudaStream_t _cs = s.view().value()
+    cdef cudaStream_t _cs = s.view().get()
     mr = _get_memory_resource(mr)
     with nogil:
         c_result = move(cpp_read_orc(options.c_obj, _cs, mr.get_mr()))
@@ -503,7 +513,7 @@ cpdef ParsedOrcStatistics read_parsed_orc_statistics(
     """
     cdef Stream s = _get_stream(stream)
     cdef parsed_orc_statistics parsed
-    cdef cudaStream_t _cs = s.view().value()
+    cdef cudaStream_t _cs = s.view().get()
     with nogil:
         parsed = cpp_read_parsed_orc_statistics(source_info.c_obj, _cs)
     return ParsedOrcStatistics.from_libcudf(parsed)
@@ -702,7 +712,7 @@ cpdef void write_orc(OrcWriterOptions options, object stream: CudaStreamLike | N
     None
     """
     cdef Stream s = _get_stream(stream)
-    cdef cudaStream_t _cs = s.view().value()
+    cdef cudaStream_t _cs = s.view().get()
     with nogil:
         cpp_write_orc(move(options.c_obj), _cs)
 
@@ -759,7 +769,7 @@ cdef class OrcChunkedWriter:
             OrcChunkedWriter
         )
         cdef Stream s = _get_stream(stream)
-        cdef cudaStream_t _cs = s.view().value()
+        cdef cudaStream_t _cs = s.view().get()
         orc_writer.c_obj.reset(new orc_chunked_writer(options.c_obj, _cs))
         return orc_writer
 

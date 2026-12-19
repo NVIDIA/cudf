@@ -36,6 +36,7 @@ constexpr int max_subchunks_prealloced = 3;
  * @param range_size Number of bytes to read from source
  * @param delimiter Delimiter character for JSONL inputs
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources whose temporary resource is used for scratch allocations
  * @returns A subspan of the input device span containing data read
  */
 device_span<char> ingest_raw_input(device_span<char> buffer,
@@ -43,7 +44,8 @@ device_span<char> ingest_raw_input(device_span<char> buffer,
                                    size_t range_offset,
                                    size_t range_size,
                                    char delimiter,
-                                   cuda::stream_ref stream);
+                                   cuda::stream_ref stream,
+                                   cudf::memory_resources mr);
 
 /**
  * @brief Reads and returns the entire data set in batches.
@@ -58,7 +60,7 @@ device_span<char> ingest_raw_input(device_span<char> buffer,
 table_with_metadata read_json(host_span<std::unique_ptr<datasource>> sources,
                               json_reader_options const& reader_opts,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr);
+                              cudf::memory_resources mr);
 
 }  // namespace io::json::detail
 }  // namespace CUDF_EXPORT cudf

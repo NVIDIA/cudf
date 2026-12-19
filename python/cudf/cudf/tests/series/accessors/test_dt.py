@@ -10,6 +10,7 @@ import pyarrow as pa
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 
 # Parametrize between numpy datetime64 and pandas ArrowDtype timestamp so
@@ -94,6 +95,52 @@ def test_timedelta_dt_properties(timedelta_data, timedelta_types_as_str):
     actual_nanoseconds = gsr.dt.nanoseconds
 
     local_assert(expected_nanoseconds, actual_nanoseconds, check_dtype=False)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 duration conversion")
+def test_arrow_negative_total_seconds():
+    expected = pd.Series([-1, None], dtype=pd.ArrowDtype(pa.duration("ns")))
+    result = cudf.from_pandas(expected).dt.total_seconds()
+    assert result.iloc[0] == expected.dt.total_seconds().iloc[0]
+    assert_eq(expected.dt.total_seconds(), result)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 total_seconds kernel")
+def test_total_seconds_nonblocking_stream(monkeypatch):
+    import pylibcudf as plc
+
+    from cudf.core.column import timedelta
+
+    expected = pd.Series([1234, None], dtype="timedelta64[ms]")
+    series = cudf.from_pandas(expected)
+    kernel = timedelta._total_seconds
+    streams = []
+
+    def capture_stream(*args):
+        streams.append(cp.cuda.get_current_stream().ptr)
+        return kernel(*args)
+
+    monkeypatch.setattr(timedelta, "_total_seconds", capture_stream)
+    stream = cp.cuda.Stream(non_blocking=True)
+    with stream:
+        result = series.dt.total_seconds()
+        assert cp.cuda.get_current_stream() is stream
+    assert streams == [plc.utils._get_stream(None).__cuda_stream__()[1]]
+    assert_eq(result, expected.dt.total_seconds())
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="New pandas 3.1 precision behavior"
+)
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_total_seconds_scalar_precision(unit):
+    values = np.array(
+        [0, 2**53 + 1, -(2**53) - 1, np.iinfo(np.int64).min, 1, 0],
+        dtype=f"m8[{unit}]",
+    )
+    expected = pd.Series(values).iloc[1:].dt.total_seconds()
+    result = cudf.Series(values).iloc[1:].dt.total_seconds()
+    assert_eq(expected, result, check_exact=True)
 
 
 def test_timedelta_series_total_seconds(
@@ -452,6 +499,55 @@ def test_is_quarter_end(dtype):
     assert_eq(expect, got)
 
 
+@pytest.mark.parametrize("attr", ["is_quarter_start", "is_quarter_end"])
+@pytest.mark.parametrize("dtype", _DT_DTYPES)
+def test_quarter_boundaries_null_propagation(attr, dtype):
+    data = [None, "2024-01-01", "2024-02-01", "2024-03-31", None]
+    ps = pd.Series(data, dtype=dtype)
+    gs = cudf.from_pandas(ps)
+
+    expected = getattr(ps.dt, attr)
+    actual = getattr(gs.dt, attr)
+
+    assert_eq(expected, actual)
+    expected_mask = (
+        [True, False, False, False, True]
+        if isinstance(dtype, pd.ArrowDtype)
+        else [False] * len(data)
+    )
+    assert actual.to_pandas().isna().tolist() == expected_mask
+
+
+@pytest.mark.parametrize("attr", ["is_quarter_start", "is_quarter_end"])
+@pytest.mark.parametrize("dtype", _DT_DTYPES)
+@pytest.mark.parametrize(
+    "start, stop", [(1, 8), (3, 11), (4, 6), (7, 14), (8, 9), (9, 15)]
+)
+def test_quarter_boundaries_sliced_null_mask(attr, dtype, start, stop):
+    data = [
+        None,
+        "2024-01-01",
+        "2024-01-20",
+        None,
+        "2024-03-31",
+        "2024-04-01",
+        None,
+        "2024-06-30",
+        "2024-07-01",
+        None,
+        "2024-09-30",
+        "2024-10-01",
+        None,
+        "2024-12-31",
+        None,
+    ]
+    ps = pd.Series(data, dtype=dtype).iloc[start:stop]
+    gs = cudf.Series(data, dtype=dtype).iloc[start:stop]
+
+    assert gs._column.offset > 0
+    assert_eq(getattr(ps.dt, attr), getattr(gs.dt, attr))
+
+
 @pytest.mark.parametrize(
     "dtype",
     ["datetime64[s]", pd.ArrowDtype(pa.timestamp("s"))],
@@ -753,10 +849,12 @@ def test_tz_localize(datetime_types_as_str, all_timezones):
     assert str(s.dtype.tz) == all_timezones
 
 
-def test_localize_ambiguous(request, datetime_types_as_str, all_timezones):
+def test_localize_ambiguous(
+    request, datetime_types_as_str, ambiguous_timezones
+):
     request.applymarker(
         pytest.mark.xfail(
-            condition=(all_timezones == "America/Metlakatla"),
+            condition=(ambiguous_timezones == "America/Metlakatla"),
             reason="https://www.timeanddate.com/news/time/metlakatla-quits-dst.html",
         )
     )
@@ -772,16 +870,20 @@ def test_localize_ambiguous(request, datetime_types_as_str, all_timezones):
         dtype=datetime_types_as_str,
     )
     expect = s.to_pandas().dt.tz_localize(
-        zoneinfo.ZoneInfo(all_timezones), ambiguous="NaT", nonexistent="NaT"
+        zoneinfo.ZoneInfo(ambiguous_timezones),
+        ambiguous="NaT",
+        nonexistent="NaT",
     )
-    got = s.dt.tz_localize(all_timezones)
+    got = s.dt.tz_localize(ambiguous_timezones)
     assert_eq(expect, got)
 
 
-def test_localize_nonexistent(request, datetime_types_as_str, all_timezones):
+def test_localize_nonexistent(
+    request, datetime_types_as_str, nonexistent_timezones
+):
     request.applymarker(
         pytest.mark.xfail(
-            condition=all_timezones == "America/Grand_Turk",
+            condition=nonexistent_timezones == "America/Grand_Turk",
             reason="https://www.worldtimezone.com/dst_news/dst_news_turkscaicos03.html",
         )
     )
@@ -797,9 +899,11 @@ def test_localize_nonexistent(request, datetime_types_as_str, all_timezones):
         dtype=datetime_types_as_str,
     )
     expect = s.to_pandas().dt.tz_localize(
-        zoneinfo.ZoneInfo(all_timezones), ambiguous="NaT", nonexistent="NaT"
+        zoneinfo.ZoneInfo(nonexistent_timezones),
+        ambiguous="NaT",
+        nonexistent="NaT",
     )
-    got = s.dt.tz_localize(all_timezones)
+    got = s.dt.tz_localize(nonexistent_timezones)
     assert_eq(expect, got)
 
 
@@ -854,13 +958,13 @@ def test_convert_arrow_dtype(unit, to_tz):
     ps = pd.Series(
         ["2023-01-01 03:00", None, "2023-06-15 12:00"],
         dtype=pd.ArrowDtype(pa.timestamp(unit)),
-    ).dt.tz_localize("US/Pacific")
+    ).dt.tz_localize("America/Los_Angeles")
     gs = cudf.from_pandas(
         pd.Series(
             ["2023-01-01 03:00", None, "2023-06-15 12:00"],
             dtype=pd.ArrowDtype(pa.timestamp(unit)),
         )
-    ).dt.tz_localize("US/Pacific")
+    ).dt.tz_localize("America/Los_Angeles")
 
     expect = ps.dt.tz_convert(to_tz)
     got = gs.dt.tz_convert(to_tz)
@@ -877,8 +981,8 @@ def test_localize_arrow_dtype(unit):
     )
     gs = cudf.from_pandas(ps)
 
-    expect = ps.dt.tz_localize("US/Pacific")
-    got = gs.dt.tz_localize("US/Pacific")
+    expect = ps.dt.tz_localize("America/Los_Angeles")
+    got = gs.dt.tz_localize("America/Los_Angeles")
     assert_eq(expect, got)
 
 

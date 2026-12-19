@@ -5,6 +5,7 @@
 set -eoxu pipefail
 
 source rapids-init-pip
+source rapids-init-uv
 
 RAPIDS_TESTS_DIR=${RAPIDS_TESTS_DIR:-"${PWD}/test-results"}
 RAPIDS_COVERAGE_DIR=${RAPIDS_COVERAGE_DIR:-"${PWD}/coverage-results"}
@@ -19,22 +20,21 @@ RAPIDS_PY_CUDA_SUFFIX="$(rapids-wheel-ctk-name-gen "${RAPIDS_CUDA_VERSION}")"
 source rapids-prompt-local-repo-config
 LIBCUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_cpp libcudf cudf --cuda "$RAPIDS_CUDA_VERSION")")
 PYLIBCUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python pylibcudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")
-CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python cudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")
+CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")
 
 # generate constraints (possibly pinning to oldest support versions of dependencies)
-rapids-generate-pip-constraints test_python_cudf_pandas ./constraints.txt constraints
+rapids-generate-pip-constraints test_python_cudf_pandas ./constraints.txt
 
 # notes:
 #
-#   * echo to expand wildcard before adding `[test,cudf-pandas-tests]` requires for pip
+#   * echo to expand wildcard before adding `[cudf-pandas-tests]` requires for the installer
 #   * need to provide --constraint="${PIP_CONSTRAINT}" because that environment variable is
 #     ignored if any other --constraint are passed via the CLI
 #
-rapids-pip-retry install \
-    -v \
+rapids-uv-pip install \
     --constraint ./constraints.txt \
     --constraint "${PIP_CONSTRAINT}" \
-    "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[test,cudf-pandas-tests]" \
+    "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[cudf-pandas-tests]" \
     "$(echo "${LIBCUDF_WHEELHOUSE}"/libcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
     "$(echo "${PYLIBCUDF_WHEELHOUSE}"/pylibcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)"
 
@@ -53,6 +53,8 @@ python -m pytest -p cudf.pandas \
     --cov=cudf \
     --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-pandas-coverage.xml" \
     --cov-report=term \
+    --durations=50 \
+    --durations-min=1 \
     ./python/cudf/cudf_pandas_tests/
 
 
@@ -67,6 +69,8 @@ python -m pytest -p cudf.pandas \
     --cov=cudf \
     --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-pandas-coverage-serial.xml" \
     --cov-report=term \
+    --durations=50 \
+    --durations-min=1 \
     ./python/cudf/cudf_pandas_tests/
 
 # pytest-xdist and pytest-cov prevent our profiler's trace function from running,
@@ -79,6 +83,8 @@ python -m pytest -p cudf.pandas \
     --config-file=./python/cudf/pyproject.toml \
     --numprocesses=0 \
     -k "profiler" \
+    --durations=50 \
+    --durations-min=1 \
     ./python/cudf/cudf_pandas_tests/
 
 read -r -a versions <<< "$(python ci/utils/get_matrix_values.py dependencies.yaml test_cudf_pandas_compat pandas_compat_version)"
@@ -93,25 +99,24 @@ for version in "${versions[@]}"; do
         --config dependencies.yaml \
         --file-key test_cudf_pandas_compat \
         --output requirements \
-        --matrix "cuda=${RAPIDS_CUDA_VERSION};pandas_compat_version=${version}" \
+        --matrix "cuda=${RAPIDS_CUDA_VERSION};dependencies=${RAPIDS_DEPENDENCIES};pandas_compat_version=${version}" \
         > "${pandas_requirements_txt}"
 
     env_name="venv_pandas_${version}"
-    python -m venv --clear "${env_name}"
+    uv venv --python "$(command -v python)" --clear "${env_name}"
     # shellcheck disable=SC1090
     source "${env_name}/bin/activate"
 
     # notes:
     #
-    #   * echo to expand wildcard before adding `[test,cudf-pandas-tests]` requires for pip
+    #   * echo to expand wildcard before adding `[cudf-pandas-tests]` requires for the installer
     #   * need to provide --constraint="${PIP_CONSTRAINT}" because that environment variable is
     #     ignored if any other --constraint are passed via the CLI
     #
-    rapids-pip-retry install \
-        -v \
+    rapids-uv-pip install \
         --constraint ./constraints.txt \
         --constraint "${PIP_CONSTRAINT}" \
-        "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[test,cudf-pandas-tests]" \
+        "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[cudf-pandas-tests]" \
         "$(echo "${LIBCUDF_WHEELHOUSE}"/libcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
         "$(echo "${PYLIBCUDF_WHEELHOUSE}"/pylibcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
         -r "${pandas_requirements_txt}"
@@ -127,6 +132,8 @@ for version in "${versions[@]}"; do
         --cov=cudf \
         --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-pandas-coverage.xml" \
         --cov-report=term \
+        --durations=50 \
+        --durations-min=1 \
         ./python/cudf/cudf_pandas_tests/
 
     # NOTE: We don't currently run serial tests (only 1 as of 2025-07-25)
@@ -136,6 +143,8 @@ for version in "${versions[@]}"; do
         --ignore=./python/cudf/cudf_pandas_tests/third_party_integration_tests/ \
         --numprocesses=0 \
         -k "profiler" \
+        --durations=50 \
+        --durations-min=1 \
         ./python/cudf/cudf_pandas_tests/
 
     deactivate

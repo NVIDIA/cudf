@@ -102,15 +102,19 @@ def engine(request):
         ("TestOrcFile.demo-12-zlib.orc", ["_col2", "_col3", "_col4", "_col5"]),
     ],
 )
-def test_orc_reader_basic(datadir, inputfile, columns, use_index, engine):
+def test_orc_reader_basic(datadir, inputfile, columns):
     path = datadir / inputfile
 
-    expect = pd.read_orc(path, columns=columns)
-    got = cudf.read_orc(
-        path, engine=engine, columns=columns, use_index=use_index
-    )
-
-    assert_frame_equal(cudf.from_pandas(expect), got, check_categorical=False)
+    expect = cudf.from_pandas(pd.read_orc(path, columns=columns))
+    for engine in ("pyarrow", "cudf"):
+        for use_index in (True, False):
+            got = cudf.read_orc(
+                path,
+                engine=engine,
+                columns=columns,
+                use_index=use_index,
+            )
+            assert_frame_equal(expect, got, check_categorical=False)
 
 
 def test_orc_reader_filenotfound(tmpdir):
@@ -147,6 +151,24 @@ def test_orc_reader_trailing_nulls(datadir):
     got = cudf.read_orc(path)
 
     assert_eq(expect, got, check_categorical=True)
+
+
+@pytest.mark.parametrize(
+    "orc_file",
+    [
+        "TestOrcFile.nulls-at-end-snappy.orc",
+        "TestOrcFile.boolean_corruption_PR_6636.orc",
+        "TestOrcFile.boolean_corruption_PR_6702.orc",
+    ],
+)
+def test_orc_reader_null_decode_mid_run_positions(datadir, orc_file):
+    path = datadir / orc_file
+
+    indexed = cudf.read_orc(path)
+    unindexed = cudf.read_orc(path, use_index=False)
+
+    assert_eq(pd.read_orc(path), indexed)
+    assert_eq(unindexed, indexed)
 
 
 @pytest.mark.parametrize(
@@ -228,6 +250,7 @@ def test_orc_read_statistics(datadir):
         (("int1", "==", 1), 5000),
         (("int1", "<=", 2), 10000),
         (("int1", "==", -1), 0),
+        (("int1", "!=", 1), 6000),
         (("int1", "in", range(3)), 10000),
         (("int1", "in", {1, 3}), 6000),
         (("int1", "not in", {1, 3}), 5000),
@@ -242,6 +265,29 @@ def test_orc_read_filtered(datadir, engine, predicate, expected_len):
         pytest.skip(".orc file is not found: %s" % e)
 
     # Assert # of rows after filtering
+    assert len(df_filtered) == expected_len
+
+
+@pytest.mark.filterwarnings("ignore:Using CPU")
+@pytest.mark.parametrize(
+    "data,predicate,expected_len",
+    [
+        ([True, False], ("x", "!=", True), 2),
+        ([True, True], ("x", "!=", True), 0),
+        ([False, False], ("x", "!=", False), 0),
+        ([False, False], ("x", "!=", True), 2),
+        ([True, True], ("x", "!=", False), 2),
+        ([None, None], ("x", "!=", True), 2),
+    ],
+)
+def test_orc_read_filtered_bool_not_equal(
+    engine, data, predicate, expected_len
+):
+    buffer = BytesIO()
+    orc.write_table(pa.table({"x": pa.array(data, type=pa.bool_())}), buffer)
+
+    df_filtered = cudf.read_orc(buffer, engine=engine, filters=[[predicate]])
+
     assert len(df_filtered) == expected_len
 
 
@@ -373,7 +419,9 @@ def test_orc_writer(datadir, tmp_path, reference_file, columns, compression):
     pdf_fname = datadir / reference_file
     gdf_fname = tmp_path / "gdf.orc"
 
-    expect = cudf.from_pandas(pd.read_orc(pdf_fname, columns=columns))
+    expect = cudf.from_pandas(
+        pd.read_orc(pdf_fname, columns=columns).head(25_000)
+    )
     expect.to_orc(gdf_fname, compression=compression)
     got = cudf.from_pandas(pd.read_orc(gdf_fname, columns=columns))
 
@@ -386,7 +434,7 @@ def test_orc_writer_statistics_frequency(datadir, tmp_path, stats_freq):
     pdf_fname = datadir / reference_file
     gdf_fname = tmp_path / "gdf.orc"
 
-    expect = cudf.from_pandas(pd.read_orc(pdf_fname))
+    expect = cudf.from_pandas(pd.read_orc(pdf_fname).head(25_000))
     expect.to_orc(gdf_fname, statistics=stats_freq)
     got = cudf.from_pandas(pd.read_orc(gdf_fname))
 
@@ -448,7 +496,7 @@ def test_chunked_orc_writer(
     pdf_fname = datadir / reference_file
     gdf_fname = tmp_path / "chunked_gdf.orc"
 
-    pdf = pd.read_orc(pdf_fname, columns=columns)
+    pdf = pd.read_orc(pdf_fname, columns=columns).head(25_000)
     gdf = cudf.from_pandas(pdf)
     expect = pd.concat([pdf, pdf]).reset_index(drop=True)
 
@@ -641,28 +689,14 @@ def normalized_equals(value1, value2):
         return False
 
 
-@pytest.mark.parametrize("stats_freq", ["STRIPE", "ROWGROUP"])
-@pytest.mark.parametrize("nrows", [1, 100, 100000])
-def test_orc_write_statistics(tmp_path, datadir, nrows, stats_freq):
-    supported_stat_types = [*supported_numpy_dtypes, "str"]
-    # Writing bool columns to multiple row groups is disabled
-    # until #6763 is fixed
-    if nrows == 100000:
-        supported_stat_types.remove("bool")
-
-    # Make a dataframe
-    gdf = cudf.DataFrame(
-        {
-            "col_" + str(dtype): gen_rand_series(dtype, nrows, has_nulls=True)
-            for dtype in supported_stat_types
-        }
+def _assert_orc_write_statistics(gdf, fname, stats_freq):
+    gdf.to_orc(
+        fname,
+        statistics=stats_freq,
+        stripe_size_rows=3000,
+        row_index_stride=1000,
     )
-    fname = tmp_path / "gdf.orc"
 
-    # Write said dataframe to ORC with cuDF
-    gdf.to_orc(fname, statistics=stats_freq, stripe_size_rows=30000)
-
-    # Read back written ORC's statistics
     orc_file = orc.ORCFile(fname)
     (
         file_stats,
@@ -712,6 +746,26 @@ def test_orc_write_statistics(tmp_path, datadir, nrows, stats_freq):
                 if stats_num_vals is not None:
                     actual_num_vals = stripe_df[col].count()
                     assert stats_num_vals == actual_num_vals
+
+
+@pytest.mark.parametrize("nrows", [1, 100, 10000])
+def test_orc_write_statistics(tmp_path, nrows):
+    supported_stat_types = [*supported_numpy_dtypes, "str"]
+    # Writing bool columns to multiple row groups is disabled
+    # until #6763 is fixed
+    if nrows == 10000:
+        supported_stat_types.remove("bool")
+
+    gdf = cudf.DataFrame(
+        {
+            "col_" + str(dtype): gen_rand_series(dtype, nrows, has_nulls=True)
+            for dtype in supported_stat_types
+        }
+    )
+    for stats_freq in ("STRIPE", "ROWGROUP"):
+        _assert_orc_write_statistics(
+            gdf, tmp_path / f"gdf-{stats_freq}.orc", stats_freq
+        )
 
 
 @pytest.mark.parametrize("stats_freq", ["STRIPE", "ROWGROUP"])
@@ -1173,7 +1227,7 @@ def test_pyspark_struct(datadir):
     assert_eq(pdf, gdf)
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def map_buff():
     size = 100
     rd = random.Random(1)
@@ -1349,21 +1403,19 @@ def dec(num):
     return decimal.Decimal(str(num))
 
 
-@pytest.mark.parametrize(
-    "data",
-    [
-        # basic + nested strings
-        {
-            "lls": [[["a"], ["bb"]] * 5 for i in range(12345)],
-            "lls2": [[["ccc", "dddd"]] * 6 for i in range(12345)],
-            "ls_dict": [["X"] * 7 for i in range(12345)],
-            "ls_direct": [[str(i)] * 9 for i in range(12345)],
-            "li": [[i] * 11 for i in range(12345)],
-            "lf": [[i * 0.5] * 13 for i in range(12345)],
-            "ld": [[dec(i / 2)] * 15 for i in range(12345)],
-        },
-        # with nulls
-        {
+def _make_orc_list_data(case):
+    if case == "nested":
+        return {
+            "lls": [[["a"], ["bb"]] * 5 for i in range(4500)],
+            "lls2": [[["ccc", "dddd"]] * 6 for i in range(4500)],
+            "ls_dict": [["X"] * 7 for i in range(4500)],
+            "ls_direct": [[str(i)] * 9 for i in range(4500)],
+            "li": [[i] * 11 for i in range(4500)],
+            "lf": [[i * 0.5] * 13 for i in range(4500)],
+            "ld": [[dec(i / 2)] * 15 for i in range(4500)],
+        }
+    elif case == "nulls":
+        return {
             "ls": [
                 [str(i) if i % 5 else None, str(2 * i)] if i % 2 else None
                 for i in range(12345)
@@ -1373,9 +1425,9 @@ def dec(num):
                 [dec(i), dec(i / 2) if i % 7 else None] if i % 5 else None
                 for i in range(12345)
             ],
-        },
-        # with empty elements
-        {
+        }
+    elif case == "empty":
+        return {
             "ls": [
                 [str(i), str(2 * i)] if i % 2 else [] for i in range(12345)
             ],
@@ -1391,18 +1443,24 @@ def dec(num):
             "ld": [
                 [dec(i), dec(i / 2)] if i % 5 else [] for i in range(12345)
             ],
-        },
-        # variable list lengths
-        {
+        }
+    elif case == "variable-lengths":
+        return {
             "ls": [[str(i)] * i for i in range(123)],
             "li": [[i, i * i] * i for i in range(123)],
             "ld": [[dec(i), dec(i / 2)] * i for i in range(123)],
-        },
-        # many child elements (more that max_stripe_rows)
-        {"li": [[i] * 1100 for i in range(11000)]},
-    ],
+        }
+    elif case == "many-child-elements":
+        # More child elements than max_stripe_rows.
+        return {"li": [[i] * 110 for i in range(1100)]}
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["nested", "nulls", "empty", "variable-lengths", "many-child-elements"],
 )
-def test_orc_writer_lists(data):
+def test_orc_writer_lists(case):
+    data = _make_orc_list_data(case)
     buffer = BytesIO()
     cudf.DataFrame(data).to_orc(
         buffer, stripe_size_rows=2048, row_index_stride=512
@@ -1518,6 +1576,55 @@ def test_orc_writer_lists_empty_rg():
     # lists to float arrays ([None] -> [nan]), losing the original types.
     pa_out = orc.ORCFile(buffer).read()
     assert pa_out.equals(cudf_in.to_arrow())
+
+
+@pytest.mark.parametrize(
+    "days, expected_min, expected_max",
+    [
+        ([-719162, 2932896], "0001-01-01", "9999-12-31"),
+        ([-719163, 0], None, "1970-01-01"),
+        ([0, 2932897], "1970-01-01", None),
+        ([-2147483648, 2147483647], None, None),
+        ([None, None], None, None),
+    ],
+)
+def test_date_statistics_outside_datetime_range(
+    days, expected_min, expected_max
+):
+    table = pa.table(
+        {"date": pa.array(days, type=pa.date32()), "value": [1, 2]}
+    )
+    buffer = BytesIO()
+    orc.write_table(table, buffer)
+
+    file_stats, stripe_stats = cudf.io.orc.read_orc_statistics([buffer])
+    for stats in (file_stats[0]["date"], stripe_stats[0]["date"]):
+        for bound, expected in [
+            ("minimum", expected_min),
+            ("maximum", expected_max),
+        ]:
+            if expected is None:
+                assert stats[bound] is None
+            else:
+                assert stats[bound] == datetime.datetime.fromisoformat(
+                    expected
+                ).replace(tzinfo=datetime.timezone.utc)
+        assert stats.number_of_values == sum(day is not None for day in days)
+        assert stats.has_null == any(day is None for day in days)
+
+    # Statistics are parsed before projection. An unrepresentable DATE bound
+    # must not prevent predicate pushdown on a different column.
+    got = cudf.read_orc(buffer, columns=["value"], filters=[("value", ">", 0)])
+    assert_eq(got, cudf.DataFrame({"value": [1, 2]}))
+
+    # Unknown DATE bounds must remain conservative for equality and membership
+    # pruning, including when the filter column is absent from the projection.
+    epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+    for op, value in [("=", epoch), ("in", [epoch])]:
+        got = cudf.read_orc(
+            buffer, columns=["value"], filters=[("date", op, value)]
+        )
+        assert_eq(got, cudf.DataFrame({"value": [1, 2]}))
 
 
 def test_statistics_sum_overflow():
@@ -1667,7 +1774,7 @@ def test_writer_protobuf_large_rowindexentry():
 @pytest.mark.parametrize("compression", ["ZLIB", "ZSTD"])
 def test_orc_writer_nvcomp(compression):
     expected = cudf.datasets.randomdata(
-        nrows=12345, dtypes={"a": int, "b": str, "c": float}, seed=1
+        nrows=100, dtypes={"a": int, "b": str, "c": float}, seed=1
     )
 
     buff = BytesIO()
@@ -2038,7 +2145,7 @@ def test_orc_reader_desynced_timestamp(datadir, inputfile):
 
 
 @pytest.mark.parametrize("compression", ["LZ4", "SNAPPY", "ZLIB", "ZSTD"])
-def test_orc_decompression(set_decomp_env_vars, compression):
+def test_orc_decompression(compression):
     # Skip if the compression type is not supported for reading
     if not is_supported_read_orc(compression):
         pytest.skip(

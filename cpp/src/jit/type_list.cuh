@@ -1,11 +1,8 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
-
-#include <cuda/std/tuple>
-#include <cuda/std/utility>
 
 namespace cudf {
 namespace jit {
@@ -18,17 +15,40 @@ template <typename... T>
 struct type_list {
   static constexpr int size = sizeof...(T);
 
-  using tuple = cuda::std::tuple<T...>;
-
-  template <int Index>
-  using at = cuda::std::tuple_element_t<Index, tuple>;
-
-  static constexpr cuda::std::make_integer_sequence<int, size> indexed{};
-
   template <typename Fn>
   static constexpr __device__ decltype(auto) map(Fn&& fn)
   {
     return fn.template operator()<T...>();
+  }
+
+  template <typename Fn>
+  static constexpr __device__ void for_each(Fn&& fn)
+  {
+    (static_cast<void>(fn.template operator()<T>()), ...);
+  }
+
+  template <typename Fn>
+  [[nodiscard]] static constexpr __device__ auto sum(Fn&& fn)
+  {
+    return (0 + ... + fn.template operator()<T>());
+  }
+
+  template <typename Fn>
+  [[nodiscard]] static constexpr __device__ auto product(Fn&& fn)
+  {
+    return (1 * ... * fn.template operator()<T>());
+  }
+
+  template <typename Fn>
+  [[nodiscard]] static constexpr __device__ bool all(Fn&& fn)
+  {
+    return (true && ... && fn.template operator()<T>());
+  }
+
+  template <typename Fn>
+  [[nodiscard]] static constexpr __device__ bool any(Fn&& fn)
+  {
+    return (false || ... || fn.template operator()<T>());
   }
 };
 

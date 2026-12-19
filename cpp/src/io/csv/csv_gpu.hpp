@@ -9,6 +9,7 @@
 
 #include <cudf/detail/utilities/host_vector.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/stream>
 
@@ -135,6 +136,7 @@ inline __host__ __device__ rowctx64_t select_row_context(rowctx64_t sel_ctx,
  * @param byte_range_end In phase 2, store the number of rows beyond range in row_ctx
  * @param skip_rows Number of rows to skip (ignored in phase 1)
  * @param stream CUDA stream used for device memory operations and kernel launches.
+ * @param mr Memory resources whose temporary resource is used for scratch allocations
  *
  * @return Number of row contexts
  */
@@ -149,7 +151,8 @@ uint32_t gather_row_offsets(cudf::io::parse_options_view const& options,
                             size_t byte_range_start,
                             size_t byte_range_end,
                             size_t skip_rows,
-                            cuda::stream_ref stream);
+                            cuda::stream_ref stream,
+                            cudf::memory_resources mr);
 
 /**
  * Count the number of blank rows in the given row offset array
@@ -158,11 +161,13 @@ uint32_t gather_row_offsets(cudf::io::parse_options_view const& options,
  * @param data Character data buffer
  * @param row_offsets Row offsets in the character data buffer
  * @param stream CUDA stream used for device memory operations and kernel launches.
+ * @param mr Memory resources whose temporary resource is used for scratch allocations
  */
 size_t count_blank_rows(cudf::io::parse_options_view const& options,
                         device_span<char const> data,
                         device_span<uint64_t const> row_offsets,
-                        cuda::stream_ref stream);
+                        cuda::stream_ref stream,
+                        cudf::memory_resources mr);
 
 /**
  * Remove blank rows in the given row offset array
@@ -171,11 +176,13 @@ size_t count_blank_rows(cudf::io::parse_options_view const& options,
  * @param data Character data buffer
  * @param row_offsets Row offsets in the character data buffer
  * @param stream CUDA stream used for device memory operations and kernel launches.
+ * @param mr Memory resources whose temporary resource is used for scratch allocations
  */
 device_span<uint64_t> remove_blank_rows(cudf::io::parse_options_view const& options,
                                         device_span<char const> data,
                                         device_span<uint64_t> row_offsets,
-                                        cuda::stream_ref stream);
+                                        cuda::stream_ref stream,
+                                        cudf::memory_resources mr);
 
 /**
  * @brief Launches kernel for detecting possible dtype of each column of data
@@ -186,6 +193,7 @@ device_span<uint64_t> remove_blank_rows(cudf::io::parse_options_view const& opti
  * @param[in] row_offsets List of row data start positions (offsets)
  * @param[in] num_active_columns Number of active columns
  * @param[in] stream CUDA stream to use
+ * @param[in] mr Memory resources whose temporary resource is used for scratch allocations
  *
  * @return stats Histogram of each dtypes' occurrence for each column
  */
@@ -195,32 +203,37 @@ cudf::detail::host_vector<column_type_histogram> detect_column_types(
   device_span<column_parse::flags const> column_flags,
   device_span<uint64_t const> row_offsets,
   size_t const num_active_columns,
-  cuda::stream_ref stream);
+  cuda::stream_ref stream,
+  cudf::memory_resources mr);
 
 /**
  * @brief Launches kernel for decoding row-column data
  *
+ * Quoted string fields are unescaped in place in `data` when doublequote is enabled, so the
+ * staged string entries can reference the final string bytes directly.
+ *
+ * @tparam OffsetT Offset type of the `string_offset_pair` entries staged for string columns
+ *
  * @param[in] options Options that control individual field data conversion
- * @param[in] data The row-column data
+ * @param[in,out] data The row-column data
  * @param[in] column_flags Flags that control individual column parsing
  * @param[in] row_offsets List of row data start positions (offsets)
  * @param[in] dtypes List of dtype corresponding to each column
- * @param[out] columns Device memory output of column data
+ * @param[out] columns Device memory output of column data; string columns receive
+ *                     `string_offset_pair<OffsetT>` arrays
  * @param[out] valids Device memory output of column valids bitmap data
  * @param[out] valid_counts Device memory output of the number of valid fields in each column
- * @param[out] is_quoted Per-column boolean arrays indicating which rows were quoted fields
- *                          (nullptr entries mean the column doesn't need quote tracking)
  * @param[in] stream CUDA stream to use
  */
+template <typename OffsetT>
 void decode_row_column_data(cudf::io::parse_options_view const& options,
-                            device_span<char const> data,
+                            device_span<char> data,
                             device_span<column_parse::flags const> column_flags,
                             device_span<uint64_t const> row_offsets,
                             device_span<cudf::data_type const> dtypes,
                             device_span<void* const> columns,
                             device_span<cudf::bitmask_type* const> valids,
                             device_span<size_type> valid_counts,
-                            device_span<bool* const> is_quoted,
                             cuda::stream_ref stream);
 
 }  // namespace gpu

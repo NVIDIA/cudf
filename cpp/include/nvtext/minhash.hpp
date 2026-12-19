@@ -56,7 +56,7 @@ namespace CUDF_EXPORT nvtext {
  * @param parameter_b Values used for the permuted calculation
  * @param width The character width of substrings to hash for each row
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
+ * @param mr Memory resources used for temporary allocations and the returned column
  * @return List column of minhash values for each string per seed
  */
 std::unique_ptr<cudf::column> minhash(
@@ -65,8 +65,8 @@ std::unique_ptr<cudf::column> minhash(
   cudf::device_span<uint32_t const> parameter_a,
   cudf::device_span<uint32_t const> parameter_b,
   cudf::size_type width,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns the minhash values for each string
@@ -103,7 +103,7 @@ std::unique_ptr<cudf::column> minhash(
  * @param parameter_b Values used for the permuted calculation
  * @param width The character width of substrings to hash for each row
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
+ * @param mr Memory resources used for temporary allocations and the returned column
  * @return List column of minhash values for each string per seed
  */
 std::unique_ptr<cudf::column> minhash64(
@@ -112,8 +112,8 @@ std::unique_ptr<cudf::column> minhash64(
   cudf::device_span<uint64_t const> parameter_a,
   cudf::device_span<uint64_t const> parameter_b,
   cudf::size_type width,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns the minhash values for each input row
@@ -121,7 +121,9 @@ std::unique_ptr<cudf::column> minhash64(
  * This function uses MurmurHash3_x86_32 for the hash algorithm.
  *
  * The input row is first hashed using the given `seed` over a sliding window
- * of `ngrams` of strings. These hash values are then combined with the `a`
+ * of `ngrams` of strings. For example, with `ngrams=2` the row `[a, b, c]` hashes
+ * the strings `ab` and `bc`. A row with fewer than `ngrams` strings is hashed as
+ * a single ngram. These hash values are then combined with the `a`
  * and `b` parameter values using the following formula:
  * ```
  *   max_hash = max of uint32
@@ -138,6 +140,8 @@ std::unique_ptr<cudf::column> minhash64(
  * ```
  *
  * Any null row entries result in corresponding null output rows.
+ * Null entries within a row (nulls in the child strings column) are not
+ * supported and result in undefined behavior.
  *
  * @throw std::invalid_argument if the ngrams < 2
  * @throw std::invalid_argument if parameter_a is empty
@@ -150,7 +154,7 @@ std::unique_ptr<cudf::column> minhash64(
  * @param parameter_a Values used for the permuted calculation
  * @param parameter_b Values used for the permuted calculation
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
+ * @param mr Memory resources used for temporary allocations and the returned column
  * @return List column of minhash values for each string per seed
  */
 std::unique_ptr<cudf::column> minhash_ngrams(
@@ -159,8 +163,8 @@ std::unique_ptr<cudf::column> minhash_ngrams(
   uint32_t seed,
   cudf::device_span<uint32_t const> parameter_a,
   cudf::device_span<uint32_t const> parameter_b,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns the minhash values for each input row
@@ -168,7 +172,9 @@ std::unique_ptr<cudf::column> minhash_ngrams(
  * This function uses MurmurHash3_x64_128 for the hash algorithm.
  *
  * The input row is first hashed using the given `seed` over a sliding window
- * of `ngrams` of strings. These hash values are then combined with the `a`
+ * of `ngrams` of strings. For example, with `ngrams=2` the row `[a, b, c]` hashes
+ * the strings `ab` and `bc`. A row with fewer than `ngrams` strings is hashed as
+ * a single ngram. These hash values are then combined with the `a`
  * and `b` parameter values using the following formula:
  * ```
  *   max_hash = max of uint64
@@ -185,6 +191,8 @@ std::unique_ptr<cudf::column> minhash_ngrams(
  * ```
  *
  * Any null row entries result in corresponding null output rows.
+ * Null entries within a row (nulls in the child strings column) are not
+ * supported and result in undefined behavior.
  *
  * @throw std::invalid_argument if the ngrams < 2
  * @throw std::invalid_argument if parameter_a is empty
@@ -197,7 +205,7 @@ std::unique_ptr<cudf::column> minhash_ngrams(
  * @param parameter_a Values used for the permuted calculation
  * @param parameter_b Values used for the permuted calculation
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
+ * @param mr Memory resources used for temporary allocations and the returned column
  * @return List column of minhash values for each string per seed
  */
 std::unique_ptr<cudf::column> minhash64_ngrams(
@@ -206,8 +214,8 @@ std::unique_ptr<cudf::column> minhash64_ngrams(
   uint64_t seed,
   cudf::device_span<uint64_t const> parameter_a,
   cudf::device_span<uint64_t const> parameter_b,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /** @} */  // end of group
 }  // namespace CUDF_EXPORT nvtext

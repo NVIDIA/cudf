@@ -8,23 +8,50 @@
 #include <cudf/ast/detail/expression_transformer.hpp>
 #include <cudf/ast/detail/operators.hpp>
 #include <cudf/ast/expressions.hpp>
+#include <cudf/column/column_view.hpp>
+#include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 
+#include <cuda/stream>
+
+#include <algorithm>
+#include <functional>
+#include <memory>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace cudf {
 namespace ast {
 
-operation::operation(ast_operator op, expression const& input) : op{op}, operands{input}
+operation::operation(ast_operator op, expression const& input, std::optional<int32_t> expression_id)
+  : expression{expression_id}, op{op}, operands{input}, target_scale{std::nullopt}
 {
   CUDF_EXPECTS(cudf::ast::detail::ast_operator_arity(op) == 1,
                "The provided operator is not a unary operator.",
                std::invalid_argument);
+  CUDF_EXPECTS(
+    op != ast_operator::RESCALE, "RESCALE requires target scale metadata.", std::invalid_argument);
 }
 
-operation::operation(ast_operator op, expression const& left, expression const& right)
-  : op{op}, operands{left, right}
+operation::operation(ast_operator op,
+                     expression const& input,
+                     numeric::scale_type target_scale,
+                     std::optional<int32_t> expression_id)
+  : expression{expression_id}, op{op}, operands{input}, target_scale{target_scale}
+{
+  CUDF_EXPECTS(op == ast_operator::RESCALE,
+               "Target scale metadata is only valid for RESCALE.",
+               std::invalid_argument);
+}
+
+operation::operation(ast_operator op,
+                     expression const& left,
+                     expression const& right,
+                     std::optional<int32_t> expression_id)
+  : expression{expression_id}, op{op}, operands{left, right}, target_scale{std::nullopt}
 {
   CUDF_EXPECTS(cudf::ast::detail::ast_operator_arity(op) == 2,
                "The provided operator is not a binary operator.",
@@ -111,11 +138,10 @@ bool operation::may_evaluate_null(table_view const& left,
                                   table_view const& right,
                                   cuda::stream_ref stream) const
 {
-  return std::any_of(operands.cbegin(),
-                     operands.cend(),
-                     [&left, &right, &stream](std::reference_wrapper<expression const> subexpr) {
-                       return subexpr.get().may_evaluate_null(left, right, stream);
-                     });
+  return std::ranges::any_of(
+    operands, [&left, &right, &stream](std::reference_wrapper<expression const> subexpr) {
+      return subexpr.get().may_evaluate_null(left, right, stream);
+    });
 };
 
 cudf::size_type detail::predicate::accept(detail::expression_parser& visitor) const

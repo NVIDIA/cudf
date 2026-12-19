@@ -10,6 +10,9 @@
 #include <cudf/strings/detail/gather.cuh>
 
 #include <cuda/atomic>
+#include <cuda/cmath>
+#include <cuda/std/algorithm.max.h>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/bit>
 
 namespace cudf::io::parquet::detail {
@@ -138,30 +141,25 @@ inline __device__ void compute_initial_large_strings_offset(auto const* const st
   }
 }
 
-template <int value>
-CUDF_HOST_DEVICE constexpr int log2_int()
-{
-  static_assert((value >= 1) && ((value & (value - 1)) == 0), "Only works for powers of 2!");
-  return 31 - cuda::std::countl_zero(static_cast<uint32_t>(value));
-}
-
 template <int block_size>
 __device__ inline int calc_threads_per_string_log2(int avg_string_length)  // returns log2(M)
 {
+  static_assert(cuda::is_power_of_two(block_size), "block_size must be a power of two");
+
   // From testing, performance is best when copying an average of B = 4 bytes at once.
   // So #-threads-per-string M = avg_string_length / 4
   // Help the compiler make the code fast by keeping everything a power of 2
   // For avg length < 4/8/16/..., length power-of-2 = 2/3/4/.../. Divide by 4: 0/1/...
 
   // avg - 1: Don't want extra thread at powers of 2 (e.g. 32 (0b100000 -> 0b11111 -> 5)
-  int const avg_log2     = 32 - __clz(avg_string_length - 1);
+  int const avg_log2     = cuda::std::bit_width(static_cast<uint32_t>(avg_string_length - 1));
   int const threads_log2 = avg_log2 - 2;  // Target 4 bytes / thread at once (log2(4) = 2)
 
   // This is the target (log2) for M, but we need to clamp its range
   // First clamp #-strings-at-once (N) btw 1 (all threads (T)) & 32 (cache miss if larger)
   // So, clamp #-threads-per-string M = T / N between: T (all) & T/32 (cache miss)
   // So, clamp log2(#-threads-per-string) between log2(T) & log2(T) - 5 (min 1)
-  static constexpr int block_size_log2  = log2_int<block_size>();  // 7 for block_size = 128
+  static constexpr int block_size_log2  = cuda::ilog2(block_size);  // 7 for block_size = 128
   static constexpr int min_threads_log2 = cuda::std::max(block_size_log2 - 5, 1);
 
   // Clamp log2(M) (between 2 and 7 for block_size = 128)
@@ -204,6 +202,9 @@ __device__ size_t decode_strings(auto* s,
 
   auto const& ni = s->nesting.nesting_info[leaf_level_index];
 
+  size_t const split_stream_length =
+    split_decode_t ? static_cast<size_t>(s->stream.dict_size) / s->output_cvt.dtype_len_in : 0;
+
   // decode values
   int pos = start;
   while (pos < end) {
@@ -241,22 +242,41 @@ __device__ size_t decode_strings(auto* s,
       if constexpr (has_dict_t) {
         return gpuGetStringData(s, sb, src_pos);
       } else {
-        int input_thread_string_offset;
+        size_t input_thread_string_offset;
         int string_length;
         if (s->setup.col.physical_type == Type::FIXED_LEN_BYTE_ARRAY) {
-          input_thread_string_offset = src_pos * s->output_cvt.dtype_len_in;
-          string_length              = s->output_cvt.dtype_len_in;
+          auto const width     = static_cast<size_t>(s->output_cvt.dtype_len_in);
+          auto const available = static_cast<size_t>(s->stream.dict_size);
+          if constexpr (split_decode_t) {
+            // Split pages concatenate `width` equal streams of `available / width` bytes.
+            if (split_stream_length * width != available ||
+                static_cast<size_t>(src_pos) >= split_stream_length) {
+              s->set_error_code(decode_error::INVALID_BYTE_STREAM_SPLIT_SIZE);
+              return string_index_pair{nullptr, 0};
+            }
+            input_thread_string_offset = static_cast<size_t>(src_pos);
+          } else {
+            auto const offset = static_cast<size_t>(src_pos) * width;
+            // Validate the entire value before copying, including a partial final value.
+            if (offset > available || width > available - offset) {
+              s->set_error_code(decode_error::STRING_DATA_OVERRUN);
+              return string_index_pair{nullptr, 0};
+            }
+            input_thread_string_offset = offset;
+          }
+          string_length = s->output_cvt.dtype_len_in;
         } else {
           input_thread_string_offset = str_offsets[src_pos];
-          int const next_offset      = str_offsets[src_pos + 1];
+          size_t const next_offset   = str_offsets[src_pos + 1];
           // The memory is laid out as: 4-byte length, string, 4-byte length, string, ...
           // String length = subtract the offsets and the stored length of the next string
           // Except at the end of the dictionary, where the last string offset is repeated.
-          string_length = (next_offset == input_thread_string_offset)
-                            ? 0
-                            : next_offset - input_thread_string_offset - sizeof(int32_t);
+          string_length =
+            (next_offset == input_thread_string_offset)
+              ? 0
+              : static_cast<int>(next_offset - input_thread_string_offset - sizeof(int32_t));
         }
-        if (input_thread_string_offset >= static_cast<uint32_t>(s->stream.dict_size)) {
+        if (input_thread_string_offset >= static_cast<size_t>(s->stream.dict_size)) {
           return string_index_pair{nullptr, 0};
         }
         auto const thread_input_string =
@@ -287,12 +307,11 @@ __device__ size_t decode_strings(auto* s,
     auto const thread_output_string = ni.string_out + thread_string_offset;
 
     if constexpr (split_decode_t) {
-      if (in_range) {
-        auto const split_string_length = s->output_cvt.dtype_len_in;
-        auto const stream_length       = s->setup.page.str_bytes / split_string_length;
-
-        for (int ii = 0; ii < split_string_length; ii++) {
-          thread_output_string[ii] = s->stream.data_start[src_pos + ii * stream_length];
+      if (thread_input_string != nullptr) {
+        for (int ii = 0; ii < string_length; ii++) {
+          thread_output_string[ii] =
+            s->stream.data_start[static_cast<size_t>(src_pos) +
+                                 static_cast<size_t>(ii) * split_stream_length];
         }
       }
     } else {

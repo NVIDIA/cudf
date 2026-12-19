@@ -4,6 +4,7 @@
  */
 
 #include <benchmarks/common/generate_input.hpp>
+#include <benchmarks/common/memory_stats.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -11,6 +12,7 @@
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
+#include <cudf/udf.hpp>
 
 #include <cuda/iterator>
 
@@ -19,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <format>
 #include <random>
 
 template <typename key_type>
@@ -52,6 +55,8 @@ static void BM_transform_polynomials_concurrent(nvbench::state& state)
     std::back_inserter(inputs),
     [](auto const& col) -> cudf::transform_input { return cudf::scalar_column_view(*col); });
 
+  auto const mem_stats_logger = cudf::memory_stats_logger();
+
   state.exec(nvbench::exec_tag::sync, [&](nvbench::launch& launch) {
     auto root_stream = launch.get_stream().get_stream();
 
@@ -78,19 +83,22 @@ static void BM_transform_polynomials_concurrent(nvbench::state& state)
         params_decl += ", " + type + " c" + std::to_string(i);
       }
 
-      std::string udf = "__device__ inline void compute_polynomial(" + type + "* out, " + type +
-                        " x, " + params_decl + ")" +
-                        "{ "
-                        " *out = " +
-                        expr +
-                        ";"
-                        "}";
+      std::string udf = std::format(R"CUDA(
+#include <cudf/udf_includes.hpp>
+extern "C" __device__ cudf::errc compute_polynomial({0}* out, {0} x, {1})
+{{
+  *out = {2};
+  return cudf::errc::SUCCESS;
+}}
+)CUDA",
+                                    type,
+                                    params_decl,
+                                    expr);
 
+      auto compiled = cudf::compile_cuda_to_lto_ir(udf.c_str());
+      auto module   = compiled.view();
       cudf::transform(
-        udf,
-        cudf::udf_source_type::CUDA,
-        cudf::null_aware::NO,
-        std::nullopt,
+        cudf::transform_udf{"compute_polynomial", {&module, 1}},
         inputs,
         std::array{cudf::transform_output{cudf::data_type{cudf::type_to_id<key_type>()},
                                           cudf::output_nullability::PRESERVE}},
@@ -111,6 +119,9 @@ static void BM_transform_polynomials_concurrent(nvbench::state& state)
 
     nvtxRangePop();
   });
+
+  state.add_buffer_size(
+    mem_stats_logger.peak_memory_usage(), "peak_memory_usage", "peak_memory_usage");
 }
 
 #define TRANSFORM_POLYNOMIALS_CONCURRENT_BENCHMARK_DEFINE(name, key_type)                         \

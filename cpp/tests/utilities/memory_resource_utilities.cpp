@@ -5,19 +5,26 @@
 
 #include <cudf_test/memory_resource_utilities.hpp>
 
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/error.hpp>
+#include <rmm/mr/callback_memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
+#include <execinfo.h>
+#include <unistd.h>
+
 #include <cstddef>
+#include <iostream>
 #include <utility>
 
 namespace cudf::test {
 
 scoped_current_device_resource::scoped_current_device_resource(
-  cuda::mr::any_resource<cuda::mr::device_accessible> resource)
+  cuda::mr::any_device_resource resource)
   : _previous{cudf::set_current_device_resource(std::move(resource))}
 {
 }
@@ -27,14 +34,50 @@ scoped_current_device_resource::~scoped_current_device_resource()
   std::ignore = cudf::set_current_device_resource(std::move(_previous));
 }
 
-memory_resource_test_harness::memory_resource_test_harness(rmm::device_async_resource_ref upstream)
+namespace {
+
+void print_allocation_stacktrace()
+{
+  constexpr int max_frames = 64;
+  void* frames[max_frames];
+  int const nframes = ::backtrace(frames, max_frames);
+  std::cerr << "Unexpected allocation from the current device resource. Callstack (" << nframes
+            << " frames):\n";
+  if (nframes > 0) { ::backtrace_symbols_fd(frames, nframes, STDERR_FILENO); }
+  std::cerr.flush();
+}
+
+cuda::mr::any_device_resource make_poisoning_resource(cuda::mr::any_device_resource upstream)
+{
+  return rmm::mr::callback_memory_resource{
+    [upstream](
+      cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void*) mutable -> void* {
+      auto ptr = upstream.allocate(stream, bytes, alignment);
+      CUDF_CUDA_TRY(cudaMemsetAsync(ptr, poison_byte, bytes, stream.get()));
+      return ptr;
+    },
+    [upstream](
+      cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void*) mutable {
+      CUDF_CUDA_TRY(cudaMemsetAsync(ptr, poison_byte, bytes, stream.get()));
+      CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+      upstream.deallocate(stream, ptr, bytes, alignment);
+    }};
+}
+
+}  // namespace
+
+memory_resource_test_harness::memory_resource_test_harness(cuda::mr::device_resource_ref upstream,
+                                                           temporary_memory_checks temporary_checks)
   : _setup_mr{upstream},
     _output_mr{upstream},
-    _temporary_mr{upstream},
-    _failing_mr{[](std::size_t, cuda::stream_ref, void*) -> void* {
+    _temporary_mr{temporary_checks == temporary_memory_checks::POISON
+                    ? make_poisoning_resource(cuda::mr::any_device_resource{upstream})
+                    : cuda::mr::any_device_resource{upstream}},
+    _failing_mr{[](cuda::stream_ref, std::size_t, std::size_t, void*) -> void* {
+                  print_allocation_stacktrace();
                   throw rmm::bad_alloc{"Unexpected allocation from the current device resource"};
                 },
-                [](void*, std::size_t, cuda::stream_ref, void*) {}}
+                [](cuda::stream_ref, void*, std::size_t, std::size_t, void*) {}}
 {
 }
 

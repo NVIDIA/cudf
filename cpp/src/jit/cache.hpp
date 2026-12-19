@@ -4,6 +4,7 @@
  */
 
 #pragma once
+#include <cudf/udf.hpp>
 #include <cudf/utilities/export.hpp>
 
 #include <cuda/stream>
@@ -29,20 +30,17 @@ struct [[nodiscard]] jit_bundle_t {
   [[nodiscard]] std::vector<std::string> get_include_directories() const;
 };
 
-struct [[nodiscard]] kernel {
+/**
+ * @brief Non-owning kernel reference with stream-aware launch helpers.
+ *
+ * The kernel's owning library must remain alive while using this reference.
+ */
+struct [[nodiscard]] kernel_ref {
  private:
-  rtcx::library _library;
   rtcx::kernel_ref _kernel;
 
  public:
-  kernel(rtcx::library lib, rtcx::kernel_ref kernel) : _library(std::move(lib)), _kernel(kernel) {}
-  kernel(kernel const&)            = default;
-  kernel(kernel&&)                 = default;
-  kernel& operator=(kernel const&) = default;
-  kernel& operator=(kernel&&)      = default;
-  ~kernel()                        = default;
-
-  rtcx::kernel_ref get() const { return _kernel; }
+  explicit kernel_ref(rtcx::kernel_ref kernel) : _kernel(kernel) {}
 
   rtcx::kernel_occupancy_config max_occupancy_config(size_t dynamic_shared_memory_bytes,
                                                      int32_t block_size_limit) const
@@ -54,17 +52,14 @@ struct [[nodiscard]] kernel {
               rtcx::cuda_dim3 block_dim,
               uint32_t shared_mem_bytes,
               cuda::stream_ref stream,
-              void** kernel_params) const
-  {
-    return _kernel.launch(grid_dim, block_dim, shared_mem_bytes, stream.get(), kernel_params);
-  }
+              void** kernel_params) const;
 
   template <typename... Args>
   void launch_with(rtcx::cuda_dim3 grid_dim,
                    rtcx::cuda_dim3 block_dim,
                    uint32_t shared_mem_bytes,
                    cuda::stream_ref stream,
-                   Args&&... args)
+                   Args&&... args) const
     requires(sizeof...(Args) > 0)
   {
     void const* params[] = {&args...};  // NOLINT(modernize-avoid-c-arrays)
@@ -73,24 +68,41 @@ struct [[nodiscard]] kernel {
 };
 
 /**
- * @brief Gets a kernel from an embedded CUDA source file
- * @param name Debug name for the kernel (used for caching and logging)
- * @param source_file_id Identifier for the embedded source file (used to locate the source and for
- * caching)
- * @param header_include_names Names of any additional embedded header files to include during
- * compilation
- * @param headers Contents of any additional embedded header files to include during compilation
- * @param kernel_instance String identifier for the specific kernel instance being requested (used
- * for caching)
+ * @brief Kernel reference that retains shared ownership of its library.
  */
-kernel get_kernel(std::string const& name,
-                  std::string const& source_file_id,
-                  std::span<char const* const> header_include_names,
-                  std::span<char const* const> headers,
-                  std::string const& kernel_instance);
+struct [[nodiscard]] kernel : kernel_ref {
+ private:
+  rtcx::library _library;
+
+ public:
+  kernel(rtcx::library lib, rtcx::kernel_ref kernel) : kernel_ref(kernel), _library(std::move(lib))
+  {
+  }
+
+  kernel_ref get() const { return *this; }
+};
 
 /**
- * @brief Gets a kernel fragment from an embedded CUDA source file
+ * @brief Gets a cached LTO fragment compiled from caller-provided CUDA source.
+ *
+ * Filesystem headers and their dependencies must remain unchanged while caches may be reused.
+ *
+ * @param name Translation-unit name used for compilation and logging
+ * @param source_code Null-terminated CUDA source
+ * @param header_include_names Names of additional in-memory headers
+ * @param headers Matching null-terminated header contents
+ * @param include_paths Filesystem header directories, searched before bundled directories
+ * @param use_pch Enable automatic precompiled headers on supported NVRTC versions
+ */
+rtcx::blob get_user_fragment(char const* name,
+                             char const* source_code,
+                             std::span<char const* const> header_include_names,
+                             std::span<char const* const> headers,
+                             std::span<char const* const> include_paths,
+                             bool use_pch);
+
+/**
+ * @brief Gets a cached kernel LTO fragment from an embedded CUDA source file
  * @param name Debug name for the kernel fragment (used for caching and logging)
  * @param source_file_id Identifier for the embedded source file (used to locate the source and for
  * caching)
@@ -106,12 +118,19 @@ rtcx::blob get_kernel_fragment(std::string const& name,
                                std::span<char const* const> headers,
                                std::string const& kernel_instance);
 
+/// @brief Gets a forwarding adapter, or null if the UDF already exports target_symbol.
+rtcx::blob get_udf_adapter(std::string_view symbol,
+                           std::string_view target_symbol,
+                           std::span<std::string const> parameters);
+
 /**
  * @brief Gets a kernel by linking together embedded binary fragments
+ *
+ * The linked module must export the `__cudf_kernel` entry point.
+ *
  * @param name Debug name for the kernel (used for caching and logging)
  * @param file_fragments Paths of the fragments to link together to form the kernel
  * @param memory_fragments Memory fragments to link
- * @param extra_options Additional linking options
  */
 kernel get_lto_linked_kernel(std::string const& name,
                              std::span<rtcx::file_fragment const> file_fragments,

@@ -20,9 +20,9 @@ from rmm.pylibrmm.stream cimport Stream
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
 from rapidsmpf.memory.buffer_resource cimport (
+    AllowOverbooking,
     BufferResource,
     cpp_BufferResource,
-    device_async_resource_ref,
 )
 from rapidsmpf.memory.memory_reservation cimport (
     MemoryReservation,
@@ -47,13 +47,7 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             uint32_t seed,
             stream_ref stream,
             cpp_BufferResource* br,
-        ) except +ex_handler
-
-    cdef size_t cpp_partition_and_pack_cost \
-        "cudf_streaming::partition_and_pack_cost"(
-            const table_view& table,
-            stream_ref stream,
-            device_async_resource_ref temp_mr,
+            AllowOverbooking allow_overbooking,
         ) except +ex_handler
 
     cdef unordered_map[uint32_t, cpp_PackedData] cpp_partition_and_pack_reserved \
@@ -73,13 +67,7 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             const vector[size_type] &splits,
             stream_ref stream,
             cpp_BufferResource* br,
-        ) except +ex_handler
-
-    cdef size_t cpp_split_and_pack_cost \
-        "cudf_streaming::split_and_pack_cost"(
-            const table_view& table,
-            stream_ref stream,
-            device_async_resource_ref temp_mr,
+            AllowOverbooking allow_overbooking,
         ) except +ex_handler
 
     cdef unordered_map[uint32_t, cpp_PackedData] cpp_split_and_pack_reserved \
@@ -89,6 +77,30 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             stream_ref stream,
             cpp_MemoryReservation& reservation,
         ) except +ex_handler
+
+
+cdef extern from * nogil:
+    """
+    namespace {
+    std::size_t cpp_partition_and_pack_cost(
+        cudf::table_view const& table, cuda::stream_ref stream, rapidsmpf::BufferResource& br
+    ) {
+        return cudf_streaming::partition_and_pack_cost(table, stream, br.device_mr());
+    }
+
+    std::size_t cpp_split_and_pack_cost(
+        cudf::table_view const& table, cuda::stream_ref stream, rapidsmpf::BufferResource& br
+    ) {
+        return cudf_streaming::split_and_pack_cost(table, stream, br.device_mr());
+    }
+    }
+    """
+    size_t cpp_partition_and_pack_cost(
+        const table_view& table, stream_ref stream, cpp_BufferResource& br
+    ) except +ex_handler
+    size_t cpp_split_and_pack_cost(
+        const table_view& table, stream_ref stream, cpp_BufferResource& br
+    ) except +ex_handler
 
 
 cpdef size_t partition_and_pack_cost(
@@ -119,12 +131,12 @@ cpdef size_t partition_and_pack_cost(
     --------
     cudf_streaming.partition_utils.partition_and_pack
     """
-    cdef stream_ref _stream = stream_ref(stream.view().value())
+    cdef stream_ref _stream = stream.view()
     cdef cpp_BufferResource* _br = br.ptr()
     cdef table_view tbl = table.view()
     cdef size_t ret
     with nogil:
-        ret = cpp_partition_and_pack_cost(tbl, _stream, deref(_br).device_mr())
+        ret = cpp_partition_and_pack_cost(tbl, _stream, deref(_br))
     return ret
 
 
@@ -134,6 +146,7 @@ cpdef object partition_and_pack(
     int num_partitions,
     Stream stream,
     BufferResource br,
+    uint32_t seed = cpp_DEFAULT_HASH_SEED,
     MemoryReservation reservation=None,
 ):
     """
@@ -151,6 +164,8 @@ cpdef object partition_and_pack(
         The CUDA stream used for memory operations.
     br
         Buffer resource for memory allocations.
+    seed
+        Optional seed for the hash function.
     reservation
         Device memory reservation covering :func:`partition_and_pack_cost`. It is
         consumed as the allocations land, leaving it empty on return. If not given,
@@ -177,7 +192,7 @@ cpdef object partition_and_pack(
     pylibcudf.contiguous_split.pack
     cudf_streaming.partition_utils.split_and_pack
     """
-    cdef stream_ref _stream = stream_ref(stream.view().value())
+    cdef stream_ref _stream = stream.view()
     cdef cpp_BufferResource* _br = br.ptr()
     cdef vector[size_type] _columns_to_hash = tuple(columns_to_hash)
     cdef unordered_map[uint32_t, cpp_PackedData] _ret
@@ -192,9 +207,10 @@ cpdef object partition_and_pack(
                 _columns_to_hash,
                 num_partitions,
                 cpp_HASH_MURMUR3,
-                cpp_DEFAULT_HASH_SEED,
+                seed,
                 _stream,
                 _br,
+                AllowOverbooking.YES,
             )
         else:
             _ret = cpp_partition_and_pack_reserved(
@@ -202,7 +218,7 @@ cpdef object partition_and_pack(
                 _columns_to_hash,
                 num_partitions,
                 cpp_HASH_MURMUR3,
-                cpp_DEFAULT_HASH_SEED,
+                seed,
                 _stream,
                 deref(_reservation),
             )
@@ -244,12 +260,12 @@ cpdef size_t split_and_pack_cost(
     --------
     cudf_streaming.partition_utils.split_and_pack
     """
-    cdef stream_ref _stream = stream_ref(stream.view().value())
+    cdef stream_ref _stream = stream.view()
     cdef cpp_BufferResource* _br = br.ptr()
     cdef table_view tbl = table.view()
     cdef size_t ret
     with nogil:
-        ret = cpp_split_and_pack_cost(tbl, _stream, deref(_br).device_mr())
+        ret = cpp_split_and_pack_cost(tbl, _stream, deref(_br))
     return ret
 
 
@@ -299,7 +315,7 @@ cpdef object split_and_pack(
     pylibcudf.copying.split
     cudf_streaming.partition_utils.partition_and_pack
     """
-    cdef stream_ref _stream = stream_ref(stream.view().value())
+    cdef stream_ref _stream = stream.view()
     cdef cpp_BufferResource* _br = br.ptr()
     cdef vector[size_type] _splits = tuple(splits)
     cdef unordered_map[uint32_t, cpp_PackedData] _ret
@@ -314,6 +330,7 @@ cpdef object split_and_pack(
                 _splits,
                 _stream,
                 _br,
+                AllowOverbooking.YES,
             )
         else:
             _ret = cpp_split_and_pack_reserved(
@@ -349,6 +366,7 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             vector[cpp_PackedData] partition,
             stream_ref stream,
             cpp_BufferResource* br,
+            AllowOverbooking allow_overbooking,
         ) except +ex_handler
 
     cdef size_t cpp_unpack_and_concat_cost \
@@ -463,7 +481,7 @@ cpdef object unpack_and_concat(
     cudf_streaming.partition_utils.unpack_and_concat_cost
     cudf_streaming.partition_utils.partition_and_pack
     """
-    cdef stream_ref _stream = stream_ref(stream.view().value())
+    cdef stream_ref _stream = stream.view()
     cdef cpp_BufferResource* _br = br.ptr()
     cdef vector[cpp_PackedData] _partitions = _partitions_py_to_cpp(partitions)
     cdef unique_ptr[cpp_table] _ret
@@ -476,6 +494,7 @@ cpdef object unpack_and_concat(
                 move(_partitions),
                 _stream,
                 _br,
+                AllowOverbooking.YES,
             )
         else:
             _ret = cpp_unpack_and_concat_reserved(
@@ -550,7 +569,7 @@ cpdef object packed_data_from_cudf_packed_columns(
     """
     if packed_columns is None or stream is None or br is None:
         raise TypeError("Arguments must not be None")
-    cdef stream_ref _stream = stream_ref(stream.view().value())
+    cdef stream_ref _stream = stream.view()
     cdef cpp_BufferResource* _br = br.ptr()
     cdef PackedData ret = PackedData.__new__(PackedData)
     with nogil:

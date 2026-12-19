@@ -62,7 +62,15 @@ public final class ColumnVector extends ColumnView {
    *                      owned by this instance.
    */
   public ColumnVector(long nativePointer) {
-    super(new OffHeapState(nativePointer));
+    this(nativePointer, Cuda.DEFAULT_STREAM);
+  }
+
+  /**
+   * Like {@link #ColumnVector(long)}, but checks for non-empty nulls on {@code stream}, the stream
+   * the column was produced on.
+   */
+  ColumnVector(long nativePointer, Cuda.Stream stream) {
+    super(new OffHeapState(nativePointer), stream);
     assert nativePointer != 0;
     MemoryCleaner.register(this, offHeap);
     this.refCount = 0;
@@ -791,16 +799,22 @@ public final class ColumnVector extends ColumnView {
    * Double.POSITIVE_INFINITY => "Inf" instead of "INFINITY"
    * Double.NEGATIVE_INFINITY => "-Inf" instead of "-INFINITY"
    *
+   * If {@code type} is this column's type and {@code mr} is {@link MemoryResources#CURRENT}, this
+   * column is returned with its reference count incremented. With any other {@code mr}, the result
+   * is a copy allocated from its output resource.
+   *
    * @param type type of the resulting ColumnVector
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
    * @return A new vector allocated on the GPU
    */
   @Override
-  public ColumnVector castTo(DType type) {
-    if (this.type.equals(type)) {
+  public ColumnVector castTo(DType type, Cuda.Stream stream, MemoryResources mr) {
+    if (this.type.equals(type) && mr == MemoryResources.CURRENT) {
       // Optimization
       return incRefCount();
     }
-    return super.castTo(type);
+    return super.castTo(type, stream, mr);
   }
 
   /////////////////////////////////////////////////////////////////////////////
@@ -1724,6 +1738,10 @@ public final class ColumnVector extends ColumnView {
   }
 
   static ColumnVector[] getColumnVectorsFromPointers(long[] nativeHandles) {
+    return getColumnVectorsFromPointers(nativeHandles, Cuda.DEFAULT_STREAM);
+  }
+
+  static ColumnVector[] getColumnVectorsFromPointers(long[] nativeHandles, Cuda.Stream stream) {
     ColumnVector[] columns = new ColumnVector[nativeHandles.length];
     try {
       for (int i = 0; i < nativeHandles.length; i++) {
@@ -1731,7 +1749,7 @@ public final class ColumnVector extends ColumnView {
         // setting address to zero, so we don't clean it in case of an exception as it
         // will be cleaned up by the constructor
         nativeHandles[i] = 0;
-        columns[i] = new ColumnVector(nativeHandle);
+        columns[i] = new ColumnVector(nativeHandle, stream);
       }
       return columns;
     } catch (Throwable t) {

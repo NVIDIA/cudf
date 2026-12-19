@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2023, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -18,8 +18,12 @@ package ai.rapids.cudf;
  */
 public class AssertEmptyNulls {
   public static void assertNullsAreEmpty(ColumnView cv) {
+    assertNullsAreEmpty(cv, Cuda.DEFAULT_STREAM);
+  }
+
+  static void assertNullsAreEmpty(ColumnView cv, Cuda.Stream stream) {
     if (cv.type.isNestedType() || cv.type.hasOffsets()) {
-      assert !cv.hasNonEmptyNulls() : "Column has non-empty nulls";
+      assert !cv.hasNonEmptyNulls(stream) : "Column has non-empty nulls";
     }
   }
 }

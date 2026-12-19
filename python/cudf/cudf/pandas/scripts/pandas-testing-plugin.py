@@ -1701,7 +1701,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/numeric/test_indexing.py::TestGetIndexer::test_get_indexer_nearest_decreasing[nearest-expected2]": "AssertionError: numpy array are different",
     "tests/indexes/numeric/test_indexing.py::TestGetIndexer::test_get_indexer_nearest_decreasing[pad-expected0]": "AssertionError: numpy array are different",
     "tests/indexes/numeric/test_indexing.py::TestGetIndexer::test_get_indexer_nearest_error": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/indexes/numeric/test_indexing.py::TestGetIndexer::test_get_indexer_numeric_index_boolean_target[get_indexer-range]": "TODO: Add a reason for failure",
     "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_equals_numeric": "TODO: Add a reason for failure",
     "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_type_coercion_fail[int16]": "TODO: Add a reason for failure",
     "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_type_coercion_fail[int32]": "TODO: Add a reason for failure",

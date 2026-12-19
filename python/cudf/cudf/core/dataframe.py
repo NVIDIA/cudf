@@ -53,6 +53,10 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._internals.affixes import (
+    _add_affix_to_columns,
+    _add_affix_to_index,
+)
 from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
@@ -4538,18 +4542,38 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
     @_performance_tracking
     def add_prefix(self, prefix, axis=None):
-        if axis is not None:
-            raise NotImplementedError("axis is currently not implemented.")
+        if axis is None or axis in (1, "columns"):
+            axis = 1
+        elif axis == "rows":
+            axis = 0
+        else:
+            axis = self._get_axis_from_axis_arg(axis)
+
         out = self.copy(deep=False)
-        out.columns = [prefix + col_name for col_name in self._column_names]
+        if axis == 0:
+            out.index = _add_affix_to_index(self.index, prefix, prefix=True)
+        else:
+            out.columns = _add_affix_to_columns(
+                self._data.to_pandas_index, prefix, prefix=True
+            )
         return out
 
     @_performance_tracking
     def add_suffix(self, suffix, axis=None):
-        if axis is not None:
-            raise NotImplementedError("axis is currently not implemented.")
+        if axis is None or axis in (1, "columns"):
+            axis = 1
+        elif axis == "rows":
+            axis = 0
+        else:
+            axis = self._get_axis_from_axis_arg(axis)
+
         out = self.copy(deep=False)
-        out.columns = [col_name + suffix for col_name in self._column_names]
+        if axis == 0:
+            out.index = _add_affix_to_index(self.index, suffix, prefix=False)
+        else:
+            out.columns = _add_affix_to_columns(
+                self._data.to_pandas_index, suffix, prefix=False
+            )
         return out
 
     @_performance_tracking

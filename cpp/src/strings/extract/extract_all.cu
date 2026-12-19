@@ -52,12 +52,13 @@ struct extract_fn {
 
     auto const groups    = d_prog.group_counts();
     auto d_output        = d_indices + d_offsets[idx];
+    auto const max_out   = d_offsets[idx + 1] - d_offsets[idx];  // guards invalid UTF-8
     size_type output_idx = 0;
 
     auto itr = d_str.begin();
 
     // this loop must find the same matches as count_fn in count_matches.cu
-    while (itr.position() <= nchars) {
+    while (itr.position() <= nchars && output_idx + groups <= max_out) {
       // first, match the regex
       auto const match = d_prog.find(prog_idx, d_str, itr);
       if (!match) { break; }
@@ -80,6 +81,10 @@ struct extract_fn {
       // +1 if the match was empty so the search always advances
       itr += (match->second - itr.position()) + (match->first == match->second);
       output_idx += groups;
+    }
+    // only for invalid UTF-8 data: fill any slots this loop did not find matches for
+    while (output_idx < max_out) {
+      d_output[output_idx++] = string_index_pair{nullptr, 0};
     }
   }
 };

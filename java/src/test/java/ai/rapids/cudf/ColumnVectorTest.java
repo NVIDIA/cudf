@@ -112,6 +112,40 @@ public class ColumnVectorTest extends CudfTestBase {
   }
 
   @Test
+  void getColumnVectorsFromPointersFreesEveryColumnOnFailure() {
+    try (ColumnVector a = ColumnVector.fromInts(1, 2, 3);
+         ColumnVector b = ColumnVector.fromStrings("x", "y")) {
+      long before = Rmm.getTotalBytesAllocated();
+      // The zero handle makes wrapping fail with every other column still raw (first), with
+      // columns on both sides (middle), and with every other column already wrapped (last).
+      for (int zero = 0; zero < 3; zero++) {
+        long[] handles = new long[3];
+        try {
+          for (int i = 0; i < handles.length; i++) {
+            if (i != zero) {
+              handles[i] = ColumnView.copyColumnViewToCV((i % 2 == 0 ? a : b).getNativeView());
+            }
+          }
+          assertTrue(Rmm.getTotalBytesAllocated() > before);
+          NullPointerException thrown = assertThrows(NullPointerException.class,
+              () -> ColumnVector.getColumnVectorsFromPointers(handles));
+          // The cleanup succeeded, so nothing is suppressed and the original error is kept.
+          assertEquals(0, thrown.getSuppressed().length, "zero at " + zero);
+          assertEquals(before, Rmm.getTotalBytesAllocated(), "zero at " + zero);
+          assertArrayEquals(new long[handles.length], handles, "zero at " + zero);
+        } finally {
+          // Only reached with non-zero handles if an assertion above failed.
+          for (long handle : handles) {
+            if (handle != 0) {
+              ColumnVector.deleteCudfColumn(handle);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test
   void testTransformVectorStringOutputUserDataScratch() {
     try (ColumnVector cv = digitsInput();
          ColumnVector result = transformWithUserDataScratch(cv,

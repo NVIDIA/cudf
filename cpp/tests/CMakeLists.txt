@@ -193,21 +193,7 @@ target_link_libraries(ROARING_BITMAP_TEST PRIVATE roaring roaring_definitions)
 target_link_libraries(STREAM_ROARING_BITMAP_TEST PRIVATE roaring roaring_definitions)
 
 # ##################################################################################################
-# * reduction UDF test fragments -------------------------------------------------------------------
-rtcx_add_embed(cudf_reduce_test_embed)
-add_fragment(cudf_reduce_test_embed FRAGMENT fragment SOURCE reductions/udfs/udf.cu)
-rtcx_embed_blob(
-  cudf_reduce_test_embed FILE "${CMAKE_CURRENT_SOURCE_DIR}/reductions/udfs/udf.cu" DEST
-  cudf/src/reductions/udfs/udf.cu ID udf_cuda
-)
-rtcx_embed(
-  cudf_reduce_test_embed COMPRESSION none OUTPUT_DIRECTORY
-  "${CMAKE_CURRENT_BINARY_DIR}/reduce_lto_embed"
-)
-
-# ##################################################################################################
 # * UDF fragments ----------------------------------------------------------------------------------
->>>>>>> lto-udfs
 rtcx_add_embed(cudf_test_fragments)
 
 add_fragment(cudf_test_fragments FRAGMENT udfs_lto_ir SOURCE fragments/udfs.cu)

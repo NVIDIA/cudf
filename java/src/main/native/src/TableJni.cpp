@@ -1298,7 +1298,10 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Table_sortOrder(JNIEnv* env,
     if (num_columns == 0) {
       auto const input_table = reinterpret_cast<cudf::table_view const*>(j_input_table);
       return release_as_jlong(
-        cudf::sequence(input_table->num_rows(), cudf::numeric_scalar<cudf::size_type>(0)));
+        cudf::sequence(input_table->num_rows(),
+                       cudf::numeric_scalar<cudf::size_type>(0, true, stream, mr.as_temporary()),
+                       stream,
+                       mr));
     }
 
     std::vector<cudf::column_view> sort_keys = n_sort_keys_columns.get_dereferenced();
@@ -1356,8 +1359,8 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_orderBy(JNIEnv* env,
     // Without sort keys all rows compare equal, so any order is sorted. Keep the input order.
     // cudf::sorted_order would return an empty gather map instead, which drops every row.
     if (num_columns == 0) {
-      return convert_table_with_row_count_for_return(env,
-                                                     std::make_unique<cudf::table>(*input_table));
+      return convert_table_with_row_count_for_return(
+        env, std::make_unique<cudf::table>(*input_table, stream, mr));
     }
 
     std::vector<cudf::column_view> sort_keys = n_sort_keys_columns.get_dereferenced();

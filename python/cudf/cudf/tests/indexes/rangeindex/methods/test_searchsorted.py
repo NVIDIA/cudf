@@ -1,8 +1,76 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from bisect import bisect_left, bisect_right
+
+import numpy as np
+import pandas as pd
+import pytest
 
 import cudf
+from cudf.testing import assert_eq
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_searchsorted(side):
+    index = pd.RangeIndex(1, 8, 2)
+    values = [-2, 0, 1, 3, 8]
+    expected = index.searchsorted(values, side=side)
+    actual = cudf.from_pandas(index)
+    assert_eq(expected, actual.searchsorted(values, side=side))
+    assert_eq(expected, actual.searchsorted(values=values, side=side))
+    assert_eq(expected, actual.searchsorted(values, side=side, sorter=None))
+    assert_eq(expected, actual.searchsorted(values, side, None))
+    assert_eq(expected, actual.searchsorted(values, side, None, True))
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize(
+    "start, value",
+    [(1, 1.5), (1, 3.0), (2**53 + 1, float(2**53))],
+)
+def test_searchsorted_float(side, ascending, start, value):
+    index = pd.RangeIndex(start, start + 4)
+    expected = index.searchsorted(value, side=side)
+    if not ascending:
+        index = index[::-1]
+        side = "right" if side == "left" else "left"
+        expected = len(index) - expected
+    actual = cudf.from_pandas(index)
+    position = actual.searchsorted(value, side=side, ascending=ascending)
+    assert isinstance(position, (int, np.integer))
+    assert position == expected
+    assert (
+        actual.searchsorted(value, side, None, ascending, "first") == expected
+    )
+    assert actual.searchsorted(value, side, ascending, "first") == expected
+    assert "_column" not in vars(actual)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize("na_position", ["first", "last"])
+def test_searchsorted_nan(side, ascending, na_position):
+    index = cudf.RangeIndex(1, 5) if ascending else cudf.RangeIndex(4, 0, -1)
+    expected = 0 if na_position == "first" else len(index)
+    assert (
+        index.searchsorted(
+            np.nan, side=side, ascending=ascending, na_position=na_position
+        )
+        == expected
+    )
+    assert "_column" not in vars(index)
+
+
+def test_searchsorted_preserves_large_labels():
+    index = pd.RangeIndex(0, 2**33, 2**32)
+    values = [0, 2**32]
+    with cudf.option_context("default_integer_bitwidth", 32):
+        actual = cudf.from_pandas(index)
+        expected = index.searchsorted(values)
+        assert_eq(expected, actual.searchsorted(values))
+        assert_eq(expected, actual.searchsorted(iter(values)))
 
 
 def test_index_rangeindex_searchsorted():
@@ -11,3 +79,34 @@ def test_index_rangeindex_searchsorted():
     for i in range(len(ridx)):
         assert i == ridx.searchsorted(ridx[i], side="left")
         assert i + 1 == ridx.searchsorted(ridx[i], side="right")
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize("extra", [[], [-1], [-(2**64), 2**64]])
+def test_searchsorted_wide_python_integers(side, ascending, extra):
+    start = 2**53
+    index = cudf.RangeIndex(start, start + 3)
+    if not ascending:
+        index = index[::-1]
+    labels = [start, start + 1, 2**63, *extra]
+    # Avoid NumPy's promotion of mixed signed and unsigned keys to float64.
+    search = bisect_left if (side == "left") == ascending else bisect_right
+    expected = np.array(
+        [search(range(start, start + 3), key) for key in labels]
+    )
+    if not ascending:
+        expected = len(index) - expected
+    assert_eq(
+        expected,
+        index.searchsorted(iter(labels), side=side, ascending=ascending),
+    )
+    assert_eq(
+        np.append(expected, 0),
+        index.searchsorted(
+            [*labels, None],
+            side=side,
+            ascending=ascending,
+            na_position="first",
+        ),
+    )

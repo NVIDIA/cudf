@@ -7,9 +7,10 @@ import datetime
 import itertools
 import operator
 import warnings
+from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Hashable, MutableMapping
-from functools import cache, cached_property
+from collections.abc import Hashable, Iterator, MutableMapping
+from functools import cache, cached_property, wraps
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import cupy
@@ -23,6 +24,7 @@ import pylibcudf as plc
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
+    infer_dtype,
     is_float,
     is_hashable,
     is_integer,
@@ -142,6 +144,17 @@ def _join_label(
     return f"__{side}_{pos}"
 
 
+def _accept_legacy_range_searchsorted_args(func):
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
+        # RangeIndex accepted ascending immediately after side, without sorter.
+        if len(args) > 2 and isinstance(args[2], (bool, np.bool_)):
+            args = (*args[:2], kwargs.pop("sorter", None), *args[2:])
+        return func(self, *args, **kwargs)
+
+    return wrapper
+
+
 def _lexsorted_equal_range(
     idx: Index | MultiIndex,
     keys: list[ColumnBase],
@@ -181,6 +194,21 @@ def _lexsorted_equal_range(
     upper_bound = plc.copying.get_element(plc_upper_bound, 0).to_py()
 
     return cast("int", lower_bound), cast("int", upper_bound), sort_inds
+
+
+def _normalize_range_index_target(target):
+    # Preserve integer labels before as_column can narrow them to int32
+    # or convert them to float64 when a missing value is present.
+    if isinstance(target, Iterator):
+        target = list(target)
+    if isinstance(target, (list, tuple)) and infer_dtype(target) == "integer":
+        try:
+            target = pa.array(target, type=pa.int64(), from_pandas=True)
+        except OverflowError:
+            # Keep the Python integers exact. A common floating-point
+            # dtype for signed and unsigned labels would lose precision.
+            return target, True
+    return target, False
 
 
 def _index_from_data(data: MutableMapping, name: Any = no_default):
@@ -2799,10 +2827,18 @@ class RangeIndex(Index):
         `dtype` of the range of values in RangeIndex.
 
         By default the dtype is 64 bit signed integer. This is configurable
-        via `default_integer_bitwidth` as 32 bit in `cudf.options`
+        via `default_integer_bitwidth` as 32 bit in `cudf.options` when all
+        labels fit in 32 bits.
         """
-        dtype: np.dtype = np.dtype(np.int64)
-        return _maybe_convert_to_default_type(dtype)
+        dtype = _maybe_convert_to_default_type(np.dtype(np.int64))
+        if dtype == np.dtype(np.int32) and self._range:
+            limits = np.iinfo(np.int32)
+            if not all(
+                limits.min <= value <= limits.max
+                for value in (self.start, self._range[-1])
+            ):
+                return np.dtype(np.int64)
+        return dtype
 
     @property
     def _dtypes(self) -> Generator[tuple[Hashable, np.dtype], None, None]:
@@ -3289,29 +3325,68 @@ class RangeIndex(Index):
             return cupy.arange(len(self))
 
     @_performance_tracking
+    @_accept_legacy_range_searchsorted_args
     def searchsorted(
         self,
-        value: int,
+        value=no_default,
         side: Literal["left", "right"] = "left",
+        sorter=None,
         ascending: bool = True,
         na_position: Literal["first", "last"] = "last",
+        *,
+        values=no_default,
     ):
+        if (value is no_default) == (values is no_default):
+            raise TypeError("Specify exactly one of 'value' or 'values'")
+        if value is no_default:
+            value = values
+        if sorter is not None:
+            raise NotImplementedError("sorter is currently not supported.")
         assert (len(self) <= 1) or (ascending == (self.step > 0)), (
             "Invalid ascending flag"
         )
         if side not in {"left", "right"}:
             raise ValueError("side must be 'left' or 'right'")
-        ri = self._range
-        if flip := (ri.step < 0):
-            ri = ri[::-1]
-            shift = int(side == "right")
-        else:
-            shift = int(side == "left")
+        if na_position not in {"first", "last"}:
+            raise ValueError(f"invalid na_position: {na_position}")
 
-        offset = (value - ri.start - shift) // ri.step + 1
-        if flip:
-            offset = len(ri) - offset
-        return max(min(len(ri), offset), 0)
+        ri = self._range if self.step > 0 else self._range[::-1]
+        left = (side == "left") == ascending
+
+        def integer_position(key):
+            offset = (int(key) - ri.start - int(left)) // ri.step + 1
+            offset = max(min(len(ri), offset), 0)
+            return offset if ascending else len(ri) - offset
+
+        if is_integer(value):
+            return integer_position(value)
+        if is_float(value):
+            if np.isnan(value):
+                # Match a null search key in either sort order.
+                return 0 if na_position == "first" else len(ri)
+            # Compare in NumPy's common dtype so rounded labels tie as in pandas.
+            search = bisect_left if left else bisect_right
+            cast = np.promote_types(np.int64, type(value)).type
+            offset = search(ri, value, key=cast)
+            return offset if ascending else len(ri) - offset
+        value, wide = _normalize_range_index_target(value)
+        if wide:
+            # Comparing a uint64 array with the signed range via a common
+            # dtype would round distinct integers above 2**53.
+            null_position = 0 if na_position == "first" else len(ri)
+            return cupy.asarray(
+                [
+                    integer_position(key) if is_integer(key) else null_position
+                    for key in value
+                ],
+                dtype=np.int64,
+            )
+        return super().searchsorted(
+            value,
+            side=side,
+            ascending=ascending,
+            na_position=na_position,
+        )
 
     @_performance_tracking
     def _factorize(

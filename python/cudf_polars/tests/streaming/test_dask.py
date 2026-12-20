@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from types import SimpleNamespace
@@ -148,6 +149,38 @@ def test_from_options_creates_engine(dask_client: distributed.Client) -> None:
 def test_run(dask_engine: DaskEngine) -> None:
     result = dask_engine._run(os.getpid)
     assert len(set(result)) == dask_engine.nranks
+
+
+def test_query_after_failure_on_one_rank() -> None:
+    """A query that fails on one rank must not fail the following queries."""
+    # https://github.com/NVIDIA/cudf/issues/21960
+
+    def abort(*, uid: str, dask_worker: distributed.Worker) -> None:
+        # What a failed operation leaves behind on its rank.
+        getattr(dask_worker, f"_cudf_polars_mp_context_{uid}").comm.abort("failure")
+
+    q = pl.LazyFrame({"a": [1, 2, 1, 3], "b": [1, 2, 3, 4]}).group_by("a").sum()
+    with (
+        distributed.LocalCluster(
+            n_workers=2,
+            threads_per_worker=1,
+            dashboard_address=None,
+            silence_logs=logging.WARNING,
+        ) as cluster,
+        distributed.Client(cluster) as client,
+        DaskEngine.from_options(
+            StreamingOptions(raise_on_fail=True, allow_gpu_sharing=True),
+            dask_client=client,
+        ) as engine,
+    ):
+        uid = engine._dask_ctx.rapidsmpf_id
+        client.run(
+            functools.partial(abort, uid=uid),
+            workers=[next(iter(client.scheduler_info(n_workers=-1)["workers"]))],
+        )
+        with pytest.raises(Exception, match="communicator aborted"):
+            q.collect(engine=engine)
+        assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
 @pytest.fixture(scope="module")

@@ -37,15 +37,13 @@ template <bool NullAware,
           typename FilterInputs,
           typename State,
           typename Filter,
-          typename Update,
-          typename... Context>
+          typename Update>
 __device__ errc update_row(State& state,
                            column_device_view_core const* inputs,
                            column_device_view_core const* filter_inputs,
                            size_type row,
                            Filter&& filter,
-                           Update&& update,
-                           Context... context)
+                           Update&& update)
 {
   if constexpr (!NullAware) {
     if (Inputs::any([&]<typename A> { return A::is_null(inputs, row); })) { return errc::SUCCESS; }
@@ -57,7 +55,7 @@ __device__ errc update_row(State& state,
 
   bool selected     = false;
   auto filter_error = FilterInputs::map([&]<typename... A> {
-    return filter(context..., &selected, A::template get<NullAware>(filter_inputs, row)...);
+    return filter(&selected, A::template get<NullAware>(filter_inputs, row)...);
   });
 
   if (!selected || filter_error != errc::SUCCESS) { return filter_error; }
@@ -65,19 +63,19 @@ __device__ errc update_row(State& state,
   return Inputs::map([&]<typename... A> {
     return cuda::std::apply(
       [&](auto&... fields) {
-        return update(context..., &fields..., A::template get<NullAware>(inputs, row)...);
+        return update(&fields..., A::template get<NullAware>(inputs, row)...);
       },
       state);
   });
 }
 
-template <typename State, typename Merge, typename... Context>
-__device__ errc merge(State& a, State const& b, Merge&& fn, Context&&... context)
+template <typename State, typename Merge>
+__device__ errc merge(State& a, State const& b, Merge&& fn)
 {
   return cuda::std::apply(
     [&](auto&... targets) {
       return cuda::std::apply(
-        [&](auto const&... sources) { return fn(context..., &targets..., sources...); }, b);
+        [&](auto const&... sources) { return fn(&targets..., sources...); }, b);
     },
     a);
 }
@@ -123,18 +121,17 @@ __device__ State block_combine(State local, Merge&& merge)
   return local;
 }
 
-template <bool NullAware, typename Outputs, typename State, typename Finalize, typename... Context>
+template <bool NullAware, typename Outputs, typename State, typename Finalize>
 __device__ errc finalize(State const& state,
                          mutable_column_device_view_core const* __restrict__ outputs,
-                         Finalize&& finalize,
-                         Context&&... context)
+                         Finalize&& finalize)
 {
   return Outputs::map([&]<typename... A> {
     auto values = cuda::std::tuple{A::template get_output_arg<NullAware>(outputs, 0)...};
 
     auto err = cuda::std::apply(
       [&](auto const&... fields) {
-        return finalize(context..., &cuda::std::get<A::index>(values)..., fields...);
+        return finalize(&cuda::std::get<A::index>(values)..., fields...);
       },
       state);
 

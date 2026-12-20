@@ -1236,6 +1236,8 @@ TEST_F(FromArrowHostDeviceTest, SlicedBitBuffersStayInBounds)
       }
       upstream.deallocate(stream, ptr, bytes + guard_size, alignment);
     }};
+  // Guard the temporary buffers the import copies into, not only the returned column.
+  auto const guarded_ref = cuda::mr::device_resource_ref{guarded};
 
   for (int64_t length : {1, 31, 32, 33, 510, 511, 512, 513}) {
     for (int64_t offset : {0, 1, 3, 7, 9}) {
@@ -1281,7 +1283,7 @@ TEST_F(FromArrowHostDeviceTest, SlicedBitBuffersStayInBounds)
           auto got = cudf::from_arrow_host_column(schema.get(),
                                                   &input,
                                                   cudf::get_default_stream(),
-                                                  cuda::mr::device_resource_ref{guarded});
+                                                  cudf::memory_resources{guarded_ref, guarded_ref});
           EXPECT_EQ(got->null_count(), nulls);
           CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
             boolean ? cudf::column_view{expected_bool_col} : cudf::column_view{expected_int_col},

@@ -24,13 +24,17 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
+#include <rmm/mr/callback_memory_resource.hpp>
+
 #include <cuda/iterator>
 #include <cuda/std/type_traits>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <string>
 #include <vector>
 
 namespace {
@@ -1185,6 +1189,108 @@ TEST_F(FromArrowHostDeviceTest, StringViewType)
   auto sliced_expected =
     cudf::test::strings_column_wrapper(data.begin() + 2, data.begin() + 4, validity.begin() + 2);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(sliced_result->view(), sliced_expected);
+}
+
+namespace {
+// Bit-packed bytes holding `bits` bits, bit i set when `set(i)`.
+template <typename Predicate>
+std::vector<uint8_t> packed_bits(int64_t bits, Predicate set)
+{
+  std::vector<uint8_t> bytes((bits + 7) / 8, 0);
+  for (int64_t i = 0; i < bits; ++i) {
+    if (set(i)) { bytes[i / 8] |= static_cast<uint8_t>(1u << (i % 8)); }
+  }
+  return bytes;
+}
+
+bool packed_bit(std::vector<uint8_t> const& bytes, int64_t i)
+{
+  return (bytes[i / 8] >> (i % 8)) & 1;
+}
+}  // namespace
+
+// A host array whose offset is not a multiple of 8 copies `ceil((offset % 8 + length) / 8)` bytes
+// of validity and BOOL8 data. Every allocation here is followed by a guard region that is checked
+// when the allocation is freed, so a copy past the end of an allocation fails the test.
+TEST_F(FromArrowHostDeviceTest, SlicedBitBuffersStayInBounds)
+{
+  constexpr std::size_t guard_size = 256;
+  constexpr uint8_t guard_byte     = 0xA5;
+  auto upstream                    = cudf::get_current_device_resource_ref();
+  int guard_violations             = 0;
+  rmm::mr::callback_memory_resource guarded{
+    [upstream](cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void*) mutable {
+      auto* ptr = upstream.allocate(stream, bytes + guard_size, alignment);
+      CUDF_CUDA_TRY(
+        cudaMemsetAsync(static_cast<uint8_t*>(ptr) + bytes, guard_byte, guard_size, stream.get()));
+      return ptr;
+    },
+    [upstream, &guard_violations](
+      cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void*) mutable {
+      std::array<uint8_t, guard_size> guard{};
+      stream.sync();
+      CUDF_CUDA_TRY(cudaMemcpy(
+        guard.data(), static_cast<uint8_t*>(ptr) + bytes, guard_size, cudaMemcpyDeviceToHost));
+      if (std::any_of(guard.begin(), guard.end(), [](auto b) { return b != guard_byte; })) {
+        ++guard_violations;
+      }
+      upstream.deallocate(stream, ptr, bytes + guard_size, alignment);
+    }};
+
+  for (int64_t length : {1, 31, 32, 33, 510, 511, 512, 513}) {
+    for (int64_t offset : {0, 1, 3, 7, 9}) {
+      SCOPED_TRACE("length " + std::to_string(length) + " offset " + std::to_string(offset));
+      auto const bits  = length + offset;
+      auto const valid = packed_bits(bits, [](int64_t i) { return i % 5 != 2; });
+      auto const value = packed_bits(bits, [](int64_t i) { return i % 3 == 1; });
+      std::vector<int32_t> ints(bits);
+      std::iota(ints.begin(), ints.end(), 0);
+      int64_t nulls = 0;
+      for (int64_t i = offset; i < bits; ++i) {
+        nulls += !packed_bit(valid, i);
+      }
+
+      std::vector<bool> expected_bools(length);
+      std::vector<bool> expected_valid(length);
+      for (int64_t i = 0; i < length; ++i) {
+        expected_bools[i] = packed_bit(value, i + offset);
+        expected_valid[i] = packed_bit(valid, i + offset);
+      }
+      auto const expected_bool_col = cudf::test::fixed_width_column_wrapper<bool>(
+        expected_bools.begin(), expected_bools.end(), expected_valid.begin());
+      auto const expected_int_col = cudf::test::fixed_width_column_wrapper<int32_t>(
+        ints.begin() + offset, ints.end(), expected_valid.begin());
+
+      for (bool boolean : {true, false}) {
+        nanoarrow::UniqueSchema schema;
+        NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(
+          schema.get(), boolean ? NANOARROW_TYPE_BOOL : NANOARROW_TYPE_INT32));
+        std::array<void const*, 2> buffers{
+          valid.data(),
+          boolean ? static_cast<void const*>(value.data()) : static_cast<void const*>(ints.data())};
+        ArrowDeviceArray input{};
+        input.array.length     = length;
+        input.array.offset     = offset;
+        input.array.null_count = nulls;
+        input.array.n_buffers  = 2;
+        input.array.buffers    = buffers.data();
+        input.array.release    = [](ArrowArray* array) { array->release = nullptr; };
+        input.device_id        = -1;
+        input.device_type      = ARROW_DEVICE_CPU;
+        {
+          auto got = cudf::from_arrow_host_column(schema.get(),
+                                                  &input,
+                                                  cudf::get_default_stream(),
+                                                  cuda::mr::device_resource_ref{guarded});
+          EXPECT_EQ(got->null_count(), nulls);
+          CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+            boolean ? cudf::column_view{expected_bool_col} : cudf::column_view{expected_int_col},
+            got->view());
+        }
+      }
+    }
+  }
+  EXPECT_EQ(guard_violations, 0);
 }
 
 struct FromArrowHostDeviceTestSlice

@@ -8,6 +8,7 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -379,14 +380,20 @@ cuda::device_buffer<cudf::bitmask_type> copy_bitmask(bitmask_type const* mask,
   auto dest_mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
   auto num_words = bitmask_allocation_size_words(end_bit - begin_bit);
   if ((mask == nullptr) || (num_words == 0)) { return dest_mask; }
+  auto const number_of_mask_words = num_bitmask_words(end_bit - begin_bit);
+  dest_mask =
+    cudf::create_null_mask(end_bit - begin_bit, cudf::mask_state::UNINITIALIZED, stream, mr);
+  // Producers initialize logical mask words, not arbitrary allocation padding.
+  if (dest_mask.size() > static_cast<std::size_t>(number_of_mask_words)) {
+    CUDF_CUDA_TRY(cudaMemsetAsync(dest_mask.data() + number_of_mask_words,
+                                  0,
+                                  (dest_mask.size() - number_of_mask_words) * sizeof(bitmask_type),
+                                  stream.get()));
+  }
   if (begin_bit == 0) {
-    auto env  = cuda::std::execution::prop{cuda::allocation_alignment, alignof(bitmask_type)};
-    dest_mask = cuda::device_buffer<cudf::bitmask_type>{
-      stream, mr.get_output_mr(), mask, mask + num_words, env};
+    CUDF_CUDA_TRY(detail::memcpy_async(
+      dest_mask.data(), mask, number_of_mask_words * sizeof(bitmask_type), stream));
   } else {
-    auto number_of_mask_words = num_bitmask_words(end_bit - begin_bit);
-    dest_mask =
-      cudf::create_null_mask(end_bit - begin_bit, cudf::mask_state::UNINITIALIZED, stream, mr);
     cudf::detail::grid_1d config(number_of_mask_words, 256);
     copy_offset_bitmask<<<config.num_blocks, config.num_threads_per_block, 0, stream.get()>>>(
       dest_mask.data(), mask, begin_bit, end_bit, number_of_mask_words);

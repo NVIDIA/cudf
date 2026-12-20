@@ -26,6 +26,7 @@
 #include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
@@ -40,6 +41,7 @@
 #include <thrust/binary_search.h>
 #include <thrust/for_each.h>
 #include <thrust/gather.h>
+#include <thrust/transform.h>
 
 #include <nanoarrow/nanoarrow.h>
 #include <nanoarrow/nanoarrow.hpp>
@@ -74,6 +76,20 @@ void enable_hugepage(ArrowBuffer* buffer)
   }
 #endif
 }
+
+/**
+ * @brief Row `row` of a nullable fixed-width column, or `T{}` where the row is null
+ */
+template <typename T>
+struct null_payload_as_default {
+  T const* data;
+  bitmask_type const* mask;
+  size_type offset;
+  __device__ T operator()(size_type row) const
+  {
+    return bit_is_set(mask, row + offset) ? data[row] : T{};
+  }
+};
 
 struct dispatch_to_arrow_host {
   cudf::column_view column;
@@ -125,8 +141,23 @@ struct dispatch_to_arrow_host {
 
     NANOARROW_RETURN_NOT_OK(populate_validity_bitmap(ArrowArrayValidityBitmap(tmp.get())));
     using DataType = device_storage_type_t<T>;
+    // The payload under a null row is unspecified and may never have been written. Export `T{}`
+    // there instead of copying it to the host; the validity bitmap is unchanged.
+    auto data = column.data<DataType>();
+    cuda::device_buffer<DataType> nulls_as_default(
+      stream, mr.get_temporary_mr(), column.has_nulls() ? column.size() : 0, cuda::no_init);
+    if (column.has_nulls()) {
+      auto const rows = cuda::counting_iterator<size_type>{0};
+      thrust::transform(
+        cudf::detail::exec_policy_nosync(stream, mr),
+        rows,
+        rows + column.size(),
+        nulls_as_default.begin(),
+        null_payload_as_default<DataType>{data, column.null_mask(), column.offset()});
+      data = nulls_as_default.data();
+    }
     NANOARROW_RETURN_NOT_OK(
-      populate_data_buffer(device_span<DataType const>(column.data<DataType>(), column.size()),
+      populate_data_buffer(device_span<DataType const>(data, column.size()),
                            ArrowArrayBuffer(tmp.get(), fixed_width_data_buffer_idx)));
 
     ArrowArrayMove(tmp.get(), out);
@@ -148,8 +179,11 @@ int dispatch_to_arrow_host::operator()<bool>(ArrowArray* out) const
   NANOARROW_RETURN_NOT_OK(populate_validity_bitmap(ArrowArrayValidityBitmap(tmp.get())));
   auto bitmask = detail::bools_to_mask(column, stream, mr);
   NANOARROW_RETURN_NOT_OK(populate_data_buffer(
-    device_span<uint8_t const>(reinterpret_cast<uint8_t const*>(bitmask.first->data()),
-                               bitmask.first->size() * sizeof(bitmask_type)),
+    device_span<uint8_t const>(
+      reinterpret_cast<uint8_t const*>(bitmask.first->data()),
+      // The bytes holding column.size() bits, not the padding of the
+      // allocation, which bools_to_mask does not write.
+      cudf::detail::div_rounding_up_safe(static_cast<std::size_t>(column.size()), std::size_t{8})),
     ArrowArrayBuffer(tmp.get(), fixed_width_data_buffer_idx)));
 
   ArrowArrayMove(tmp.get(), out);

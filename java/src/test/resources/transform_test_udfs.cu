@@ -9,7 +9,7 @@ namespace cudf::java_test_udfs {
 
 extern "C" {
 
-__device__ errc digits_scratch(size_type row, string_view* output, void* user_data, int input)
+__device__ errc digits_scratch(string_view* output, size_type row, void* user_data, int input)
 {
   // The Java test allocates two scratch bytes per row.
   char* slot = static_cast<char*>(user_data) + row * 2;
@@ -43,7 +43,7 @@ __device__ errc letters_write(mutable_string_view* output, void* user_data, int 
   return errc::SUCCESS;
 }
 
-__device__ errc scale_add_row(size_type row, int* output, void* user_data, int input)
+__device__ errc scale_add_row(int* output, size_type row, void* user_data, int input)
 {
   *output = input * *static_cast<int const*>(user_data) + row;
   return errc::SUCCESS;

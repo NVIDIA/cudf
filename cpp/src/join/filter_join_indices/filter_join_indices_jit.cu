@@ -76,22 +76,19 @@ kernel build_join_filter_kernel(transform_udf const& udf,
     input_table_indices.push_back(static_cast<int32_t>(i));
   }
 
-  constexpr int32_t index_count = 2;
-  auto specs                    = jit::kernel_reflection::make(udf.is_null_aware,
+  auto specs           = jit::kernel_reflection::make(udf.is_null_aware,
                                             inputs,
                                             std::array{transform_output{data_type{type_id::BOOL8}}},
-                                                               {},
-                                            index_count,
+                                                      {},
                                             input_table_sources,
                                             input_table_indices);
-  auto const& physical          = specs.physical;
-  auto name                     = rtcx::reflect_template(
+  auto const& physical = specs.physical;
+  auto name            = rtcx::reflect_template(
     "join::jit::filter_join_kernel", rtcx::reflect(is_null_aware), physical.input_accessors);
   auto kernel_fragment = jit::get_udf_kernel_fragment(
     "cudf/cpp/src/join/jit/filter_join_kernel.cu", name, physical.udf_signature);
   auto const fragment_name = jit::kernel_fragment_name(name, physical.udf_signature);
-  auto adapter             = get_udf_adapter(
-    udf.symbol, jit::transform_entry_point, physical.parameters, index_count, udf.indexed);
+  auto adapter = get_udf_adapter(udf.symbol, jit::transform_entry_point, physical.parameters);
 
   std::vector<rtcx::memory_fragment> fragments{{.data = kernel_fragment->view(),
                                                 .type = rtcx::binary_type::LTO_IR,
@@ -332,7 +329,9 @@ void validate_filter_inputs(cudf::table_view const& left,
   }
 
   for (auto const& input : extra_inputs) {
-    if (std::holds_alternative<user_data>(input)) { continue; }
+    CUDF_EXPECTS(!std::holds_alternative<row_index>(input),
+                 "Join index inputs must be left_row_index or right_row_index",
+                 std::invalid_argument);
     validate_column_type(jit::as_column_view(input), "extra inputs");
     auto const* col = std::get_if<column_view>(&input);
     CUDF_EXPECTS(col == nullptr || std::cmp_equal(col->size(), left_indices.size()),
@@ -342,8 +341,8 @@ void validate_filter_inputs(cudf::table_view const& left,
 }
 
 // Evaluates the predicate on every input pair and applies the join semantics. The predicate sees
-// each pair's position in the input maps, and pairs with a `JoinNoMatch` side fail without being
-// evaluated, so a FULL join is the LEFT join of the same maps plus the unmatched right rows.
+// extra input columns at each pair's position, and pairs with a `JoinNoMatch` side fail without
+// being evaluated, so a FULL join is the LEFT join of the same maps plus the unmatched right rows.
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
           std::unique_ptr<cuda::device_buffer<size_type>>>
 evaluate_join_filter(kernel const& kernel,

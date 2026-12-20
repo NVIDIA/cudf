@@ -119,9 +119,9 @@ Append the kernel getter to the same file:
 
    // Generated cudf/detail/kernel_instance.cuh
    #define CUDF_KERNEL_INSTANCE       cudf::detail::ternary_op_kernel<double, double, double, double>
-   #define CUDF_TRANSFORM_UDF_TYPE    cudf::errc(cudf::size_type, double*, double, double, double)
+   #define CUDF_TRANSFORM_UDF_TYPE    cudf::errc(double*, double, double, double)
 
-:ref:`get_kernel <jit-authoring-get-kernel>` then links the kernel fragment, a forwarding adapter when needed, and all fragments supplied through ``udf.fragments``. The kernel callback always takes a leading row index; the adapter omits it when forwarding to an unindexed UDF.
+:ref:`get_kernel <jit-authoring-get-kernel>` then links the kernel fragment, a forwarding adapter when needed, and all fragments supplied through ``udf.fragments``. Index pseudo-inputs supply non-nullable row indices in the requested input positions. The adapter only forwards the reflected arguments to the user symbol.
 
 
 .. _jit-authoring-launch:

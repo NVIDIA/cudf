@@ -6,6 +6,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/cudf_gtest.hpp>
 #include <cudf_test/default_stream.hpp>
 
 #include <cudf/column/column_factories.hpp>
@@ -214,10 +215,6 @@ TEST_F(ReduceUdf, NullHandling)
     auto result = cudf::reduce(udf, inputs, state_types, output_types);
 
     expect_sum_count_avg(result, test.expected_sum, test.expected_count);
-    auto indexed_filter           = udf;
-    indexed_filter.indexed_filter = true;
-    result                        = cudf::reduce(indexed_filter, inputs, state_types, output_types);
-    expect_sum_count_avg(result, test.expected_sum, test.expected_count);
 
     // Value-only callbacks skip null rows and preserve their zero identity.
     data_type types[]{state_types[0]};
@@ -288,23 +285,21 @@ TEST_F(ReduceUdf, FilterPushDownReduction)
   expect_sum_count_avg(result, expected_sum, expected_count);
 
   // A packed mask has no column type; the filter reads its words through user_data.
-  cudf::reduce_input mask_inputs[]{cudf::user_data{packed.data()}};
-  auto mask_udf           = sum_count_avg_udf("nonnegative_sum_update");
-  mask_udf.filter         = "mask_filter";
-  mask_udf.indexed_filter = true;
+  cudf::reduce_input mask_inputs[]{cudf::row_index{}, cudf::user_data{packed.data()}};
+  auto mask_udf   = sum_count_avg_udf("nonnegative_sum_update");
+  mask_udf.filter = "mask_filter";
 
   result = cudf::reduce(mask_udf, inputs, state_types, output_types, mask_inputs);
   expect_sum_count_avg(result, expected_sum, expected_count);
 
   data_type raw_types[]{state_types[0]};
-  cudf::reduce_udf raw{.fragments      = lto_fragments(),
-                       .init           = "plain_sum_init",
-                       .update         = "plain_sum_update",
-                       .merge          = "plain_sum_merge",
-                       .finalize       = "plain_sum_finalize",
-                       .filter         = "raw_mask_filter",
-                       .is_null_aware  = cudf::null_aware::NO,
-                       .indexed_filter = true};
+  cudf::reduce_udf raw{.fragments     = lto_fragments(),
+                       .init          = "plain_sum_init",
+                       .update        = "plain_sum_update",
+                       .merge         = "plain_sum_merge",
+                       .finalize      = "plain_sum_finalize",
+                       .filter        = "raw_mask_filter",
+                       .is_null_aware = cudf::null_aware::NO};
   result = cudf::reduce(raw, inputs, raw_types, raw_types, mask_inputs);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], (wrapper<int64_t>{expected_sum}));
 }
@@ -553,22 +548,19 @@ TEST_F(ReduceUdf, UserDataInput)
   auto weights = cudf::detail::make_device_buffer(
     std::vector<int64_t>{3, 10, 20, 30}, cudf::get_default_stream(), mr());
 
-  cudf::reduce_input inputs[]{values, cudf::user_data{weights.data()}};
+  cudf::reduce_input inputs[]{cudf::row_index{}, values, cudf::user_data{weights.data()}};
 
   auto udf = sum_count_avg_udf("user_data_update");
-
-  udf.indexed_update = true;
 
   auto result = cudf::reduce(udf, inputs, state_types, output_types);
   expect_sum_count_avg(result, 96, 3);
 
   auto mask = cudf::detail::make_device_buffer(
     std::vector<cudf::bitmask_type>{0b101}, cudf::get_default_stream(), mr());
-  cudf::reduce_input filter_inputs[]{cudf::user_data{mask.data()}};
-  auto filtered           = udf;
-  filtered.filter         = "mask_filter";
-  filtered.indexed_filter = true;
-  result = cudf::reduce(filtered, inputs, state_types, output_types, filter_inputs);
+  cudf::reduce_input filter_inputs[]{cudf::row_index{}, cudf::user_data{mask.data()}};
+  auto filtered   = udf;
+  filtered.filter = "mask_filter";
+  result          = cudf::reduce(filtered, inputs, state_types, output_types, filter_inputs);
   expect_sum_count_avg(result, 64, 2);
 }
 

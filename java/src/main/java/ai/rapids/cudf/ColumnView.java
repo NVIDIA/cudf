@@ -1132,8 +1132,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * the characters are copied into the result column.
    * <p>
    * With {@code userData}, a {@code void*} input precedes the column input and follows the
-   * output pointer. If {@link TransformUDF#isIndexed()} is true, a logical row index precedes
-   * the output pointer, independently of whether user data is supplied. The buffer
+   * output pointer. If {@link TransformUDF#isIndexed()} is true, a logical row index follows
+   * the output pointer, before any user data and the column input. The buffer
    * is passed as is; its size is not passed, and the UDF must stay within it.  A UDF producing
    * STRING output can use it as scratch space: write the characters of each row into that row's
    * slot of the buffer, for example at {@code row * maxBytesPerRow}, and set the

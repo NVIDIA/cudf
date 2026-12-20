@@ -64,10 +64,9 @@ cudf::kernel get_kernel(cudf::transform_udf const& udf,
                      cudf::transform_input_spec{.type = t1.id()},
                      cudf::transform_input_spec{.type = t2.id()}};
   std::vector outputs{cudf::transform_output_spec{.type = output_type.id()}};
-  constexpr int32_t index_count = 1;
-  auto const instance           = reflect_ternary_op_kernel(t0, t1, t2, output_type);
-  auto const specs              = cudf::jit::kernel_reflection::make(
-    cudf::null_aware::NO, std::move(inputs), std::move(outputs), index_count);
+  auto const instance = reflect_ternary_op_kernel(t0, t1, t2, output_type);
+  auto const specs =
+    cudf::jit::kernel_reflection::make(cudf::null_aware::NO, std::move(inputs), std::move(outputs));
   auto kernel_lto_ir = cudf::jit::get_udf_kernel_fragment(
     "cudf/cpp/src/sample_ternary_op_kernel/jit/ternary_op_kernel.cu",
     instance,
@@ -75,8 +74,7 @@ cudf::kernel get_kernel(cudf::transform_udf const& udf,
 
   std::vector<rtcx::memory_fragment> fragments{
     {.data = kernel_lto_ir->view(), .type = rtcx::binary_type::LTO_IR}};
-  auto adapter = cudf::get_udf_adapter(
-    udf.symbol, "__cudf_transform", specs.logical.parameters, index_count, udf.indexed);
+  auto adapter = cudf::get_udf_adapter(udf.symbol, "__cudf_transform", specs.logical.parameters);
   if (adapter) {
     fragments.push_back(
       cudf::jit::as_rtcx_fragment({cudf::lto_binary_type::LTO_IR, adapter->view()}));

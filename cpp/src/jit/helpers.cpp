@@ -6,6 +6,7 @@
 #include "helpers.hpp"
 
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/udf_input.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/export.hpp>
 
@@ -32,7 +33,9 @@ size_type get_projection_size(scalar_column_view const& col) { return 0; }
 /// @brief Opaque pointers do not contribute to the row count.
 size_type get_projection_size(user_data const&) { return 0; }
 
-size_type get_projection_size(std::span<transform_input const> inputs)
+size_type get_projection_size(concepts::index_input auto const&) { return 0; }
+
+size_type get_projection_size(std::span<udf_input const> inputs)
 {
   CUDF_EXPECTS(
     !inputs.empty(), "Transform must have at least 1 input column", std::invalid_argument);

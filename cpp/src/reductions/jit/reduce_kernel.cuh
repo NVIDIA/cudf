@@ -57,7 +57,7 @@ __device__ errc update_row(State& state,
 
   bool selected     = false;
   auto filter_error = FilterInputs::map([&]<typename... A> {
-    return filter(context..., row, &selected, A::template get<NullAware>(filter_inputs, row)...);
+    return filter(context..., &selected, A::template get<NullAware>(filter_inputs, row)...);
   });
 
   if (!selected || filter_error != errc::SUCCESS) { return filter_error; }
@@ -65,7 +65,7 @@ __device__ errc update_row(State& state,
   return Inputs::map([&]<typename... A> {
     return cuda::std::apply(
       [&](auto&... fields) {
-        return update(context..., row, &fields..., A::template get<NullAware>(inputs, row)...);
+        return update(context..., &fields..., A::template get<NullAware>(inputs, row)...);
       },
       state);
   });
@@ -141,7 +141,8 @@ __device__ errc finalize(State const& state,
     Outputs::for_each([&]<typename Out> {
       auto const& value = cuda::std::get<Out::index>(values);
       if constexpr (NullAware) {
-        Out::assign(outputs, 0, value.value_or({}));
+        using value_type = typename cuda::std::remove_cvref_t<decltype(value)>::value_type;
+        Out::assign(outputs, 0, value.value_or(value_type{}));
         Out::set_null_mask_word(outputs, 0, value.has_value());
       } else {
         Out::assign(outputs, 0, value);

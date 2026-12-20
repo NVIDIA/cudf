@@ -107,7 +107,10 @@ void perform_checks(reduce_udf const& udf,
                      std::invalid_argument);
         rows = view->size();
       }
-      if (std::holds_alternative<user_data>(input)) { continue; }
+      CUDF_EXPECTS(!std::holds_alternative<left_row_index>(input) &&
+                     !std::holds_alternative<right_row_index>(input),
+                   "Reduction inputs only support the current row index",
+                   std::invalid_argument);
       auto const view = jit::as_column_view(input);
       CUDF_EXPECTS(is_fixed_width(view.type()) || is_dictionary(view.type()) ||
                      view.type().id() == type_id::STRING,
@@ -141,8 +144,6 @@ struct reflection {
     std::vector<std::string> parameters{};
     std::string signature{};
     std::string symbol{};
-    int32_t num_indices = 0;
-    bool indexed        = false;
   };
 
   struct kernel {
@@ -169,7 +170,7 @@ struct reflection {
     std::span<reduce_input const> inputs, bool optional)
   {
     auto reflected =
-      jit::kernel_reflection::make(optional ? null_aware::YES : null_aware::NO, inputs, {}, {}, 0);
+      jit::kernel_reflection::make(optional ? null_aware::YES : null_aware::NO, inputs, {}, {});
     return {std::move(reflected.physical.parameters),
             std::move(reflected.physical.input_accessors)};
   }
@@ -216,23 +217,19 @@ struct reflection {
 
   static struct callback callback(std::string_view target,
                                   std::string_view type_macro,
-                                  int32_t num_indices,
                                   std::ranges::input_range auto&& first,
                                   std::span<std::string const> second,
-                                  std::string_view symbol,
-                                  bool indexed)
+                                  std::string_view symbol)
   {
-    std::vector<std::string> parameters(num_indices, "cudf::size_type");
+    std::vector<std::string> parameters;
     std::ranges::copy(first, std::back_inserter(parameters));
     parameters.insert(parameters.end(), second.begin(), second.end());
     auto signature = std::format("cudf::errc({})", detail::string_join(parameters, {}, ", "));
-    return {.target      = target,
-            .type_macro  = type_macro,
-            .parameters  = std::move(parameters),
-            .signature   = std::move(signature),
-            .symbol      = std::string{symbol},
-            .num_indices = num_indices,
-            .indexed     = indexed};
+    return {.target     = target,
+            .type_macro = type_macro,
+            .parameters = std::move(parameters),
+            .signature  = std::move(signature),
+            .symbol     = std::string{symbol}};
   }
 
   static struct kernel kernel(reduce_udf const& udf,
@@ -267,41 +264,28 @@ struct reflection {
                                          rtcx::reflect(config.block_size),
                                          rtcx::reflect(config.warp_reduce),
                                          rtcx::reflect_template("cudf::reduce_state", state_types)),
-      .callbacks    = {callback("__cudf_reduce_init",
-                             "CUDF_REDUCE_INIT_UDF_TYPE",
-                             0,
-                             state_pointers,
-                                {},
-                             udf.init,
-                             false),
-                       callback("__cudf_reduce_update",
-                             "CUDF_REDUCE_UPDATE_UDF_TYPE",
-                             1,
-                             state_pointers,
-                             input_types,
-                             udf.update,
-                             udf.indexed_update),
-                       callback("__cudf_reduce_merge",
-                             "CUDF_REDUCE_MERGE_UDF_TYPE",
-                             0,
-                             state_pointers,
-                             state_types,
-                             udf.merge,
-                             false),
-                       callback("__cudf_reduce_finalize",
-                             "CUDF_REDUCE_FINALIZE_UDF_TYPE",
-                             0,
-                             output_pointers,
-                             state_types,
-                             udf.finalize,
-                             false),
-                       callback("__cudf_reduce_filter",
-                             "CUDF_REDUCE_FILTER_UDF_TYPE",
-                             1,
-                             filter_outputs,
-                             filter_types,
-                             udf.filter.empty() ? "__cudf_all_true" : udf.filter,
-                             udf.filter.empty() || udf.indexed_filter)}};
+      .callbacks    = {
+        callback("__cudf_reduce_init", "CUDF_REDUCE_INIT_UDF_TYPE", state_pointers, {}, udf.init),
+        callback("__cudf_reduce_update",
+                 "CUDF_REDUCE_UPDATE_UDF_TYPE",
+                 state_pointers,
+                 input_types,
+                 udf.update),
+        callback("__cudf_reduce_merge",
+                 "CUDF_REDUCE_MERGE_UDF_TYPE",
+                 state_pointers,
+                 state_types,
+                 udf.merge),
+        callback("__cudf_reduce_finalize",
+                 "CUDF_REDUCE_FINALIZE_UDF_TYPE",
+                 output_pointers,
+                 state_types,
+                 udf.finalize),
+        callback("__cudf_reduce_filter",
+                 "CUDF_REDUCE_FILTER_UDF_TYPE",
+                 filter_outputs,
+                 filter_types,
+                 udf.filter.empty() ? "__cudf_all_true" : udf.filter)}};
   }
 };
 
@@ -350,11 +334,7 @@ std::pair<kernel, reduction_launch_config> get_kernel(reduce_udf const& udf,
 
   std::vector<udf_adapter> adapters;
   for (auto const& callback : spec.callbacks) {
-    adapters.push_back({callback.symbol,
-                        callback.target,
-                        callback.parameters,
-                        callback.num_indices,
-                        callback.indexed});
+    adapters.push_back({callback.symbol, callback.target, callback.parameters});
   }
   auto dispatch = get_udf_adapter(adapters);
 
@@ -403,11 +383,14 @@ struct scope_t {
   {
     auto const is_string = type.id() == type_id::STRING;
     return {
-      .type      = type,
-      .data      = cuda::device_buffer<std::byte>(stream,
-                                             is_string ? mr.get_temporary_mr() : mr.get_output_mr(),
-                                             is_string ? sizeof(string_view) : size_of(type),
-                                             cuda::no_init),
+      .type = type,
+      .data = cuda::device_buffer<std::byte>(
+        stream,
+        is_string ? mr.get_temporary_mr() : mr.get_output_mr(),
+        is_string ? sizeof(string_view) : size_of(type),
+        cuda::no_init,
+        cuda::std::execution::prop{cuda::allocation_alignment,
+                                   is_string ? alignof(string_view) : align_of(type)}),
       .null_mask = create_null_mask(1,
                                     nullable ? mask_state::UNINITIALIZED : mask_state::UNALLOCATED,
                                     stream,

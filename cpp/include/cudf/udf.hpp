@@ -60,11 +60,11 @@ using lto_fragments = std::span<lto_fragment const>;
  *
  * @code{.cpp}
  * cudf::errc udf(Outputs* ... outputs, Inputs... inputs);
- * cudf::errc indexed_udf(cudf::size_type ... indices, Outputs* ... outputs, Inputs... inputs);
  * @endcode
  *
- * - Indexed calls prepend one transform row index or two left/right join indices. Indices are
- *   non-optional `cudf::size_type` values.
+ * - `row_index`, `left_row_index` and `right_row_index` inputs supply non-optional
+ *   `cudf::size_type` values in their input positions. Transforms and reductions accept
+ *   `row_index`; joins accept only `left_row_index` and `right_row_index`.
  * - Output pointers precede input values.
  * - Null-aware calls wrap column/scalar values and pointed-to output values in
  *   `cuda::std::optional<T>`.
@@ -76,7 +76,6 @@ struct transform_udf {
   std::string_view symbol = "";  ///< Exact exported device symbol, expressible as a CUDA identifier
   lto_fragments fragments = {};  ///< Modules defining the function and its dependencies
   null_aware is_null_aware = null_aware::NO;  ///< Whether column values use optional types
-  bool indexed             = false;  ///< Whether logical row indices precede all other arguments
 };
 
 /**

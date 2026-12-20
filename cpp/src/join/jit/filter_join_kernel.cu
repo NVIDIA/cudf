@@ -53,9 +53,7 @@ __device__ void filter_join_kernel(cudf::thread_index_type num_pairs,
 
     cudf::jit::predication<is_null_aware, uint8_t> result;
     auto row_status = Accessors::map([&]<typename... A>() {
-      return operation(left_row,
-                       right_row,
-                       &result.value,
+      return operation(&result.value,
                        A::template get<is_null_aware>(columns, indices[A::table_index])...);
     });
     thread_status =

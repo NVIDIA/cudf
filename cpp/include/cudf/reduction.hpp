@@ -8,10 +8,10 @@
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
-#include <cudf/column/scalar_column_view.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/types.hpp>
 #include <cudf/udf.hpp>
+#include <cudf/udf_input.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -20,7 +20,6 @@
 #include <optional>
 #include <span>
 #include <string_view>
-#include <variant>
 #include <vector>
 
 /**
@@ -279,12 +278,8 @@ namespace reduction {
 bool is_valid_aggregation(data_type source, aggregation::Kind kind);
 }  // namespace reduction
 
-/**
- * @brief An input to `cudf::reduce`, which is a column, a broadcast scalar or a user data pointer.
- *
- * The referenced device memory must stay alive until the reduction completes on the stream.
- */
-using reduce_input = std::variant<column_view, scalar_column_view, user_data>;
+/// @brief Inputs accepted by user-defined reductions.
+using reduce_input = udf_input;
 
 /**
  * @brief Device callbacks that define a user-defined reduction.
@@ -295,8 +290,8 @@ using reduce_input = std::variant<column_view, scalar_column_view, user_data>;
  * | Callback | Parameters |
  * |----------|------------|
  * | init | state pointers... |
- * | filter | [row index,] bool* selected, filter input values... |
- * | update | [row index,] state pointers..., input values... |
+ * | filter | bool* selected, filter input values... |
+ * | update | state pointers..., input values... |
  * | merge | destination state pointers..., source state values... |
  * | finalize | output pointers..., state values... |
  *
@@ -312,9 +307,10 @@ using reduce_input = std::variant<column_view, scalar_column_view, user_data>;
  * is thrown after the reduction completes, with the row index for filter and update errors.
  *
  * Dictionary inputs pass their key values, and string inputs pass `cudf::string_view`. Scalars and
- * user data are passed to every row. The row count comes from the first column in `inputs`, or else
- * from the first column in `filter_inputs`. With no column inputs, there are no rows and the result
- * is the identity state.
+ * user data are passed to every row. A `row_index` pseudo-input supplies its logical row as a
+ * non-nullable `size_type` argument in the input order. The row count comes from the first column
+ * in `inputs`, or else from the first column in `filter_inputs`. With no column inputs, there are
+ * no rows and the result is the identity state.
  *
  * State and output types must be fixed-width or strings. String state and outputs are views of
  * device memory that the caller or the callbacks own, and that memory must stay alive until the
@@ -336,8 +332,6 @@ struct reduce_udf {
   std::string_view finalize{};                ///< Symbol that writes the outputs from the state
   std::string_view filter{};                  ///< Optional symbol that selects rows
   null_aware is_null_aware = null_aware::NO;  ///< Whether values are passed as optionals
-  bool indexed_update      = false;           ///< Whether `update` takes the row index first
-  bool indexed_filter      = false;           ///< Whether `filter` takes the row index first
 };
 
 /**

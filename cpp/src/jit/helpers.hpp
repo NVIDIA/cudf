@@ -10,7 +10,10 @@
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/udf.hpp>
+#include <cudf/udf_input.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/buffer>
 #include <cuda/stream>
@@ -44,8 +47,14 @@ inline column_view as_column_view(user_data const& value)
   return {data_type{type_id::INT8}, 0, value.data, nullptr, 0};
 }
 
-/// @brief Returns a column view for a column, scalar-column, or user-data input.
-inline column_view as_column_view(transform_input const& input)
+/// @brief Index pseudo-inputs carry an empty, non-nullable descriptor without value storage.
+inline column_view as_column_view(concepts::index_input auto const&)
+{
+  return {data_type{type_to_id<cudf::size_type>()}, 0, nullptr, nullptr, 0};
+}
+
+/// @brief Returns the storage view or placeholder descriptor of a UDF input.
+inline column_view as_column_view(udf_input const& input)
 {
   return std::visit([](auto const& value) { return as_column_view(value); }, input);
 }
@@ -56,10 +65,10 @@ inline constexpr std::string_view transform_entry_point = "__cudf_transform";
 /// @brief The entry point exported by linked kernel fragments.
 inline constexpr std::string_view kernel_entry_point = "__cudf_kernel";
 
-/// @brief Names a kernel fragment by its instance and normalized UDF type.
+/// @brief Names a kernel fragment by its instance and physical UDF type.
 std::string kernel_fragment_name(std::string_view kernel_name, std::string_view udf_type);
 
-size_type get_projection_size(std::span<transform_input const> inputs);
+size_type get_projection_size(std::span<udf_input const> inputs);
 
 template <typename DeviceView, typename ColumnView>
 std::tuple<std::vector<std::unique_ptr<DeviceView, std::function<void(DeviceView*)>>>,

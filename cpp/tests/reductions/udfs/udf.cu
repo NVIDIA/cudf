@@ -48,16 +48,16 @@ __device__ errc boolean_filter(bool* selected, optional<bool> keep)
   return errc::SUCCESS;
 }
 
-__device__ errc mask_filter(size_type row, bool* selected, void* user_data)
+__device__ errc mask_filter(bool* selected, size_type row, void* user_data)
 {
   auto* mask = static_cast<uint32_t const*>(user_data);
   *selected  = (mask[row / 32] & (uint32_t{1} << (row % 32))) != 0;
   return errc::SUCCESS;
 }
 
-__device__ errc raw_mask_filter(size_type row, bool* selected, void* user_data)
+__device__ errc raw_mask_filter(bool* selected, size_type row, void* user_data)
 {
-  return mask_filter(row, selected, user_data);
+  return mask_filter(selected, row, user_data);
 }
 
 __device__ errc error_filter(bool* selected)
@@ -100,9 +100,9 @@ __device__ errc discount_update(optional<int64_t>* sum,
   return errc::SUCCESS;
 }
 
-__device__ errc user_data_update(size_type row,
-                                 optional<int64_t>* sum,
+__device__ errc user_data_update(optional<int64_t>* sum,
                                  optional<int64_t>* count,
+                                 size_type row,
                                  optional<int32_t> value,
                                  void* user_data)
 {

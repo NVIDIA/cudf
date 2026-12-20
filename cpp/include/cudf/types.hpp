@@ -250,6 +250,15 @@ struct user_data {
   voidptr_t data = nullptr;  ///< Opaque user pointer
 };
 
+/// @brief Supplies the current transform or reduction row as a non-nullable `size_type` UDF input.
+struct row_index {};
+
+/// @brief Supplies the left row of a join pair as a non-nullable `size_type` UDF input.
+struct left_row_index {};
+
+/// @brief Supplies the right row of a join pair as a non-nullable `size_type` UDF input.
+struct right_row_index {};
+
 /**
  * @brief A function is null-aware if its output value uses the input validity.
  *

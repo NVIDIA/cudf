@@ -32,7 +32,7 @@ __device__ reduce_update_udf_type __cudf_reduce_update;
 __device__ reduce_merge_udf_type __cudf_reduce_merge;
 __device__ reduce_finalize_udf_type __cudf_reduce_finalize;
 
-__device__ errc __cudf_all_true(size_type, bool* selected)
+__device__ errc __cudf_all_true(bool* selected)
 {
   *selected = true;
   return errc::SUCCESS;

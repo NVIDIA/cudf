@@ -121,21 +121,17 @@ rtcx::blob get_kernel_fragment(std::string const& name,
 /// @brief Describes a kernel-facing callback and the UDF it forwards to.
 struct udf_adapter {
   std::string_view symbol;                  ///< Original UDF symbol.
-  std::string_view target_symbol;           ///< Normalized kernel callback symbol.
-  std::span<std::string const> parameters;  ///< Normalized callback parameter types.
-  int32_t num_indices = 0;      ///< Number of leading row indices in the normalized callback.
-  bool indexed        = false;  ///< Whether the original UDF takes those row indices.
+  std::string_view target_symbol;           ///< Kernel callback symbol.
+  std::span<std::string const> parameters;  ///< Callback parameter types.
 };
 
 /// @brief Compiles callback adapters together, or returns null if none are needed.
 rtcx::blob get_udf_adapter(std::span<udf_adapter const> callbacks);
 
-/// @brief Gets a forwarding adapter, passing row indices only when the UDF is indexed.
+/// @brief Gets a forwarding adapter for the requested callback symbol.
 rtcx::blob get_udf_adapter(std::string_view symbol,
                            std::string_view target_symbol,
-                           std::span<std::string const> parameters,
-                           int32_t num_indices,
-                           bool indexed);
+                           std::span<std::string const> parameters);
 
 /**
  * @brief Gets a kernel by linking together embedded binary fragments

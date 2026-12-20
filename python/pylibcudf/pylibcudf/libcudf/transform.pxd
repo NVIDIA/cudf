@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-from libcpp cimport bool
 from libcpp.memory cimport unique_ptr
 from libcpp.optional cimport optional
 from libcpp.pair cimport pair
@@ -44,7 +43,6 @@ cdef extern from "cudf/udf.hpp" namespace "cudf" nogil:
         string_view symbol
         span[const lto_fragment] fragments
         null_aware is_null_aware
-        bool indexed
 
 ctypedef const lto_fragment const_lto_fragment
 
@@ -59,6 +57,9 @@ cdef extern from "cudf/transform.hpp" namespace "cudf" nogil:
         user_data() noexcept
         void* data
 
+    cdef cppclass row_index:
+        row_index() noexcept
+
     cdef cppclass transform_input:
         transform_input(
             const column_view& input
@@ -69,6 +70,8 @@ cdef extern from "cudf/transform.hpp" namespace "cudf" nogil:
         transform_input(
             const user_data& input
         ) except +libcudf_exception_handler
+
+        transform_input(const row_index& input) except +libcudf_exception_handler
 
     ctypedef const transform_input const_transform_input
 

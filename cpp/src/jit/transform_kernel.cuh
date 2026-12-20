@@ -26,7 +26,7 @@ namespace cudf::detail {
 /**
  * @brief Applies a row operation using transform input and output accessors.
  *
- * `operation` is invoked as `operation(row, output_pointers..., input_values...)`.
+ * `operation` is invoked as `operation(output_pointers..., input_values...)`.
  */
 template <bool IsNullAware,
           typename InputAccessors,
@@ -61,7 +61,6 @@ __device__ void transform_kernel(size_type row_size,
         InputAccessors::map([&]<typename... In> {
           OutputAccessors::map([&]<typename... Out> {
             auto const status = operation(
-              row_index,
               (Out::column(output_cols).template data<typename Out::element_type>() + row_index)...,
               In::column(input_cols)
                 .template data<typename In::element_type>()[In::map_index(row_index)]...);
@@ -73,8 +72,7 @@ __device__ void transform_kernel(size_type row_size,
         OutputAccessors::map([&]<typename... Out> {
           [&](auto... outs) {
             InputAccessors::map([&]<typename... In> {
-              auto const status =
-                operation(row_index, &outs..., In::element(input_cols, row_index)...);
+              auto const status = operation(&outs..., In::element(input_cols, row_index)...);
               (Out::assign(output_cols, row_index, outs), ...);
 
               thread_status =
@@ -95,8 +93,7 @@ __device__ void transform_kernel(size_type row_size,
       OutputAccessors::map([&]<typename... Out> {
         [&](auto... outs) {
           InputAccessors::map([&]<typename... In> {
-            auto const status =
-              operation(row_index, &outs..., In::nullable_element(input_cols, row_index)...);
+            auto const status = operation(&outs..., In::nullable_element(input_cols, row_index)...);
             // Null outputs are disengaged; the value written for those rows is undefined.
             (Out::assign(
                output_cols, row_index, outs.value_or(typename decltype(outs)::value_type{})),

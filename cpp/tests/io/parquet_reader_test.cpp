@@ -3990,15 +3990,32 @@ TEST_F(ParquetReaderTest, VariantGroupsAcrossSources)
   // sources throw, with or without mismatched schemas, as only the VARIANT binary leaves skip
   // category conversion
 
-  cudf::test::strings_column_wrapper metadata_col{"m"};
-  cudf::test::strings_column_wrapper value_col{"v"};
-  auto variant_col = cudf::test::structs_column_wrapper{{metadata_col, value_col}};
+  using bytes_col  = cudf::test::lists_column_wrapper<uint8_t>;
+  using struct_col = cudf::test::structs_column_wrapper;
+  bytes_col metadata_col{{0x11, 1, 0, 1, 'x'}};
+  bytes_col value_col{{0x02, 0, 0}};            // Empty residual object
+  bytes_col element_values{{0x0c, 0xff}, {0}};  // int8(-1), Variant null
+  struct_col element{{element_values}};
+  std::vector<std::unique_ptr<column>> field_children;
+  field_children.push_back(
+    cudf::make_lists_column(1,
+                            column_wrapper<int32_t>{0, 2}.release(),
+                            element.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
+  struct_col field{std::move(field_children)};
+  struct_col typed_object{{field}};
+  struct_col variant_col{{metadata_col, value_col, typed_object}};
 
   auto const input = table_view{{variant_col}};
   cudf::io::table_input_metadata input_metadata(input);
   auto& variant_metadata = input_metadata.column_metadata[0].set_name("variant");
   variant_metadata.child(0).set_name("metadata").set_output_as_binary(true);
-  variant_metadata.child(1).set_name("value").set_output_as_binary(true);
+  variant_metadata.child(1).set_name("value").set_nullability(true).set_output_as_binary(true);
+  auto& object = variant_metadata.child(2).set_name("typed_value").set_nullability(true);
+  auto& array =
+    object.child(0).set_name("x").child(0).set_name("typed_value").set_nullability(true);
+  array.child(1).child(0).set_name("value").set_nullability(true).set_output_as_binary(true);
 
   std::vector<char> plain_struct;
   cudf::io::write_parquet(
@@ -4014,7 +4031,7 @@ TEST_F(ParquetReaderTest, VariantGroupsAcrossSources)
       cudf::io::parquet::LogicalType{cudf::io::parquet::LogicalType::VARIANT};
   });
 
-  auto const read = [](std::span<std::vector<char> const> files, bool allow_mismatched) {
+  auto const read = [](auto const& files, bool allow_mismatched, bool categories = true) {
     std::vector<cudf::host_span<std::byte const>> sources;
     for (auto const& file : files) {
       sources.emplace_back(reinterpret_cast<std::byte const*>(file.data()), file.size());
@@ -4024,16 +4041,16 @@ TEST_F(ParquetReaderTest, VariantGroupsAcrossSources)
         cudf::io::source_info{cudf::host_span<cudf::host_span<std::byte const>>{sources}})
         .allow_mismatched_pq_schemas(allow_mismatched)
         .column_names({"variant"})
-        .convert_strings_to_categories(true));
+        .convert_strings_to_categories(categories));
   };
 
+  auto const expected = cudf::concatenate(std::vector<table_view>{input, input});
   for (auto const allow_mismatched : {true, false}) {
-    auto const result  = read(std::array{variant_group, variant_group}, allow_mismatched);
-    auto const variant = result.tbl->view().column(0);
-    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(variant.child(0),
-                                        cudf::test::lists_column_wrapper<uint8_t>{{'m'}, {'m'}});
-    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(variant.child(1),
-                                        cudf::test::lists_column_wrapper<uint8_t>{{'v'}, {'v'}});
+    for (auto const categories : {false, true}) {
+      auto const result =
+        read(std::array{variant_group, variant_group}, allow_mismatched, categories);
+      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected->view(), result.tbl->view());
+    }
 
     EXPECT_THROW(read(std::array{variant_group, plain_struct}, allow_mismatched), std::logic_error);
     EXPECT_THROW(read(std::array{plain_struct, variant_group}, allow_mismatched), std::logic_error);

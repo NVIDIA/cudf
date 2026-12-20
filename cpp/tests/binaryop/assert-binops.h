@@ -97,51 +97,35 @@ TypeLhs scalar_host_value(cudf::scalar const& lhs)
   }
 }
 
-template <typename TypeOut,
-          typename TypeLhs,
-          typename TypeRhs,
-          typename TypeOp,
-          typename ValueComparator = std::equal_to<TypeOut>,
-          typename ScalarType      = cudf::scalar_type_t<TypeLhs>>
-void ASSERT_BINOP(cudf::column_view const& out,
-                  cudf::scalar const& lhs,
-                  cudf::column_view const& rhs,
-                  TypeOp&& op,
-                  ValueComparator const& value_comparator = ValueComparator())
+// Compares `out` with the result of `op` applied to each row whose output is valid. The payload
+// of a null output row is unspecified, so it is neither read nor compared.
+template <typename TypeOut, typename TypeColumn, typename RowOp>
+void ASSERT_BINOP_WITH_SCALAR(cudf::column_view const& out,
+                              cudf::column_view const& col,
+                              bool scalar_is_valid,
+                              RowOp&& row_op)
 {
-  auto lhs_h    = scalar_host_value<TypeLhs, ScalarType>(lhs);
-  auto rhs_h    = cudf::test::to_host<TypeRhs>(rhs);
-  auto rhs_data = rhs_h.first;
-  auto out_h    = cudf::test::to_host<TypeOut>(out);
-  auto out_data = out_h.first;
+  auto const [col_data, col_mask] = cudf::test::to_host<TypeColumn>(col);
 
-  ASSERT_EQ(out_data.size(), rhs_data.size());
-  for (size_t i = 0; i < out_data.size(); ++i) {
-    auto lhs = out_data[i];
-    auto rhs = (TypeOut)(op(lhs_h, rhs_data[i]));
-    // TODO: This is incorrectly comparing row values that may be null
-    EXPECT_TRUE(value_comparator(lhs, rhs)) << stringify_out_values{}(i, lhs, rhs);
+  ASSERT_EQ(out.size(), col.size());
+
+  std::vector<TypeOut> expected_data(out.size());
+  std::vector<bool> expected_validity(out.size());
+  for (size_t i = 0; i < expected_data.size(); ++i) {
+    expected_validity[i] =
+      scalar_is_valid && (!col.nullable() || cudf::bit_is_set(col_mask.data(), i));
+    if (expected_validity[i]) { expected_data[i] = static_cast<TypeOut>(row_op(col_data[i])); }
   }
 
-  if (rhs.nullable()) {
-    EXPECT_TRUE(out.nullable());
-    auto rhs_valid = rhs_h.second;
-    auto out_valid = out_h.second;
-
-    uint32_t lhs_valid = (lhs.is_valid() ? std::numeric_limits<cudf::bitmask_type>::max() : 0);
-    ASSERT_EQ(out_valid.size(), rhs_valid.size());
-    for (cudf::size_type i = 0; i < cudf::num_bitmask_words(out_data.size()); ++i) {
-      EXPECT_EQ(out_valid[i], (lhs_valid & rhs_valid[i]));
-    }
+  if (col.nullable() || !scalar_is_valid) {
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      out,
+      cudf::test::fixed_width_column_wrapper<TypeOut>(
+        expected_data.begin(), expected_data.end(), expected_validity.begin()));
   } else {
-    if (lhs.is_valid()) {
-      EXPECT_FALSE(out.nullable());
-    } else {
-      auto out_valid = out_h.second;
-      for (cudf::size_type i = 0; i < cudf::num_bitmask_words(out_data.size()); ++i) {
-        EXPECT_EQ(out_valid[i], cudf::bitmask_type{0});
-      }
-    }
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      out,
+      cudf::test::fixed_width_column_wrapper<TypeOut>(expected_data.begin(), expected_data.end()));
   }
 }
 
@@ -149,48 +133,30 @@ template <typename TypeOut,
           typename TypeLhs,
           typename TypeRhs,
           typename TypeOp,
-          typename ValueComparator = std::equal_to<TypeOut>,
-          typename ScalarType      = cudf::scalar_type_t<TypeRhs>>
+          typename ScalarType = cudf::scalar_type_t<TypeLhs>>
+void ASSERT_BINOP(cudf::column_view const& out,
+                  cudf::scalar const& lhs,
+                  cudf::column_view const& rhs,
+                  TypeOp&& op)
+{
+  auto const lhs_h = scalar_host_value<TypeLhs, ScalarType>(lhs);
+  ASSERT_BINOP_WITH_SCALAR<TypeOut, TypeRhs>(
+    out, rhs, lhs.is_valid(), [&](auto const& rhs_value) { return op(lhs_h, rhs_value); });
+}
+
+template <typename TypeOut,
+          typename TypeLhs,
+          typename TypeRhs,
+          typename TypeOp,
+          typename ScalarType = cudf::scalar_type_t<TypeRhs>>
 void ASSERT_BINOP(cudf::column_view const& out,
                   cudf::column_view const& lhs,
                   cudf::scalar const& rhs,
-                  TypeOp&& op,
-                  ValueComparator const& value_comparator = ValueComparator())
+                  TypeOp&& op)
 {
-  auto rhs_h    = scalar_host_value<TypeRhs, ScalarType>(rhs);
-  auto lhs_h    = cudf::test::to_host<TypeLhs>(lhs);
-  auto lhs_data = lhs_h.first;
-  auto out_h    = cudf::test::to_host<TypeOut>(out);
-  auto out_data = out_h.first;
-
-  ASSERT_EQ(out_data.size(), lhs_data.size());
-  for (size_t i = 0; i < out_data.size(); ++i) {
-    auto lhs = out_data[i];
-    auto rhs = (TypeOut)(op(lhs_data[i], rhs_h));
-    // TODO: This is incorrectly comparing row values that may be null
-    EXPECT_TRUE(value_comparator(lhs, rhs)) << stringify_out_values{}(i, lhs, rhs);
-  }
-
-  if (lhs.nullable()) {
-    EXPECT_TRUE(out.nullable());
-    auto lhs_valid = lhs_h.second;
-    auto out_valid = out_h.second;
-
-    uint32_t rhs_valid = (rhs.is_valid() ? std::numeric_limits<cudf::bitmask_type>::max() : 0);
-    ASSERT_EQ(out_valid.size(), lhs_valid.size());
-    for (cudf::size_type i = 0; i < cudf::num_bitmask_words(out_data.size()); ++i) {
-      EXPECT_EQ(out_valid[i], (rhs_valid & lhs_valid[i]));
-    }
-  } else {
-    if (rhs.is_valid()) {
-      EXPECT_FALSE(out.nullable());
-    } else {
-      auto out_valid = out_h.second;
-      for (cudf::size_type i = 0; i < cudf::num_bitmask_words(out_data.size()); ++i) {
-        EXPECT_EQ(out_valid[i], cudf::bitmask_type{0});
-      }
-    }
-  }
+  auto const rhs_h = scalar_host_value<TypeRhs, ScalarType>(rhs);
+  ASSERT_BINOP_WITH_SCALAR<TypeOut, TypeLhs>(
+    out, lhs, rhs.is_valid(), [&](auto const& lhs_value) { return op(lhs_value, rhs_h); });
 }
 
 template <typename TypeOut,

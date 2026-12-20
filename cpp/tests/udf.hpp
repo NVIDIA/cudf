@@ -21,18 +21,14 @@ inline lto_fragments get_udf_fragments()
 }
 
 template <auto Fragment = cudf_test_fragments::udfs_lto_ir>
-inline transform_udf get_udf(std::string_view symbol,
-                             null_aware is_null_aware = null_aware::NO,
-                             bool indexed             = false)
+inline transform_udf get_udf(std::string_view symbol, null_aware is_null_aware = null_aware::NO)
 {
-  return {symbol, get_udf_fragments<Fragment>(), is_null_aware, indexed};
+  return {symbol, get_udf_fragments<Fragment>(), is_null_aware};
 }
 
-inline transform_udf get_ptx_udf(std::string_view symbol,
-                                 null_aware is_null_aware = null_aware::NO,
-                                 bool indexed             = false)
+inline transform_udf get_ptx_udf(std::string_view symbol, null_aware is_null_aware = null_aware::NO)
 {
-  return get_udf<cudf_test_fragments::udfs_ptx>(symbol, is_null_aware, indexed);
+  return get_udf<cudf_test_fragments::udfs_ptx>(symbol, is_null_aware);
 }
 
 }  // namespace cudf::test

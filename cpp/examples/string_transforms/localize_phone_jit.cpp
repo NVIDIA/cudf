@@ -24,8 +24,8 @@ std::tuple<std::unique_ptr<cudf::column>, std::vector<int32_t>> transform(
 
   auto const udf = R"***(
 #include <cudf/udf_includes.hpp>
-extern "C" __device__ cudf::errc format_phone(cudf::size_type row,
-                             cudf::string_view* out,
+extern "C" __device__ cudf::errc format_phone(
+                             cudf::string_view* out, cudf::size_type row,
                              void* scratch,
                              cudf::string_view const country_code,
                              cudf::string_view const area_code,
@@ -147,14 +147,15 @@ extern "C" __device__ cudf::errc format_phone(cudf::size_type row,
   auto area_code                 = table.column(3);
   auto phone_number              = table.column(4);
   auto transformed               = std::vector<int32_t>{2, 3, 4};
-  cudf::transform_input inputs[] = {cudf::user_data{scratch.data()},
+  cudf::transform_input inputs[] = {cudf::row_index{},
+                                    cudf::user_data{scratch.data()},
                                     country_code,
                                     area_code,
                                     phone_number,
                                     cudf::scalar_column_view(*size)};
 
   auto result = std::move(
-    cudf::transform(cudf::transform_udf{"format_phone", {&fragment, 1}, cudf::null_aware::NO, true},
+    cudf::transform(cudf::transform_udf{"format_phone", {&fragment, 1}, cudf::null_aware::NO},
                     inputs,
                     std::array{cudf::transform_output{cudf::data_type{cudf::type_id::STRING},
                                                       cudf::output_nullability::PRESERVE}},

@@ -32,7 +32,7 @@ from .expressions cimport Expression
 from .gpumemoryview cimport gpumemoryview, _from_cuda_device_buffer
 from pylibcudf.libcudf.utilities.device_buffer cimport device_buffer
 from .types cimport DataType, null_aware, output_nullability
-from .udf import TransformUDF, UserData
+from .udf import RowIndex, TransformUDF, UserData
 from .utils cimport _get_stream, _get_memory_resource, _get_memory_resources
 from typing import TYPE_CHECKING
 
@@ -272,7 +272,7 @@ cdef vector[cpp_transform.lto_fragment] _to_lto_fragments(fragments, list fragme
 
 
 cpdef Column transform(
-    inputs: Sequence[Column | UserData],
+    inputs: Sequence[Column | UserData | RowIndex],
     udf,
     DataType output_type,
     output_nullability null_policy,
@@ -285,8 +285,9 @@ cpdef Column transform(
 
     Parameters
     ----------
-    inputs : Sequence[Column | UserData]
-        Ordered columns and borrowed pointers. Length-one columns broadcast.
+    inputs : Sequence[Column | UserData | RowIndex]
+        Ordered columns, borrowed pointers, and index pseudo-inputs.
+        Length-one columns broadcast. RowIndex supplies a non-nullable logical row.
     udf : TransformUDF
         User-defined function to apply.
         See :class:`pylibcudf.udf.TransformUDF` for the calling convention.
@@ -334,7 +335,7 @@ cpdef Column transform(
     cdef cudaStream_t _cs = _stream.view().get()
     mr = _get_memory_resource(mr)
 
-    columns = [value for value in inputs if not isinstance(value, UserData)]
+    columns = [value for value in inputs if not isinstance(value, (UserData, RowIndex))]
     if row_size is not None:
         base_size = row_size
         c_row_size = base_size
@@ -351,11 +352,13 @@ cpdef Column transform(
     symbol = udf.symbol.encode()
     c_fragments = _to_lto_fragments(udf.fragments, fragment_bytes)
     c_udf.is_null_aware = null_aware.YES if udf.is_null_aware else null_aware.NO
-    c_udf.indexed = udf.indexed
     c_udf.symbol = string_view(symbol.data(), symbol.size())
     c_udf.fragments = span[cpp_transform.const_lto_fragment](c_fragments.data(), c_fragments.size())
 
     for input in inputs:
+        if isinstance(input, RowIndex):
+            c_inputs.push_back(cpp_transform.transform_input(cpp_transform.row_index()))
+            continue
         if isinstance(input, UserData):
             c_user_data.data = <void*><uintptr_t>input.ptr
             c_inputs.push_back(cpp_transform.transform_input(c_user_data))

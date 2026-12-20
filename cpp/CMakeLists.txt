@@ -461,6 +461,11 @@ rtcx_embed_includes(
   cudf/cpp/src/transform/jit INCLUDE_DIRECTORIES cudf/cpp/src
 )
 
+rtcx_embed_includes(
+  cudf_cuda_embed SOURCE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/reductions/jit DEST_DIRECTORY
+  cudf/cpp/src/reductions/jit INCLUDE_DIRECTORIES cudf/cpp/src
+)
+
 get_target_property(LIBCUDACXX_RAW_INCLUDE_DIRS CCCL::libcudacxx INTERFACE_INCLUDE_DIRECTORIES)
 
 foreach(INC_DIR IN LISTS LIBCUDACXX_RAW_INCLUDE_DIRS)
@@ -522,11 +527,9 @@ function(precompile_fixed_width_kernel_fragments)
       ARRAY_IDS
       ${FRAGMENT_NAME}_FILE_INDEX
       ${FRAGMENT_NAME}_INSTANCE
-      ${FRAGMENT_NAME}_IS_INDEXED
       ARRAY_VALUES
       ${FILE_INDEX}
       "${INSTANCE}"
-      0
     )
 
   endforeach()
@@ -557,11 +560,9 @@ function(precompile_fixed_width_kernel_fragments)
         ARRAY_IDS
         ${FRAGMENT_NAME}_FILE_INDEX
         ${FRAGMENT_NAME}_INSTANCE
-        ${FRAGMENT_NAME}_IS_INDEXED
         ARRAY_VALUES
         ${FILE_INDEX}
         "${INSTANCE}"
-        0
       )
     endforeach()
   endforeach()
@@ -612,11 +613,9 @@ function(precompile_string_kernel_fragments)
         ARRAY_IDS
         ${FRAGMENT_NAME}_FILE_INDEX
         ${FRAGMENT_NAME}_INSTANCE
-        ${FRAGMENT_NAME}_IS_INDEXED
         ARRAY_VALUES
         ${FILE_INDEX}
         "${INSTANCE}"
-        0
       )
     endforeach()
   endforeach()

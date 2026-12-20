@@ -219,6 +219,12 @@ concept struct_view = cuda::std::same_as<cuda::std::remove_cv_t<T>, cudf::struct
 template <typename T>
 concept user_data = cuda::std::same_as<cuda::std::remove_cv_t<T>, cudf::user_data>;
 
+/// @brief Satisfied by an index pseudo-input.
+template <typename T>
+concept index_input = cuda::std::same_as<cuda::std::remove_cvref_t<T>, cudf::row_index> ||
+                      cuda::std::same_as<cuda::std::remove_cvref_t<T>, cudf::left_row_index> ||
+                      cuda::std::same_as<cuda::std::remove_cvref_t<T>, cudf::right_row_index>;
+
 /**
  * @brief Satisfied if `T` is a nested type.
  *

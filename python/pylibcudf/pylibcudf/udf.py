@@ -38,14 +38,18 @@ class UserData:
 
 
 @dataclass(frozen=True)
+class RowIndex:
+    """The current transform/reduction row as a non-nullable ``cudf::size_type``."""
+
+
+@dataclass(frozen=True)
 class TransformUDF:
     """A named function and its fragments, following the CUDF transform ABI.
 
-    Null-aware functions use optional column values and output values. Indexed
-    functions receive the logical row index before all other arguments.
+    Null-aware functions use optional column values and output values. Index
+    pseudo-inputs supply plain indices in their requested input positions.
     """
 
     symbol: str
     fragments: tuple[LTOFragment, ...]
     is_null_aware: bool = False
-    indexed: bool = False

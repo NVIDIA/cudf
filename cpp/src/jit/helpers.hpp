@@ -10,7 +10,10 @@
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/udf.hpp>
+#include <cudf/udf_input.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/buffer>
 #include <cuda/stream>
@@ -39,11 +42,21 @@ inline column_view as_column_view(scalar_column_view const& scalar)
 
 inline column_view as_column_view(column_view const& column) { return column; }
 
-/// @brief Returns the column view of a column or scalar-column input.
-inline column_view as_column_view(transform_input const& input)
+inline column_view as_column_view(user_data const& value)
 {
-  if (auto const* column = std::get_if<column_view>(&input)) { return *column; }
-  return std::get<scalar_column_view>(input).as_column_view();
+  return {data_type{type_id::INT8}, 0, value.data, nullptr, 0};
+}
+
+/// @brief Index pseudo-inputs carry an empty, non-nullable descriptor without value storage.
+inline column_view as_column_view(concepts::index_input auto const&)
+{
+  return {data_type{type_to_id<cudf::size_type>()}, 0, nullptr, nullptr, 0};
+}
+
+/// @brief Returns the storage view or placeholder descriptor of a UDF input.
+inline column_view as_column_view(udf_input const& input)
+{
+  return std::visit([](auto const& value) { return as_column_view(value); }, input);
 }
 
 /// @brief The UDF symbol the transform and join kernels call.
@@ -52,12 +65,10 @@ inline constexpr std::string_view transform_entry_point = "__cudf_transform";
 /// @brief The entry point exported by linked kernel fragments.
 inline constexpr std::string_view kernel_entry_point = "__cudf_kernel";
 
-/// @brief Names a kernel fragment by its instance, UDF type, and indexing for kernel lookups.
-std::string udf_kernel_fragment_name(std::string_view kernel_name,
-                                     std::string_view udf_type,
-                                     bool indexed);
+/// @brief Names a kernel fragment by its instance and physical UDF type.
+std::string kernel_fragment_name(std::string_view kernel_name, std::string_view udf_type);
 
-size_type get_projection_size(std::span<transform_input const> inputs);
+size_type get_projection_size(std::span<udf_input const> inputs);
 
 template <typename DeviceView, typename ColumnView>
 std::tuple<std::vector<std::unique_ptr<DeviceView, std::function<void(DeviceView*)>>>,
@@ -88,8 +99,7 @@ column_views_to_device(std::span<ColumnView const> views,
 
 rtcx::blob get_udf_kernel_fragment(std::string const& source_file,
                                    std::string const& kernel_name,
-                                   std::string const& udf_type,
-                                   bool indexed = false);
+                                   std::string const& udf_type);
 
 /**
  * @brief Convert an LTO binary type to an RTCX binary type.

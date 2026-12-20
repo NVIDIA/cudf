@@ -231,11 +231,7 @@ def test_persisted_result_survives_recovery(two_rank_engine: DaskEngine) -> None
     _abort_on_one_worker(two_rank_engine)
     with pytest.raises(Exception, match="communicator aborted"):
         _QUERY.collect(engine=two_rank_engine)
-    assert_frame_equal(
-        result.lazy().collect(engine=two_rank_engine),
-        lf.collect(),
-        check_row_order=False,
-    )
+    assert_frame_equal(result.lazy().collect(engine=two_rank_engine), lf.collect())
 
 
 @pytest.fixture(scope="module")

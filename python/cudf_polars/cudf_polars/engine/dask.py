@@ -155,6 +155,8 @@ class _WorkerContext:
     kvikio_monitor: kvikio.SummaryMonitor | None = None
     # False while the communicator is being replaced (see _replace_aborted_communicator).
     comm_ready: bool = True
+    # The rank that the Context, persisted partitions and Quent runtime are set up for.
+    context_rank: int = 0
 
 
 def _raise_if_comm_not_ready(mp_ctx: _WorkerContext) -> None:
@@ -473,6 +475,7 @@ def _setup_worker(
         quent_worker_runtime=None,
         statistics=statistics,
         kvikio_monitor=make_kvikio_monitor(enabled=kvikio_statistics),
+        context_rank=comm.rank,
     )
     setattr(dask_worker, attr, mp_ctx)
 
@@ -675,11 +678,11 @@ def _build_context(mp_ctx: _WorkerContext, options: Options) -> None:
 def _communicator_state(
     *, uid: str, dask_worker: distributed.Worker | None = None
 ) -> tuple[int, bool]:
-    """Return this worker's rank and whether its communicator must be replaced."""
+    """Return this worker's Context rank and whether its communicator must be replaced."""
     assert dask_worker is not None
     mp_ctx: _WorkerContext = getattr(dask_worker, f"_cudf_polars_mp_context_{uid}")
     assert mp_ctx.comm is not None
-    return mp_ctx.comm.rank, mp_ctx.comm.aborted or not mp_ctx.comm_ready
+    return mp_ctx.context_rank, mp_ctx.comm.aborted or not mp_ctx.comm_ready
 
 
 def _replace_root_communicator(
@@ -722,7 +725,7 @@ def _replace_communicator(
     uid: str,
     root_worker: str,
     dask_worker: distributed.Worker | None = None,
-) -> int:
+) -> None:
     """
     Connect to the new root communicator.
 
@@ -741,10 +744,6 @@ def _replace_communicator(
         Address of the worker that holds the new root communicator.
     dask_worker
         Injected by ``distributed`` when called via :meth:`distributed.Client.run`.
-
-    Returns
-    -------
-    This worker's rank in the new communicator.
     """
     assert dask_worker is not None
     mp_ctx: _WorkerContext = getattr(dask_worker, f"_cudf_polars_mp_context_{uid}")
@@ -762,35 +761,55 @@ def _replace_communicator(
         )
     assert mp_ctx.comm is not None
     barrier(mp_ctx.comm)
-    return mp_ctx.comm.rank
 
 
 def _finish_communicator_replacement(
-    *, uid: str, ranks_changed: bool, dask_worker: distributed.Worker | None = None
-) -> None:
+    quent_context: cudf_polars.quent.QuentConfig | None,
+    collector_address: str | None,
+    *,
+    uid: str,
+    dask_worker: distributed.Worker | None = None,
+) -> bool:
     """
     Put this worker back in service after :func:`_replace_communicator`.
 
+    The Context's logger, the persisted partitions and the Quent runtime are
+    tied to the rank they were set up for. If this worker's rank differs, the
+    Context is rebuilt, the partitions are dropped and the Quent runtime is
+    redeclared. If that fails, the worker stays out of service and the next
+    replacement retries it.
+
     Parameters
     ----------
+    quent_context
+        The engine's Quent configuration, or ``None`` if Quent is disabled.
+    collector_address
+        The Quent collector address, or ``None`` if Quent is disabled.
     uid
         Cluster instance identifier used to look up the per-worker context.
-    ranks_changed
-        Whether any worker got a different rank from the new communicator. The
-        Context's logger and the persisted partitions are tied to the old ranks,
-        so the Context is then rebuilt and the partitions are dropped.
     dask_worker
         Injected by ``distributed`` when called via :meth:`distributed.Client.run`.
+
+    Returns
+    -------
+    Whether this worker dropped its persisted partitions.
     """
     assert dask_worker is not None
     mp_ctx: _WorkerContext = getattr(dask_worker, f"_cudf_polars_mp_context_{uid}")
+    assert mp_ctx.comm is not None
     assert mp_ctx.ctx is not None
-    if ranks_changed:
+    rank_changed = mp_ctx.comm.rank != mp_ctx.context_rank
+    if rank_changed:
         options = mp_ctx.ctx.options()
         rank_local_store.close_store(uid)
         mp_ctx.ctx.shutdown()
         _build_context(mp_ctx, options)
+        _update_quent_on_worker(
+            quent_context, collector_address, uid=uid, dask_worker=dask_worker
+        )
+        mp_ctx.context_rank = mp_ctx.comm.rank
     mp_ctx.comm_ready = True
+    return rank_changed
 
 
 def _replace_aborted_communicator(
@@ -824,34 +843,38 @@ def _replace_aborted_communicator(
         state = client.run(functools.partial(_communicator_state, uid=uid))
         if not any(replace for _, replace in state.values()):
             return
-        old_ranks = {address: rank for address, (rank, _) in state.items()}
-        nranks = len(old_ranks)
-        root_worker = min(old_ranks, key=old_ranks.__getitem__)
+        ranks = {address: rank for address, (rank, _) in state.items()}
+        nranks = len(ranks)
+        root_worker = min(ranks, key=ranks.__getitem__)
         root_result = client.run(
             functools.partial(_replace_root_communicator, uid=uid),
             nranks,
             workers=[root_worker],
         )
-        new_ranks = client.run(
+        client.run(
             functools.partial(_replace_communicator, uid=uid, root_worker=root_worker),
             root_result[root_worker],
             nranks,
         )
-        ranks_changed = new_ranks != old_ranks
-        client.run(
+        quent_runtime = dask_context.quent_controller_runtime
+        collector_address: str | None = None
+        if quent_context is not None and quent_runtime is not None:
+            collector_address = quent_runtime.collector_address
+        else:
+            quent_context = None
+        dropped = client.run(
             functools.partial(
-                _finish_communicator_replacement, uid=uid, ranks_changed=ranks_changed
+                _finish_communicator_replacement,
+                quent_context,
+                collector_address,
+                uid=uid,
             )
         )
-        quent_runtime = dask_context.quent_controller_runtime
-        if ranks_changed and quent_context is not None and quent_runtime is not None:
-            client.run(
-                functools.partial(
-                    _update_quent_on_worker,
-                    quent_context,
-                    quent_runtime.collector_address,
-                    uid=uid,
-                )
+        if any(dropped.values()):
+            error.add_note(
+                "Replacing the aborted RapidsMPF communicator changed worker "
+                "ranks, so results of earlier engine.execute() calls can no "
+                "longer be collected."
             )
     except Exception as replace_error:
         error.add_note(

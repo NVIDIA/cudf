@@ -88,19 +88,8 @@ __global__ void __cudf_kernel(thread_index_type num_pairs,
                               bool* __restrict__ predicate_results,
                               detail::packed_evaluation_status* __restrict__ status)
 {
-  CUDF_KERNEL_INSTANCE(num_pairs,
-                       left_indices,
-                       right_indices,
-                       columns,
-                       predicate_results,
-                       status,
-                       [](size_type left_index, size_type right_index, auto... args) {
-#if CUDF_TRANSFORM_UDF_INDEXED
-                         return __cudf_transform(left_index, right_index, args...);
-#else
-                         return __cudf_transform(args...);
-#endif
-                       });
+  CUDF_KERNEL_INSTANCE(
+    num_pairs, left_indices, right_indices, columns, predicate_results, status, __cudf_transform);
 }
 }
 

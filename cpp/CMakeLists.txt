@@ -523,15 +523,13 @@ function(precompile_fixed_width_kernel_fragments)
       KERNEL_INSTANCE
       ${INSTANCE}
       UDF_TYPE
-      "cudf::errc(${TYPE} *, ${TYPE})"
+      "cudf::errc(cudf::size_type, ${TYPE} *, ${TYPE})"
       ARRAY_IDS
       ${FRAGMENT_NAME}_FILE_INDEX
       ${FRAGMENT_NAME}_INSTANCE
-      ${FRAGMENT_NAME}_IS_INDEXED
       ARRAY_VALUES
       ${FILE_INDEX}
       "${INSTANCE}"
-      0
     )
 
   endforeach()
@@ -558,15 +556,13 @@ function(precompile_fixed_width_kernel_fragments)
         KERNEL_INSTANCE
         ${INSTANCE}
         UDF_TYPE
-        "cudf::errc(${TYPE} *, ${TYPE}, ${TYPE})"
+        "cudf::errc(cudf::size_type, ${TYPE} *, ${TYPE}, ${TYPE})"
         ARRAY_IDS
         ${FRAGMENT_NAME}_FILE_INDEX
         ${FRAGMENT_NAME}_INSTANCE
-        ${FRAGMENT_NAME}_IS_INDEXED
         ARRAY_VALUES
         ${FILE_INDEX}
         "${INSTANCE}"
-        0
       )
     endforeach()
   endforeach()
@@ -613,15 +609,13 @@ function(precompile_string_kernel_fragments)
         KERNEL_INSTANCE
         ${INSTANCE}
         UDF_TYPE
-        "cudf::errc(${OUTPUT_POINTERS_STR}, cudf::string_view)"
+        "cudf::errc(cudf::size_type, ${OUTPUT_POINTERS_STR}, cudf::string_view)"
         ARRAY_IDS
         ${FRAGMENT_NAME}_FILE_INDEX
         ${FRAGMENT_NAME}_INSTANCE
-        ${FRAGMENT_NAME}_IS_INDEXED
         ARRAY_VALUES
         ${FILE_INDEX}
         "${INSTANCE}"
-        0
       )
     endforeach()
   endforeach()

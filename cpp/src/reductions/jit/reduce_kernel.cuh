@@ -20,17 +20,17 @@
 #include <cuda/std/type_traits>
 #include <cuda/warp>
 
-namespace cudf::jit {
+namespace cudf {
 
 enum class reduce_phase : int8_t {
   REDUCE     = 0,  ///< Update input rows and reduce them into block partials.
   GRID_MERGE = 1   ///< Merge block partials into the final reduction state.
 };
 
-namespace reduce {
-
 template <typename... T>
-using state = cuda::std::tuple<T...>;
+using reduce_state = cuda::std::tuple<T...>;
+
+namespace detail {
 
 template <bool NullAware,
           typename Inputs,
@@ -168,7 +168,7 @@ __device__ errc finalize(State const& state,
   });
 }
 
-}  // namespace reduce
+}  // namespace detail
 
 /**
  * @brief Executes one phase of a user-defined scalar reduction.
@@ -214,7 +214,7 @@ __device__ void reduce_kernel(reduce_phase phase,
   auto stride = detail::grid_1d::grid_stride();
 
   auto do_merge = [&](auto a, auto const& b) {
-    auto error    = reduce::merge(a, b, merge);
+    auto error    = detail::merge(a, b, merge);
     thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, -1));
     return a;
   };
@@ -225,13 +225,13 @@ __device__ void reduce_kernel(reduce_phase phase,
       continue;
     }
 
-    auto error = reduce::update_row<NullAware, Inputs, FilterInputs>(
+    auto error = detail::update_row<NullAware, Inputs, FilterInputs>(
       local, inputs, filter_inputs, row, filter, update);
     thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, row));
   }
 
   if constexpr (UseWarpReduce) {
-    auto result = reduce::block_combine<BlockSize>(local, do_merge);
+    auto result = detail::block_combine<BlockSize>(local, do_merge);
 
     if (threadIdx.x == 0) { results[blockIdx.x] = result; }
   } else {
@@ -254,7 +254,7 @@ __device__ void reduce_kernel(reduce_phase phase,
 
   // Thread zero wrote results[0] itself, so finalization needs no barrier.
   if (finalize_inline && threadIdx.x == 0) {
-    auto error    = reduce::finalize<NullAware, Outputs>(results[0], outputs, finalize);
+    auto error    = detail::finalize<NullAware, Outputs>(results[0], outputs, finalize);
     thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, -1));
   }
 
@@ -263,4 +263,4 @@ __device__ void reduce_kernel(reduce_phase phase,
   atomicMin(status, thread_status);
 }
 
-}  // namespace cudf::jit
+}  // namespace cudf

@@ -32,14 +32,7 @@ __global__ void __cudf_kernel(size_type num_rows,
                               mutable_column_device_view_core const* __restrict__ output_cols,
                               detail::packed_evaluation_status* __restrict__ status)
 {
-  CUDF_KERNEL_INSTANCE(
-    num_rows, stencil, input_cols, output_cols, status, [](size_type index, auto... args) {
-#if CUDF_TRANSFORM_UDF_INDEXED
-      return __cudf_transform(index, args...);
-#else
-      return __cudf_transform(args...);
-#endif
-    });
+  CUDF_KERNEL_INSTANCE(num_rows, stencil, input_cols, output_cols, status, __cudf_transform);
 }
 }
 

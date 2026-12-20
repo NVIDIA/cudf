@@ -39,11 +39,15 @@ inline column_view as_column_view(scalar_column_view const& scalar)
 
 inline column_view as_column_view(column_view const& column) { return column; }
 
-/// @brief Returns the column view of a column or scalar-column input.
+inline column_view as_column_view(user_data const& value)
+{
+  return {data_type{type_id::INT8}, 0, value.data, nullptr, 0};
+}
+
+/// @brief Returns a column view for a column, scalar-column, or user-data input.
 inline column_view as_column_view(transform_input const& input)
 {
-  if (auto const* column = std::get_if<column_view>(&input)) { return *column; }
-  return std::get<scalar_column_view>(input).as_column_view();
+  return std::visit([](auto const& value) { return as_column_view(value); }, input);
 }
 
 /// @brief The UDF symbol the transform and join kernels call.
@@ -52,10 +56,8 @@ inline constexpr std::string_view transform_entry_point = "__cudf_transform";
 /// @brief The entry point exported by linked kernel fragments.
 inline constexpr std::string_view kernel_entry_point = "__cudf_kernel";
 
-/// @brief Names a kernel fragment by its instance, UDF type, and indexing for kernel lookups.
-std::string udf_kernel_fragment_name(std::string_view kernel_name,
-                                     std::string_view udf_type,
-                                     bool indexed);
+/// @brief Names a kernel fragment by its instance and normalized UDF type.
+std::string kernel_fragment_name(std::string_view kernel_name, std::string_view udf_type);
 
 size_type get_projection_size(std::span<transform_input const> inputs);
 
@@ -88,8 +90,7 @@ column_views_to_device(std::span<ColumnView const> views,
 
 rtcx::blob get_udf_kernel_fragment(std::string const& source_file,
                                    std::string const& kernel_name,
-                                   std::string const& udf_type,
-                                   bool indexed = false);
+                                   std::string const& udf_type);
 
 /**
  * @brief Convert an LTO binary type to an RTCX binary type.

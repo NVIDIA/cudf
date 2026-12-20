@@ -101,14 +101,13 @@ std::string strip_whitespace(std::string_view value)
   return r;
 }
 
-std::optional<fragment_t> find_precompiled_fragment(std::string_view target, bool indexed)
+std::optional<fragment_t> find_precompiled_fragment(std::string_view target)
 {
   for (size_t i = 0; i < std::size(cudf_fragments::transform_kernel_FILE_INDEX); ++i) {
-    if (indexed == (cudf_fragments::transform_kernel_IS_INDEXED[i] != 0) &&
-        target == strip_whitespace(cudf_fragments::transform_kernel_INSTANCE[i])) {
+    if (target == strip_whitespace(cudf_fragments::transform_kernel_INSTANCE[i])) {
       auto file_index = cudf_fragments::transform_kernel_FILE_INDEX[i];
       return fragment_t{lto_fragment{lto_binary_type::FATBIN, cudf_fragments::get(file_index)},
-                        std::format("{}\nindexed={}", target, indexed),
+                        std::string{target},
                         {}};
     }
   }
@@ -127,18 +126,22 @@ kernel get_kernel(transform_udf const& udf, kernel_reflection const& specs)
 
   fragment_t fragment;
 
-  if (auto precompiled = find_precompiled_fragment(name, udf.indexed)) {
+  if (auto precompiled = find_precompiled_fragment(name)) {
     fragment = *precompiled;
   } else {
     auto blob = jit::get_udf_kernel_fragment(
-      "cudf/cpp/src/transform/jit/kernel.cu", name, specs.physical.udf_signature, udf.indexed);
-    fragment = fragment_t{
-      .fragment = lto_fragment{.type = lto_binary_type::LTO_IR, .data = blob->view()},
-      .name     = jit::udf_kernel_fragment_name(name, specs.physical.udf_signature, udf.indexed),
-      .owner    = std::move(blob)};
+      "cudf/cpp/src/transform/jit/kernel.cu", name, specs.physical.udf_signature);
+    fragment =
+      fragment_t{.fragment = lto_fragment{.type = lto_binary_type::LTO_IR, .data = blob->view()},
+                 .name     = jit::kernel_fragment_name(name, specs.physical.udf_signature),
+                 .owner    = std::move(blob)};
   }
 
-  auto adapter = get_udf_adapter(udf.symbol, jit::transform_entry_point, specs.physical.parameters);
+  auto adapter = get_udf_adapter(udf.symbol,
+                                 jit::transform_entry_point,
+                                 specs.physical.parameters,
+                                 specs.index_count,
+                                 udf.indexed);
 
   std::vector<rtcx::memory_fragment> fragments{jit::as_rtcx_fragment(fragment.fragment)};
   fragments.front().name = fragment.name.c_str();
@@ -734,8 +737,7 @@ std::unique_ptr<table> execute_transform(transform_udf const& udf,
                "A transform requires an exported symbol and device modules",
                std::invalid_argument);
   perform_checks(udf.is_null_aware, row_size, inputs, outputs, string_offsets);
-  auto specs = kernel_reflection::make(
-    udf.is_null_aware, inputs, outputs, string_offsets, udf.indexed ? 1 : 0);
+  auto specs  = kernel_reflection::make(udf.is_null_aware, inputs, outputs, string_offsets, 1);
   auto kernel = jit_transform::get_kernel(udf, specs);
   return execute_transform(kernel,
                            udf.is_null_aware,
@@ -811,7 +813,7 @@ struct transform_program::impl {
                 std::span<std::unique_ptr<column> const> string_offsets) const
   {
     auto specs =
-      kernel_reflection::make(is_null_aware_, actual_inputs, actual_outputs, string_offsets, 0);
+      kernel_reflection::make(is_null_aware_, actual_inputs, actual_outputs, string_offsets, 1);
     CUDF_EXPECTS(input_accessors_ == specs.logical.input_accessors &&
                    output_accessors_ == specs.logical.output_accessors,
                  "Transform program specifications do not match the provided inputs and outputs",
@@ -847,9 +849,7 @@ transform_program::transform_program(transform_udf const& udf,
                "A transform program requires an exported symbol and device modules",
                std::invalid_argument);
   impl_ = std::make_unique<impl>(
-    udf,
-    kernel_reflection::make(
-      udf.is_null_aware, inputs, outputs, string_offsets, udf.indexed ? 1 : 0));
+    udf, kernel_reflection::make(udf.is_null_aware, inputs, outputs, string_offsets, 1));
 }
 
 transform_program::transform_program(transform_udf const& udf,
@@ -859,11 +859,10 @@ transform_program::transform_program(transform_udf const& udf,
   CUDF_EXPECTS(!udf.symbol.empty() && !udf.fragments.empty(),
                "A transform program requires an exported symbol and device modules",
                std::invalid_argument);
-  impl_ = std::make_unique<impl>(udf,
-                                 kernel_reflection::make(udf.is_null_aware,
-                                                         {inputs.begin(), inputs.end()},
-                                                         {outputs.begin(), outputs.end()},
-                                                         udf.indexed ? 1 : 0));
+  impl_ = std::make_unique<impl>(
+    udf,
+    kernel_reflection::make(
+      udf.is_null_aware, {inputs.begin(), inputs.end()}, {outputs.begin(), outputs.end()}, 1));
 }
 
 transform_program::transform_program(
@@ -887,7 +886,7 @@ transform_program::transform_program(
   modules.push_back({lto_binary_type::LTO_IR, compiled->view()});
   impl_ = std::make_unique<impl>(
     transform_udf{args.udf_expression, modules, args.is_null_aware},
-    kernel_reflection::make(args.is_null_aware, args.inputs, args.outputs, args.string_offsets, 0));
+    kernel_reflection::make(args.is_null_aware, args.inputs, args.outputs, args.string_offsets, 1));
   impl_->ast_error_operator_map_ = std::move(args.error_operator_map);
   CUDF_EXPECTS(args.inputs.size() == args.input_column_indices.size(),
                "AST transform input metadata size mismatch");

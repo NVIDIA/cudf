@@ -8,8 +8,8 @@
 #include "reductions/jit/reduce_kernel.cuh"
 
 #include <cudf/column/column_device_view_base.cuh>
+#include <cudf/detail/layout.hpp>
 #include <cudf/errc.hpp>
-#include <cudf/layout.hpp>
 #include <cudf/types.hpp>
 
 #pragma nv_hdrstop  // Generated kernel configuration and UDF declarations vary per compilation.
@@ -32,19 +32,15 @@ __device__ reduce_update_udf_type __cudf_reduce_update;
 __device__ reduce_merge_udf_type __cudf_reduce_merge;
 __device__ reduce_finalize_udf_type __cudf_reduce_finalize;
 
-__device__ errc __cudf_all_true(bool* selected)
+__device__ errc __cudf_all_true(size_type, bool* selected)
 {
   *selected = true;
   return errc::SUCCESS;
 }
 
-__device__ errc __cudf_all_true_indexed(size_type, bool* selected)
-{
-  return __cudf_all_true(selected);
-}
-
-static_assert(layout_of<CUDF_REDUCE_STATE> ==
-                layout{.alignment = CUDF_REDUCE_STATE_ALIGNMENT, .size = CUDF_REDUCE_STATE_SIZE},
+static_assert(detail::layout_of<CUDF_REDUCE_STATE> ==
+                detail::layout{.alignment = CUDF_REDUCE_STATE_ALIGNMENT,
+                               .size      = CUDF_REDUCE_STATE_SIZE},
               "Fatal error: reduction state layout mismatch");
 
 __global__ void __cudf_kernel(reduce_phase phase,
@@ -58,34 +54,21 @@ __global__ void __cudf_kernel(reduce_phase phase,
                               void* __restrict__ scratch,
                               detail::packed_evaluation_status* __restrict__ status)
 {
-  CUDF_KERNEL_INSTANCE(
-    phase,
-    finalize_inline,
-    num_rows,
-    inputs,
-    filter_inputs,
-    outputs,
-    static_cast<CUDF_REDUCE_STATE const*>(partials),
-    static_cast<CUDF_REDUCE_STATE*>(results),
-    static_cast<CUDF_REDUCE_STATE*>(scratch),
-    status,
-    __cudf_reduce_init,
-    [](size_type row, auto... args) {
-#if CUDF_REDUCE_FILTER_INDEXED
-      return __cudf_reduce_filter(row, args...);
-#else
-      return __cudf_reduce_filter(args...);
-#endif
-    },
-    [](size_type row, auto... args) {
-#if CUDF_REDUCE_UPDATE_INDEXED
-      return __cudf_reduce_update(row, args...);
-#else
-      return __cudf_reduce_update(args...);
-#endif
-    },
-    __cudf_reduce_merge,
-    __cudf_reduce_finalize);
+  CUDF_KERNEL_INSTANCE(phase,
+                       finalize_inline,
+                       num_rows,
+                       inputs,
+                       filter_inputs,
+                       outputs,
+                       static_cast<CUDF_REDUCE_STATE const*>(partials),
+                       static_cast<CUDF_REDUCE_STATE*>(results),
+                       static_cast<CUDF_REDUCE_STATE*>(scratch),
+                       status,
+                       __cudf_reduce_init,
+                       __cudf_reduce_filter,
+                       __cudf_reduce_update,
+                       __cudf_reduce_merge,
+                       __cudf_reduce_finalize);
 }
 }
 

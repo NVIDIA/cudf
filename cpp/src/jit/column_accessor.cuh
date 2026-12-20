@@ -7,7 +7,6 @@
 
 #include <cudf/column/column_device_view_base.cuh>
 #include <cudf/types.hpp>
-#include <cudf/user_data.hpp>
 
 #include <cuda/std/optional>
 

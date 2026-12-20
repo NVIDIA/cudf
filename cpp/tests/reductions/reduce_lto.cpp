@@ -539,7 +539,7 @@ TEST_F(ReduceUdf, StringStateAndOutput)
       auto result = cudf::reduce(udf, inputs, states, outputs, {}, stream);
       ASSERT_EQ(result.size(), std::size(outputs));
       if (!test.expected_max.empty()) { EXPECT_NE(result[0]->view().head(), input->view().head()); }
-      stream.synchronize();
+      stream.sync();
       input.reset();  // The result must own its characters after the input is destroyed.
       CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], expected_max);
       CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[1], expected_length);

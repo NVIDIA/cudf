@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <xxhash.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -501,34 +502,53 @@ compiled_fragment compile_cuda_to_lto_ir(char const* source_code,
 
 rtcx::blob get_udf_adapter(std::string_view symbol,
                            std::string_view target_symbol,
-                           std::span<std::string const> parameters)
+                           std::span<std::string const> parameters,
+                           int32_t num_indices,
+                           bool indexed)
 {
-  // Skip the adapter if the UDF already exports the entry point.
-  if (symbol == target_symbol) { return {}; }
+  udf_adapter const callback{symbol, target_symbol, parameters, num_indices, indexed};
+  return get_udf_adapter({&callback, 1});
+}
 
-  auto indices      = std::views::iota(size_t{0}, parameters.size());
-  auto declarations = detail::string_join(
-    indices, [&](auto i) { return std::format("{} arg_{}", parameters[i], i); }, ", ");
-  auto arguments =
-    detail::string_join(indices, [](auto i) { return std::format("arg_{}", i); }, ", ");
+rtcx::blob get_udf_adapter(std::span<udf_adapter const> callbacks)
+{
+  if (std::ranges::all_of(callbacks, [](auto const& callback) {
+        return callback.symbol == callback.target_symbol;
+      })) {
+    return {};
+  }
 
-  // Forward the UDF arguments to the adapted function.
-  auto source = std::format(R"CUDA(
+  std::string source = R"CUDA(
 #include <jit/udf_abi.cuh>
 #pragma nv_hdrstop
 
+)CUDA";
+  for (auto const& callback : callbacks) {
+    if (callback.symbol == callback.target_symbol) { continue; }
+
+    auto indices      = std::views::iota(size_t{0}, callback.parameters.size());
+    auto user_indices = indices | std::views::drop(callback.indexed ? 0 : callback.num_indices);
+    auto parameter    = [&](auto i) { return std::format("{} arg_{}", callback.parameters[i], i); };
+    auto declarations = detail::string_join(indices, parameter, ", ");
+    auto user_declarations = detail::string_join(user_indices, parameter, ", ");
+    auto arguments =
+      detail::string_join(user_indices, [](auto i) { return std::format("arg_{}", i); }, ", ");
+
+    source += std::format(R"CUDA(
 namespace cudf::jit::abi::adapted {{
 extern "C" __device__ cudf::errc {0}({1});
 }}
 
 namespace cudf::jit::abi {{
-extern "C" __device__ cudf::errc {3}({1}) {{ return ::cudf::jit::abi::adapted::{0}({2}); }}
+extern "C" __device__ cudf::errc {3}({4}) {{ return ::cudf::jit::abi::adapted::{0}({2}); }}
 }}
 )CUDA",
-                            symbol,
-                            declarations,
-                            arguments,
-                            target_symbol);
+                          callback.symbol,
+                          user_declarations,
+                          arguments,
+                          callback.target_symbol,
+                          declarations);
+  }
   return get_user_fragment("cudf_udf_adapter.cu", source.c_str(), {}, {}, {}, true);
 }
 

@@ -28,14 +28,11 @@ __device__ void ternary_op_kernel(column_device_view_core const* inputs,
   auto const stride = grid_1d::grid_stride();
 
   for (auto row = start; row < n; row += stride) {
-    auto const error = __cudf_transform(
-#if CUDF_TRANSFORM_UDF_INDEXED
-      row,
-#endif
-      &output->element<Output>(row),
-      inputs[0].element<T0>(row),
-      inputs[1].element<T1>(row),
-      inputs[2].element<T2>(row));
+    auto const error = __cudf_transform(row,
+                                        &output->element<Output>(row),
+                                        inputs[0].element<T0>(row),
+                                        inputs[1].element<T1>(row),
+                                        inputs[2].element<T2>(row));
     if (error != errc::SUCCESS) { atomicMax(error_code, static_cast<error_int>(error)); }
   }
 }

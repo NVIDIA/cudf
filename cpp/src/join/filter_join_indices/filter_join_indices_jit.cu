@@ -67,7 +67,6 @@ kernel build_join_filter_kernel(transform_udf const& udf,
   CUDF_FUNC_RANGE();
 
   auto is_null_aware = udf.is_null_aware == null_aware::YES;
-  auto index_count   = udf.indexed ? 2 : 0;
 
   std::vector<int32_t> input_table_sources;
   std::vector<int32_t> input_table_indices;
@@ -77,21 +76,22 @@ kernel build_join_filter_kernel(transform_udf const& udf,
     input_table_indices.push_back(static_cast<int32_t>(i));
   }
 
-  auto specs           = jit::kernel_reflection::make(udf.is_null_aware,
+  constexpr int32_t index_count = 2;
+  auto specs                    = jit::kernel_reflection::make(udf.is_null_aware,
                                             inputs,
                                             std::array{transform_output{data_type{type_id::BOOL8}}},
-                                                      {},
+                                                               {},
                                             index_count,
                                             input_table_sources,
                                             input_table_indices);
-  auto const& physical = specs.physical;
-  auto name            = rtcx::reflect_template(
+  auto const& physical          = specs.physical;
+  auto name                     = rtcx::reflect_template(
     "join::jit::filter_join_kernel", rtcx::reflect(is_null_aware), physical.input_accessors);
   auto kernel_fragment = jit::get_udf_kernel_fragment(
-    "cudf/cpp/src/join/jit/filter_join_kernel.cu", name, physical.udf_signature, udf.indexed);
-  auto const fragment_name =
-    jit::udf_kernel_fragment_name(name, physical.udf_signature, udf.indexed);
-  auto adapter = get_udf_adapter(udf.symbol, jit::transform_entry_point, physical.parameters);
+    "cudf/cpp/src/join/jit/filter_join_kernel.cu", name, physical.udf_signature);
+  auto const fragment_name = jit::kernel_fragment_name(name, physical.udf_signature);
+  auto adapter             = get_udf_adapter(
+    udf.symbol, jit::transform_entry_point, physical.parameters, index_count, udf.indexed);
 
   std::vector<rtcx::memory_fragment> fragments{{.data = kernel_fragment->view(),
                                                 .type = rtcx::binary_type::LTO_IR,

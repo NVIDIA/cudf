@@ -9,11 +9,11 @@
 #include "jit/reflect.hpp"
 #include "jit/util.hpp"
 #include "reductions/jit/reduce_kernel.cuh"
-#include "reductions/layout.hpp"
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/evaluation_status.hpp>
+#include <cudf/detail/layout.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
@@ -74,31 +74,6 @@ struct reduction_launch_config {
   bool warp_reduce   = true;
 };
 
-// Import the column_view and scalar_column_view overloads so the visitor resolves them directly.
-// Otherwise, either view converts back to reduce_input and recursively re-enters the visitor.
-using jit::as_column_view;
-
-column_view as_column_view(user_data const& value)
-{
-  return {data_type{type_id::INT8}, 0, value.ptr, nullptr, 0};
-}
-
-column_view as_column_view(reduce_input const& input)
-{
-  return std::visit([](auto const& value) { return as_column_view(value); }, input);
-}
-
-size_type get_projection_size(std::span<reduce_input const> inputs,
-                              std::span<reduce_input const> filter_inputs)
-{
-  for (auto args : {inputs, filter_inputs}) {
-    for (auto const& input : args) {
-      if (auto const* view = std::get_if<column_view>(&input)) { return view->size(); }
-    }
-  }
-  return 0;
-}
-
 void perform_checks(reduce_udf const& udf,
                     std::span<reduce_input const> inputs,
                     std::span<reduce_input const> filter_inputs,
@@ -133,7 +108,7 @@ void perform_checks(reduce_udf const& udf,
         rows = view->size();
       }
       if (std::holds_alternative<user_data>(input)) { continue; }
-      auto const view = as_column_view(input);
+      auto const view = jit::as_column_view(input);
       CUDF_EXPECTS(is_fixed_width(view.type()) || is_dictionary(view.type()) ||
                      view.type().id() == type_id::STRING,
                    "JIT reduction inputs must be fixed-width, dictionary or string columns",
@@ -166,6 +141,8 @@ struct reflection {
     std::vector<std::string> parameters{};
     std::string signature{};
     std::string symbol{};
+    int32_t num_indices = 0;
+    bool indexed        = false;
   };
 
   struct kernel {
@@ -191,28 +168,10 @@ struct reflection {
   static std::pair<std::vector<std::string>, std::string> inputs(
     std::span<reduce_input const> inputs, bool optional)
   {
-    std::vector<std::string> input_types;
-    std::vector<std::string> accessors;
-    for (size_t i = 0; i < inputs.size(); ++i) {
-      if (std::holds_alternative<user_data>(inputs[i])) {
-        input_types.push_back("cudf::voidptr_t");
-        accessors.push_back(
-          rtcx::reflect_template("cudf::jit::user_data_accessor", rtcx::reflect(i)));
-        continue;
-      }
-      auto scalar = std::holds_alternative<scalar_column_view>(inputs[i]);
-      auto input  = jit::make_input_spec(as_column_view(inputs[i]), scalar);
-      input_types.push_back(jit::reflect_input_value_type(input, true));
-      auto type = jit::reflect_input_element(input, true);
-      accessors.push_back(rtcx::reflect_template("cudf::jit::column_accessor",
-                                                 rtcx::reflect(i),
-                                                 type,
-                                                 rtcx::reflect(scalar),
-                                                 rtcx::reflect(reduction_table_index)));
-    }
-
-    return {value_parameters(input_types, optional),
-            rtcx::reflect_template("cudf::jit::type_list", accessors)};
+    auto reflected =
+      jit::kernel_reflection::make(optional ? null_aware::YES : null_aware::NO, inputs, {}, {}, 0);
+    return {std::move(reflected.physical.parameters),
+            std::move(reflected.physical.input_accessors)};
   }
 
   static std::pair<std::vector<std::string>, std::string> outputs(
@@ -257,21 +216,23 @@ struct reflection {
 
   static struct callback callback(std::string_view target,
                                   std::string_view type_macro,
-                                  bool indexed,
+                                  int32_t num_indices,
                                   std::ranges::input_range auto&& first,
                                   std::span<std::string const> second,
-                                  std::string_view symbol)
+                                  std::string_view symbol,
+                                  bool indexed)
   {
-    std::vector<std::string> parameters;
-    if (indexed) { parameters.push_back("cudf::size_type"); }
+    std::vector<std::string> parameters(num_indices, "cudf::size_type");
     std::ranges::copy(first, std::back_inserter(parameters));
     parameters.insert(parameters.end(), second.begin(), second.end());
     auto signature = std::format("cudf::errc({})", detail::string_join(parameters, {}, ", "));
-    return {.target     = target,
-            .type_macro = type_macro,
-            .parameters = std::move(parameters),
-            .signature  = std::move(signature),
-            .symbol     = std::string{symbol}};
+    return {.target      = target,
+            .type_macro  = type_macro,
+            .parameters  = std::move(parameters),
+            .signature   = std::move(signature),
+            .symbol      = std::string{symbol},
+            .num_indices = num_indices,
+            .indexed     = indexed};
   }
 
   static struct kernel kernel(reduce_udf const& udf,
@@ -298,86 +259,51 @@ struct reflection {
       .state_types  = state_types,
       .state_layout = layout,
       .config       = config,
-      .instance =
-        rtcx::reflect_template("cudf::jit::reduce_kernel",
-                               rtcx::reflect(optional_values),
-                               input_accessors,
-                               filter_accessors,
-                               output_accessors,
-                               rtcx::reflect(config.block_size),
-                               rtcx::reflect(config.warp_reduce),
-                               rtcx::reflect_template("cudf::jit::reduce::state", state_types)),
-      .callbacks = {
-        callback(
-          "__cudf_reduce_init", "CUDF_REDUCE_INIT_UDF_TYPE", false, state_pointers, {}, udf.init),
-        callback("__cudf_reduce_update",
-                 "CUDF_REDUCE_UPDATE_UDF_TYPE",
-                 udf.indexed_update,
-                 state_pointers,
-                 input_types,
-                 udf.update),
-        callback("__cudf_reduce_merge",
-                 "CUDF_REDUCE_MERGE_UDF_TYPE",
-                 false,
-                 state_pointers,
-                 state_types,
-                 udf.merge),
-        callback("__cudf_reduce_finalize",
-                 "CUDF_REDUCE_FINALIZE_UDF_TYPE",
-                 false,
-                 output_pointers,
-                 state_types,
-                 udf.finalize),
-        callback("__cudf_reduce_filter",
-                 "CUDF_REDUCE_FILTER_UDF_TYPE",
-                 udf.indexed_filter,
-                 filter_outputs,
-                 filter_types,
-                 udf.filter.empty()
-                   ? (udf.indexed_filter ? "__cudf_all_true_indexed" : "__cudf_all_true")
-                   : udf.filter)}};
+      .instance     = rtcx::reflect_template("cudf::reduce_kernel",
+                                         rtcx::reflect(optional_values),
+                                         input_accessors,
+                                         filter_accessors,
+                                         output_accessors,
+                                         rtcx::reflect(config.block_size),
+                                         rtcx::reflect(config.warp_reduce),
+                                         rtcx::reflect_template("cudf::reduce_state", state_types)),
+      .callbacks    = {callback("__cudf_reduce_init",
+                             "CUDF_REDUCE_INIT_UDF_TYPE",
+                             0,
+                             state_pointers,
+                                {},
+                             udf.init,
+                             false),
+                       callback("__cudf_reduce_update",
+                             "CUDF_REDUCE_UPDATE_UDF_TYPE",
+                             1,
+                             state_pointers,
+                             input_types,
+                             udf.update,
+                             udf.indexed_update),
+                       callback("__cudf_reduce_merge",
+                             "CUDF_REDUCE_MERGE_UDF_TYPE",
+                             0,
+                             state_pointers,
+                             state_types,
+                             udf.merge,
+                             false),
+                       callback("__cudf_reduce_finalize",
+                             "CUDF_REDUCE_FINALIZE_UDF_TYPE",
+                             0,
+                             output_pointers,
+                             state_types,
+                             udf.finalize,
+                             false),
+                       callback("__cudf_reduce_filter",
+                             "CUDF_REDUCE_FILTER_UDF_TYPE",
+                             1,
+                             filter_outputs,
+                             filter_types,
+                             udf.filter.empty() ? "__cudf_all_true" : udf.filter,
+                             udf.filter.empty() || udf.indexed_filter)}};
   }
 };
-
-std::optional<rtcx::blob> get_udf_adapter(std::span<struct reflection::callback const> callbacks)
-{
-  std::string source = R"CUDA(
-#include <cudf/errc.hpp>
-#include <cudf/fixed_point/fixed_point.hpp>
-#include <cudf/strings/string_view.cuh>
-#include <cudf/types.hpp>
-#include <cudf/user_data.hpp>
-
-#include <cuda/std/optional>
-#pragma nv_hdrstop
-
-)CUDA";
-  for (auto& callback : callbacks) {
-    auto parameter_types = detail::string_join(callback.parameters, {}, ", ");
-    auto indices         = std::views::iota(size_t{0}, callback.parameters.size());
-    auto declarations    = detail::string_join(
-      indices, [&](size_t i) { return std::format("{} arg{}", callback.parameters[i], i); }, ", ");
-    auto arguments =
-      detail::string_join(indices, [](size_t i) { return std::format("arg{}", i); }, ", ");
-    source += std::format(R"CUDA(
-extern "C" __device__ cudf::errc {}({});
-)CUDA",
-                          callback.symbol,
-                          parameter_types);
-    source += std::format(R"CUDA(
-extern "C" __device__ cudf::errc {}({})
-{{
-  return ::{}({});
-}}
-)CUDA",
-                          callback.target,
-                          declarations,
-                          callback.symbol,
-                          arguments);
-  }
-
-  return get_user_fragment("cudf_reduce_udf_adapter.cu", source.c_str(), {}, {}, {}, true);
-}
 
 std::pair<kernel, reduction_launch_config> get_kernel(reduce_udf const& udf,
                                                       std::span<reduce_input const> inputs,
@@ -407,31 +333,35 @@ std::pair<kernel, reduction_launch_config> get_kernel(reduce_udf const& udf,
 #define CUDF_REDUCE_STATE_SIZE {}
 #define CUDF_REDUCE_STATE_ALIGNMENT {}
 {}
-#define CUDF_REDUCE_UPDATE_INDEXED {}
-#define CUDF_REDUCE_FILTER_INDEXED {}
 #define CUDF_KERNEL_INSTANCE {}
   )CUDA",
-    rtcx::reflect_template("cudf::jit::reduce::state", spec.state_types),
+    rtcx::reflect_template("cudf::reduce_state", spec.state_types),
     spec.state_layout.size,
     spec.state_layout.alignment,
     type_defines,
-    udf.indexed_update,
-    udf.indexed_filter,
     spec.instance);
 
   char const* const names[]{"cudf/detail/kernel_instance.cuh"};
   char const* const headers[]{source.c_str()};
 
   std::string const path{"cudf/cpp/src/reductions/jit/reduce_kernel.cu"};
-  auto object   = get_kernel_fragment(path, path, names, headers, spec.instance);
-  auto dispatch = get_udf_adapter(spec.callbacks);
+
+  auto fragment = get_kernel_fragment(path, path, names, headers, spec.instance);
+
+  std::vector<udf_adapter> adapters;
+  for (auto const& callback : spec.callbacks) {
+    adapters.push_back({callback.symbol,
+                        callback.target,
+                        callback.parameters,
+                        callback.num_indices,
+                        callback.indexed});
+  }
+  auto dispatch = get_udf_adapter(adapters);
 
   std::vector<rtcx::memory_fragment> fragments{
-    {object->view(), rtcx::binary_type::LTO_IR, nullptr}};
+    {fragment->view(), rtcx::binary_type::LTO_IR, nullptr}};
 
-  if (dispatch.has_value()) {
-    fragments.push_back({dispatch.value()->view(), rtcx::binary_type::LTO_IR, nullptr});
-  }
+  if (dispatch) { fragments.push_back({dispatch->view(), rtcx::binary_type::LTO_IR, nullptr}); }
 
   for (auto& fragment : udf.fragments) {
     fragments.push_back({fragment.data, jit::as_rtcx_binary_type(fragment.type), nullptr});
@@ -517,7 +447,7 @@ struct scope_t {
     auto append_inputs = [&](auto values, size_t offset) {
       for (auto i : std::views::iota(size_t{0}, values.size())) {
         auto device =
-          column_device_view::create(as_column_view(values[i]), stream, mr.get_temporary_mr());
+          column_device_view::create(jit::as_column_view(values[i]), stream, mr.get_temporary_mr());
         host_inputs.data()[offset + i] = *device;
         handles.push_back(std::move(device));
       }
@@ -670,9 +600,7 @@ void launch_reduce(kernel_ref kernel,
 
   launch(reduce_phase::REDUCE, grid == 1, num_rows, grid, nullptr, partials.data());
 
-  if (grid > 1) {
-    launch(reduce_phase::GRID_MERGE, true, grid, 1, partials.data(), result.data());
-  }
+  if (grid > 1) { launch(reduce_phase::GRID_MERGE, true, grid, 1, partials.data(), result.data()); }
 }
 
 }  // namespace
@@ -689,7 +617,9 @@ std::vector<std::unique_ptr<column>> reduce(reduce_udf const& udf,
 
   perform_checks(udf, inputs, filter_inputs, state_types, types);
 
-  auto rows               = get_projection_size(inputs, filter_inputs);
+  auto rows =
+    std::max(inputs.empty() ? size_type{0} : jit::get_projection_size(inputs),
+             filter_inputs.empty() ? size_type{0} : jit::get_projection_size(filter_inputs));
   auto optional_values    = udf.is_null_aware == null_aware::YES;
   auto [compiled, config] = get_kernel(udf, inputs, filter_inputs, state_types, types);
 

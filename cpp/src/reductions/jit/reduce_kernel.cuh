@@ -74,8 +74,8 @@ __device__ errc merge(State& a, State const& b, Merge&& fn)
 {
   return cuda::std::apply(
     [&](auto&... targets) {
-      return cuda::std::apply(
-        [&](auto const&... sources) { return fn(&targets..., sources...); }, b);
+      return cuda::std::apply([&](auto const&... sources) { return fn(&targets..., sources...); },
+                              b);
     },
     a);
 }

@@ -86,7 +86,7 @@ struct xxhash_builder {
     }
   }
 
-  rtcx::hash128 digest() const
+  [[nodiscard]] rtcx::hash128 digest() const
   {
     auto const result = XXH3_128bits_digest(&_state);
     return {result.high64, result.low64};

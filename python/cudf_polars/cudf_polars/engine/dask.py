@@ -725,7 +725,7 @@ def _replace_communicator(
     uid: str,
     root_worker: str,
     dask_worker: distributed.Worker | None = None,
-) -> None:
+) -> bool:
     """
     Connect to the new root communicator.
 
@@ -744,6 +744,11 @@ def _replace_communicator(
         Address of the worker that holds the new root communicator.
     dask_worker
         Injected by ``distributed`` when called via :meth:`distributed.Client.run`.
+
+    Returns
+    -------
+    Whether this worker's rank differs from its Context's, so that
+    :func:`_finish_communicator_replacement` drops its persisted partitions.
     """
     assert dask_worker is not None
     mp_ctx: _WorkerContext = getattr(dask_worker, f"_cudf_polars_mp_context_{uid}")
@@ -761,6 +766,7 @@ def _replace_communicator(
         )
     assert mp_ctx.comm is not None
     barrier(mp_ctx.comm)
+    return mp_ctx.comm.rank != mp_ctx.context_rank
 
 
 def _finish_communicator_replacement(
@@ -769,7 +775,7 @@ def _finish_communicator_replacement(
     *,
     uid: str,
     dask_worker: distributed.Worker | None = None,
-) -> bool:
+) -> None:
     """
     Put this worker back in service after :func:`_replace_communicator`.
 
@@ -789,17 +795,12 @@ def _finish_communicator_replacement(
         Cluster instance identifier used to look up the per-worker context.
     dask_worker
         Injected by ``distributed`` when called via :meth:`distributed.Client.run`.
-
-    Returns
-    -------
-    Whether this worker dropped its persisted partitions.
     """
     assert dask_worker is not None
     mp_ctx: _WorkerContext = getattr(dask_worker, f"_cudf_polars_mp_context_{uid}")
     assert mp_ctx.comm is not None
     assert mp_ctx.ctx is not None
-    rank_changed = mp_ctx.comm.rank != mp_ctx.context_rank
-    if rank_changed:
+    if mp_ctx.comm.rank != mp_ctx.context_rank:
         options = mp_ctx.ctx.options()
         rank_local_store.close_store(uid)
         mp_ctx.ctx.shutdown()
@@ -809,7 +810,6 @@ def _finish_communicator_replacement(
         )
         mp_ctx.context_rank = mp_ctx.comm.rank
     mp_ctx.comm_ready = True
-    return rank_changed
 
 
 def _replace_aborted_communicator(
@@ -851,18 +851,25 @@ def _replace_aborted_communicator(
             nranks,
             workers=[root_worker],
         )
-        client.run(
+        rank_changed = client.run(
             functools.partial(_replace_communicator, uid=uid, root_worker=root_worker),
             root_result[root_worker],
             nranks,
         )
+        # Before completing, which drops these results even if it then fails.
+        if any(rank_changed.values()):
+            error.add_note(
+                "Replacing the aborted RapidsMPF communicator changed worker "
+                "ranks, so results of earlier engine.execute() calls can no "
+                "longer be collected."
+            )
         quent_runtime = dask_context.quent_controller_runtime
         collector_address: str | None = None
         if quent_context is not None and quent_runtime is not None:
             collector_address = quent_runtime.collector_address
         else:
             quent_context = None
-        dropped = client.run(
+        client.run(
             functools.partial(
                 _finish_communicator_replacement,
                 quent_context,
@@ -870,12 +877,6 @@ def _replace_aborted_communicator(
                 uid=uid,
             )
         )
-        if any(dropped.values()):
-            error.add_note(
-                "Replacing the aborted RapidsMPF communicator changed worker "
-                "ranks, so results of earlier engine.execute() calls can no "
-                "longer be collected."
-            )
     except Exception as replace_error:
         error.add_note(
             f"Replacing the aborted RapidsMPF communicator failed: {replace_error!r}"

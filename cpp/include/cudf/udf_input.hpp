@@ -17,6 +17,8 @@ namespace CUDF_EXPORT cudf {
 /**
  * @brief A UDF input supplying column values, a broadcast scalar, user data, or a logical index.
  *
+ * @ingroup udfs
+ *
  * Referenced device memory must remain alive until the operation completes on its stream.
  */
 using udf_input = std::

@@ -118,7 +118,17 @@ rtcx::blob get_kernel_fragment(std::string const& name,
                                std::span<char const* const> headers,
                                std::string const& kernel_instance);
 
-/// @brief Gets a forwarding adapter, or null if the UDF already exports target_symbol.
+/// @brief Describes a kernel-facing callback and the UDF it forwards to.
+struct udf_adapter {
+  std::string_view symbol;                  ///< Original UDF symbol.
+  std::string_view target_symbol;           ///< Kernel callback symbol.
+  std::span<std::string const> parameters;  ///< Callback parameter types.
+};
+
+/// @brief Compiles callback adapters together, or returns null if none are needed.
+rtcx::blob get_udf_adapter(std::span<udf_adapter const> callbacks);
+
+/// @brief Gets a forwarding adapter for the requested callback symbol.
 rtcx::blob get_udf_adapter(std::string_view symbol,
                            std::string_view target_symbol,
                            std::span<std::string const> parameters);

@@ -516,11 +516,13 @@ filter_join_indices_output_size(
  * Extra scalars are broadcast; extra columns are read at the candidate pair's position in the
  * index maps and must have one row per pair. User-data inputs are raw `void*` values, including
  * for null-aware predicates. Extra inputs do not contribute rows or columns to join semantics.
+ * Index pseudo-inputs must be `left_row_index` or `right_row_index`; `row_index` is not supported.
  *
  * @throw std::invalid_argument if join_kind is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
  * @throw std::invalid_argument if left_indices and right_indices have different sizes.
  * @throw std::invalid_argument if an extra input column has a different size than the index maps.
  * @throw std::invalid_argument if an extra column or scalar has a nested or dictionary type.
+ * @throw std::invalid_argument if an extra input is `row_index`.
  * @throw std::runtime_error if JIT compilation or linking fails.
  * @throw cudf::evaluation_error if the predicate reports an evaluation error.
  *
@@ -530,7 +532,7 @@ filter_join_indices_output_size(
  * @param right_indices Device span of row indices in the right table from hash join.
  * @param predicate The user-defined function predicate to call.
  * @param join_kind The type of join operation. Must be INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
- * @param extra_inputs Additional columns, scalars, and user data
+ * @param extra_inputs Additional columns, scalars, user data, and left/right index pseudo-inputs
  * @param stream CUDA stream used for kernel launches and memory operations.
  * @param mr Device memory resource used to allocate output indices.
  *

@@ -9,7 +9,7 @@ from pylibcudf.expressions import Expression
 from pylibcudf.gpumemoryview import gpumemoryview
 from pylibcudf.table import Table
 from pylibcudf.types import DataType, OutputNullability
-from pylibcudf.udf import TransformUDF, UserData
+from pylibcudf.udf import RowIndex, TransformUDF, UserData
 from pylibcudf.utils import CudaStreamLike
 
 def column_nans_to_nulls(
@@ -42,7 +42,7 @@ def mask_to_bools(
     mr: DeviceMemoryResource | None = None,
 ) -> Column: ...
 def transform(
-    inputs: Sequence[Column | UserData],
+    inputs: Sequence[Column | UserData | RowIndex],
     udf: TransformUDF,
     output_type: DataType,
     null_policy: OutputNullability = OutputNullability.PRESERVE,

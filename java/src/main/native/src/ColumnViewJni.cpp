@@ -1589,6 +1589,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_transform(JNIEnv* env,
       fragments.push_back({static_cast<cudf::lto_binary_type>(binary_types[i]), modules.back()});
     }
     std::vector<cudf::transform_input> inputs;
+    if (j_indexed) { inputs.emplace_back(cudf::row_index{}); }
     // An empty buffer can have a null address and must still be passed to the UDF.
     if (j_has_user_data) {
       inputs.emplace_back(cudf::user_data{reinterpret_cast<void*>(j_user_data)});
@@ -1601,19 +1602,17 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_transform(JNIEnv* env,
       string_offsets.push_back(std::make_unique<cudf::column>(cudf::column_view{
         offsets.type(), offsets.size(), offsets.head(), nullptr, 0, offsets.offset()}));
     }
-    return release_as_jlong(
-      std::move(cudf::transform(
-                  cudf::transform_udf{n_symbol,
-                                      fragments,
-                                      j_null_aware ? cudf::null_aware::YES : cudf::null_aware::NO,
-                                      static_cast<bool>(j_indexed)},
-                  inputs,
-                  std::array{cudf::transform_output{cudf::jni::make_data_type(j_dtype, j_scale),
-                                                    cudf::output_nullability::PRESERVE}},
-                  std::move(string_offsets),
-                  std::nullopt)
-                  ->release()
-                  .front()));
+    return release_as_jlong(std::move(
+      cudf::transform(
+        cudf::transform_udf{
+          n_symbol, fragments, j_null_aware ? cudf::null_aware::YES : cudf::null_aware::NO},
+        inputs,
+        std::array{cudf::transform_output{cudf::jni::make_data_type(j_dtype, j_scale),
+                                          cudf::output_nullability::PRESERVE}},
+        std::move(string_offsets),
+        std::nullopt)
+        ->release()
+        .front()));
   }
   JNI_CATCH(env, 0);
 }

@@ -6,7 +6,9 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_child_offsets.hpp>
 #include <cudf/detail/utilities/strings.hpp>
+#include <cudf/detail/utilities/visitor_overload.hpp>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/udf_input.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -53,6 +55,9 @@ value_reflection reflect_type(
     [](auto const* spec) -> value_reflection {
       using T = std::remove_cvref_t<decltype(*spec)>;
       if constexpr (std::is_same_v<T, transform_input_spec>) {
+        if (spec->index.has_value()) {
+          return {"cudf::row_index", type_to_name(data_type{spec->type})};
+        }
         if (spec->is_user_data) { return {"cudf::user_data", "cudf::voidptr_t"}; }
         if (spec->type == type_id::DICTIONARY32) {
           auto indices = reflect_type(&spec->children.at(dictionary_indices_column_index));
@@ -123,15 +128,28 @@ std::string reflect_columns(std::span<Spec const> specs,
     auto const& spec                   = specs[i];
     auto [element, non_optional_value] = reflect_type(&spec);
     constexpr bool is_output           = std::is_same_v<Spec, transform_output_spec>;
+    constexpr bool is_input            = std::is_same_v<Spec, transform_input_spec>;
 
     bool is_scalar    = false;
     bool is_user_data = false;
-    if constexpr (!is_output) {
+    bool is_index     = false;
+    auto table        = table_sources.empty() ? 0 : table_sources[i];
+
+    if constexpr (is_input) {
       is_scalar    = spec.is_scalar;
       is_user_data = spec.is_user_data;
+      is_index     = spec.index.has_value();
+      if (is_index) {
+        table = std::visit(detail::visitor_overload{[](left_row_index) { return 0; },
+                                                    [](right_row_index) { return 1; },
+                                                    [](row_index) { return 2; }},
+                           spec.index.value());
+      }
     }
 
-    auto parameter = is_null_aware == null_aware::YES && !is_user_data
+    // User data pointers and generated row indices are always non-nullable, even for null-aware
+    // UDFs.
+    auto parameter = is_null_aware == null_aware::YES && !is_user_data && !is_index
                        ? std::format("cuda::std::optional<{}>", non_optional_value)
                        : non_optional_value;
     if constexpr (is_output) { parameter = std::format("{} *", parameter); }
@@ -142,7 +160,7 @@ std::string reflect_columns(std::span<Spec const> specs,
                              rtcx::reflect(table_indices.empty() ? i : table_indices[i]),
                              element,
                              rtcx::reflect(is_scalar),
-                             rtcx::reflect(table_sources.empty() ? 0 : table_sources[i])));
+                             rtcx::reflect(table)));
   }
   return rtcx::reflect_template("cudf::jit::type_list", types);
 }
@@ -152,7 +170,6 @@ std::string reflect_columns(std::span<Spec const> specs,
 kernel_reflection kernel_reflection::make(null_aware is_null_aware,
                                           std::vector<transform_input_spec> inputs,
                                           std::vector<transform_output_spec> outputs,
-                                          int32_t index_count,
                                           std::span<int32_t const> input_table_sources,
                                           std::span<int32_t const> input_table_indices,
                                           std::span<int32_t const> output_table_sources,
@@ -161,13 +178,11 @@ kernel_reflection kernel_reflection::make(null_aware is_null_aware,
   validate_mapping(inputs.size(), input_table_sources, input_table_indices, true);
   validate_mapping(outputs.size(), output_table_sources, output_table_indices, false);
   kernel_reflection res{.logical = {.inputs = std::move(inputs), .outputs = std::move(outputs)},
-                        .is_null_aware = is_null_aware,
-                        .index_count   = index_count};
+                        .is_null_aware = is_null_aware};
   res.physical.inputs  = physical_specs(res.logical.inputs);
   res.physical.outputs = physical_specs(res.logical.outputs);
 
   for (auto* spec : {&res.logical, &res.physical}) {
-    spec->parameters.assign(index_count, "cudf::size_type");
     spec->output_accessors = reflect_columns(std::span<transform_output_spec const>{spec->outputs},
                                              output_table_sources,
                                              output_table_indices,
@@ -185,10 +200,9 @@ kernel_reflection kernel_reflection::make(null_aware is_null_aware,
 }
 
 kernel_reflection kernel_reflection::make(null_aware is_null_aware,
-                                          std::span<transform_input const> inputs,
+                                          std::span<udf_input const> inputs,
                                           std::span<transform_output const> outputs,
                                           std::span<std::unique_ptr<column> const> string_offsets,
-                                          int32_t index_count,
                                           std::span<int32_t const> input_table_sources,
                                           std::span<int32_t const> input_table_indices,
                                           std::span<int32_t const> output_table_sources,
@@ -199,7 +213,9 @@ kernel_reflection kernel_reflection::make(null_aware is_null_aware,
     input_specs.push_back(std::visit(
       [](auto const& v) -> transform_input_spec {
         using T = std::decay_t<decltype(v)>;
-        if constexpr (concepts::user_data<T>) {
+        if constexpr (concepts::index_input<T>) {
+          return {.type = type_to_id<cudf::size_type>(), .index = v};
+        } else if constexpr (concepts::user_data<T>) {
           return {.is_user_data = true};
         } else if constexpr (std::is_same_v<T, scalar_column_view>) {
           return make_input_spec(v.as_column_view(), true);
@@ -229,7 +245,6 @@ kernel_reflection kernel_reflection::make(null_aware is_null_aware,
   return make(is_null_aware,
               std::move(input_specs),
               std::move(output_specs),
-              index_count,
               input_table_sources,
               input_table_indices,
               output_table_sources,

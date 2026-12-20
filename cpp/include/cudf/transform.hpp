@@ -6,9 +6,9 @@
 #pragma once
 
 #include <cudf/ast/expressions.hpp>
-#include <cudf/column/scalar_column_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/udf.hpp>
+#include <cudf/udf_input.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -41,11 +41,8 @@ namespace CUDF_EXPORT cudf {
  * @{
  */
 
-/**
- * @brief Typedef for inputs to the transform function. Each input can be a column, a scalar column,
- * or a `user_data`.
- */
-using transform_input = std::variant<column_view, scalar_column_view, user_data>;
+/// @brief Inputs accepted by transforms.
+using transform_input = udf_input;
 
 /**
  * @brief Specification for the outputs of the transform function. This includes the output type and
@@ -78,6 +75,9 @@ struct transform_input_spec {
 
   std::vector<transform_input_spec> children =
     {};  ///< Specifications of dictionary children or string offsets
+
+  /// Supplies an index without column value storage.
+  std::optional<std::variant<row_index, left_row_index, right_row_index>> index = {};
 };
 
 /**

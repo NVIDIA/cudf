@@ -6,6 +6,7 @@
 #include "helpers.hpp"
 
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/udf_input.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/export.hpp>
 
@@ -32,7 +33,9 @@ size_type get_projection_size(scalar_column_view const& col) { return 0; }
 /// @brief Opaque pointers do not contribute to the row count.
 size_type get_projection_size(user_data const&) { return 0; }
 
-size_type get_projection_size(std::span<transform_input const> inputs)
+size_type get_projection_size(concepts::index_input auto const&) { return 0; }
+
+size_type get_projection_size(std::span<udf_input const> inputs)
 {
   CUDF_EXPECTS(
     !inputs.empty(), "Transform must have at least 1 input column", std::invalid_argument);
@@ -47,27 +50,22 @@ size_type get_projection_size(std::span<transform_input const> inputs)
 
 CUDF_EXPORT rtcx::blob get_udf_kernel_fragment(std::string const& source_file,
                                                std::string const& kernel_name,
-                                               std::string const& udf_type,
-                                               bool indexed)
+                                               std::string const& udf_type)
 {
   auto kernel_instance_source = std::format(R"CUDA(
 #define CUDF_KERNEL_INSTANCE {}
-#define CUDF_TRANSFORM_UDF_TYPE {}
-#define CUDF_TRANSFORM_UDF_INDEXED {})CUDA",
+#define CUDF_TRANSFORM_UDF_TYPE {})CUDA",
                                             kernel_name,
-                                            udf_type,
-                                            indexed ? 1 : 0);
+                                            udf_type);
   std::array include_names{"cudf/detail/kernel_instance.cuh"};
   std::array include_headers{kernel_instance_source.c_str()};
 
   return get_kernel_fragment(source_file, source_file, include_names, include_headers, kernel_name);
 }
 
-std::string udf_kernel_fragment_name(std::string_view kernel_name,
-                                     std::string_view udf_type,
-                                     bool indexed)
+std::string kernel_fragment_name(std::string_view kernel_name, std::string_view udf_type)
 {
-  return std::format("{}\n{}\nindexed={}", kernel_name, udf_type, indexed);
+  return std::format("{}\n{}", kernel_name, udf_type);
 }
 
 rtcx::binary_type as_rtcx_binary_type(lto_binary_type type)

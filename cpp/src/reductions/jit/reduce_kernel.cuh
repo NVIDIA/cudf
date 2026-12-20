@@ -48,24 +48,16 @@ __device__ errc update_row(State& state,
                            Context... context)
 {
   if constexpr (!NullAware) {
-    auto valid = [&]<typename... A> { return (A::is_valid(inputs, row) && ... && true); };
-    if (!Inputs::map(valid)) { return errc::SUCCESS; }
-  }
+    if (Inputs::any([&]<typename A> { return A::is_null(inputs, row); })) { return errc::SUCCESS; }
 
-  auto load = [&]<typename Accessor>(column_device_view_core const* columns) {
-    if constexpr (NullAware) {
-      return Accessor::nullable_element(columns, row);
-    } else {
-      return Accessor::element(columns, row);
+    if (FilterInputs::any([&]<typename A> { return A::is_null(filter_inputs, row); })) {
+      return errc::SUCCESS;
     }
-  };
+  }
 
   bool selected     = false;
   auto filter_error = FilterInputs::map([&]<typename... A> {
-    if constexpr (!NullAware) {
-      if (!(A::is_valid(filter_inputs, row) && ... && true)) { return errc::SUCCESS; }
-    }
-    return filter(context..., row, &selected, load.template operator()<A>(filter_inputs)...);
+    return filter(context..., row, &selected, A::template get<NullAware>(filter_inputs, row)...);
   });
 
   if (!selected || filter_error != errc::SUCCESS) { return filter_error; }
@@ -73,7 +65,7 @@ __device__ errc update_row(State& state,
   return Inputs::map([&]<typename... A> {
     return cuda::std::apply(
       [&](auto&... fields) {
-        return update(context..., row, &fields..., load.template operator()<A>(inputs)...);
+        return update(context..., row, &fields..., A::template get<NullAware>(inputs, row)...);
       },
       state);
   });
@@ -138,13 +130,7 @@ __device__ errc finalize(State const& state,
                          Context&&... context)
 {
   return Outputs::map([&]<typename... A> {
-    auto values = [&] {
-      if constexpr (NullAware) {
-        return cuda::std::tuple{A::nullable_output_arg(outputs, 0)...};
-      } else {
-        return cuda::std::tuple{A::output_arg(outputs, 0)...};
-      }
-    }();
+    auto values = cuda::std::tuple{A::template get_output_arg<NullAware>(outputs, 0)...};
 
     auto err = cuda::std::apply(
       [&](auto const&... fields) {
@@ -152,17 +138,15 @@ __device__ errc finalize(State const& state,
       },
       state);
 
-    auto assign = [&]<typename Out> {
+    Outputs::for_each([&]<typename Out> {
       auto const& value = cuda::std::get<Out::index>(values);
       if constexpr (NullAware) {
-        using value_type = typename cuda::std::remove_cvref_t<decltype(value)>::value_type;
-        Out::assign(outputs, 0, value.value_or(value_type{}));
+        Out::assign(outputs, 0, value.value_or({}));
         Out::set_null_mask_word(outputs, 0, value.has_value());
       } else {
         Out::assign(outputs, 0, value);
       }
-    };
-    (assign.template operator()<A>(), ...);
+    });
 
     return err;
   });

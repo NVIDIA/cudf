@@ -73,11 +73,11 @@ struct transform_input_spec {
   /// Whether this input supplies a raw pointer instead of a value
   bool is_user_data = false;
 
-  /// Supplies an index without column value storage.
-  std::optional<std::variant<row_index, left_row_index, right_row_index>> index = {};
-
   std::vector<transform_input_spec> children =
     {};  ///< Specifications of dictionary children or string offsets
+
+  /// Supplies an index without column value storage.
+  std::optional<std::variant<row_index, left_row_index, right_row_index>> index = {};
 };
 
 /**

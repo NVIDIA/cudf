@@ -1096,32 +1096,6 @@ TEST_F(UnaryOperationIntegrationTest, Transform_ErrorHandling)
 
 struct TransformUdfTest : public cudf::test::BaseFixture {};
 
-TEST_F(TransformUdfTest, RowIndexWithoutColumnData)
-{
-  cudf::transform_input inputs[]{cudf::row_index{}};
-  cudf::transform_output outputs[]{{cudf::data_type{cudf::type_id::INT32}}};
-  auto result = cudf::transform(cudf::test::get_udf("copy_row_index"), inputs, outputs, {}, 65);
-  std::vector<int32_t> values(65);
-  std::iota(values.begin(), values.end(), 0);
-  cudf::test::fixed_width_column_wrapper<int32_t> expected(values.begin(), values.end());
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->get_column(0), expected);
-}
-
-TEST_F(TransformUdfTest, NonNullableIndexBetweenNullableInputs)
-{
-  cudf::test::fixed_width_column_wrapper<int32_t> values{{10, 0, 30}, {true, false, true}};
-  cudf::test::fixed_width_column_wrapper<int32_t> bias{7};
-  cudf::transform_input inputs[]{values, cudf::row_index{}, cudf::scalar_column_view{bias}};
-  cudf::transform_output outputs[]{{cudf::data_type{cudf::type_id::INT32}}};
-  auto result = cudf::transform(cudf::test::get_udf("nullable_index_input", cudf::null_aware::YES),
-                                inputs,
-                                outputs,
-                                {},
-                                std::nullopt);
-  cudf::test::fixed_width_column_wrapper<int32_t> expected{17, 7, 39};
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->get_column(0), expected);
-}
-
 TEST_F(TransformUdfTest, CompileUdfWithIncludes)
 {
   constexpr char source[] = R"CUDA(
@@ -1170,3 +1144,31 @@ TEST_F(TransformUdfTest, NullableDictionary)
 }
 
 }  // namespace transformation
+
+using transformation::TransformUdfTest;
+
+TEST_F(TransformUdfTest, RowIndexWithoutColumnData)
+{
+  cudf::transform_input inputs[]{cudf::row_index{}};
+  cudf::transform_output outputs[]{{cudf::data_type{cudf::type_id::INT32}}};
+  auto result = cudf::transform(cudf::test::get_udf("copy_row_index"), inputs, outputs, {}, 65);
+  std::vector<int32_t> values(65);
+  std::iota(values.begin(), values.end(), 0);
+  cudf::test::fixed_width_column_wrapper<int32_t> expected(values.begin(), values.end());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->get_column(0), expected);
+}
+
+TEST_F(TransformUdfTest, NonNullableIndexBetweenNullableInputs)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> values{{10, 0, 30}, {true, false, true}};
+  cudf::test::fixed_width_column_wrapper<int32_t> bias{7};
+  cudf::transform_input inputs[]{values, cudf::row_index{}, cudf::scalar_column_view{bias}};
+  cudf::transform_output outputs[]{{cudf::data_type{cudf::type_id::INT32}}};
+  auto result = cudf::transform(cudf::test::get_udf("nullable_index_input", cudf::null_aware::YES),
+                                inputs,
+                                outputs,
+                                {},
+                                std::nullopt);
+  cudf::test::fixed_width_column_wrapper<int32_t> expected{{17, 7, 39}, {true, true, true}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->get_column(0), expected);
+}

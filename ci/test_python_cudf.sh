@@ -47,8 +47,34 @@ version_gte() {
 }
 
 if [[ "${RUN_CUDF_TESTS}" == "true" ]]; then
-  rapids-logger "pytest cudf"
-  timeout "${cudf_timeout}" ./ci/run_cudf_pytests.sh \
+  UDF_CACHE_DIR="$(mktemp -d)"
+
+  rapids-logger "pytest cudf [1/3 NO-CACHE]"
+  CUDF_UDF_CACHE_DIR="" timeout "${cudf_timeout}" ./ci/run_cudf_pytests.sh \
+    --numprocesses=8 \
+    --dist=worksteal \
+    --cov-config=../.coveragerc \
+    --cov=cudf \
+    --cov-report=term \
+    --durations=100 \
+    --durations-min=0.5
+
+  rapids-logger "pytest cudf [2/3 COLD-CACHE]"
+  CUDF_UDF_CACHE_DIR="${UDF_CACHE_DIR}" timeout "${cudf_timeout}" ./ci/run_cudf_pytests.sh \
+    --numprocesses=8 \
+    --dist=worksteal \
+    --cov-config=../.coveragerc \
+    --cov=cudf \
+    --cov-report=term \
+    --durations=100 \
+    --durations-min=0.5
+
+  rapids-logger "UDF cache summary after COLD run"
+  echo "UDF cache files: $(find "${UDF_CACHE_DIR}" -type f | wc -l)"
+  du -sh "${UDF_CACHE_DIR}"
+
+  rapids-logger "pytest cudf [3/3 WARM-CACHE]"
+  CUDF_UDF_CACHE_DIR="${UDF_CACHE_DIR}" timeout "${cudf_timeout}" ./ci/run_cudf_pytests.sh \
     --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf.xml" \
     --numprocesses=8 \
     --dist=worksteal \
@@ -56,8 +82,10 @@ if [[ "${RUN_CUDF_TESTS}" == "true" ]]; then
     --cov=cudf \
     --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-coverage.xml" \
     --cov-report=term \
-    --durations=50 \
-    --durations-min=1
+    --durations=100 \
+    --durations-min=0.5
+
+  rm -rf "${UDF_CACHE_DIR}"
 fi
 
 # Run benchmarks with both cudf and pandas to ensure compatibility is maintained.

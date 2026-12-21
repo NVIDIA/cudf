@@ -21,6 +21,13 @@ from numba_cuda_mlir.types import (
 
 from cudf.api.types import is_scalar
 from cudf.core.udf.mlir_backend.masked_typing import MaskedType
+from cudf.core.udf.mlir_backend.persistent_cache import (
+    try_load_apply_kernel,
+    try_save_kernel,
+)
+from cudf.core.udf.mlir_backend.strings_lowering import (
+    cudf_unicode_tables_setup_callback,
+)
 from cudf.core.udf.mlir_backend.strings_typing import mlir_string_arg_handler
 from cudf.core.udf.nrt_utils import CaptureNRTUsage
 from cudf.core.udf.utils import (
@@ -59,12 +66,16 @@ class _KernelCacheKey:
 @functools.lru_cache(maxsize=32)
 def _compile_kernel_cached(cache_key: _KernelCacheKey) -> tuple[Any, np.dtype]:
     assert cache_key.kernel is not None
+    key_hash, cached = try_load_apply_kernel(cache_key.kernel)
+    if cached is not None:
+        return cached
     kernel, scalar_return_type = cache_key.kernel.compile_kernel()
     np_return_type = (
         numpy_support.as_dtype(scalar_return_type)
         if scalar_return_type.is_internal
         else scalar_return_type.np_dtype
     )
+    try_save_kernel(key_hash, kernel, np_return_type)
     return kernel, np_return_type
 
 
@@ -187,6 +198,9 @@ class ApplyKernelBase(ABC):
             link=self._extra_link(),
             experimental_ast_transforms=True,
         )(self._make_kernel())
+        kernel._propagate_compile_callbacks(
+            {"setup_callbacks": [cudf_unicode_tables_setup_callback]}
+        )
 
         return kernel, return_type
 

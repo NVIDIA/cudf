@@ -16,9 +16,11 @@ is the AND of the operand validity bits. All lowerings are pure MLIR (see
 
 from __future__ import annotations
 
+import ctypes
 import operator
 from typing import TYPE_CHECKING
 
+from cuda.bindings import driver as _cuda_drv
 from numba_cuda_mlir import types
 from numba_cuda_mlir._mlir import ir
 from numba_cuda_mlir._mlir.dialects import arith, func, llvm
@@ -784,27 +786,73 @@ def _make_lower_binary(impl_fn: object) -> object:
     return _getattr
 
 
-def _table_ptr_const(addr: int) -> ir.Value:
-    """MLIR pointer constant for a libcudf device-table address."""
-    if addr >= (1 << 63):
-        addr -= 1 << 64
+_CHAR_FLAGS_TABLE_SYM = "__cudf_char_flags_table"
+_CHAR_CASES_TABLE_SYM = "__cudf_char_cases_table"
+_CHAR_SPECIAL_TABLE_SYM = "__cudf_char_special_table"
+
+_UNICODE_TABLE_GLOBALS = (
+    (_CHAR_FLAGS_TABLE_SYM.encode("ascii"), get_character_flags_table_ptr),
+    (_CHAR_CASES_TABLE_SYM.encode("ascii"), get_character_cases_table),
+    (_CHAR_SPECIAL_TABLE_SYM.encode("ascii"), get_special_case_mapping_table),
+)
+
+
+def cudf_unicode_tables_setup_callback(loaded_module) -> None:
+    """Populate libcudf Unicode table pointer globals in a loaded CUlibrary.
+
+    Invoked by ``MLIRDispatcher`` post-load hooks so compiled CUBINs never bake
+    process-local device pointers and remain portable across processes.
+
+    Parameters
+    ----------
+    loaded_module : Any
+        Loaded CUDA library wrapper exposing a ``handle`` attribute.
+    """
+    lib = loaded_module.handle
+    for sym_name, getter in _UNICODE_TABLE_GLOBALS:
+        err, dptr, _ = _cuda_drv.cuLibraryGetGlobal(lib, sym_name)
+        if err == _cuda_drv.CUresult.CUDA_SUCCESS:
+            val = ctypes.c_uint64(int(getter()))
+            (copy_err,) = _cuda_drv.cuMemcpyHtoD(
+                dptr, ctypes.addressof(val), ctypes.sizeof(val)
+            )
+            if copy_err != _cuda_drv.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(
+                    f"cuMemcpyHtoD failed for {sym_name!r}: {copy_err}"
+                )
+
+
+def _table_ptr_global(gpu_module, sym_name: str) -> ir.Value:
+    """Load a libcudf device-table pointer from an externally initialized global."""
     i64 = ir.IntegerType.get_signless(64)
-    return llvm.inttoptr(llvm.PointerType.get(), arith.constant(i64, addr))
+    symtab = ir.SymbolTable(gpu_module)
+    if sym_name not in symtab:
+        body = gpu_module.regions[0].blocks[0]
+        with ir.InsertionPoint.at_block_begin(body):
+            llvm.GlobalOp(
+                i64,
+                sym_name,
+                ir.Attribute.parse("#llvm.linkage<external>"),
+                addr_space=1,
+                externally_initialized=True,
+                value=ir.IntegerAttr.get(i64, 0),
+                alignment=8,
+            )
+    ptr_g = llvm.AddressOfOp(llvm.PointerType.get(1), sym_name).result
+    val_i64 = llvm.LoadOp(i64, ptr_g).result
+    return llvm.inttoptr(llvm.PointerType.get(), val_i64)
 
 
-def _flags_table_ptr_const() -> ir.Value:
-    """MLIR pointer constant for the libcudf character-flags device table."""
-    return _table_ptr_const(int(get_character_flags_table_ptr()))
+def _flags_table_ptr(gpu_module) -> ir.Value:
+    return _table_ptr_global(gpu_module, _CHAR_FLAGS_TABLE_SYM)
 
 
-def _cases_table_ptr_const() -> ir.Value:
-    """MLIR pointer constant for the libcudf character-cases device table."""
-    return _table_ptr_const(int(get_character_cases_table()))
+def _cases_table_ptr(gpu_module) -> ir.Value:
+    return _table_ptr_global(gpu_module, _CHAR_CASES_TABLE_SYM)
 
 
-def _special_table_ptr_const() -> ir.Value:
-    """MLIR pointer constant for the libcudf special-case mapping device table."""
-    return _table_ptr_const(int(get_special_case_mapping_table()))
+def _special_table_ptr(gpu_module) -> ir.Value:
+    return _table_ptr_global(gpu_module, _CHAR_SPECIAL_TABLE_SYM)
 
 
 def _make_lower_is(impl_fn: object) -> object:
@@ -814,7 +862,7 @@ def _make_lower_is(impl_fn: object) -> object:
         valid_ty = builder.get_mlir_type(types.boolean)
         true_val = arith.constant(valid_ty, 1)
         view, valid = _view_and_valid(builder, args[0], true_val)
-        result = impl_fn(view, _flags_table_ptr_const())
+        result = impl_fn(view, _flags_table_ptr(builder.mlir_gpu_module))
         _store_maybe_masked(builder, target, result, valid)
 
     def _getattr(context, builder, target, value, attr=None):
@@ -889,9 +937,9 @@ def _make_lower_case(impl_fn: object) -> object:
         result = impl_fn(
             builder.mlir_gpu_module,
             view,
-            _flags_table_ptr_const(),
-            _cases_table_ptr_const(),
-            _special_table_ptr_const(),
+            _flags_table_ptr(builder.mlir_gpu_module),
+            _cases_table_ptr(builder.mlir_gpu_module),
+            _special_table_ptr(builder.mlir_gpu_module),
         )
         _store_maybe_masked(builder, target, result, valid)
 

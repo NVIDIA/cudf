@@ -14,6 +14,12 @@ from numba_cuda_mlir.numba_cuda.core import config as _mlir_config
 from numba_cuda_mlir.numba_cuda.np import numpy_support
 
 from cudf.core.column.column import ColumnBase, as_column
+from cudf.core.udf.mlir_backend.persistent_cache import (
+    compute_rolling_cache_key,
+    get_cache_dir,
+    try_load_kernel,
+    try_save_kernel,
+)
 from cudf.core.udf.utils import UDFError
 from cudf.utils.performance_tracking import _performance_tracking
 
@@ -104,7 +110,19 @@ def jit_rolling_apply(
         not satisfied.
     """
     value_dtype = source_column.dtype
-    kernel, return_dtype = _compile_or_get_kernel(func, value_dtype)
+    save_key: str | None = None
+    kernel = None
+    return_dtype = None
+    if get_cache_dir() is not None:
+        save_key = compute_rolling_cache_key(
+            func, value_dtype, start.dtype, end.dtype
+        )
+        loaded = try_load_kernel(save_key)
+        if loaded is not None:
+            kernel, return_dtype = loaded
+            save_key = None
+    if kernel is None:
+        kernel, return_dtype = _compile_or_get_kernel(func, value_dtype)
 
     n = len(source_column)
     if n == 0:
@@ -116,6 +134,9 @@ def jit_rolling_apply(
 
     with _MLIRNumbaCudaConfig():
         kernel.forall(n)(data, start, end, out, valid, min_periods)
+
+    if save_key is not None and return_dtype is not None:
+        try_save_kernel(save_key, kernel, return_dtype)
 
     result = as_column(out)
     valid_col = as_column(valid)

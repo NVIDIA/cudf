@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "tests/udf.hpp"
+
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/default_stream.hpp>
@@ -261,6 +263,27 @@ TEST_F(JoinTest, FullJoinWithPostFilter)
   EXPECT_EQ(size, table0.num_rows() + table1.num_rows());
   EXPECT_EQ(result.first->size(), table0.num_rows() + table1.num_rows());
   EXPECT_EQ(jit_result.first->size(), result.first->size());
+}
+
+TEST_F(JoinTest, FilterJoinIndicesJitUdf)
+{
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> left_map{0, 1, 2, 3, 4};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> right_map{4, 3, 2, 1, 0};
+  auto const left_indices  = cudf::column_view{left_map};
+  auto const right_indices = cudf::column_view{right_map};
+  for (auto kind :
+       {cudf::join_kind::INNER_JOIN, cudf::join_kind::LEFT_JOIN, cudf::join_kind::FULL_JOIN}) {
+    cudf::filter_join_indices_jit(cudf::table_view{{table0.get_column(0).view()}},
+                                  cudf::table_view{{table1.get_column(2).view()}},
+                                  cudf::device_span<cudf::size_type const>(
+                                    left_indices.data<cudf::size_type>(), left_indices.size()),
+                                  cudf::device_span<cudf::size_type const>(
+                                    right_indices.data<cudf::size_type>(), right_indices.size()),
+                                  cudf::test::get_udf("greater_int32_t"),
+                                  kind,
+                                  {},
+                                  cudf::test::get_default_stream());
+  }
 }
 
 TEST_F(JoinTest, MixedFullJoin)

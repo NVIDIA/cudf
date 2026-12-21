@@ -48,3 +48,11 @@ def test_series_sort_index(
         assert_eq(expected, gs)
     else:
         assert_eq(expected, got)
+
+
+def test_sorted_index_attrs_are_independent():
+    source = cudf.Series([1, 2])
+    source.attrs["labels"] = ["a"]
+    result = source.sort_index()
+    result.attrs["labels"].append("b")
+    assert source.attrs["labels"] == ["a"]

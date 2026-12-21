@@ -21,6 +21,7 @@ import time
 import traceback
 import uuid
 from collections import defaultdict
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import mean
@@ -42,6 +43,7 @@ __all__: list[str] = [
     "ValidationMethod",
     "_add_dataset_args",
     "build_parser",
+    "duckdb_query_connection",
     "get_data",
     "parse_args",
     "run_duckdb",
@@ -95,7 +97,7 @@ except ImportError:
     CUDF_POLARS_AVAILABLE = False
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from cudf_polars.engine.options import StreamingOptions
     from cudf_polars.quent import QuentConfig
@@ -226,6 +228,7 @@ class QuentBrowserRole:
     format_version: int
     context_count: int
     event_count: int
+    quent_revision: str
     model_name: Literal["cudf-polars"] = dataclasses.field(
         default="cudf-polars", init=False
     )
@@ -666,6 +669,9 @@ class RunConfig:
         from cudf_polars.engine.options import StreamingOptions
 
         streaming_options = StreamingOptions._from_argparse(args)
+        # Fail on unknown rapidsmpf options at startup, also for runs that
+        # build no engine, such as DuckDB.
+        streaming_options.to_rapidsmpf_options()
 
         path = args.path
         name = args.query_set
@@ -1285,6 +1291,8 @@ def run_polars_query(
     numeric_type: str,
     date_type: str,
     prepare_validation_result: Callable[[pl.DataFrame], pl.DataFrame] | None = None,
+    *,
+    duckdb_connection: duckdb.DuckDBPyConnection | None = None,
 ) -> QueryRunResult:
     """Run all iterations for a single query. Caller must wrap in try/except."""
     q = query_result.frame
@@ -1325,6 +1333,7 @@ def run_polars_query(
                     query_set=duckdb_queries_cls.name,
                     suffix=run_config.suffix,
                     run_config=run_config,
+                    connection=duckdb_connection,
                 ).with_columns(*casts)
             case "duckdb-disk":
                 expected = pl.read_parquet(
@@ -2044,12 +2053,9 @@ def print_duckdb_plan(
     run_config: RunConfig | None = None,
 ) -> None:
     """Print DuckDB query plan using EXPLAIN."""
-    if duckdb is None:
-        raise ImportError(duckdb_err)
-
-    with duckdb.connect(config=_make_duckdb_config(run_config)) as conn:
-        _duckdb_register_views(conn, dataset_path, suffix, query_set)
-
+    with duckdb_query_connection(
+        dataset_path, suffix=suffix, query_set=query_set, run_config=run_config
+    ) as conn:
         if args.explain_logical and args.explain:
             conn.execute("PRAGMA explain_output = 'all';")
         elif args.explain_logical:
@@ -2064,6 +2070,22 @@ def print_duckdb_plan(
             print(line)
 
 
+@contextmanager
+def duckdb_query_connection(
+    dataset_path: str | Path,
+    *,
+    suffix: str = ".parquet",
+    query_set: str = "pdsh",
+    run_config: RunConfig | None = None,
+) -> Iterator[duckdb.DuckDBPyConnection]:
+    """Open a DuckDB connection with views over the dataset."""
+    if duckdb is None:
+        raise ImportError(duckdb_err)
+    with duckdb.connect(config=_make_duckdb_config(run_config)) as conn:
+        _duckdb_register_views(conn, dataset_path, suffix, query_set)
+        yield conn
+
+
 def execute_duckdb_query(
     query: str,
     dataset_path: str | Path,
@@ -2071,12 +2093,16 @@ def execute_duckdb_query(
     suffix: str = ".parquet",
     query_set: str = "pdsh",
     run_config: RunConfig | None = None,
+    connection: duckdb.DuckDBPyConnection | None = None,
 ) -> pl.DataFrame:
-    """Execute a query with DuckDB."""
-    if duckdb is None:
-        raise ImportError(duckdb_err)
-    with duckdb.connect(config=_make_duckdb_config(run_config)) as conn:
-        _duckdb_register_views(conn, dataset_path, suffix, query_set)
+    """Execute a query, optionally borrowing a connection with dataset views."""
+    with (
+        duckdb_query_connection(
+            dataset_path, suffix=suffix, query_set=query_set, run_config=run_config
+        )
+        if connection is None
+        else nullcontext(connection)
+    ) as conn:
         result = conn.sql(query).pl()
         assert isinstance(result, pl.DataFrame)
         return result

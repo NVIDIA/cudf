@@ -14,6 +14,8 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
+
 #include <getopt.h>
 #include <rapidsmpf/bootstrap/bootstrap.hpp>
 #include <rapidsmpf/bootstrap/utils.hpp>
@@ -26,6 +28,7 @@
 #include <rapidsmpf/memory/pinned_memory_resource.hpp>
 #include <rapidsmpf/rmm_resource_adaptor.hpp>
 #include <rapidsmpf/streaming/core/context.hpp>
+#include <streaming_ndsh_fragments.hpp>
 
 #include <array>
 #include <cstdlib>
@@ -51,6 +54,15 @@
 #endif
 
 namespace rapidsmpf::ndsh {
+
+cudf::transform_udf get_transform_udf(std::string_view symbol)
+{
+  static cudf::lto_fragment const fragment{
+    cudf::lto_binary_type::FATBIN,
+    streaming_ndsh_fragments::get(streaming_ndsh_fragments::ndsh_udfs)};
+  return {symbol, {&fragment, 1}};
+}
+
 namespace detail {
 std::vector<std::string> list_parquet_files(std::string const root_path)
 {
@@ -172,7 +184,7 @@ streaming::Actor consume_channel(std::shared_ptr<streaming::Context> ctx,
 }
 
 std::pair<std::shared_ptr<streaming::Context>, std::shared_ptr<Communicator>> create_context(
-  ProgramOptions& arguments, cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+  ProgramOptions& arguments, cuda::mr::any_device_resource mr)
 {
   rmm::mr::set_current_device_resource(mr);
   std::unordered_map<MemoryType, std::int64_t> memory_limits{};

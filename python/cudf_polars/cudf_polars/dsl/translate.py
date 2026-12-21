@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import singledispatch
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, assert_never, cast
@@ -39,6 +40,7 @@ from cudf_polars.dsl.utils.rolling import rewrite_rolling
 from cudf_polars.typing import Schema
 from cudf_polars.utils import config, sorting
 from cudf_polars.utils.uri import strip_file_uri
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
@@ -224,6 +226,30 @@ def _is_len_sum_uint128_node(visitor: NodeTraverser, node: Any) -> bool:
     return False  # pragma: no cover
 
 
+@dataclasses.dataclass(frozen=True)
+class ExprScope:
+    """
+    Settings that a parent passes down to the expressions it translates.
+
+    Parameters
+    ----------
+    context
+        Execution context of the expressions.
+    list_literals_as_elements
+        Whether list literals are translated to a column of their elements.
+    implode_unwrap_error
+        If not ``None``, the message of the error to raise instead of
+        unwrapping an ``implode`` in group_by or rolling.
+    internal_name_gen
+        Generator of internal names shared by sibling expressions.
+    """
+
+    context: ExecutionContext = ExecutionContext.FRAME
+    list_literals_as_elements: bool = False
+    implode_unwrap_error: str | None = None
+    internal_name_gen: Generator[str, None, None] | None = None
+
+
 class Translator:
     """
     Translates polars-internal IR nodes and expressions to our representation.
@@ -238,13 +264,32 @@ class Translator:
 
     def __init__(self, visitor: NodeTraverser, engine: GPUEngine):
         self.visitor = visitor
+        self._root_node = visitor.get_node()
         self.config_options = config.ConfigOptions.from_polars_engine(engine)
         self.errors: list[Exception] = []
         self._cache_nodes: dict[int, ir.Cache] = {}
-        self._expr_context: ExecutionContext = ExecutionContext.FRAME
-        self._internal_name_gen: Generator[str, None, None] | None = None
-        self._list_literals_as_elements: bool = False
-        self._num_unwrapped_implodes: int = 0
+        self.scope = ExprScope()
+
+    @contextmanager
+    def scoped(self, **changes: Any) -> Generator[None, None, None]:
+        """
+        Run a block with fields of the current scope replaced.
+
+        Parameters
+        ----------
+        changes
+            Fields of :class:`ExprScope` to replace.
+
+        Notes
+        -----
+        The previous scope is restored when the block exits, even if it raises.
+        """
+        previous = self.scope
+        self.scope = dataclasses.replace(previous, **changes)
+        try:
+            yield
+        finally:
+            self.scope = previous
 
     def translate_ir(self, *, n: int | None = None) -> ir.IR:
         """
@@ -280,7 +325,7 @@ class Translator:
         # IR is versioned with major.minor, minor is bumped for backwards
         # compatible changes (e.g. adding new nodes), major is bumped for
         # incompatible changes (e.g. renaming nodes).
-        if (version := self.visitor.version()) >= (16, 1):
+        if (version := self.visitor.version()) >= (16, 3):
             e = NotImplementedError(
                 f"No support for polars IR {version=}"
             )  # pragma: no cover; no such version for now.
@@ -386,6 +431,14 @@ class Translator:
         to determine if the query is supported.
         """
         node = self.visitor.view_expression(n)
+        if (
+            not POLARS_VERSION_LT_22
+            and isinstance(node, plrs._expr_nodes.Function)
+            and node.function_data[0] in ("row_encode_ordered", "row_encode_unordered")
+        ):
+            # The Polars 2.2 visitor panics converting the BinaryOffset dtype to
+            # Python. Polars 2.1 already raises NotImplementedError("row_encode").
+            raise NotImplementedError("row_encode")
         polars_dtype = self.visitor.get_dtype(n)
         if isinstance(polars_dtype, pl.UInt128) and _is_len_sum_uint128_node(
             self.visitor, node
@@ -504,23 +557,6 @@ class set_node(AbstractContextManager[None]):
 noop_context: nullcontext[None] = nullcontext()
 
 
-class set_expr_context(AbstractContextManager[None]):
-    __slots__ = ("_prev", "ctx", "translator")
-
-    def __init__(self, translator: Translator, ctx: ExecutionContext) -> None:
-        self.translator = translator
-        self.ctx = ctx
-        self._prev: ExecutionContext | None = None
-
-    def __enter__(self) -> None:
-        self._prev = self.translator._expr_context
-        self.translator._expr_context = self.ctx
-
-    def __exit__(self, *args: Any) -> None:
-        assert self._prev is not None
-        self.translator._expr_context = self._prev
-
-
 def _drop_dyn_pred_hints(
     translator: Translator, n: int, schema: Schema
 ) -> expr.Expr | None:
@@ -566,24 +602,6 @@ def translate_predicate(
     return expr.NamedExpr(output_name, mask)
 
 
-class set_internal_name_gen(AbstractContextManager[None]):
-    """Share one internal-name generator across sibling expression translations."""
-
-    __slots__ = ("_prev", "schema", "translator")
-
-    def __init__(self, translator: Translator, schema: Schema) -> None:
-        self.translator = translator
-        self.schema = schema
-        self._prev: Generator[str, None, None] | None = None
-
-    def __enter__(self) -> None:
-        self._prev = self.translator._internal_name_gen
-        self.translator._internal_name_gen = unique_names(self.schema)
-
-    def __exit__(self, *args: Any) -> None:
-        self.translator._internal_name_gen = self._prev
-
-
 @singledispatch
 def _translate_ir(node: Any, translator: Translator, schema: Schema) -> ir.IR:
     raise NotImplementedError(
@@ -626,6 +644,27 @@ def _(node: plrs._ir_nodes.PythonScan, translator: Translator, schema: Schema) -
     return ir.PythonScan(schema, options, predicate)
 
 
+def _scan_may_need_struct_field_projection(
+    translator: Translator, schema: Schema
+) -> bool:
+    struct_names = {
+        name
+        for name, dtype in schema.items()
+        if _contains_dtype(dtype.polars_type, (pl.Struct,))
+    }
+    scan_index = translator.visitor.get_node()
+    if not struct_names or scan_index == translator._root_node:
+        return False
+    with set_node(translator.visitor, translator._root_node):
+        root = translator.visitor.view_current_node()
+    # A root HStack directly above the scan keeps every struct it does not replace.
+    return not (
+        isinstance(root, plrs._ir_nodes.HStack)
+        and root.input == scan_index
+        and struct_names.isdisjoint(e.output_name for e in root.exprs)
+    )
+
+
 @_translate_ir.register
 def _(node: plrs._ir_nodes.Scan, translator: Translator, schema: Schema) -> ir.IR:
     typ, *options = node.scan_type
@@ -641,6 +680,16 @@ def _(node: plrs._ir_nodes.Scan, translator: Translator, schema: Schema) -> ir.I
     # replacing the Scan with an Empty IR node.
     if not paths:  # pragma: no cover
         return ir.Empty(schema)
+    if (
+        not POLARS_VERSION_LT_22
+        and typ in ("parquet", "ndjson")
+        and _scan_may_need_struct_field_projection(translator, schema)
+    ):
+        # The visitor exposes only top-level columns.
+        # https://github.com/pola-rs/polars/pull/30598
+        raise NotImplementedError(
+            f"{typ.upper()} scan of struct columns below a projection or other plan node"
+        )
     if typ == "ndjson":
         (reader_options,) = map(json.loads, options)
         cloud_options = None
@@ -747,7 +796,7 @@ def _(
 def _(node: plrs._ir_nodes.Select, translator: Translator, schema: Schema) -> ir.IR:
     with set_node(translator.visitor, node.input):
         inp = translator.translate_ir(n=None)
-        with set_internal_name_gen(translator, inp.schema):
+        with translator.scoped(internal_name_gen=unique_names(inp.schema)):
             exprs = [
                 translate_named_expr(
                     translator,
@@ -767,7 +816,7 @@ def _(node: plrs._ir_nodes.GroupBy, translator: Translator, schema: Schema) -> i
         keys = [
             translate_named_expr(translator, n=e, schema=inp.schema) for e in node.keys
         ]
-        with set_expr_context(translator, ExecutionContext.GROUPBY):
+        with translator.scoped(context=ExecutionContext.GROUPBY):
             original_aggs = [
                 translate_named_expr(translator, n=e, schema=inp.schema)
                 for e in node.aggs
@@ -1054,7 +1103,7 @@ def _translate_fused_predicate(
 def _(node: plrs._ir_nodes.HStack, translator: Translator, schema: Schema) -> ir.IR:
     with set_node(translator.visitor, node.input):
         inp = translator.translate_ir(n=None)
-        with set_internal_name_gen(translator, inp.schema):
+        with translator.scoped(internal_name_gen=unique_names(inp.schema)):
             exprs = [
                 translate_named_expr(
                     translator,
@@ -1434,12 +1483,31 @@ def _(
     schema: Schema,
 ) -> expr.Expr:
     name = node.function_data[0]
-    previous = translator._list_literals_as_elements
-    translator._list_literals_as_elements = name in _LIST_LITERAL_CONSUMERS
-    try:
+    with translator.scoped(list_literals_as_elements=name in _LIST_LITERAL_CONSUMERS):
         return _translate_function(node, translator, dtype, schema)
-    finally:
-        translator._list_literals_as_elements = previous
+
+
+def _prepare_atan2_operand(operand: expr.Expr, dtype: DataType) -> expr.Expr:
+    """
+    Cast an ``atan2`` operand to ``dtype`` when libcudf cannot handle it.
+
+    libcudf rejects Decimal and chrono inputs, and widens Float32+Float64 to
+    double instead of narrowing. Leave String uncast so BinOp falls back to CPU
+    instead of using libcudf's permissive float parser.
+    """
+    plc_type = operand.dtype.plc_type
+    if (
+        plc.traits.is_fixed_point(plc_type)
+        or plc.traits.is_chrono(plc_type)
+        or (
+            plc.traits.is_floating_point(plc_type)
+            and plc.types.size_of(plc_type) > plc.types.size_of(dtype.plc_type)
+        )
+    ):
+        if isinstance(operand, expr.Literal):
+            return operand.astype(dtype)
+        return expr.Cast(dtype, strict=False, value=operand)
+    return operand
 
 
 def _translate_function(
@@ -1451,6 +1519,62 @@ def _translate_function(
     name, *options = node.function_data
     options = tuple(options)
     if isinstance(name, plrs._expr_nodes.StringFunction):
+        if name is plrs._expr_nodes.StringFunction.Format:
+            format_string, offsets = options
+            with translator.scoped(
+                implode_unwrap_error=(
+                    "Formatting an implode in group_by or rolling is not supported"
+                )
+            ):
+                input_exprs = [
+                    translator.translate_expr(n=n, schema=schema) for n in node.input
+                ]
+            string_dtype = DataType(pl.String())
+            segments: list[expr.Expr] = []
+            text = format_string.encode("utf-8")
+            previous_offset = 0
+            for offset, child in zip(offsets, input_exprs, strict=True):
+                literal = text[previous_offset:offset].decode("utf-8")
+                if literal:
+                    segments.append(expr.Literal(string_dtype, literal))
+                if any(
+                    plc.traits.is_floating_point(operand.dtype.plc_type)
+                    for operand in traversal([child])
+                ):
+                    raise NotImplementedError(
+                        "Formatting floating-point values is not supported"
+                    )
+                formatted_child: expr.Expr
+                if child.dtype != string_dtype:
+                    formatted_child = expr.Cast(string_dtype, strict=False, value=child)
+                else:
+                    formatted_child = child
+                segments.append(formatted_child)
+                previous_offset = offset
+            literal = text[previous_offset:].decode("utf-8")
+            if literal:
+                segments.append(expr.Literal(string_dtype, literal))
+            formatted_expr = expr.StringFunction(
+                dtype,
+                expr.StringFunction.Name.ConcatHorizontal,
+                ("", False, True),
+                *segments,
+            )
+            if isinstance(
+                translator.config_options.executor, config.StreamingExecutor
+            ) and any(
+                isinstance(operand, expr.LiteralColumn)
+                or (
+                    isinstance(operand, expr.UnaryFunction)
+                    and operand.name in {"drop_nulls", "unique"}
+                )
+                for operand in traversal(segments)
+            ):
+                raise NotImplementedError(
+                    "Formatting Series literals or length-changing expressions "
+                    "is not supported by the streaming executor"
+                )
+            return formatted_expr
         if name in {
             plrs._expr_nodes.StringFunction.StripChars,
             plrs._expr_nodes.StringFunction.StripCharsStart,
@@ -1590,15 +1714,15 @@ def _translate_function(
         # Unwrapping an implode in group_by or rolling turns its list input
         # into the element-wise column, so list functions above it would
         # operate on the wrong values.
-        num_unwrapped_implodes = translator._num_unwrapped_implodes
-        list_inputs = [
-            translator.translate_expr(n=n, schema=schema) for n in node.input
-        ]
-        if translator._num_unwrapped_implodes != num_unwrapped_implodes:
-            raise NotImplementedError(
+        with translator.scoped(
+            implode_unwrap_error=(
                 f"{name} is not supported for implode in group_by or rolling"
             )
-        if translator._expr_context in (
+        ):
+            list_inputs = [
+                translator.translate_expr(n=n, schema=schema) for n in node.input
+            ]
+        if translator.scope.context in (
             ExecutionContext.GROUPBY,
             ExecutionContext.ROLLING,
         ) and any(isinstance(e, expr.LiteralColumn) for e in traversal(list_inputs)):
@@ -1706,10 +1830,18 @@ def _translate_function(
                 base,
                 exponent,
             )
+        elif name == "atan2":
+            y, x = children
+            return expr.BinOp(
+                dtype,
+                plc.binaryop.BinaryOperator.ATAN2,
+                _prepare_atan2_operand(y, dtype),
+                _prepare_atan2_operand(x, dtype),
+            )
         elif name == "decimal_mul":
             return expr.BinOp(dtype, plc.binaryop.BinaryOperator.MUL, *children)
         elif name == "product":
-            return expr.Agg(dtype, "product", None, translator._expr_context, *children)
+            return expr.Agg(dtype, "product", None, translator.scope.context, *children)
         elif name == "corr":
             if options == ("pearson",):
                 agg_name, agg_options = "corr", None
@@ -1719,17 +1851,18 @@ def _translate_function(
                 raise NotImplementedError(
                     "Only Pearson correlation and covariance are supported"
                 )
-            if translator._expr_context != ExecutionContext.GROUPBY:
+            if translator.scope.context != ExecutionContext.GROUPBY:
                 raise NotImplementedError(
                     "Correlation and covariance are currently only supported "
                     "in groupby context"
                 )
             intermediate_dtype = DataType(pl.Float64())
+            operands = tuple(children)
             left, right = (
                 expr.Cast(intermediate_dtype, True, child)  # noqa: FBT003
                 if child.dtype.polars_type == pl.Float32()
                 else child
-                for child in children
+                for child in operands
             )
             pair_dtype = DataType(
                 pl.Struct(
@@ -1743,23 +1876,49 @@ def _translate_function(
                 intermediate_dtype,
                 agg_name,
                 agg_options,
-                translator._expr_context,
+                translator.scope.context,
                 expr.UnaryFunction(pair_dtype, "as_struct", (), left, right),
             )
-            # Polars returns NaN for undefined correlations, such as groups
-            # with fewer than two valid pairs, while libcudf returns null.
-            # Covariance is null in Polars too, so it is left as is.
-            result: expr.Expr = (
-                aggregation
-                if agg_name == "cov"
-                else expr.UnaryFunction(
+            result: expr.Expr = aggregation
+            if agg_name == "corr":
+                undefined: expr.Expr = expr.Literal(intermediate_dtype, float("nan"))
+                if not POLARS_VERSION_LT_22:
+                    # libcudf returns null for fewer than two valid pairs. Polars
+                    # 2.2 returns NaN for one valid pair and null for no pairs.
+                    bool_dtype = DataType(pl.Boolean())
+                    valid_pair = expr.BinOp(
+                        bool_dtype,
+                        plc.binaryop.BinaryOperator.LOGICAL_AND,
+                        *(
+                            expr.BooleanFunction(
+                                bool_dtype,
+                                expr.BooleanFunction.Name.IsNotNull,
+                                (),
+                                child,
+                            )
+                            for child in operands
+                        ),
+                    )
+                    has_pair = expr.Agg(
+                        bool_dtype,
+                        "max",
+                        False,  # noqa: FBT003
+                        translator.scope.context,
+                        valid_pair,
+                    )
+                    undefined = expr.Ternary(
+                        intermediate_dtype,
+                        has_pair,
+                        undefined,
+                        expr.Literal(intermediate_dtype, None),
+                    )
+                result = expr.UnaryFunction(
                     intermediate_dtype,
                     "fill_null",
                     (),
                     aggregation,
-                    expr.Literal(intermediate_dtype, float("nan")),
+                    undefined,
                 )
-            )
             return (
                 result
                 if dtype == intermediate_dtype
@@ -1771,7 +1930,7 @@ def _translate_function(
             # and quantile value as inputs.
             (interp,) = options
             return expr.Agg(
-                dtype, "quantile", interp, translator._expr_context, *children
+                dtype, "quantile", interp, translator.scope.context, *children
             )
         if name == "skew":
             (bias,) = options
@@ -1825,9 +1984,9 @@ def _(
     if isinstance(
         node.options, plrs._expr_nodes.RollingGroupOptions
     ):  # pragma: no cover; polars uses AExpr::Rolling now
-        with set_expr_context(translator, ExecutionContext.ROLLING):
+        with translator.scoped(context=ExecutionContext.ROLLING):
             agg = translator.translate_expr(n=node.function, schema=schema)
-        name_generator = translator._internal_name_gen or unique_names(schema)
+        name_generator = translator.scope.internal_name_gen or unique_names(schema)
         aggs, named_post_agg = decompose_single_agg(
             expr.NamedExpr(next(name_generator), agg),
             name_generator,
@@ -1868,15 +2027,19 @@ def _(
     elif isinstance(node.options, plrs._expr_nodes.WindowMapping):
         # pl.col("a").over(...)
         # Note: pl.col("a").rolling(...).over("g") also lands here.
-        with set_expr_context(translator, ExecutionContext.WINDOW):
+        with translator.scoped(context=ExecutionContext.WINDOW):
             agg = translator.translate_expr(n=node.function, schema=schema)
-        name_gen = translator._internal_name_gen or unique_names(schema)
+        name_gen = translator.scope.internal_name_gen or unique_names(schema)
         aggs, post = decompose_single_agg(
             expr.NamedExpr(next(name_gen), agg),
             name_gen,
             is_top=True,
             context=ExecutionContext.WINDOW,
         )
+        if not POLARS_VERSION_LT_22 and not aggs:
+            # A scalar post-expression produces one value, while Polars
+            # broadcasts it to every input row in the window.
+            raise NotImplementedError("Scalar-only window expressions")
 
         mapping = node.options.kind
         has_order_by = node.order_by is not None
@@ -1951,7 +2114,7 @@ def _translate_rolling(
     schema: Schema,
 ) -> expr.Expr:
     # pl.col("a").rolling(...)
-    with set_expr_context(translator, ExecutionContext.ROLLING):
+    with translator.scoped(context=ExecutionContext.ROLLING):
         agg_expr = translator.translate_expr(n=node.function, schema=schema)
     orderby = translator.visitor.view_expression(node.index_column).name
     orderby_dtype = schema[orderby].plc_type
@@ -2006,7 +2169,7 @@ def _(
         return expr.LiteralColumn(dtype, pl.Series._from_pyseries(node.value))
     if dtype.id() == plc.TypeId.LIST:
         # TODO: Remove once pylibcudf.Scalar supports lists
-        if translator._list_literals_as_elements and not _contains_nested_lists(
+        if translator.scope.list_literals_as_elements and not _contains_nested_lists(
             node.value
         ):
             return expr.LiteralColumn(
@@ -2060,6 +2223,10 @@ def _(
     length = translator.translate_expr(n=node.length, schema=schema)
     assert isinstance(offset, expr.Literal)
     assert isinstance(length, expr.Literal)
+    if isinstance(length.value, int) and length.value < 0:
+        raise pl.exceptions.ComputeError(
+            "unable to extract length from a negative value"
+        )
     return expr.Slice(
         dtype,
         offset.value,
@@ -2164,15 +2331,16 @@ def _(
     agg_name = node.name
     args = [translator.translate_expr(n=arg, schema=schema) for arg in node.arguments]
 
-    if agg_name == "implode" and translator._expr_context in (
+    if agg_name == "implode" and translator.scope.context in (
         ExecutionContext.GROUPBY,
         ExecutionContext.ROLLING,
     ):
         # An element-wise expression inside a groupby/rolling aggregation is
         # wrapped in an explicit ``implode`` node. Unwrap it so the existing
         # pointwise-collect path handles it.
+        if translator.scope.implode_unwrap_error is not None:
+            raise NotImplementedError(translator.scope.implode_unwrap_error)
         (child,) = args
-        translator._num_unwrapped_implodes += 1
         return child
 
     # libcudf does not support std/var on decimal types; cast to float first.
@@ -2187,7 +2355,7 @@ def _(
             for arg in args
         ]
 
-    value = expr.Agg(dtype, agg_name, node.options, translator._expr_context, *args)
+    value = expr.Agg(dtype, agg_name, node.options, translator.scope.context, *args)
 
     if agg_name in ("count", "n_unique") and value.dtype.id() != plc.TypeId.INT32:
         return expr.Cast(value.dtype, True, value)  # noqa: FBT003

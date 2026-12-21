@@ -215,6 +215,8 @@ case_sensitive_names : boolean, default True
     matched case-sensitively against the column names in Parquet schema.
     Otherwise, if there are multiple case-insensitive matches, the first
     matched column from the Parquet schema is selected.
+    With ``allow_mismatched_pq_schemas``, an error is raised if the
+    case-insensitive match is ambiguous in any file.
 prefetch_options : dict, default None
     WARNING: This is an experimental feature and may be removed at any
     time without warning or deprecation period.
@@ -279,6 +281,13 @@ index : bool, default None
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.
+    With ``engine="cudf"`` and ``index=None``, signed integer keys are written
+    as a column. Use ``index=True`` to retain other labels, including
+    explicit ranges. Use ``index=False`` for data-only exports or to extend
+    a dataset that omitted the index. When mixing explicit ranges and
+    signed keys in one partition, use ``index=False`` on every write or
+    ``index=True`` with matching names and storage types. Mixing layouts
+    can make a partition unreadable.
     For remote filesystems, partition files are built in host memory and
     uploaded concurrently.
 partition_file_name : str, optional, default None
@@ -1407,33 +1416,6 @@ doc_dataframe_to_csv = docfmt_partial(
     docstring=_docstring_to_csv.format(df_param="", example=_to_csv_example)
 )
 
-_docstring_kafka_datasource = """
-Configuration object for a Kafka Datasource
-
-Parameters
-----------
-kafka_configs : dict, key/value pairs of librdkafka configuration values.
-    The complete list of valid configurations can be found at
-    https://github.com/edenhill/librdkafka/blob/master/CONFIGURATION.md
-topic : string, case sensitive name of the Kafka topic that contains the
-    source data.
-partition : int,
-    Zero-based identifier of the Kafka partition that the underlying consumer
-    should consume messages from. Valid values are 0 - (N-1)
-start_offset : int, Kafka Topic/Partition offset that consumption
-    should begin at. Inclusive.
-end_offset : int, Kafka Topic/Partition offset that consumption
-    should end at. Inclusive.
-batch_timeout : int, default 10000
-    Maximum number of milliseconds that will be spent trying to
-    consume messages between the specified 'start_offset' and 'end_offset'.
-delimiter : string, default None, optional delimiter to insert into the
-    output between kafka messages, Ex: "\n"
-
-"""
-doc_kafka_datasource = docfmt_partial(docstring=_docstring_kafka_datasource)
-
-
 _docstring_text_datasource = """
 Configuration object for a text Datasource
 
@@ -1567,7 +1549,12 @@ def _index_level_name(
         return f"__index_level_{level}__"
 
 
-def generate_pandas_metadata(table: DataFrame, index: bool | None) -> str:
+def generate_pandas_metadata(
+    table: DataFrame,
+    index: bool | None,
+    *,
+    index_fields: list[str] | None = None,
+) -> str:
     col_names: list[Hashable] = []
     types: list[pa.DataType] = []
     index_levels = []
@@ -1600,6 +1587,13 @@ def generate_pandas_metadata(table: DataFrame, index: bool | None) -> str:
             else:
                 idx = df_meta.index
 
+            # Use the physical field names chosen by the writer while keeping
+            # the logical index names on the levels passed to Arrow.
+            field_name = (
+                index_fields[level]
+                if index_fields
+                else _index_level_name(idx.name, level, col_names)
+            )
             if isinstance(idx, cudf.RangeIndex):
                 if index is None:
                     descr: dict[str, Any] | Hashable = {
@@ -1613,19 +1607,13 @@ def generate_pandas_metadata(table: DataFrame, index: bool | None) -> str:
                     # When `index=True`, RangeIndex needs to be materialized.
                     materialized_idx = df_meta.index._as_int_index()
                     df_meta.index = materialized_idx
-                    descr = _index_level_name(
-                        index_name=materialized_idx.name,
-                        level=level,
-                        column_names=col_names,
-                    )
+                    descr = field_name
                     index_levels.append(materialized_idx)
                     columns_to_convert.append(materialized_idx)
                     col_names.append(descr)
                     types.append(pa.from_numpy_dtype(materialized_idx.dtype))
             else:
-                descr = _index_level_name(
-                    index_name=idx.name, level=level, column_names=col_names
-                )
+                descr = field_name
                 columns_to_convert.append(idx)
                 col_names.append(descr)
                 if idx.dtype.kind == "b":

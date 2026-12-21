@@ -3031,23 +3031,30 @@ TEST_F(OrcWriterTest, NoNullsAsNonNullable)
 
 TEST_F(OrcWriterTest, SlicedStringColumn)
 {
-  std::vector<char const*> strings{"a", "bc", "def", "longer", "strings", "at the end"};
-  str_col col(strings.begin(), strings.end());
-  table_view expected({col});
-
-  // Slice the table to include the longer strings
-  auto expected_slice = cudf::slice(expected, {2, 6});
-
-  auto filepath = temp_env->get_temp_filepath("SlicedTable.orc");
-  cudf::io::orc_writer_options out_opts =
-    cudf::io::orc_writer_options::builder(cudf::io::sink_info{filepath}, expected_slice);
-  cudf::io::write_orc(out_opts);
-
-  cudf::io::orc_reader_options in_opts =
-    cudf::io::orc_reader_options::builder(cudf::io::source_info{filepath});
-  auto result = cudf::io::read_orc(in_opts);
-
-  CUDF_TEST_EXPECT_TABLES_EQUAL(expected_slice, result.tbl->view());
+  for (bool const repetitive : {false, true}) {
+    std::vector<std::string> values;
+    std::vector<uint8_t> valid;
+    for (int i = 0; i < 4096; ++i) {
+      auto const row    = repetitive ? i % 43 : i;
+      auto const length = (row * 13) % 513;
+      std::string value = std::to_string(row);
+      value.resize(length, static_cast<char>('a' + row % 26));
+      values.push_back(value);
+      valid.push_back(i % 13 != 0);
+    }
+    str_col column(values.begin(), values.end(), valid.begin());
+    cudf::column_view const view = column;
+    auto const expected          = cudf::slice(table_view({view}), {2, view.size() - 1}).front();
+    for (auto const compression :
+         {cudf::io::compression_type::NONE, cudf::io::compression_type::SNAPPY}) {
+      auto const file = temp_env->get_temp_filepath("SlicedTable.orc");
+      cudf::io::write_orc(cudf::io::orc_writer_options::builder(cudf::io::sink_info{file}, expected)
+                            .compression(compression));
+      auto const output =
+        cudf::io::read_orc(cudf::io::orc_reader_options::builder(cudf::io::source_info{file}));
+      CUDF_TEST_EXPECT_TABLES_EQUAL(expected, output.tbl->view());
+    }
+  }
 }
 
 TEST_F(OrcWriterTest, EmptyChildStringColumn)
@@ -3505,8 +3512,8 @@ TEST_F(OrcReaderTest, SizeTypeRowsOverflow)
   }
 
   using cudf::test::iterators::no_nulls;
-  constexpr auto num_rows   = 500'000'000l;
-  constexpr auto num_reps   = 5;
+  constexpr auto num_rows   = 50'000'000l;
+  constexpr auto num_reps   = 50;
   constexpr auto total_rows = num_rows * num_reps;
   static_assert(total_rows > std::numeric_limits<cudf::size_type>::max());
 
@@ -3758,10 +3765,11 @@ TEST_F(OrcWriterTest, MultipleBlocksInStripeFooter)
   // blocks. Very slow under racecheck due to thousands of small kernel launches.
   if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Too slow under racecheck"; }
 
-  std::vector<std::string> vals_col(8, "a");
-  str_col col{vals_col.begin(), vals_col.end()};
-  cudf::column_view col_view = col;
-  table_view expected(std::vector<cudf::column_view>{6400, col_view});
+  // Each column adds ~22 bytes to the stripe footer, so 12500 columns exceed the 256KB block size
+  auto sequence = cuda::counting_iterator<int64_t>{0};
+  int64_col col(sequence, sequence + 8);
+  std::vector<cudf::column_view> const columns(12500, col);
+  table_view expected(columns);
 
   std::vector<char> out_buffer;
   cudf::io::orc_writer_options out_opts =
@@ -3773,7 +3781,11 @@ TEST_F(OrcWriterTest, MultipleBlocksInStripeFooter)
     cudf::io::orc_reader_options::builder(cudf::io::source_info{cudf::host_span<std::byte const>{
       reinterpret_cast<std::byte const*>(out_buffer.data()), out_buffer.size()}});
   auto result = cudf::io::read_orc(in_opts);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+  // Compare concatenated columns, as column-by-column comparison dominates the runtime
+  auto const result_view = result.tbl->view();
+  std::vector<cudf::column_view> const result_columns(result_view.begin(), result_view.end());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::concatenate(columns), *cudf::concatenate(result_columns));
+  CUDF_TEST_EXPECT_TABLE_PROPERTIES_EQUAL(expected, result_view);
 }
 
 TEST_F(OrcReaderTest, DeviceReadAsyncThrows)

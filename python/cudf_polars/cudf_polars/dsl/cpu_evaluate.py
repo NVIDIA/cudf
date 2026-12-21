@@ -172,6 +172,7 @@ BINARY_OPS: dict[plc.binaryop.BinaryOperator, Callable[[pl.Expr, pl.Expr], pl.Ex
     plc.binaryop.BinaryOperator.POW: operator.pow,
     plc.binaryop.BinaryOperator.INT_POW: operator.pow,
     plc.binaryop.BinaryOperator.LOG_BASE: pl.Expr.log,
+    plc.binaryop.BinaryOperator.ATAN2: pl.arctan2,
 }
 
 

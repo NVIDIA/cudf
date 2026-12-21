@@ -15,13 +15,14 @@ import pylibcudf as plc
 from cudf_polars import Translator
 from cudf_polars.containers import DataType
 from cudf_polars.dsl import expr
-from cudf_polars.dsl.ir import HConcat, HStack, Projection, Select
+from cudf_polars.dsl.ir import HConcat, HStack, Projection, Select, Slice, Sort
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph.core import evaluate_logical_plan
 from cudf_polars.streaming.base import StatsCollector
 from cudf_polars.streaming.parallel import lower_ir_graph
 from cudf_polars.streaming.select import _inline_hstack_false, _sub_expr
+from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
 )
@@ -160,6 +161,41 @@ def test_select_aggs(df, engine, aggs):
     assert_gpu_result_equal(query, engine=engine)
 
 
+@pytest.mark.spmd
+@pytest.mark.parametrize("empty_rank_zero", [False, True])
+def test_select_n_unique_one_chunk_per_rank(spmd_engine_factory, empty_rank_zero):
+    engine = spmd_engine_factory(StreamingOptions(max_rows_per_partition=100))
+    values = (
+        []
+        if empty_rank_zero and engine.nranks > 1 and engine.rank == 0
+        else [None, 1, 1]
+    )
+    query = pl.LazyFrame({"x": pl.Series(values, dtype=pl.Int64)}).select(
+        pl.col("x").n_unique()
+    )
+    assert query.collect(engine=engine).item() == 2
+
+
+@pytest.mark.parametrize("sort", [False, True])
+def test_select_n_unique_compact_input(spmd_engine_factory, sort):
+    engine = spmd_engine_factory(StreamingOptions(max_rows_per_partition=100))
+    source = pl.LazyFrame({"x": [1, 2, 1]})
+    sort_ir = Translator(source.sort("x")._ldf.visit(), engine).translate_ir()
+    assert isinstance(sort_ir, Sort)
+    # Build these boundaries in the IR so Polars cannot fold or remove them.
+    child = Slice(sort_ir.schema, 0, 2, sort_ir.children[0])
+    if sort:
+        child = sort_ir.reconstruct([child])
+    query = source.select(pl.col("x").n_unique())
+    ir = Translator(query._ldf.visit(), engine).translate_ir().reconstruct([child])
+    lowering = lower_ir_graph(
+        ir, ConfigOptions.from_polars_engine(engine), StatsCollector()
+    )
+    assert (
+        any(isinstance(node, Shuffle) for node in traversal([lowering.lowered])) == sort
+    )
+
+
 @pytest.mark.parametrize(
     "aggs",
     [
@@ -280,19 +316,14 @@ def test_select_len_over_literal(engine, agg):
 
 def test_select_with_len(streaming_engine_factory):
     engine = streaming_engine_factory(
-        StreamingOptions(max_rows_per_partition=3, fallback_mode="warn"),
+        StreamingOptions(max_rows_per_partition=3, fallback_mode="raise"),
     )
     df1 = pl.LazyFrame({"c0": [1] * 4})
     df2 = pl.LazyFrame({"c0": [2] * 4})
     q = pl.concat([df1.join(df2, how="cross"), df1.with_columns(pl.lit(None))]).select(
         pl.len()
     )
-    with warns_on_spmd(
-        engine,
-        UserWarning,
-        match="Cross join not support for multiple partitions",
-    ):
-        assert_gpu_result_equal(q, engine=engine)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_sub_expr_replaces_col():

@@ -11,6 +11,7 @@
 #include <rmm/error.hpp>
 #include <rmm/mr/callback_memory_resource.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <execinfo.h>
@@ -23,7 +24,7 @@
 namespace cudf::test {
 
 scoped_current_device_resource::scoped_current_device_resource(
-  cuda::mr::any_resource<cuda::mr::device_accessible> resource)
+  cuda::mr::any_device_resource resource)
   : _previous{cudf::set_current_device_resource(std::move(resource))}
 {
 }
@@ -46,8 +47,7 @@ void print_allocation_stacktrace()
   std::cerr.flush();
 }
 
-cuda::mr::any_resource<cuda::mr::device_accessible> make_poisoning_resource(
-  cuda::mr::any_resource<cuda::mr::device_accessible> upstream)
+cuda::mr::any_device_resource make_poisoning_resource(cuda::mr::any_device_resource upstream)
 {
   return rmm::mr::callback_memory_resource{
     [upstream](
@@ -66,14 +66,13 @@ cuda::mr::any_resource<cuda::mr::device_accessible> make_poisoning_resource(
 
 }  // namespace
 
-memory_resource_test_harness::memory_resource_test_harness(rmm::device_async_resource_ref upstream,
+memory_resource_test_harness::memory_resource_test_harness(cuda::mr::device_resource_ref upstream,
                                                            temporary_memory_checks temporary_checks)
   : _setup_mr{upstream},
     _output_mr{upstream},
-    _temporary_mr{
-      temporary_checks == temporary_memory_checks::POISON
-        ? make_poisoning_resource(cuda::mr::any_resource<cuda::mr::device_accessible>{upstream})
-        : cuda::mr::any_resource<cuda::mr::device_accessible>{upstream}},
+    _temporary_mr{temporary_checks == temporary_memory_checks::POISON
+                    ? make_poisoning_resource(cuda::mr::any_device_resource{upstream})
+                    : cuda::mr::any_device_resource{upstream}},
     _failing_mr{[](cuda::stream_ref, std::size_t, std::size_t, void*) -> void* {
                   print_allocation_stacktrace();
                   throw rmm::bad_alloc{"Unexpected allocation from the current device resource"};

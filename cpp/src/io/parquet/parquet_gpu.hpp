@@ -355,6 +355,7 @@ enum class nz_map_kind : uint8_t {
   NONE         = 0,
   DELTA_FLAT   = 1,
   DELTA_STRUCT = 2,  // leaf of non-repeated structs: one value per row, like DELTA_FLAT
+  DELTA_LIST   = 3,  // repeated column: the map holds each valid value's leaf output position
 };
 
 /**
@@ -369,14 +370,17 @@ struct page_nz_map {
   // `nz_count` value meaning "this page has a map, but the producer has not run yet".
   static constexpr int32_t not_yet_produced = -1;
 
-  // Valid-rank map: `nz_idx[rank]` is the input position of the rank-th valid value. Null for a
-  // required page, whose map is the identity and is synthesized by the consumer.
+  // Valid-rank map: `nz_idx[rank]` is the input position of the rank-th valid value, or its leaf
+  // output position on a list page. Null for a required page, whose map is the identity and is
+  // synthesized by the consumer.
   uint32_t* nz_idx{};
   // Each nesting depth's null count over the rows this page contributes, read only for the depths
   // whose null mask this page's leaf writes. Null for a flat or required page.
   int32_t* level_null_counts{};
   // Negative until the producer runs; the page's valid count afterwards.
   int32_t nz_count{not_yet_produced};
+  // A list page's leaf value count, nulls included, which the offsets and the null fill need.
+  int32_t leaf_value_count{};
 };
 
 /**
@@ -480,11 +484,11 @@ struct PageInfo {
   /**
    * @brief True when this page carries an nz map that the delta decode kernels read.
    *
-   * @return True if the page carries a `DELTA_FLAT` or `DELTA_STRUCT` nz map
+   * @return True if the page carries a `DELTA_FLAT`, `DELTA_STRUCT` or `DELTA_LIST` nz map
    */
   [[nodiscard]] CUDF_HOST_DEVICE constexpr bool has_delta_nz_map() const
   {
-    return has_nz_map(nz_map_kind::DELTA_FLAT) || has_nz_map(nz_map_kind::DELTA_STRUCT);
+    return nz_map != nullptr && map_kind != nz_map_kind::NONE;
   }
 };
 
@@ -1133,7 +1137,9 @@ void write_final_offsets(host_span<size_type const> offsets,
  * @param[in] min_row Minimum number of rows to read
  * @param[in] level_type_size Size in bytes of the type for level decoding
  * @param[in] page_mask Boolean vector indicating which pages need to be decoded
- * @param[in] has_mapped_pages Whether any DELTA_BINARY page of this subpass carries an nz map
+ * @param[in] has_nonlist_map Whether any DELTA_BINARY page of this subpass carries a flat or
+ * struct nz map
+ * @param[in] has_list_map Whether any DELTA_BINARY page of this subpass carries a list nz map
  * @param[in] needs_level_decoder Whether any DELTA_BINARY page of this subpass lacks an nz map
  * @param[out] error_code Error code for kernel failures
  * @param[in] stream CUDA stream for the level-decoding kernel
@@ -1145,7 +1151,8 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
                          size_t min_row,
                          int level_type_size,
                          cudf::device_span<bool const> page_mask,
-                         bool has_mapped_pages,
+                         bool has_nonlist_map,
+                         bool has_list_map,
                          bool needs_level_decoder,
                          kernel_error::pointer error_code,
                          cuda::stream_ref stream,
@@ -1163,7 +1170,9 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
  * @param[in] min_row Minimum number of rows to read
  * @param[in] level_type_size Size in bytes of the type for level decoding
  * @param[in] page_mask Boolean vector indicating which pages need to be decoded
- * @param[in] has_mapped_pages Whether any DELTA_BYTE_ARRAY page of this subpass carries an nz map
+ * @param[in] has_nonlist_map Whether any DELTA_BYTE_ARRAY page of this subpass carries a flat or
+ * struct nz map
+ * @param[in] has_list_map Whether any DELTA_BYTE_ARRAY page of this subpass carries a list nz map
  * @param[in] needs_level_decoder Whether any DELTA_BYTE_ARRAY page of this subpass lacks an nz map
  * @param[out] initial_str_offsets Vector to store the initial offsets for large nested string cols
  * @param[out] error_code Error code for kernel failures
@@ -1176,7 +1185,8 @@ void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
                              size_t min_row,
                              int level_type_size,
                              cudf::device_span<bool const> page_mask,
-                             bool has_mapped_pages,
+                             bool has_nonlist_map,
+                             bool has_list_map,
                              bool needs_level_decoder,
                              cudf::device_span<size_t> initial_str_offsets,
                              kernel_error::pointer error_code,
@@ -1195,8 +1205,10 @@ void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
  * @param[in] min_row Minimum number of rows to read
  * @param[in] level_type_size Size in bytes of the type for level decoding
  * @param[in] page_mask Boolean vector indicating which pages need to be decoded
- * @param[in] has_mapped_pages Whether any DELTA_LENGTH_BYTE_ARRAY page of this subpass carries
- * an nz map
+ * @param[in] has_nonlist_map Whether any DELTA_LENGTH_BYTE_ARRAY page of this subpass carries a
+ * flat or struct nz map
+ * @param[in] has_list_map Whether any DELTA_LENGTH_BYTE_ARRAY page of this subpass carries a list
+ * nz map
  * @param[in] needs_level_decoder Whether any DELTA_LENGTH_BYTE_ARRAY page of this subpass lacks
  * an nz map
  * @param[out] initial_str_offsets Vector to store the initial offsets for large nested string cols
@@ -1210,7 +1222,8 @@ void decode_delta_length_byte_array(cudf::detail::hostdevice_span<PageInfo> page
                                     size_t min_row,
                                     int level_type_size,
                                     cudf::device_span<bool const> page_mask,
-                                    bool has_mapped_pages,
+                                    bool has_nonlist_map,
+                                    bool has_list_map,
                                     bool needs_level_decoder,
                                     cudf::device_span<size_t> initial_str_offsets,
                                     kernel_error::pointer error_code,
@@ -1274,7 +1287,8 @@ void preprocess_levels(cudf::detail::hostdevice_span<PageInfo> pages,
  * the map covers one chunk's range at a time — unlike the allocation, which is sized once per
  * subpass over the pass's row range.
  *
- * A struct page also gets every nesting depth's null mask and `level_null_counts`.
+ * A struct page also gets every nesting depth's null mask and `level_null_counts`. A list page
+ * also gets every depth's offsets, null mask and `level_null_counts`, and `leaf_value_count`.
  *
  * @param[in,out] pages All pages to be processed
  * @param[in] chunks All chunks to be processed
@@ -1284,6 +1298,7 @@ void preprocess_levels(cudf::detail::hostdevice_span<PageInfo> pages,
  * @param[in] level_type_size Size in bytes of the type for level decoding (1 or 2)
  * @param[in] has_flat_map Whether any page has a `DELTA_FLAT` map
  * @param[in] has_struct_map Whether any page has a `DELTA_STRUCT` map
+ * @param[in] has_list_map Whether any page has a `DELTA_LIST` map
  * @param[in] stream CUDA stream to use
  */
 void precompute_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
@@ -1294,6 +1309,7 @@ void precompute_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
                        int level_type_size,
                        bool has_flat_map,
                        bool has_struct_map,
+                       bool has_list_map,
                        cuda::stream_ref stream);
 
 /**

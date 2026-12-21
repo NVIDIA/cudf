@@ -623,9 +623,16 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_block_size)
   return num_rows - (nz_count - prefix_valid_count);
 }
 
-// Sets the null counts the level decoder would set. A struct page copies every depth's count from
-// `precompute_nz_map_kernel`; a flat page counts its leaf's nulls from the rank map. Called
-// by one thread, after `setup_local_page_info` zeroed the counts.
+// True if `page` is decoded by the nz map kernels instantiated for `has_lists`.
+template <bool has_lists>
+[[nodiscard]] __device__ bool is_nz_map_page(PageInfo const& page)
+{
+  return page.has_delta_nz_map() and page.has_nz_map(nz_map_kind::DELTA_LIST) == has_lists;
+}
+
+// Sets the null counts the level decoder would set. A struct or list page copies every depth's
+// count from its producer; a flat page counts its leaf's nulls from the rank map. Called by one
+// thread, after `setup_local_page_info` zeroed the counts.
 __device__ void set_nz_map_null_counts(auto* s, page_nz_map const& map, bool process_nulls)
 {
   if (not process_nulls) { return; }
@@ -642,7 +649,9 @@ __device__ void set_nz_map_null_counts(auto* s, page_nz_map const& map, bool pro
 }
 
 // Decodes DELTA_BINARY_PACKED pages, like `decode_delta_binary_kernel`, but places values
-// using the nz map's rank map instead of decoding definition levels itself.
+// using the nz map's rank map instead of decoding definition levels itself. `has_lists` selects
+// the pages with a `DELTA_LIST` map.
+template <bool has_lists>
 CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
   decode_delta_binary_kernel_with_nz_map(PageInfo* pages,
                                          device_span<ColumnChunkDesc const> chunks,
@@ -662,7 +671,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
 
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
   // Pages with a map are decoded here; the level-decoding kernel takes the rest.
-  if (not pages[page_idx].has_delta_nz_map()) { return; }
+  if (not is_nz_map_page<has_lists>(pages[page_idx])) { return; }
 
   [[maybe_unused]] null_count_back_copier _{s, static_cast<int>(block.thread_rank())};
   if (!setup_local_page_info(s,
@@ -681,9 +690,12 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
   int const nz_count_in    = pp->nz_map->nz_count;
 
   auto& ni = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1];
+  // A list page's values start at `skipped_leaf_values` in the stream.
+  uint32_t const stream_offset = has_lists ? s->setup.page.skipped_leaf_values : 0;
   cg::invoke_one(block, [&] {
     set_nz_map_null_counts(s, *pp->nz_map, process_nulls);
     s->progress.nz_count = nz_count_in;
+    if constexpr (has_lists) { ni.value_count = pp->nz_map->leaf_value_count; }
   });
   block.sync();
 
@@ -699,9 +711,9 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
 
   // Reject the page if it needs more values than the stream declares. The decoder's cursor moves a
   // mini-block at a time and can pass the end of a short stream, so the writer below would read
-  // buffer slots this page never wrote. `nz_count` counts from the start of the page, so it is the
-  // number of values the read needs.
-  if (static_cast<uleb128_t>(nz_count_in) > db->value_count) {
+  // buffer slots this page never wrote. `nz_count` counts from `stream_offset`, so the two sum to
+  // the number of values the read needs.
+  if (static_cast<uleb128_t>(nz_count_in) + stream_offset > db->value_count) {
     cg::invoke_one(block, [&] {
       set_error(static_cast<kernel_error::value_type>(decode_error::DATA_STREAM_OVERRUN),
                 error_code);
@@ -709,10 +721,13 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
     return;
   }
 
-  // `setup_local_page_info` zeroes `skipped_leaf_values` for a page without repetition, and the
-  // classifier selects only such pages, so there is no resume to handle here. The decode index is
-  // the rank itself: `nz_count` counts from page position 0, so it already spans any prefix below
-  // `first_row`.
+  // A page without repetition has no `skipped_leaf_values`, so its decode index is the rank
+  // itself: `nz_count` counts from page position 0, so it already spans any prefix below
+  // `first_row`. A list page resumes at `stream_offset`. The skip decodes less than a pass past
+  // it, at most a batch, so the writer's first batch below fits the rolling buffer like any other.
+  if constexpr (has_lists) {
+    if (stream_offset > 0) { db->skip_values(stream_offset, block, warp); }
+  }
   uint32_t const batch_size = min(db->values_per_mb, static_cast<uint32_t>(delta_max_batch_size));
   uint32_t const passes_per_batch = batch_size / cudf::detail::warp_size;
 
@@ -737,7 +752,8 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
   auto const ts_scale  = s->output_cvt.ts_scale;
   auto const ts_policy = s->setup.col.ts_overflow_policy;
   auto const first_row = s->setup.first_row;
-  uint32_t produced    = db->next_pass_start_idx();
+  // The first rank the producer has not decoded.
+  uint32_t produced = db->next_pass_start_idx() - stream_offset;
   while (s->setup.error == 0 && s->progress.src_pos < s->progress.nz_count) {
     uint32_t const src_pos = s->progress.src_pos;
     // Capped at one batch past `src_pos`: the rolling buffer holds two batches, so a writer more
@@ -754,11 +770,17 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
     } else if (warp.meta_group_rank() == 1 && src_pos < target_pos) {
       for (uint32_t sp = src_pos + warp.thread_rank(); sp < target_pos; sp += warp.size()) {
         auto dst_pos = process_nulls ? static_cast<int32_t>(nz_idx[sp]) : static_cast<int32_t>(sp);
-        dst_pos -= first_row;
+        // A list map holds output positions already.
+        if constexpr (not has_lists) { dst_pos -= first_row; }
         if (dst_pos >= 0) {
           void* const dst = data_out + static_cast<size_t>(dst_pos) * dtype_len;
-          if (store_delta_binary_value(
-                dst, db->value_at(sp), dtype_len, dtype_len_in, is_decimal, ts_scale, ts_policy)) {
+          if (store_delta_binary_value(dst,
+                                       db->value_at(sp + stream_offset),
+                                       dtype_len,
+                                       dtype_len_in,
+                                       is_decimal,
+                                       ts_scale,
+                                       ts_policy)) {
             s->set_error_code(decode_error::TIMESTAMP_OVERFLOW);
           }
         }
@@ -773,13 +795,21 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
     // Both halves are needed: the producer finishes first and the writer still has a batch to
     // drain, and on the first iteration the writer has not run at all.
     uint32_t const prev_produced = produced;
-    produced                     = db->next_pass_start_idx();
+    produced                     = db->next_pass_start_idx() - stream_offset;
     if (produced == prev_produced && s->progress.src_pos <= src_pos) { break; }
   }
 
   // The loop's barrier is inside its body, so a straggler may still be evaluating the loop
   // condition -- which reads s->progress.nz_count -- when a later write lands on that field.
   block.sync();
+
+  // Zero a list page's null slots, as the level-decoding kernels do.
+  if constexpr (has_lists) {
+    if (ni.valid_map != nullptr) {
+      zero_fill_null_positions_shared<decode_delta_binary_with_nz_map_block_size>(
+        s, dtype_len, ni.valid_map_offset, ni.value_count, static_cast<int>(block.thread_rank()));
+    }
+  }
 
   // Report DELTA_PARAMS_UNSUPPORTED if `check_mini_block` rejected a mini-block mid-decode.
   // Otherwise, values still outstanding means the loop stopped above rather than finishing: the
@@ -1029,6 +1059,8 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
  * `calculate_string_values`, `string_scan` and `skip` are not used because they build each string
  * from the one before it.
  *
+ * @tparam has_lists Whether to decode the pages with a `DELTA_LIST` map, or the other mapped pages
+ *
  * @param pages All pages to be decoded
  * @param chunks All chunks to be decoded
  * @param min_row Row index to start reading at
@@ -1037,6 +1069,7 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
  * @param initial_str_offsets Vector to store the initial offsets for large string columns
  * @param error_code Error code to set if an error is encountered
  */
+template <bool has_lists>
 CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_size,
                                    decode_delta_byte_array_with_nz_map_min_blocks)
   decode_delta_byte_array_kernel_with_nz_map(PageInfo* pages,
@@ -1101,7 +1134,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
   auto* const dba       = &db_state;
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
   // Decode only the pages with a map. `decode_delta_byte_array_kernel` skips them.
-  if (not pages[page_idx].has_delta_nz_map()) { return; }
+  if (not is_nz_map_page<has_lists>(pages[page_idx])) { return; }
   [[maybe_unused]] null_count_back_copier _{s, static_cast<int>(block.thread_rank())};
 
   if (!setup_local_page_info(s,
@@ -1137,6 +1170,10 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
   PageInfo* pp             = &pages[page_idx];
   auto const* const nz_idx = pp->nz_map->nz_idx;
   int const nz_count_in    = pp->nz_map->nz_count;
+  // The strings to build. A list page's values start at `skipped_leaf_values` in the stream, and
+  // the strings before them are built too, since front coding builds each string from the one
+  // before it.
+  int const num_strings = nz_count_in + (has_lists ? s->setup.page.skipped_leaf_values : 0);
 
   if (block.thread_rank() == 0) {
     // initialize the prefixes and suffixes blocks
@@ -1148,8 +1185,9 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
     // the null count and progress that the level decoder would set
     set_nz_map_null_counts(s, *pp->nz_map, process_nulls);
     s->progress.nz_count = nz_count_in;
-    bs                   = {ni.string_out, dba->suffix_char_data, nullptr, 0};
-    nz_idx_sh            = nz_idx;
+    if constexpr (has_lists) { ni.value_count = pp->nz_map->leaf_value_count; }
+    bs        = {ni.string_out, dba->suffix_char_data, nullptr, 0};
+    nz_idx_sh = nz_idx;
   }
   block.sync();
 
@@ -1159,9 +1197,8 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
     return;
   }
 
-  // Reject the page if it needs more values than the streams declare. `nz_count` counts from the
-  // start of the page, so it is the number of values the read needs.
-  if (static_cast<uleb128_t>(nz_count_in) > prefix_db->value_count) {
+  // Reject the page if it needs more values than the streams declare.
+  if (static_cast<uleb128_t>(num_strings) > prefix_db->value_count) {
     cg::invoke_one(block, [&] {
       set_error(static_cast<kernel_error::value_type>(decode_error::DATA_STREAM_OVERRUN),
                 error_code);
@@ -1174,7 +1211,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
   // b's last string never overwrites batch b - 1's while it is read.
   int const lane        = warp.thread_rank();
   int const wid         = warp.meta_group_rank();
-  int const num_batches = cuda::ceil_div(nz_count_in, batch_size);
+  int const num_batches = cuda::ceil_div(num_strings, batch_size);
 
   // Syncs only the builder warps on named barrier 1 so the length warps never wait on it. A
   // `cuda::barrier` was slower.
@@ -1226,7 +1263,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
     if (wid < num_length_warps) {
       if (it < num_batches) {
         int const first = it * batch_size;
-        int const last  = first + min(batch_size, nz_count_in - first);
+        int const last  = first + min(batch_size, num_strings - first);
         auto const status =
           wid == 0 ? decode_lengths(warp, lane, *prefix_db, prefix_lens[it % 2], first, last)
                    : decode_lengths(warp, lane, *suffix_db, suffix_lens[it % 2], first, last);
@@ -1236,7 +1273,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
     } else if (it > 0) {
       int const batch_idx    = it - 1;
       int const batch_start  = batch_idx * batch_size;
-      int const n            = min(batch_size, nz_count_in - batch_start);
+      int const n            = min(batch_size, num_strings - batch_start);
       int const* const p     = prefix_lens[batch_idx % 2];
       int const* const l     = suffix_lens[batch_idx % 2];
       int const builder_rank = static_cast<int>(block.thread_rank()) - num_length_warps * warp_size;
@@ -1405,9 +1442,16 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
           if (not use_char_ll and sp >= start_val and sp < end_val) {
             build(idx, bs.string_out + string_offsets[idx], thread_copy);
           }
-          auto dst_pos =
-            process_nulls ? static_cast<int32_t>(nz_idx_sh[sp]) : static_cast<int32_t>(sp);
-          dst_pos -= s->setup.first_row;
+          int32_t dst_pos;
+          if constexpr (has_lists) {
+            // A list map is indexed by rank and holds output positions already.
+            int const rank = sp - s->setup.page.skipped_leaf_values;
+            dst_pos = rank < 0 ? -1 : process_nulls ? static_cast<int32_t>(nz_idx_sh[rank]) : rank;
+          } else {
+            dst_pos =
+              process_nulls ? static_cast<int32_t>(nz_idx_sh[sp]) : static_cast<int32_t>(sp);
+            dst_pos -= s->setup.first_row;
+          }
           if (dst_pos >= 0) {
             reinterpret_cast<size_type*>(ni.data_out)[dst_pos] = p[idx] + l[idx];
           }
@@ -1476,20 +1520,23 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
   }
 
   // Set the counts that `gpuDecodeLevels` sets in the level-decoding kernel. The offsets scan below
-  // reads `ni.value_count`.
-  if (block.thread_rank() == 0) {
-    auto const page_rows =
-      min(s->setup.page.num_input_values, s->setup.first_row + s->setup.num_rows);
-    ni.value_count                = page_rows;
-    s->progress.input_value_count = page_rows;
-    s->progress.input_row_count   = page_rows;
+  // reads `ni.value_count`, which a list page set from its map above.
+  if constexpr (not has_lists) {
+    if (block.thread_rank() == 0) {
+      auto const page_rows =
+        min(s->setup.page.num_input_values, s->setup.first_row + s->setup.num_rows);
+      ni.value_count                = page_rows;
+      s->progress.input_value_count = page_rows;
+      s->progress.input_row_count   = page_rows;
+    }
+    block.sync();
   }
-  block.sync();
 
   // Zero-fill null positions after decoding valid values
   if (ni.valid_map != nullptr) {
-    // the level decoder would have advanced valid_map_offset past the page's rows
-    int const num_values = s->setup.num_rows;
+    // the level decoder would have advanced valid_map_offset past the page's rows, or past a list
+    // page's leaf values
+    int const num_values = has_lists ? ni.value_count : s->setup.num_rows;
     zero_fill_null_positions_shared<block_size>(s,
                                                 sizeof(size_type),
                                                 init_valid_map_offset,
@@ -1503,9 +1550,9 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
     // page.chunk_idx are ordered by input_col_idx and row_group_idx respectively.
     auto const chunks_per_rowgroup = initial_str_offsets.size();
     auto const input_col_idx       = pages[page_idx].chunk_idx % chunks_per_rowgroup;
-    compute_initial_large_strings_offset<false>(s, initial_str_offsets[input_col_idx]);
+    compute_initial_large_strings_offset<has_lists>(s, initial_str_offsets[input_col_idx]);
   } else {
-    convert_small_string_lengths_to_offsets<block_size, false>(s);
+    convert_small_string_lengths_to_offsets<block_size, has_lists>(s);
   }
 
   if (block.thread_rank() == 0 and s->setup.error != 0) { set_error(s->setup.error, error_code); }
@@ -1741,7 +1788,9 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
 }
 
 // Decodes DELTA_LENGTH_BYTE_ARRAY pages like `decode_delta_length_byte_array_kernel`, but
-// places values using the nz map instead of decoding definition levels.
+// places values using the nz map instead of decoding definition levels. `has_lists` selects the
+// pages with a `DELTA_LIST` map.
+template <bool has_lists>
 CUDF_KERNEL void __launch_bounds__(decode_block_size)
   decode_delta_length_byte_array_kernel_with_nz_map(PageInfo* pages,
                                                     device_span<ColumnChunkDesc const> chunks,
@@ -1763,7 +1812,7 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   auto* const db     = &db_state;
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
   // Pages with a map are decoded here; the level-decoding kernel takes the rest.
-  if (not pages[page_idx].has_delta_nz_map()) { return; }
+  if (not is_nz_map_page<has_lists>(pages[page_idx])) { return; }
 
   [[maybe_unused]] null_count_back_copier _{s, static_cast<int>(block.thread_rank())};
 
@@ -1792,12 +1841,15 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
 
   auto& ni                        = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1];
   int const init_valid_map_offset = ni.valid_map_offset;
+  // A list page's lengths start at `skipped_leaf_values` in the stream.
+  uint32_t const stream_offset = has_lists ? s->setup.page.skipped_leaf_values : 0;
 
   cg::invoke_one(block, [&] {
     set_nz_map_null_counts(s, *pp->nz_map, process_nulls);
     s->progress.nz_count = nz_count_in;
-    string_offset        = 0;
-    page_string_data     = db->find_end_of_block(s->stream.data_start, s->stream.data_end);
+    if constexpr (has_lists) { ni.value_count = pp->nz_map->leaf_value_count; }
+    string_offset    = 0;
+    page_string_data = db->find_end_of_block(s->stream.data_start, s->stream.data_end);
   });
   block.sync();
 
@@ -1811,9 +1863,9 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
 
   // Reject the page if it needs more lengths than the stream declares. The decoder's cursor moves a
   // mini-block at a time and can pass the end of a short stream, so the writer below would read
-  // buffer slots this page never wrote. `nz_count` counts from the start of the page, so it is the
-  // number of lengths the read needs.
-  if (static_cast<uleb128_t>(nz_count_in) > db->value_count) {
+  // buffer slots this page never wrote. `nz_count` counts from `stream_offset`, so the two sum to
+  // the number of lengths the read needs.
+  if (static_cast<uleb128_t>(nz_count_in) + stream_offset > db->value_count) {
     cg::invoke_one(block, [&] {
       set_error(static_cast<kernel_error::value_type>(decode_error::DATA_STREAM_OVERRUN),
                 error_code);
@@ -1822,7 +1874,7 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   }
 
   auto const is_bounds_pg =
-    is_bounds_page(s->setup.page, s->setup.col.start_row, min_row, num_rows, false);
+    is_bounds_page(s->setup.page, s->setup.col.start_row, min_row, num_rows, has_lists);
   bool const is_skip_resume = is_bounds_pg && s->setup.page.start_val > 0;
   if (is_skip_resume) {
     // Sync so that every thread has read db->error above before warp 0 resets it in
@@ -1834,11 +1886,19 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
       if (warp.thread_rank() == 0) {
         string_offset = string_off;
         // Restart the length stream at index 0. The skip above was only needed for the starting
-        // byte offset; a flat page still decodes every length from the start of the page.
-        db->init_binary_block(s->stream.data_start, s->stream.data_end);
+        // byte offset; a flat page still decodes every length from the start of the page. A list
+        // page resumes at `stream_offset` instead. The skip decodes less than a pass past it, at
+        // most a batch, so the writer's first batch below fits the rolling buffer like any other.
+        if constexpr (not has_lists) {
+          db->init_binary_block(s->stream.data_start, s->stream.data_end);
+        }
       }
     }
     block.sync();
+  }
+  // Every list page with skipped values is a bounds page, so this only guards the index below.
+  if constexpr (has_lists) {
+    if (db->next_pass_start_idx() < stream_offset) { db->skip_values(stream_offset, block, warp); }
   }
 
   // Computed after the resume above, which re-initializes the decoder.
@@ -1855,7 +1915,8 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
     // that shared state, so it would otherwise reload both for every value.
     auto* const offptr   = reinterpret_cast<size_type*>(ni.data_out);
     auto const first_row = s->setup.first_row;
-    uint32_t produced    = db->next_pass_start_idx();
+    // The first rank the producer has not decoded.
+    uint32_t produced = db->next_pass_start_idx() - stream_offset;
     while (s->setup.error == 0 && s->progress.src_pos < s->progress.nz_count) {
       uint32_t const src_pos = s->progress.src_pos;
       // Capped at one batch past `src_pos`: the rolling buffer holds two batches, so a writer more
@@ -1873,8 +1934,9 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
         for (uint32_t sp = src_pos + warp.thread_rank(); sp < target_pos; sp += warp.size()) {
           auto dst_pos =
             process_nulls ? static_cast<int32_t>(nz_idx[sp]) : static_cast<int32_t>(sp);
-          dst_pos -= first_row;
-          if (dst_pos >= 0) { offptr[dst_pos] = db->value_at(sp); }
+          // A list map holds output positions already.
+          if constexpr (not has_lists) { dst_pos -= first_row; }
+          if (dst_pos >= 0) { offptr[dst_pos] = db->value_at(sp + stream_offset); }
         }
         if (warp.thread_rank() == 0) { s->progress.src_pos = target_pos; }
       }
@@ -1882,7 +1944,7 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
 
       // Stop once neither warp advances, which only a malformed page can cause.
       uint32_t const prev_produced = produced;
-      produced                     = db->next_pass_start_idx();
+      produced                     = db->next_pass_start_idx() - stream_offset;
       if (produced == prev_produced && s->progress.src_pos <= src_pos) { break; }
     }
 
@@ -1901,29 +1963,32 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   }
 
   // Set the counts that `gpuDecodeLevels` sets in the level-decoding kernel. The offsets scan below
-  // reads `ni.value_count`.
-  cg::invoke_one(block, [&] {
-    auto const page_rows =
-      min(s->setup.page.num_input_values, s->setup.first_row + s->setup.num_rows);
-    ni.value_count                = page_rows;
-    s->progress.input_value_count = page_rows;
-    s->progress.input_row_count   = page_rows;
-  });
-  block.sync();
+  // reads `ni.value_count`, which a list page set from its map above.
+  if constexpr (not has_lists) {
+    cg::invoke_one(block, [&] {
+      auto const page_rows =
+        min(s->setup.page.num_input_values, s->setup.first_row + s->setup.num_rows);
+      ni.value_count                = page_rows;
+      s->progress.input_value_count = page_rows;
+      s->progress.input_row_count   = page_rows;
+    });
+    block.sync();
+  }
 
   if (ni.valid_map != nullptr) {
+    int const num_values = has_lists ? ni.value_count : s->setup.num_rows;
     zero_fill_null_positions_shared<decode_block_size>(s,
                                                        sizeof(size_type),
                                                        init_valid_map_offset,
-                                                       s->setup.num_rows,
+                                                       num_values,
                                                        static_cast<int>(block.thread_rank()));
   }
   if (s->setup.col.is_large_string_col) {
     auto const chunks_per_rowgroup = initial_str_offsets.size();
     auto const input_col_idx       = pp->chunk_idx % chunks_per_rowgroup;
-    compute_initial_large_strings_offset<false>(s, initial_str_offsets[input_col_idx]);
+    compute_initial_large_strings_offset<has_lists>(s, initial_str_offsets[input_col_idx]);
   } else {
-    convert_small_string_lengths_to_offsets<decode_block_size, false>(s);
+    convert_small_string_lengths_to_offsets<decode_block_size, has_lists>(s);
   }
   // TODO: Copy 16 bytes per thread in `memcpy_block` to cut its barriers by four. The Parquet
   // writer shares it, so do that in a separate PR.
@@ -1943,7 +2008,8 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
                          size_t min_row,
                          int level_type_size,
                          cudf::device_span<bool const> page_mask,
-                         bool has_mapped_pages,
+                         bool has_nonlist_map,
+                         bool has_list_map,
                          bool needs_level_decoder,
                          kernel_error::pointer error_code,
                          cuda::stream_ref stream,
@@ -1958,16 +2024,21 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
                 "The nz map consumer runs one producer warp and one writer warp");
 
   // `consumer_stream` is ordered after the producer by the caller. The level-decoding kernel below
-  // needs no such ordering because it reads only fields set on the host.
-  if (has_mapped_pages) {
-    // Not templated on `level_t`: this kernel never reads levels.
-    decode_delta_binary_kernel_with_nz_map<<<dim_grid,
-                                             dim_block_nz_map,
-                                             0,
-                                             consumer_stream.get()>>>(
-      pages.device_ptr(), chunks, min_row, num_rows, page_mask, error_code);
+  // needs no such ordering because it reads only fields set on the host. Not templated on
+  // `level_t`: these kernels never read levels.
+  if (has_nonlist_map) {
+    decode_delta_binary_kernel_with_nz_map<false>
+      <<<dim_grid, dim_block_nz_map, 0, consumer_stream.get()>>>(
+        pages.device_ptr(), chunks, min_row, num_rows, page_mask, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
+  if (has_list_map) {
+    decode_delta_binary_kernel_with_nz_map<true>
+      <<<dim_grid, dim_block_nz_map, 0, consumer_stream.get()>>>(
+        pages.device_ptr(), chunks, min_row, num_rows, page_mask, error_code);
+    CUDF_CUDA_TRY(cudaGetLastError());
+  }
+  bool const has_mapped_pages = has_nonlist_map or has_list_map;
 
   // Skip the launch when every DELTA_BINARY page has a map, since every block would just return.
   if (not needs_level_decoder) { return; }
@@ -1992,7 +2063,8 @@ void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
                              size_t min_row,
                              int level_type_size,
                              cudf::device_span<bool const> page_mask,
-                             bool has_mapped_pages,
+                             bool has_nonlist_map,
+                             bool has_list_map,
                              bool needs_level_decoder,
                              cudf::device_span<size_t> initial_str_offsets,
                              kernel_error::pointer error_code,
@@ -2007,14 +2079,19 @@ void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
 
   // `consumer_stream` is ordered after the producer by the caller. The level-decoding kernel below
   // needs no such ordering because it reads only fields set on the host.
-  if (has_mapped_pages) {
-    decode_delta_byte_array_kernel_with_nz_map<<<dim_grid,
-                                                 dim_block_nz_map,
-                                                 0,
-                                                 consumer_stream.get()>>>(
-      pages.device_ptr(), chunks, min_row, num_rows, page_mask, initial_str_offsets, error_code);
+  if (has_nonlist_map) {
+    decode_delta_byte_array_kernel_with_nz_map<false>
+      <<<dim_grid, dim_block_nz_map, 0, consumer_stream.get()>>>(
+        pages.device_ptr(), chunks, min_row, num_rows, page_mask, initial_str_offsets, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
+  if (has_list_map) {
+    decode_delta_byte_array_kernel_with_nz_map<true>
+      <<<dim_grid, dim_block_nz_map, 0, consumer_stream.get()>>>(
+        pages.device_ptr(), chunks, min_row, num_rows, page_mask, initial_str_offsets, error_code);
+    CUDF_CUDA_TRY(cudaGetLastError());
+  }
+  bool const has_mapped_pages = has_nonlist_map or has_list_map;
 
   // Skip the launch when every DELTA_BYTE_ARRAY page has a map, since every block would just
   // return.
@@ -2054,7 +2131,8 @@ void decode_delta_length_byte_array(cudf::detail::hostdevice_span<PageInfo> page
                                     size_t min_row,
                                     int level_type_size,
                                     cudf::device_span<bool const> page_mask,
-                                    bool has_mapped_pages,
+                                    bool has_nonlist_map,
+                                    bool has_list_map,
                                     bool needs_level_decoder,
                                     cudf::device_span<size_t> initial_str_offsets,
                                     kernel_error::pointer error_code,
@@ -2071,14 +2149,19 @@ void decode_delta_length_byte_array(cudf::detail::hostdevice_span<PageInfo> page
 
   // `consumer_stream` is ordered after the producer by the caller. The level-decoding kernel below
   // needs no such ordering because it reads only fields set on the host.
-  if (has_mapped_pages) {
-    decode_delta_length_byte_array_kernel_with_nz_map<<<dim_grid,
-                                                        dim_block,
-                                                        0,
-                                                        consumer_stream.get()>>>(
-      pages.device_ptr(), chunks, min_row, num_rows, page_mask, initial_str_offsets, error_code);
+  if (has_nonlist_map) {
+    decode_delta_length_byte_array_kernel_with_nz_map<false>
+      <<<dim_grid, dim_block, 0, consumer_stream.get()>>>(
+        pages.device_ptr(), chunks, min_row, num_rows, page_mask, initial_str_offsets, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
+  if (has_list_map) {
+    decode_delta_length_byte_array_kernel_with_nz_map<true>
+      <<<dim_grid, dim_block, 0, consumer_stream.get()>>>(
+        pages.device_ptr(), chunks, min_row, num_rows, page_mask, initial_str_offsets, error_code);
+    CUDF_CUDA_TRY(cudaGetLastError());
+  }
+  bool const has_mapped_pages = has_nonlist_map or has_list_map;
 
   // Skip the launch when every DELTA_LENGTH_BYTE_ARRAY page has a map, since every block would just
   // return.

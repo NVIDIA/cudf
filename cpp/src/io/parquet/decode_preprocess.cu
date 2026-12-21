@@ -28,6 +28,9 @@ namespace {
 // # of threads we're decoding with
 constexpr int preprocess_block_size   = 512;
 constexpr int level_decode_block_size = 128;
+// A list nz map batch's rounds of one level per thread, which share each of its block syncs.
+constexpr int list_nz_map_rounds     = 4;
+constexpr int list_nz_map_batch_size = list_nz_map_rounds * level_decode_block_size;
 
 /**
  * @brief The page and chunk fields that `InitLevelSection`, `is_nullable` and `maybe_has_nulls`
@@ -49,6 +52,352 @@ struct nz_map_page_view {
 };
 
 /**
+ * @brief Stores `count` validity bits at bit `bit_pos` of `valid_map`, as `store_validity` does.
+ *
+ * A word the bits fill is stored; the bits of a partly covered word are set with `atomicAnd` and
+ * `atomicOr`, as other threads write its other bits. `store_validity` goes through
+ * `cuda::atomic_ref`, whose generic-address path checks at run time for local memory; a list
+ * page's bits rarely start on a word boundary, so for the list nz map that check is most of the
+ * cost of a store.
+ */
+__device__ void store_list_validity(int bit_pos, bitmask_type* valid_map, uint32_t bits, int count)
+{
+  auto* const word        = valid_map + bit_pos / 32;
+  int const shift         = bit_pos % 32;
+  uint64_t const field    = ((uint64_t{1} << count) - 1) << shift;
+  uint64_t const new_bits = (static_cast<uint64_t>(bits) << shift) & field;
+  auto const store_word   = [](bitmask_type* w, uint32_t mask, uint32_t value) {
+    if (mask == 0) { return; }
+    if (mask == ~uint32_t{0}) {
+      *w = value;
+    } else {
+      atomicAnd(w, ~mask);
+      atomicOr(w, value);
+    }
+  };
+  store_word(word, static_cast<uint32_t>(field), static_cast<uint32_t>(new_bits));
+  store_word(word + 1, static_cast<uint32_t>(field >> 32), static_cast<uint32_t>(new_bits >> 32));
+}
+
+/**
+ * @brief Computes a list page's nz map, for `precompute_nz_map_kernel`.
+ *
+ * Walks the page's repetition and definition levels as `update_validity_and_row_indices_lists`
+ * does, writing every depth's offsets and null mask, `nz_idx[rank] = leaf output position of the
+ * rank-th valid value`, every depth's null count, `nz_count` and `leaf_value_count`. Each depth's
+ * positions come from two ballots whose per-warp counts are packed into one shared word. A batch is
+ * `list_nz_map_rounds` rounds of one level per thread, and takes one block sync for its rows and
+ * one per depth.
+ */
+template <typename level_t>
+__device__ void compute_list_nz_map(PageInfo* pp,
+                                    ColumnChunkDesc const& col,
+                                    size_t min_row,
+                                    size_t num_rows)
+{
+  constexpr int num_warps = level_decode_block_size / cudf::detail::warp_size;
+  // What thread 0 works out from the page for the whole block.
+  struct page_setup {
+    int first_row;
+    int last_row;
+    int row_index_lower_bound;
+    int start_value;
+    bool process_nulls;
+    bool walk;
+    PageNestingDecodeInfo* nesting;
+  };
+  __shared__ page_setup setup_g;
+  __shared__ PageNestingDecodeInfo nesting_cache[max_cacheable_nesting_decode_info];
+  // Each round's per-warp counts, in value order.
+  __shared__ int warp_row_counts[list_nz_map_rounds * num_warps];
+  // A warp's in-bounds count in the low half and its valid count in the high half. Two copies, used
+  // in turn, so a warp can write the next depth's counts while another still reads these.
+  __shared__ uint32_t warp_depth_counts[2][list_nz_map_rounds * num_warps];
+
+  auto const block     = cg::this_thread_block();
+  int const t          = block.thread_rank();
+  auto const& page     = *pp;
+  int const max_depth  = col.max_nesting_depth - 1;
+  int const num_values = page.num_input_values;
+  if (t == 0) {
+    setup_g.walk = false;
+    // Pages outside the read keep `nz_count` unset, as the decode kernel skips them too.
+    if ((page.flags & PAGEINFO_FLAGS_DICTIONARY) == 0 and
+        page_has_rows_to_process(page, col.start_row, min_row, num_rows, true)) {
+      // The row range and starting point `setup_local_page_info` computes for a column with lists.
+      // A list page can hold values of a row that started on an earlier page and no rows of its
+      // own.
+      size_t const page_start_row = col.start_row + page.chunk_row;
+      size_t const end_row        = min_row + num_rows;
+      int first_row               = 0;
+      int page_rows               = 0;
+      if (page_start_row < end_row and page_start_row + page.num_rows > min_row) {
+        first_row = page_start_row >= min_row ? 0 : min_row - page_start_row;
+        page_rows = cuda::std::min(static_cast<size_t>(page.num_rows - first_row),
+                                   end_row - (page_start_row + first_row));
+      }
+      // The page's first values belong to the previous page's last row, at index -1, and are read
+      // if that row is.
+      bool const reads_previous_row = min_row < page_start_row and end_row >= page_start_row;
+
+      nz_map_page_view view{{page, col}};
+      bool has_nulls = false;
+      if (is_nullable(&view) and num_values > 0) {
+        uint8_t const* cur       = page.page_data;
+        uint8_t const* const end = cur + page.uncompressed_page_size;
+        cur += InitLevelSection(&view, cur, end, level_type::REPETITION);
+        InitLevelSection(&view, cur, end, level_type::DEFINITION);
+        has_nulls = maybe_has_nulls(&view);
+      }
+      setup_g = {first_row,
+                 first_row + page_rows,
+                 reads_previous_row ? -1 : first_row,
+                 max(page.skipped_values, 0),
+                 has_nulls,
+                 true,
+                 page.nesting_info_size <= max_cacheable_nesting_decode_info ? nesting_cache
+                                                                             : pp->nesting_decode};
+    }
+  }
+  block.sync();
+  if (not setup_g.walk) { return; }
+
+  // Each depth's output pointers, offset to the page's first value as `setup_local_page_info`
+  // does, and zeroed counts.
+  auto* const nesting = setup_g.nesting;
+  for (int d = t; d < page.nesting_info_size; d += level_decode_block_size) {
+    auto const& in = page.nesting_decode[d];
+    auto& ni       = nesting[d];
+    if (&ni != &in) {
+      ni.max_def_level    = in.max_def_level;
+      ni.start_depth      = in.start_depth;
+      ni.end_depth        = in.end_depth;
+      ni.page_start_value = in.page_start_value;
+    }
+    ni.value_count      = 0;
+    ni.null_count       = 0;
+    ni.data_out         = nullptr;
+    ni.valid_map        = nullptr;
+    ni.valid_map_offset = 0;
+    if (d <= max_depth and col.column_data_base != nullptr) {
+      // Only the depths above the leaf take offsets here.
+      if (d < max_depth and col.column_data_base[d] != nullptr) {
+        ni.data_out = static_cast<uint8_t*>(col.column_data_base[d]) +
+                      static_cast<size_t>(ni.page_start_value) * sizeof(size_type);
+      }
+      if (col.valid_map_base[d] != nullptr) {
+        ni.valid_map        = col.valid_map_base[d] + (ni.page_start_value >> 5);
+        ni.valid_map_offset = ni.page_start_value & 0x1f;
+      }
+    }
+  }
+  block.sync();
+
+  // `store_validity` writes through a global `bitmask_type*` that the compiler cannot prove does
+  // not alias `setup_g`, so these would reload from shared memory every iteration unless set here.
+  int const last_row              = setup_g.last_row;
+  int const row_index_lower_bound = setup_g.row_index_lower_bound;
+  bool const process_nulls        = setup_g.process_nulls;
+  auto const* const rep =
+    reinterpret_cast<level_t const*>(pp->lvl_decode_buf[level_type::REPETITION]);
+  auto const* const def =
+    reinterpret_cast<level_t const*>(pp->lvl_decode_buf[level_type::DEFINITION]);
+  // Without nulls the map is the identity, which the decode kernels compute from the rank.
+  auto* const nz_idx = process_nulls ? pp->nz_map->nz_idx : nullptr;
+
+  int const lane             = t % cudf::detail::warp_size;
+  int const warp_id          = t / cudf::detail::warp_size;
+  uint32_t const lanes_below = (1u << lane) - 1;
+  int row_count              = setup_g.first_row;
+  int leaf_value_count       = 0;
+  int leaf_valid_count       = 0;
+  int parity                 = 0;
+
+  // Values past the last row's are out of bounds, so the walk can stop at the first row past it.
+  // Clamp the step at `num_values` because a full step can overflow `value_base` near INT_MAX.
+  for (int value_base = setup_g.start_value; value_base < num_values and row_count <= last_row;
+       value_base += cuda::std::min(int{list_nz_map_batch_size}, num_values - value_base)) {
+    // Round r holds values `value_base + r * block size + t`, so the values are in (round, warp,
+    // lane) order.
+    int def_level[list_nz_map_rounds];
+    int start_depth[list_nz_map_rounds];
+    int end_depth[list_nz_map_rounds];
+    uint32_t row_mask[list_nz_map_rounds];
+#pragma unroll
+    for (int r = 0; r < list_nz_map_rounds; ++r) {
+      // 64-bit, because in the last batch of a page that starts at an unaligned value, positions
+      // past the page's end can pass INT_MAX.
+      auto const value_pos = static_cast<int64_t>(value_base) + r * level_decode_block_size + t;
+      def_level[r]         = 0;
+      start_depth[r]       = -1;
+      end_depth[r]         = -1;
+      if (value_pos < num_values) {
+        start_depth[r] = nesting[rep[value_pos]].start_depth;
+        if (process_nulls) {
+          def_level[r] = def[value_pos];
+          end_depth[r] = nesting[def_level[r]].end_depth;
+        } else {
+          end_depth[r] = max_depth;
+        }
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < list_nz_map_rounds; ++r) {
+      // A value at depth 0 starts a row.
+      row_mask[r] = ballot(start_depth[r] == 0);
+      if (lane == 0) {
+        warp_row_counts[r * num_warps + warp_id] = cuda::std::popcount(row_mask[r]);
+      }
+    }
+    block.sync();
+
+    // The rows before each round's part of this warp, and the batch's rows. The row index is
+    // relative to the page.
+    bool in_rows[list_nz_map_rounds];
+    {
+      int rows_before[list_nz_map_rounds];
+      int running = 0;
+#pragma unroll
+      for (int r = 0; r < list_nz_map_rounds; ++r) {
+        for (int w = 0; w < num_warps; ++w) {
+          if (w == warp_id) { rows_before[r] = running; }
+          running += warp_row_counts[r * num_warps + w];
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < list_nz_map_rounds; ++r) {
+        int const is_new_row = start_depth[r] == 0;
+        int const row_index  = row_count + rows_before[r] +
+                              cuda::std::popcount(row_mask[r] & lanes_below) + is_new_row - 1;
+        in_rows[r] = row_index >= row_index_lower_bound and row_index < last_row;
+      }
+      row_count += running;
+    }
+
+    // The previous depth's positions and value count, for the offsets that point into this depth.
+    bool prev_in_depth[list_nz_map_rounds];
+    int prev_pos[list_nz_map_rounds];
+    int prev_count = 0;
+    int prev_total = 0;
+    for (int d = 0; d <= max_depth; ++d) {
+      auto& ni          = nesting[d];
+      int const max_def = ni.max_def_level;
+      bool in_depth[list_nz_map_rounds];
+      bool is_valid[list_nz_map_rounds];
+      uint32_t in_mask[list_nz_map_rounds];
+      uint32_t valid_mask[list_nz_map_rounds];
+      auto* const counts = warp_depth_counts[parity];
+      parity ^= 1;
+#pragma unroll
+      for (int r = 0; r < list_nz_map_rounds; ++r) {
+        in_depth[r]   = in_rows[r] and d >= start_depth[r] and d <= end_depth[r];
+        is_valid[r]   = in_depth[r] and (not process_nulls or def_level[r] >= max_def);
+        in_mask[r]    = ballot(in_depth[r]);
+        valid_mask[r] = ballot(is_valid[r]);
+        if (lane == 0) {
+          counts[r * num_warps + warp_id] =
+            cuda::std::popcount(in_mask[r]) | (cuda::std::popcount(valid_mask[r]) << 16);
+        }
+      }
+      block.sync();
+
+      // Each round's in-bounds and valid counts before this warp's part, packed as above, and the
+      // batch's totals.
+      uint32_t before[list_nz_map_rounds];
+      uint32_t running = 0;
+#pragma unroll
+      for (int r = 0; r < list_nz_map_rounds; ++r) {
+        for (int w = 0; w < num_warps; ++w) {
+          if (w == warp_id) { before[r] = running; }
+          running += counts[r * num_warps + w];
+        }
+      }
+      int const in_total    = running & 0xffff;
+      int const valid_total = running >> 16;
+      // The depth's value count before this batch. Every thread keeps the leaf's counts, so it
+      // needs no shared copy.
+      int const count = d == max_depth ? leaf_value_count : ni.value_count;
+      int pos[list_nz_map_rounds];
+#pragma unroll
+      for (int r = 0; r < list_nz_map_rounds; ++r) {
+        pos[r] = (before[r] & 0xffff) + cuda::std::popcount(in_mask[r] & lanes_below);
+      }
+
+      if (d > 0) {
+        auto& prev = nesting[d - 1];
+        if (prev.data_out != nullptr) {
+          auto* const offsets   = reinterpret_cast<size_type*>(prev.data_out) + prev_count;
+          int const offset_base = count + ni.page_start_value;
+#pragma unroll
+          for (int r = 0; r < list_nz_map_rounds; ++r) {
+            if (prev_in_depth[r]) { offsets[prev_pos[r]] = offset_base + pos[r]; }
+          }
+        }
+        // Every thread read the previous depth's count before this depth's sync.
+        if (t == 0) { prev.value_count += prev_total; }
+      }
+
+      if (process_nulls) {
+        if (ni.valid_map != nullptr) {
+#pragma unroll
+          for (int r = 0; r < list_nz_map_rounds; ++r) {
+            if (in_mask[r] == 0) { continue; }
+            // The validity bits of this warp's in-bounds values, packed. A contiguous run of
+            // in-bounds lanes needs only a shift.
+            int const first_lane = cuda::std::countr_zero(in_mask[r]);
+            uint32_t const run   = in_mask[r] >> first_lane;
+            uint32_t const packed =
+              (run & (run + 1)) == 0
+                ? valid_mask[r] >> first_lane
+                : warp_reduce_or<cudf::detail::warp_size>(
+                    is_valid[r] ? 1u << cuda::std::popcount(in_mask[r] & lanes_below) : 0u);
+            if (lane == 0) {
+              store_list_validity(ni.valid_map_offset + count + (before[r] & 0xffff),
+                                  ni.valid_map,
+                                  packed,
+                                  cuda::std::popcount(in_mask[r]));
+            }
+          }
+        }
+        if (t == 0) { ni.null_count += in_total - valid_total; }
+      }
+
+      if (d == max_depth) {
+        if (nz_idx != nullptr) {
+#pragma unroll
+          for (int r = 0; r < list_nz_map_rounds; ++r) {
+            if (is_valid[r]) {
+              nz_idx[leaf_valid_count + (before[r] >> 16) +
+                     cuda::std::popcount(valid_mask[r] & lanes_below)] = count + pos[r];
+            }
+          }
+        }
+        leaf_value_count += in_total;
+        leaf_valid_count += valid_total;
+      }
+#pragma unroll
+      for (int r = 0; r < list_nz_map_rounds; ++r) {
+        prev_in_depth[r] = in_depth[r];
+        prev_pos[r]      = pos[r];
+      }
+      prev_count = count;
+      prev_total = in_total;
+    }
+  }
+
+  if (t == 0) {
+    auto* const map = pp->nz_map;
+    if (map->level_null_counts != nullptr) {
+      for (int d = 0; d <= max_depth; ++d) {
+        map->level_null_counts[d] = nesting[d].null_count;
+      }
+    }
+    map->nz_count         = leaf_valid_count;
+    map->leaf_value_count = leaf_value_count;
+  }
+}
+
+/**
  * @brief Computes the nz map for each page, one block per page.
  *
  * Walks the page's already-decoded definition levels once, writing
@@ -56,11 +405,12 @@ struct nz_map_page_view {
  *  - for a struct page, the null counts the host reads to `page_nz_map::level_null_counts`
  *  - `nz_idx[rank] = input position of the rank-th valid value`
  *  - `nz_count`.
- * The matching decode kernel reads that map so it can skip walking levels. The column has no
- * repetition levels, so each value is one row at every depth.
+ * The matching decode kernel reads that map so it can skip walking levels. A flat or struct column
+ * has no repetition levels, so each value is one row at every depth. A list page goes to
+ * `compute_list_nz_map`.
  *
- * @tparam map_kind `DELTA_FLAT` or `DELTA_STRUCT`. A separate flat instantiation keeps the flat
- * kernel's register count, which the struct depth handling roughly doubles.
+ * @tparam map_kind `DELTA_FLAT`, `DELTA_STRUCT` or `DELTA_LIST`. A separate flat instantiation
+ * keeps the flat kernel's register count, which the struct depth handling roughly doubles.
  *
  * @param[in,out] pages All pages to be processed
  * @param[in] chunks All chunks to be processed
@@ -94,6 +444,10 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   PageInfo* const pp = &pages[page_idx];
   if (!pp->has_nz_map(map_kind)) { return; }
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
+  if constexpr (map_kind == nz_map_kind::DELTA_LIST) {
+    compute_list_nz_map<level_t>(pp, chunks[pp->chunk_idx], min_row, num_rows);
+    return;
+  }
 
   constexpr bool is_struct            = map_kind == nz_map_kind::DELTA_STRUCT;
   auto const& col                     = chunks[pp->chunk_idx];
@@ -769,6 +1123,7 @@ void precompute_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
                        int level_type_size,
                        bool has_flat_map,
                        bool has_struct_map,
+                       bool has_list_map,
                        cuda::stream_ref stream)
 {
   if (pages.size() == 0) { return; }
@@ -787,6 +1142,10 @@ void precompute_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
       precompute_nz_map_kernel<level_t, nz_map_kind::DELTA_STRUCT>
         <<<grid, block, 0, stream.get()>>>(
           pages.device_ptr(), chunks, page_mask, min_row, num_rows);
+    }
+    if (has_list_map) {
+      precompute_nz_map_kernel<level_t, nz_map_kind::DELTA_LIST><<<grid, block, 0, stream.get()>>>(
+        pages.device_ptr(), chunks, page_mask, min_row, num_rows);
     }
   };
   if (level_type_size == 1) {

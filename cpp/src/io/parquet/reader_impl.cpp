@@ -215,23 +215,29 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
   // create this before we fork streams
   kernel_error error_code(_stream, _mr.as_temporary());
 
-  // Compute the routing masks in one walk over the pages. `mapped_kernel_mask` ORs the kernel masks
-  // of pages with a map, so each consumer is launched only if its encoding has one;
+  // Compute the routing masks in one walk over the pages. `nonlist_mapped_kernel_mask` and
+  // `list_mapped_kernel_mask` OR the kernel masks of pages with a flat or struct map and with a
+  // list map, so each consumer is launched only if its encoding has such a page;
   // `unmapped_kernel_mask` does the same for pages without, which the level-decoding kernels take.
-  // Each launcher passes its encoding's mapped bit to both kernels, so the consumer's launch and
+  // Each launcher passes its encoding's mapped bits to both kernels, so the consumers' launches and
   // the level-decoding kernel's per-page skip agree, and no page is decoded by neither.
-  auto has_mapped_pages              = false;
-  auto has_flat_map                  = false;
-  auto has_struct_map                = false;
-  std::uint32_t mapped_kernel_mask   = 0;
-  std::uint32_t unmapped_kernel_mask = 0;
+  auto has_mapped_pages                    = false;
+  auto has_flat_map                        = false;
+  auto has_struct_map                      = false;
+  auto has_list_map                        = false;
+  std::uint32_t nonlist_mapped_kernel_mask = 0;
+  std::uint32_t list_mapped_kernel_mask    = 0;
+  std::uint32_t unmapped_kernel_mask       = 0;
   std::for_each(subpass.pages.host_begin(), subpass.pages.host_end(), [&](PageInfo const& page) {
     auto const mapped = _nz_map_enabled && page.has_delta_nz_map();
+    auto const list   = mapped && page.map_kind == nz_map_kind::DELTA_LIST;
     has_mapped_pages |= mapped;
     has_flat_map |= mapped && page.map_kind == nz_map_kind::DELTA_FLAT;
     has_struct_map |= mapped && page.map_kind == nz_map_kind::DELTA_STRUCT;
-    (mapped ? mapped_kernel_mask : unmapped_kernel_mask) |=
-      static_cast<std::uint32_t>(page.kernel_mask);
+    has_list_map |= list;
+    auto& mask =
+      list ? list_mapped_kernel_mask : (mapped ? nonlist_mapped_kernel_mask : unmapped_kernel_mask);
+    mask |= static_cast<std::uint32_t>(page.kernel_mask);
   });
 
   // The producer gets its own stream, so the other decoders overlap with it.
@@ -251,6 +257,7 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
                       level_type_size,
                       has_flat_map,
                       has_struct_map,
+                      has_list_map,
                       nz_map_stream);
   }
 
@@ -335,14 +342,18 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
     auto const dba_stream = streams[s_idx++];
     auto const needs_levels =
       BitAnd(unmapped_kernel_mask, decode_kernel_mask::DELTA_BYTE_ARRAY) != 0;
-    auto const has_map = BitAnd(mapped_kernel_mask, decode_kernel_mask::DELTA_BYTE_ARRAY) != 0;
+    auto const nonlist_mapped =
+      BitAnd(nonlist_mapped_kernel_mask, decode_kernel_mask::DELTA_BYTE_ARRAY) != 0;
+    auto const list_mapped =
+      BitAnd(list_mapped_kernel_mask, decode_kernel_mask::DELTA_BYTE_ARRAY) != 0;
     decode_delta_byte_array(subpass.pages,
                             pass.chunks,
                             num_rows,
                             skip_rows,
                             level_type_size,
                             subpass_page_mask_span(),
-                            has_map,
+                            nonlist_mapped,
+                            list_mapped,
                             needs_levels,
                             initial_str_offsets,
                             error_code.data(),
@@ -355,14 +366,18 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
     auto const dlba_stream = streams[s_idx++];
     auto const needs_levels =
       BitAnd(unmapped_kernel_mask, decode_kernel_mask::DELTA_LENGTH_BA) != 0;
-    auto const has_map = BitAnd(mapped_kernel_mask, decode_kernel_mask::DELTA_LENGTH_BA) != 0;
+    auto const nonlist_mapped =
+      BitAnd(nonlist_mapped_kernel_mask, decode_kernel_mask::DELTA_LENGTH_BA) != 0;
+    auto const list_mapped =
+      BitAnd(list_mapped_kernel_mask, decode_kernel_mask::DELTA_LENGTH_BA) != 0;
     decode_delta_length_byte_array(subpass.pages,
                                    pass.chunks,
                                    num_rows,
                                    skip_rows,
                                    level_type_size,
                                    subpass_page_mask_span(),
-                                   has_map,
+                                   nonlist_mapped,
+                                   list_mapped,
                                    needs_levels,
                                    initial_str_offsets,
                                    error_code.data(),
@@ -374,14 +389,17 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
   if (BitAnd(kernel_mask, decode_kernel_mask::DELTA_BINARY) != 0) {
     auto const delta_stream = streams[s_idx++];
     auto const needs_levels = BitAnd(unmapped_kernel_mask, decode_kernel_mask::DELTA_BINARY) != 0;
-    auto const has_map      = BitAnd(mapped_kernel_mask, decode_kernel_mask::DELTA_BINARY) != 0;
+    auto const nonlist_mapped =
+      BitAnd(nonlist_mapped_kernel_mask, decode_kernel_mask::DELTA_BINARY) != 0;
+    auto const list_mapped = BitAnd(list_mapped_kernel_mask, decode_kernel_mask::DELTA_BINARY) != 0;
     decode_delta_binary(subpass.pages,
                         pass.chunks,
                         num_rows,
                         skip_rows,
                         level_type_size,
                         subpass_page_mask_span(),
-                        has_map,
+                        nonlist_mapped,
+                        list_mapped,
                         needs_levels,
                         error_code.data(),
                         delta_stream,

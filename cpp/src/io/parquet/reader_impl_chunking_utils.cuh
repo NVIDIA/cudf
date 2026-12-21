@@ -903,13 +903,13 @@ CUDF_HOST_DEVICE inline void compute_page_level_decode_sizes(PageInfo const& pag
   if (!has_consumer) { return nz_map_kind::NONE; }
 
   // A non-repeated column, flat or a leaf of structs, has one value per row, so a value's position
-  // in the page is its output row. Lists, and structs inside them, keep decoding their own levels.
-  if (chunk.max_level[level_type::REPETITION] != 0) { return nz_map_kind::NONE; }
+  // in the page is its output row. In a repeated column the map holds the value's leaf position.
+  if (chunk.max_level[level_type::REPETITION] != 0) { return nz_map_kind::DELTA_LIST; }
   return chunk.max_nesting_depth <= 1 ? nz_map_kind::DELTA_FLAT : nz_map_kind::DELTA_STRUCT;
 }
 
 /**
- * @brief Computes the size of the per-depth null counts of a page with a struct nz map.
+ * @brief Computes the size of the per-depth null counts of a page with a struct or list nz map.
  *
  * One `int32_t` per nesting depth. A required column has no nulls at any depth and gets none.
  *
@@ -920,7 +920,8 @@ CUDF_HOST_DEVICE inline void compute_page_level_decode_sizes(PageInfo const& pag
 [[nodiscard]] CUDF_HOST_DEVICE inline size_t compute_page_level_null_counts_size(
   nz_map_kind kind, ColumnChunkDesc const& chunk)
 {
-  if (kind != nz_map_kind::DELTA_STRUCT || chunk.max_level[level_type::DEFINITION] == 0) {
+  if ((kind != nz_map_kind::DELTA_STRUCT && kind != nz_map_kind::DELTA_LIST) ||
+      chunk.max_level[level_type::DEFINITION] == 0) {
     return 0;
   }
   return static_cast<size_t>(chunk.max_nesting_depth) * sizeof(int32_t);

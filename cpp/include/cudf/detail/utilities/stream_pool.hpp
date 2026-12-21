@@ -134,5 +134,66 @@ global_cuda_stream_pool()
  */
 void join_streams(std::span<cuda::stream_ref const> streams, cuda::stream_ref stream);
 
+/**
+ * @brief RAII guard that forks streams from a parent stream and joins them on destruction
+ *
+ * `join()` joins the forked streams into the parent and skips the destructor join. If the scope is
+ * left without calling `join()`, the destructor joins so work queued on the forks cannot outlive
+ * objects freed on the parent. Join failures in the destructor are discarded so an in-flight
+ * exception propagates unchanged.
+ */
+class stream_fork_guard {
+ public:
+  /**
+   * @brief Fork `num_streams` streams from `stream`.
+   *
+   * @param stream Parent stream that the forked streams wait on
+   * @param num_streams Number of streams to fork
+   */
+  stream_fork_guard(cuda::stream_ref stream, std::size_t num_streams)
+    : stream_{stream}, streams_{fork_streams(stream, num_streams)}
+  {
+  }
+
+  stream_fork_guard(stream_fork_guard const&)            = delete;
+  stream_fork_guard& operator=(stream_fork_guard const&) = delete;
+  stream_fork_guard(stream_fork_guard&&)                 = delete;
+  stream_fork_guard& operator=(stream_fork_guard&&)      = delete;
+
+  /**
+   * @brief Get the forked streams.
+   *
+   * @return Span of forked stream references, valid for the lifetime of the guard
+   */
+  [[nodiscard]] std::span<cuda::stream_ref const> streams() const { return streams_; }
+
+  /**
+   * @brief Join the forked streams into the parent stream.
+   *
+   * Idempotent: a second call is a no-op, and the destructor does not join again.
+   */
+  void join()
+  {
+    if (joined_) { return; }
+    join_streams(streams_, stream_);
+    joined_ = true;
+  }
+
+  ~stream_fork_guard() noexcept
+  {
+    if (joined_) { return; }
+    try {
+      join_streams(streams_, stream_);
+    } catch (...) {
+      // A join failure means the context is already faulted; it must not replace the original
+    }
+  }
+
+ private:
+  cuda::stream_ref stream_;
+  std::vector<cuda::stream_ref> streams_;
+  bool joined_{false};
+};
+
 }  // namespace detail
 }  // namespace CUDF_EXPORT cudf

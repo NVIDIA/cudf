@@ -6,14 +6,18 @@
 #include <cudf_test/base_fixture.hpp>
 
 #include <cudf/detail/utilities/stream_pool.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <cuda/stream>
+#include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <functional>
 #include <iterator>
 #include <latch>
+#include <stdexcept>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -97,4 +101,51 @@ TEST_F(StreamPoolTest, PoolIsReusedAfterThreadExits)
   EXPECT_TRUE(std::all_of(second_thread_streams.begin(),
                           second_thread_streams.end(),
                           [&](auto stream) { return first_thread_streams.contains(stream); }));
+}
+
+TEST_F(StreamPoolTest, ForkGuardJoinsOnDestruction)
+{
+  cuda::stream parent{cuda::device_ref{0}};
+  std::atomic<bool> gate{false};
+  cudaStream_t fork{nullptr};
+  bool launched{false};
+  // Open the gate and drain the streams even if an assertion returns early, so a blocked host
+  // callback cannot keep `gate` alive past the end of the test.
+  struct release_gate {
+    std::atomic<bool>& gate;
+    cuda::stream_ref parent;
+    cudaStream_t& fork;
+    bool& launched;
+    ~release_gate()
+    {
+      gate.store(true);
+      static_cast<void>(cudaStreamSynchronize(parent.get()));
+      if (launched and fork != parent.get()) { static_cast<void>(cudaStreamSynchronize(fork)); }
+    }
+  } cleanup{gate, parent, fork, launched};
+
+  try {
+    cudf::detail::stream_fork_guard forks{parent, 1};
+    fork = forks.streams()[0].get();
+    // Block the fork until `gate` is set
+    CUDF_CUDA_TRY(cudaLaunchHostFunc(
+      fork,
+      [](void* flag) {
+        auto& gate = *static_cast<std::atomic<bool>*>(flag);
+        while (not gate.load()) {
+          std::this_thread::yield();
+        }
+      },
+      &gate));
+    launched = true;
+    throw std::runtime_error{"unwind"};
+  } catch (std::runtime_error const&) {
+  }
+
+  // The parent waits on the blocked fork, so it cannot be idle before the gate opens.
+  // When the pool returns `parent` itself, the blocked callback is already on `parent`.
+  EXPECT_EQ(cudaStreamQuery(parent.get()), cudaErrorNotReady);
+  static_cast<void>(cudaGetLastError());
+  gate = true;
+  CUDF_CUDA_TRY(cudaStreamSynchronize(parent.get()));
 }

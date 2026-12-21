@@ -127,15 +127,11 @@ std::pair<std::unique_ptr<cuda::device_buffer<cudf::bitmask_type>>, size_type> g
     cudf::detail::div_rounding_up_safe(static_cast<size_t>(copy_size), sizeof(bitmask_type)));
   auto mask =
     cuda::device_buffer<bitmask_type>(stream, mr.get_temporary_mr(), source_words, cuda::no_init);
-  // Arrow supplies packed bytes; the kernels below read whole words.
-  CUDF_CUDA_TRY(cudaMemsetAsync(mask.data(), 0, mask.size() * sizeof(bitmask_type), stream.get()));
   CUDF_CUDA_TRY(cudf::detail::memcpy_async(mask.data(), bitmap + offset_index, copy_size, stream));
 
   if (mask_words > 0 && bit_index > 0) {
     auto dest_mask =
       cuda::device_buffer<bitmask_type>(stream, mr.get_temporary_mr(), padded_words, cuda::no_init);
-    CUDF_CUDA_TRY(
-      cudaMemsetAsync(dest_mask.data(), 0, dest_mask.size() * sizeof(bitmask_type), stream.get()));
     cudf::detail::grid_1d config(mask_words, 256);
     copy_shifted_bitmask<<<config.num_blocks, config.num_threads_per_block, 0, stream.get()>>>(
       dest_mask.data(), mask.data(), bit_index, bit_index + num_rows, mask_words);
@@ -219,10 +215,6 @@ std::unique_ptr<column> dispatch_copy_from_arrow_host::operator()<bool>(ArrowSch
     cudf::detail::div_rounding_up_safe(static_cast<size_t>(copy_size), sizeof(bitmask_type));
   auto data =
     cuda::device_buffer<bitmask_type>(stream, mr.get_temporary_mr(), source_words, cuda::no_init);
-  if (source_words > 0) {
-    CUDF_CUDA_TRY(
-      cudaMemsetAsync(data.data(), 0, data.size() * sizeof(bitmask_type), stream.get()));
-  }
   CUDF_CUDA_TRY(
     cudf::detail::memcpy_async(data.data(), data_buffer + offset_index, copy_size, stream));
 

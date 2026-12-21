@@ -18,6 +18,7 @@ import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
 
@@ -62,8 +63,16 @@ public final class ColumnVector extends ColumnView {
    *                      owned by this instance.
    */
   public ColumnVector(long nativePointer) {
-    super(new OffHeapState(nativePointer));
+    this(new OffHeapState(nativePointer));
     assert nativePointer != 0;
+  }
+
+  /**
+   * Wrap the cudf::column owned by {@code offHeap}. If this throws, the caller still owns
+   * {@code offHeap} and must clean it; cleaning it again after this constructor did is a no-op.
+   */
+  private ColumnVector(OffHeapState offHeap) {
+    super(offHeap);
     MemoryCleaner.register(this, offHeap);
     this.refCount = 0;
     incRefCountInternal(true);
@@ -1724,32 +1733,47 @@ public final class ColumnVector extends ColumnView {
   }
 
   static ColumnVector[] getColumnVectorsFromPointers(long[] nativeHandles) {
-    ColumnVector[] columns = new ColumnVector[nativeHandles.length];
+    Objects.requireNonNull(nativeHandles, "nativeHandles");
+    ColumnVector[] columns = null;
+    // Each column always has exactly one owner on the failure path: its slot in nativeHandles
+    // until an OffHeapState holds it, then that pending state until a ColumnVector wraps it.
+    OffHeapState pending = null;
     try {
+      // Allocated inside the try so that a failure here still frees every native handle.
+      columns = new ColumnVector[nativeHandles.length];
       for (int i = 0; i < nativeHandles.length; i++) {
-        long nativeHandle = nativeHandles[i];
-        // setting address to zero, so we don't clean it in case of an exception as it
-        // will be cleaned up by the constructor
+        pending = new OffHeapState(nativeHandles[i]);
         nativeHandles[i] = 0;
-        columns[i] = new ColumnVector(nativeHandle);
+        columns[i] = new ColumnVector(pending);
+        pending = null;
       }
       return columns;
     } catch (Throwable t) {
-      for (ColumnVector columnVector : columns) {
-        if (columnVector != null) {
-          try {
-            columnVector.close();
-          } catch (Throwable s) {
+      // The pending-state and raw-handle cleanups stay inline: wrapping them as AutoCloseable
+      // lambdas would add an allocation of our own on this failure path.
+      if (pending != null) {
+        // A no-op if the constructor already cleaned it.
+        try {
+          pending.clean(false);
+        } catch (Throwable s) {
+          if (s != t) {
             t.addSuppressed(s);
           }
         }
       }
-      for (long nativeHandle : nativeHandles) {
+      if (columns != null) {
+        CleanupHelpers.closeAllAndSuppress(columns, t);
+      }
+      for (int i = 0; i < nativeHandles.length; i++) {
+        long nativeHandle = nativeHandles[i];
         if (nativeHandle != 0) {
+          nativeHandles[i] = 0;
           try {
             deleteCudfColumn(nativeHandle);
           } catch (Throwable s) {
-            t.addSuppressed(s);
+            if (s != t) {
+              t.addSuppressed(s);
+            }
           }
         }
       }

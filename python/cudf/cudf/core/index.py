@@ -29,6 +29,7 @@ from cudf.api.types import (
     is_list_like,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
 from cudf.core.column import (
@@ -826,25 +827,20 @@ class Index(SingleColumnFrame):
             self_kind = self.dtype.kind
             other_kind = other.dtype.kind
 
-            if (
-                (self_kind in "Mm" or other_kind in "Mm")
-                and self_kind != other_kind
-                and not isinstance(self.dtype, CategoricalDtype)
-                and not isinstance(other.dtype, CategoricalDtype)
+            # A merge can stringify timestamps. Check the value dtypes
+            # even when both operands are categorical.
+            # An interval is distinct from its temporal endpoints.
+            left, right = (
+                dtype.categories.dtype
+                if isinstance(dtype, CategoricalDtype)
+                else dtype
+                for dtype in (self.dtype, other.dtype)
+            )
+            if (left.kind in "Mm" or right.kind in "Mm") and (
+                left.kind != right.kind
+                or isinstance(left, pd.DatetimeTZDtype)
+                != isinstance(right, pd.DatetimeTZDtype)
             ):
-                # datetime/timedelta + any other kind results in object
-                # dtype for union in pandas, which cudf cannot represent;
-                # the non-empty merge path already refuses these pairs.
-                # Categorical operands are excluded because the merge
-                # decategorizes them, matching pandas.
-                raise MixedTypeError("Cannot perform union with mixed types")
-            if (
-                self_kind == "M"
-                and other_kind == "M"
-                and isinstance(self.dtype, pd.DatetimeTZDtype)
-                != isinstance(other.dtype, pd.DatetimeTZDtype)
-            ):
-                # tz-naive + tz-aware results in object dtype in pandas.
                 raise MixedTypeError("Cannot perform union with mixed types")
 
             if (self_kind == "b" and other_kind != "b") or (
@@ -1913,7 +1909,12 @@ class Index(SingleColumnFrame):
                 "is specified."
             )
 
-        needle = as_column(target)
+        # Preserve the inferred numeric dtype of an all-NaN target sequence.
+        # Null matching and inexact lookup use the same missing-value mask.
+        if isinstance(target, (list, tuple)) and method is not None:
+            needle = as_column(target, nan_as_null=False).nans_to_nulls()
+        else:
+            needle = as_column(target)
         result = as_column(
             -1,
             length=len(needle),
@@ -1947,6 +1948,15 @@ class Index(SingleColumnFrame):
                 right_plc, dtype=dtype_from_pylibcudf_column(right_plc)
             )
         result = result._scatter_by_column(scatter_map, indices)
+        unmatched_nulls = (
+            needle.isnull() & (result == -1)
+            if (
+                PANDAS_GE_31
+                and method is not None
+                and needle.has_nulls(include_nan=needle.dtype.kind == "f")
+            )
+            else None
+        )
         result_series = cudf.Series._from_column(result)
 
         if method in {"ffill", "bfill", "pad", "backfill"}:
@@ -1970,6 +1980,10 @@ class Index(SingleColumnFrame):
                 "{['ffill'/'pad', 'bfill'/'backfill', 'nearest', None]}"
             )
 
+        if unmatched_nulls is not None:
+            result_series = result_series.where(
+                ~cudf.Series._from_column(unmatched_nulls), -1
+            )
         return self._return_get_indexer_result(result_series.to_cupy())
 
     @_performance_tracking
@@ -3332,7 +3346,7 @@ class RangeIndex(Index):
     def notna(self) -> cupy.ndarray:
         return cupy.ones(len(self), dtype=bool)
 
-    notnull = isna
+    notnull = notna
 
     @_performance_tracking
     def _minmax(self, meth: str) -> int | float:
@@ -4807,6 +4821,14 @@ class TimedeltaIndex(Index):
         name=None,
         nan_as_null=no_default,
     ):
+        if (
+            PANDAS_GE_31
+            and isinstance(data, (np.ndarray, cupy.ndarray))
+            and data.ndim == 0
+        ):
+            raise ValueError(
+                "Cannot construct TimedeltaArray from 0-dim input"
+            )
         if freq is not None:
             raise NotImplementedError("freq is not yet supported")
 

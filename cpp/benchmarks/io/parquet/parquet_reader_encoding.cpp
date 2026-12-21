@@ -142,7 +142,11 @@ void bench_read_encoding(nvbench::state& state,
   cuio_source_sink_pair source_sink(source_type);
 
   auto const num_rows_written = [&]() {
-    auto const leaf_types = cycle_dtypes(d_types, num_cols);
+    // With a `struct_depth` axis, each column is a struct of `d_types` leaves.
+    auto const struct_depth =
+      static_cast<cudf::size_type>(state.get_int64_or_default("struct_depth", 0));
+    auto const leaf_types =
+      cycle_dtypes(struct_depth > 0 ? std::vector{cudf::type_id::STRUCT} : d_types, num_cols);
     // Set the string length distribution so the `max_string_length` axis can raise the maximum
     // string length above the generator's default of 32, which the axis also defaults to. Nested
     // tables do not use this profile.
@@ -156,6 +160,7 @@ void bench_read_encoding(nvbench::state& state,
           0,
           static_cast<cudf::size_type>(state.get_int64_or_default("max_string_length", 32)))
         .null_probability(null_probability_from_percent(null_percent));
+    if (struct_depth > 0) { profile_builder.struct_depth(struct_depth).struct_types(d_types); }
     auto const tbl =
       nesting > 0 ? create_nested_table(leaf_types, data_size, cardinality, run_length, nesting)
                   : create_random_table(leaf_types, table_size_bytes{data_size}, profile_builder);
@@ -267,6 +272,16 @@ void BM_parquet_read_delta_string(nvbench::state& state)
   bench_read_encoding(state, {cudf::type_id::STRING});
 }
 
+void BM_parquet_read_delta_struct_binary(nvbench::state& state)
+{
+  bench_read_encoding(state, {cudf::type_id::INT32, cudf::type_id::INT64});
+}
+
+void BM_parquet_read_delta_struct_string(nvbench::state& state)
+{
+  bench_read_encoding(state, {cudf::type_id::STRING, cudf::type_id::STRING});
+}
+
 void BM_parquet_read_delta_binary_nullable_page_sizes(nvbench::state& state)
 {
   bench_read_encoding(state, {cudf::type_id::INT32, cudf::type_id::INT64}, true);
@@ -299,6 +314,30 @@ NVBENCH_BENCH(BM_parquet_read_delta_string)
   .add_int64_axis("nesting", {0, 1})
   .add_int64_axis("max_string_length", {32})
   .add_int64_axis("data_size", {512 << 20});
+
+NVBENCH_BENCH(BM_parquet_read_delta_struct_binary)
+  .set_name("parquet_read_delta_struct_binary")
+  .set_min_samples(4)
+  .add_int64_axis("null_percent", {0, 1, 10, 50})
+  .add_string_axis("encoding", {"DELTA_BINARY_PACKED"})
+  .add_string_axis("io_type", {"DEVICE_BUFFER"})
+  .add_int64_axis("cardinality", {0})
+  .add_int64_axis("run_length", {1})
+  .add_int64_axis("nesting", {0})
+  .add_int64_axis("struct_depth", {1, 3})
+  .add_int64_axis("data_size", {64 << 20, 512 << 20});
+
+NVBENCH_BENCH(BM_parquet_read_delta_struct_string)
+  .set_name("parquet_read_delta_struct_string")
+  .set_min_samples(4)
+  .add_int64_axis("null_percent", {0, 1, 10, 50})
+  .add_string_axis("encoding", {"DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"})
+  .add_string_axis("io_type", {"DEVICE_BUFFER"})
+  .add_int64_axis("cardinality", {0})
+  .add_int64_axis("run_length", {1})
+  .add_int64_axis("nesting", {0})
+  .add_int64_axis("struct_depth", {1, 3})
+  .add_int64_axis("data_size", {64 << 20, 512 << 20});
 
 NVBENCH_BENCH(BM_parquet_read_delta_binary_nullable_page_sizes)
   .set_name("parquet_read_delta_binary_nullable_page_sizes")

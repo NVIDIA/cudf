@@ -8,40 +8,15 @@
 #include <reductions/jit/reduce_kernel.cuh>
 
 namespace cudf {
-namespace detail {
-
-// The reflected callback type records whether a segmented prefix is present.
-// Bind it here so the scalar helpers keep their ordinary, unindexed callback ABI.
-template <typename Fn, typename... Args>
-__device__ errc invoke_segment(Fn&& fn, size_type segment, Args... args)
-{
-  if constexpr (cuda::std::is_invocable_v<Fn, size_type, Args...>) {
-    return fn(segment, args...);
-  } else {
-    return fn(args...);
-  }
-}
-
-template <typename Fn, typename... Args>
-__device__ errc invoke_segment_row(Fn&& fn, size_type segment, size_type row, Args... args)
-{
-  if constexpr (cuda::std::is_invocable_v<Fn, size_type, size_type, Args...>) {
-    return fn(segment, row, args...);
-  } else {
-    return fn(args...);
-  }
-}
-
-}  // namespace detail
 
 /**
  * @brief Executes a reduction or partial-state merge independently for each segment.
  *
  * Blocks visit segment/rank tiles in grid-stride order. REDUCE writes
  * `results[segment * blocks_per_segment + rank]`; GRID_MERGE writes `results[segment]`.
- * A single-tile segment also finalizes when `finalize_inline` is true. Output views are
- * independent single-row columns in segment/output order, and each segment has its own
- * packed evaluation status. Row errors use the input row, rather than a segment-relative row.
+ * A single-tile segment also finalizes when `finalize_inline` is true. There is one output
+ * column per output type, with one row per segment and one shared packed evaluation status.
+ * Row errors use the input row, rather than a segment-relative row.
  *
  * @pre Launch exactly BlockSize threads per block. Offsets are nonnegative, nondecreasing,
  * and within the input bounds. Scratch holds gridDim.x * BlockSize states for wide states.
@@ -65,6 +40,7 @@ __device__ void segmented_reduce_kernel(reduce_phase phase,
                                         column_device_view_core const* __restrict__ inputs,
                                         column_device_view_core const* __restrict__ filter_inputs,
                                         mutable_column_device_view_core const* __restrict__ outputs,
+                                        size_type* __restrict__ null_counts,
                                         size_type blocks_per_segment,
                                         State const* __restrict__ partials,
                                         State* __restrict__ results,
@@ -78,19 +54,19 @@ __device__ void segmented_reduce_kernel(reduce_phase phase,
 {
   auto const tiles_per_segment = phase == reduce_phase::REDUCE ? blocks_per_segment : size_type{1};
   auto const num_tiles         = static_cast<thread_index_type>(num_segments) * tiles_per_segment;
+  auto thread_status           = detail::evaluation_status::success;
+  cuda::std::array<size_type, NullAware ? Outputs::size : 0> thread_null_counts{};
 
   for (auto tile = static_cast<thread_index_type>(blockIdx.x); tile < num_tiles;
        tile += gridDim.x) {
     auto const segment = static_cast<size_type>(tile / tiles_per_segment);
     auto const rank    = tile % tiles_per_segment;
     State local{};
-    auto init_error = cuda::std::apply(
-      [&](auto&... fields) { return detail::invoke_segment(init, segment, &fields...); }, local);
-    auto thread_status = detail::evaluation_status::make(init_error, -1);
+    auto init_error = cuda::std::apply([&](auto&... fields) { return init(&fields...); }, local);
+    thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(init_error, -1));
 
     auto do_merge = [&](auto a, auto const& b) {
-      auto error = detail::merge(
-        a, b, [&](auto... args) { return detail::invoke_segment(merge, segment, args...); });
+      auto error    = detail::merge(a, b, merge);
       thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, -1));
       return a;
     };
@@ -103,12 +79,7 @@ __device__ void segmented_reduce_kernel(reduce_phase phase,
            row < end;
            row += stride) {
         auto error = detail::update_row<NullAware, Inputs, FilterInputs>(
-          local,
-          inputs,
-          filter_inputs,
-          row,
-          [&](auto... args) { return detail::invoke_segment_row(filter, segment, row, args...); },
-          [&](auto... args) { return detail::invoke_segment_row(update, segment, row, args...); });
+          local, inputs, filter_inputs, row, segment, filter, update);
         thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, row));
       }
     } else {
@@ -137,19 +108,18 @@ __device__ void segmented_reduce_kernel(reduce_phase phase,
     }
 
     if (finalize_inline && threadIdx.x == 0) {
-      auto error = detail::finalize<NullAware, Outputs>(
-        results[result_index],
-        outputs + static_cast<size_t>(segment) * Outputs::size,
-        [&](auto... args) { return detail::invoke_segment(finalize, segment, args...); });
+      auto error = detail::finalize<true, NullAware, Outputs>(
+        results[result_index], outputs, thread_null_counts.data(), segment, finalize);
       thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, -1));
     }
-    if (thread_status != detail::evaluation_status::success) {
-      atomicMin(status + segment, thread_status);
-    }
-
     // A physical block reuses its shared leaders and scratch for the next segment tile.
     __syncthreads();
   }
+
+  if constexpr (NullAware) {
+    detail::accumulate_null_counts<Outputs>(null_counts, thread_null_counts.data());
+  }
+  if (thread_status != detail::evaluation_status::success) { atomicMin(status, thread_status); }
 }
 
 }  // namespace cudf

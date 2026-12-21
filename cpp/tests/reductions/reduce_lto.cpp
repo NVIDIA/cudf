@@ -66,30 +66,32 @@ cudf::reduce_udf sum_count_avg_udf(std::string_view update)
           .is_null_aware = cudf::null_aware::YES};
 }
 
-cudf::reduce_udf segmented_tpch_q6_sales_udf()
+void expect_sum_count_avg(std::span<std::unique_ptr<cudf::column> const> result,
+                          std::span<int64_t const> sums,
+                          std::span<int64_t const> counts)
 {
-  return {.fragments        = lto_fragments(),
-          .init             = "tpch_q6_sales_segment_init",
-          .update           = "tpch_q6_sales_segment_update",
-          .merge            = "tpch_q6_sales_segment_merge",
-          .finalize         = "tpch_q6_sales_segment_finalize",
-          .is_null_aware    = cudf::null_aware::YES,
-          .indexed_update   = true,
-          .indexed_init     = true,
-          .indexed_merge    = true,
-          .indexed_finalize = true};
+  ASSERT_EQ(result.size(), std::size(output_types));
+  ASSERT_EQ(sums.size(), counts.size());
+  std::vector<bool> valid(counts.size());
+  std::vector<bool> count_valid(counts.size(), true);
+  std::vector<double> averages(counts.size());
+  for (size_t i = 0; i < counts.size(); ++i) {
+    valid[i]    = counts[i] != 0;
+    averages[i] = valid[i] ? static_cast<double>(sums[i]) / counts[i] : 0.0;
+  }
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0],
+                                 (wrapper<int64_t>(sums.begin(), sums.end(), valid.begin())));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *result[1], (wrapper<int64_t>(counts.begin(), counts.end(), count_valid.begin())));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *result[2], (wrapper<double>(averages.begin(), averages.end(), valid.begin())));
 }
 
 void expect_sum_count_avg(std::span<std::unique_ptr<cudf::column> const> result,
                           int64_t sum,
                           int64_t count)
 {
-  ASSERT_EQ(result.size(), std::size(output_types));
-  auto valid   = count != 0;
-  auto average = valid ? static_cast<double>(sum) / count : 0.0;
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], (wrapper<int64_t>{{sum}, {valid}}));
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[1], (wrapper<int64_t>{{count}, {true}}));
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[2], (wrapper<double>{{average}, {valid}}));
+  expect_sum_count_avg(result, std::span{&sum, size_t{1}}, std::span{&count, size_t{1}});
 }
 
 }  // namespace
@@ -401,8 +403,10 @@ TEST_F(ReduceUdf, Assertions)
   filtered.filter = "boolean_filter";
   EXPECT_THROW(cudf::reduce(filtered, inputs, state_types, output_types, shorter_filter),
                std::invalid_argument);
-  auto segmented   = segmented_tpch_q6_sales_udf();
-  segmented.update = "sum_segment_update";
+  cudf::reduce_input segment_inputs[]{values, cudf::segment_index{}};
+  EXPECT_THROW(cudf::reduce(udf, segment_inputs, state_types, output_types), std::invalid_argument);
+  auto segmented   = sum_count_avg_udf("filtered_product_update");
+  segmented.update = "sum_update";
   EXPECT_THROW(
     cudf::segmented_reduce(segmented, inputs, {}, state_types, output_types, std::nullopt),
     std::invalid_argument);
@@ -433,7 +437,7 @@ TEST_F(ReduceUdf, UnsupportedTypes)
 
     // Scalar reductions apply the same restriction to output types.
     EXPECT_THROW(cudf::reduce(udf, inputs, state_types, unsupported), std::invalid_argument);
-    auto segmented = segmented_tpch_q6_sales_udf();
+    auto segmented = sum_count_avg_udf("filtered_product_update");
     auto offsets   = cudf::detail::make_device_buffer(
       std::vector<int32_t>{0, 3}, cudf::get_default_stream(), mr());
     EXPECT_THROW(
@@ -637,8 +641,7 @@ TEST_F(ReduceUdf, SegmentBoundaries)
 {
   wrapper<int32_t> values{1, 2, 3, 4};
   cudf::reduce_input const inputs[]{values};
-  auto udf   = segmented_tpch_q6_sales_udf();
-  udf.update = "sum_segment_update";
+  auto udf = sum_count_avg_udf("sum_update");
   struct boundary_case {
     std::vector<int32_t> offsets;
     int64_t sum;
@@ -651,10 +654,30 @@ TEST_F(ReduceUdf, SegmentBoundaries)
     auto result =
       cudf::segmented_reduce(udf, inputs, offsets, state_types, output_types, std::nullopt);
     if (test.offsets.size() == 1) {
-      EXPECT_TRUE(result.empty());
+      ASSERT_EQ(result.size(), std::size(output_types));
+      for (size_t col = 0; col < result.size(); ++col) {
+        EXPECT_EQ(result[col]->size(), 0);
+        EXPECT_EQ(result[col]->type(), output_types[col]);
+      }
     } else {
       expect_sum_count_avg(result, test.sum, test.count);
     }
+  }
+
+  cudf::reduce_udf index_sum{.fragments = lto_fragments(),
+                             .init      = "plain_sum_init",
+                             .update    = "plain_sum_update",
+                             .merge     = "plain_sum_merge",
+                             .finalize  = "plain_sum_finalize"};
+  cudf::reduce_input segment_inputs[]{cudf::segment_index{}};
+  data_type index_types[]{data_type{type_id::INT64}};
+  auto index_offsets = cudf::detail::make_device_buffer(
+    std::vector<int32_t>{0, 0, 1, 3, 6}, cudf::get_default_stream(), mr());
+  for (auto hint : {std::optional<cudf::size_type>{}, {3}}) {
+    auto result = cudf::segmented_reduce(
+      index_sum, segment_inputs, index_offsets, index_types, index_types, hint);
+    ASSERT_EQ(result.size(), 1);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], (wrapper<int64_t>{0, 1, 4, 9}));
   }
 }
 
@@ -668,35 +691,26 @@ TEST_F(ReduceUdf, SegmentedFilter)
   auto offsets = cudf::detail::make_device_buffer(
     std::vector<int32_t>{0, 0, 2, 4, 6}, cudf::get_default_stream(), mr());
   cudf::reduce_input const inputs[]{values};
-  cudf::reduce_input const filter_inputs[]{cudf::user_data{packed.data()}};
-  auto udf           = segmented_tpch_q6_sales_udf();
-  udf.filter         = "segment_mask_filter";
-  udf.indexed_filter = true;
-  udf.update         = "checked_segment_mask_update";
+  cudf::reduce_input const filter_inputs[]{
+    cudf::row_index{}, cudf::user_data{packed.data()}, cudf::segment_index{}};
+  auto udf   = sum_count_avg_udf("nonnegative_sum_update");
+  udf.filter = "segment_mask_filter";
   for (auto hint : {std::optional<cudf::size_type>{}, {2}}) {
     auto result =
       cudf::segmented_reduce(udf, inputs, offsets, state_types, output_types, hint, filter_inputs);
-    ASSERT_EQ(result.size(), std::size(expected_sums) * std::size(output_types));
-    for (size_t segment = 0; segment < std::size(expected_sums); ++segment) {
-      SCOPED_TRACE(segment);
-      expect_sum_count_avg(
-        std::span{result}.subspan(segment * std::size(output_types), std::size(output_types)),
-        expected_sums[segment],
-        expected_counts[segment]);
-    }
+    expect_sum_count_avg(result, expected_sums, expected_counts);
   }
 }
 
 TEST_F(ReduceUdf, SegmentedErrorHandling)
 {
-  auto udf   = segmented_tpch_q6_sales_udf();
-  udf.update = "checked_segment_update";
+  auto udf = sum_count_avg_udf("checked_segment_update");
   for (int32_t rows : {3, 100'003}) {
     SCOPED_TRACE(rows);
     std::vector<int32_t> values(rows, 1);
     values.back() = -1;
     wrapper<int32_t> input(values.begin(), values.end());
-    cudf::reduce_input const inputs[]{input};
+    cudf::reduce_input const inputs[]{input, cudf::segment_index{}};
     auto offsets = cudf::detail::make_device_buffer(
       std::vector<int32_t>{0, 0, 1, rows}, cudf::get_default_stream(), mr());
     // Exercise unknown lengths, the small-group path, and a split long segment.
@@ -721,16 +735,21 @@ TEST_F(ReduceUdf, SegmentedStringStateAndOutput)
   constexpr int32_t expected_lengths[]{0, 1, 2, 0, 1};
   data_type const states[]{data_type{type_id::STRING}};
   data_type const outputs[]{states[0], data_type{type_id::INT32}};
-  cudf::reduce_udf const udf{.fragments        = lto_fragments(),
-                             .init             = "string_max_segment_init",
-                             .update           = "string_max_segment_update",
-                             .merge            = "string_max_segment_merge",
-                             .finalize         = "string_max_segment_finalize",
-                             .is_null_aware    = cudf::null_aware::YES,
-                             .indexed_update   = true,
-                             .indexed_init     = true,
-                             .indexed_merge    = true,
-                             .indexed_finalize = true};
+  cudf::reduce_udf const udf{.fragments     = lto_fragments(),
+                             .init          = "string_max_init",
+                             .update        = "string_max_update",
+                             .merge         = "string_max_merge",
+                             .finalize      = "string_max_finalize",
+                             .is_null_aware = cudf::null_aware::YES};
+
+  auto empty_offsets =
+    cudf::detail::make_device_buffer(std::vector<int32_t>{0}, cudf::get_default_stream(), mr());
+  auto empty = cudf::segmented_reduce(udf, {}, empty_offsets, states, outputs, 0);
+  ASSERT_EQ(empty.size(), std::size(outputs));
+  for (size_t col = 0; col < empty.size(); ++col) {
+    EXPECT_EQ(empty[col]->size(), 0);
+    EXPECT_EQ(empty[col]->type(), outputs[col]);
+  }
 
   for (int32_t last_segment_size : {1, 100'000}) {
     SCOPED_TRACE(last_segment_size);
@@ -751,45 +770,51 @@ TEST_F(ReduceUdf, SegmentedStringStateAndOutput)
     for (auto hint : {std::optional<cudf::size_type>{}, {std::max(2, last_segment_size)}}) {
       SCOPED_TRACE(hint.value_or(-1));
       auto result = cudf::segmented_reduce(udf, inputs, offsets, states, outputs, hint);
-      ASSERT_EQ(result.size(), std::size(outputs) * std::size(expected_max));
-      for (size_t segment = 0; segment < std::size(expected_max); ++segment) {
-        SCOPED_TRACE(segment);
-        cudf::test::strings_column_wrapper expected({expected_max[segment]},
-                                                    {expected_valid[segment]});
-        wrapper<int32_t> length{{expected_lengths[segment]}, {expected_valid[segment]}};
-        CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[std::size(outputs) * segment], expected);
-        CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[std::size(outputs) * segment + 1], length);
-      }
+      ASSERT_EQ(result.size(), std::size(outputs));
+      cudf::test::strings_column_wrapper expected(
+        std::begin(expected_max), std::end(expected_max), std::begin(expected_valid));
+      wrapper<int32_t> lengths(
+        std::begin(expected_lengths), std::end(expected_lengths), std::begin(expected_valid));
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], expected);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[1], lengths);
+
+      cudf::reduce_udf raw{.fragments = lto_fragments(),
+                           .init      = "raw_string_max_init",
+                           .update    = "raw_string_max_update",
+                           .merge     = "raw_string_max_merge",
+                           .finalize  = "raw_string_max_finalize"};
+      result = cudf::segmented_reduce(raw, inputs, offsets, states, outputs, hint);
+      ASSERT_EQ(result.size(), std::size(outputs));
+      cudf::test::strings_column_wrapper expected_raw(std::begin(expected_max),
+                                                      std::end(expected_max));
+      wrapper<int32_t> raw_lengths(std::begin(expected_lengths), std::end(expected_lengths));
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], expected_raw);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[1], raw_lengths);
     }
   }
 }
 
 TEST_F(ReduceUdf, SmallSegmented)
 {
-  std::vector<int32_t> boundaries{0, 0, 1, 3, 6, 11, 44};
-  std::vector<int32_t> values(boundaries.back(), 2);
-
-  constexpr int64_t expected_sums[]{0, 2, 4, 6, 10, 66};
-  constexpr int64_t expected_counts[]{0, 1, 2, 3, 5, 33};
-
-  wrapper<int32_t> input(values.begin(), values.end());
-  cudf::reduce_input const inputs[]{input};
-
-  auto offsets = cudf::detail::make_device_buffer(boundaries, cudf::get_default_stream(), mr());
-  auto udf     = segmented_tpch_q6_sales_udf();
-  udf.update   = "sum_segment_update";
-
-  for (auto const& callback : {sum_count_avg_udf("sum_update"), udf}) {
-    auto result = cudf::segmented_reduce(callback, inputs, offsets, state_types, output_types, 33);
-
-    ASSERT_EQ(result.size(), std::size(output_types) * std::size(expected_sums));
-
-    for (size_t segment = 0; segment < std::size(expected_sums); ++segment) {
-      SCOPED_TRACE(segment);
-      expect_sum_count_avg(
-        std::span{result}.subspan(std::size(output_types) * segment, std::size(output_types)),
-        expected_sums[segment],
-        expected_counts[segment]);
+  std::vector<int32_t> many_boundaries{0};
+  for (int32_t segment = 0; segment < 65; ++segment) {
+    many_boundaries.push_back(many_boundaries.back() + segment % 3);
+  }
+  for (auto const& boundaries : {std::vector<int32_t>{0, 0, 1, 3, 6, 11, 44}, many_boundaries}) {
+    std::vector<int32_t> values(boundaries.back(), 2);
+    std::vector<int64_t> expected_sums, expected_counts;
+    for (size_t segment = 0; segment + 1 < boundaries.size(); ++segment) {
+      auto count = boundaries[segment + 1] - boundaries[segment];
+      expected_sums.push_back(2 * count);
+      expected_counts.push_back(count);
+    }
+    wrapper<int32_t> input(values.begin(), values.end());
+    cudf::reduce_input const inputs[]{input};
+    auto offsets = cudf::detail::make_device_buffer(boundaries, cudf::get_default_stream(), mr());
+    auto udf     = sum_count_avg_udf("sum_update");
+    for (auto hint : {std::optional<cudf::size_type>{}, {33}}) {
+      auto result = cudf::segmented_reduce(udf, inputs, offsets, state_types, output_types, hint);
+      expect_sum_count_avg(result, expected_sums, expected_counts);
     }
   }
 }
@@ -807,23 +832,10 @@ TEST_F(ReduceUdf, LargeSegmented)
   cudf::reduce_input const inputs[]{input};
   auto offsets = cudf::detail::make_device_buffer(boundaries, cudf::get_default_stream(), mr());
 
-  auto udf   = segmented_tpch_q6_sales_udf();
-  udf.update = "sum_segment_update";
-
-  for (auto const& callback : {sum_count_avg_udf("sum_update"), udf}) {
-    for (auto hint : {std::optional<cudf::size_type>{}, {150'000}}) {
-      auto result =
-        cudf::segmented_reduce(callback, inputs, offsets, state_types, output_types, hint);
-      ASSERT_EQ(result.size(), std::size(output_types) * std::size(expected_sums));
-
-      for (size_t segment = 0; segment < std::size(expected_sums); ++segment) {
-        SCOPED_TRACE(segment);
-        expect_sum_count_avg(
-          std::span{result}.subspan(std::size(output_types) * segment, std::size(output_types)),
-          expected_sums[segment],
-          expected_counts[segment]);
-      }
-    }
+  auto udf = sum_count_avg_udf("sum_update");
+  for (auto hint : {std::optional<cudf::size_type>{}, {150'000}}) {
+    auto result = cudf::segmented_reduce(udf, inputs, offsets, state_types, output_types, hint);
+    expect_sum_count_avg(result, expected_sums, expected_counts);
   }
 }
 
@@ -842,17 +854,13 @@ TEST_F(ReduceUdf, SegmentedTpchQ6Sales)
   auto offsets = cudf::detail::make_device_buffer(boundaries, cudf::get_default_stream(), mr());
 
   for (auto hint : {std::optional<cudf::size_type>{}, {2}}) {
-    auto result = cudf::segmented_reduce(
-      segmented_tpch_q6_sales_udf(), inputs, offsets, state_types, output_types, hint);
+    auto result = cudf::segmented_reduce(sum_count_avg_udf("filtered_product_update"),
+                                         inputs,
+                                         offsets,
+                                         state_types,
+                                         output_types,
+                                         hint);
 
-    ASSERT_EQ(result.size(), std::size(output_types) * std::size(expected_sums));
-
-    for (size_t segment = 0; segment < std::size(expected_sums); ++segment) {
-      SCOPED_TRACE(segment);
-      expect_sum_count_avg(
-        std::span{result}.subspan(std::size(output_types) * segment, std::size(output_types)),
-        expected_sums[segment],
-        expected_counts[segment]);
-    }
+    expect_sum_count_avg(result, expected_sums, expected_counts);
   }
 }

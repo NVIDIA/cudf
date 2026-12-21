@@ -38,7 +38,6 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
-#include <cub/device/device_memcpy.cuh>
 #include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/span>
@@ -388,14 +387,15 @@ void perform_checks(null_aware is_null_aware,
     return is_fixed_width(c.type()) || c.type().id() == type_id::STRING || is_dictionary(c.type());
   };
   static constexpr auto is_supported_input_type = [&](auto const& input) {
-    if (std::holds_alternative<left_row_index>(input) ||
-        std::holds_alternative<right_row_index>(input)) {
-      return false;
+    if (std::holds_alternative<column_view>(input) ||
+        std::holds_alternative<scalar_column_view>(input) ||
+        std::holds_alternative<user_data>(input) || std::holds_alternative<row_index>(input)) {
+      auto col = jit::as_column_view(input);
+      return is_input_value_supported(col) ||
+             (is_dictionary(col.type()) &&
+              is_input_value_supported(col.child(dictionary_keys_column_index)));
     }
-    auto col = jit::as_column_view(input);
-    return is_input_value_supported(col) ||
-           (is_dictionary(col.type()) &&
-            is_input_value_supported(col.child(dictionary_keys_column_index)));
+    return false;
   };
   CUDF_EXPECTS(
     std::none_of(
@@ -476,70 +476,6 @@ std::optional<std::pair<bitmask_type*, size_type>> make_stencil(
   }
 
   return std::pair<bitmask_type*, size_type>{*stencil, stencil_null_count};
-}
-
-cuda::device_buffer<char> make_chars_buffer(column_view const& offsets_view,
-                                            int64_t chars_size,
-                                            string_view const* begin,
-                                            bitmask_type const* stencil,
-                                            size_type size,
-                                            cuda::stream_ref stream,
-                                            cudf::memory_resources mr)
-{
-  auto offsets = detail::offsetalator_factory::make_input_iterator(offsets_view);
-  auto chars   = cuda::device_buffer<char>(stream, mr.get_output_mr(), chars_size, cuda::no_init);
-
-  auto srcs = detail::make_counting_transform_iterator(
-    size_type{0}, [begin] __device__(size_type idx) -> void const* { return begin[idx].data(); });
-
-  auto src_sizes = detail::make_counting_transform_iterator(
-    size_type{0}, [begin, stencil] __device__(size_type idx) -> size_type {
-      if (stencil != nullptr && !bit_is_set(stencil, idx)) { return 0; }
-      return static_cast<size_type>(begin[idx].size_bytes());
-    });
-
-  auto dsts = detail::make_counting_transform_iterator(
-    size_type{0}, [offsets, chars = chars.data()] __device__(size_type idx) -> void* {
-      return chars + offsets[idx];
-    });
-
-  size_t temp_storage_bytes = 0;
-  CUDF_CUDA_TRY(cub::DeviceMemcpy::Batched(
-    nullptr, temp_storage_bytes, srcs, dsts, src_sizes, size, stream.get()));
-  cuda::device_buffer<std::byte> d_temp_storage(
-    stream, mr.get_temporary_mr(), temp_storage_bytes, cuda::no_init);
-  CUDF_CUDA_TRY(cub::DeviceMemcpy::Batched(
-    d_temp_storage.data(), temp_storage_bytes, srcs, dsts, src_sizes, size, stream.get()));
-
-  return chars;
-}
-
-std::unique_ptr<column> make_strings_column(device_span<string_view const> strings,
-                                            cuda::device_buffer<cudf::bitmask_type> null_mask,
-                                            size_type null_count,
-                                            cuda::stream_ref stream,
-                                            cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  auto size = static_cast<size_type>(strings.size());
-  if (size == 0) return make_empty_column(type_id::STRING);
-
-  auto stencil = null_mask.data();
-
-  // build offsets column from the strings sizes
-  auto sizes = detail::make_counting_transform_iterator(
-    size_type{0}, [stencil, strings = strings.data()] __device__(size_type index) -> size_type {
-      if (stencil != nullptr && !bit_is_set(stencil, index)) { return 0; }
-      return static_cast<size_type>(strings[index].size_bytes());
-    });
-
-  auto [offsets, bytes] =
-    strings::detail::make_offsets_child_column(sizes, sizes + size, stream, mr);
-
-  auto chars = make_chars_buffer(offsets->view(), bytes, strings.data(), stencil, size, stream, mr);
-
-  return make_strings_column(
-    size, std::move(offsets), std::move(chars), null_count, std::move(null_mask));
 }
 
 auto make_outputs(null_aware is_null_aware,
@@ -630,7 +566,7 @@ auto finalize_output(mutable_strings_column&& c, cuda::stream_ref, cudf::memory_
 
 auto finalize_output(string_views_column&& c, cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  return make_strings_column(
+  return strings::detail::make_strings_column(
     device_span<string_view const>{c._data.data(), static_cast<size_t>(c._size)},
     std::move(c._null_mask),
     c._null_count,

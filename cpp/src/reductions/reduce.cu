@@ -16,13 +16,13 @@
 #include <cudf/detail/evaluation_status.hpp>
 #include <cudf/detail/layout.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
-#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/strings.hpp>
 #include <cudf/errc.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/reduction.hpp>
+#include <cudf/strings/detail/strings_column_factories.cuh>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
@@ -68,7 +68,7 @@ constexpr size_t small_state_bytes       = 64;
 constexpr size_t medium_state_bytes      = 256;
 constexpr size_t max_shuffle_state_bytes = 512;
 
-constexpr int32_t single_block_rows_per_thread = 16;
+constexpr int32_t single_block_rows_per_thread   = 16;
 constexpr int32_t segment_rows_per_thread        = 32;
 constexpr int32_t max_blocks_per_segment         = 64;
 constexpr size_type small_group_max_segment_size = 128;
@@ -88,7 +88,8 @@ void perform_checks(reduce_udf const& udf,
                     std::span<reduce_input const> inputs,
                     std::span<reduce_input const> filter_inputs,
                     std::span<data_type const> states,
-                    std::span<data_type const> outputs)
+                    std::span<data_type const> outputs,
+                    reduction_kind kind)
 {
   CUDF_EXPECTS(filter_inputs.empty() || !udf.filter.empty(),
                "A filter symbol is required when filter inputs are specified",
@@ -117,10 +118,14 @@ void perform_checks(reduce_udf const& udf,
                      std::invalid_argument);
         rows = view->size();
       }
-      CUDF_EXPECTS(!std::holds_alternative<left_row_index>(input) &&
-                     !std::holds_alternative<right_row_index>(input),
-                   "Reduction inputs only support the current row index",
-                   std::invalid_argument);
+      CUDF_EXPECTS(
+        std::holds_alternative<column_view>(input) ||
+          std::holds_alternative<scalar_column_view>(input) ||
+          std::holds_alternative<user_data>(input) || std::holds_alternative<row_index>(input) ||
+          (kind == reduction_kind::segmented && std::holds_alternative<segment_index>(input)),
+        "Reduction inputs must be columns, scalars, user data, row_index, or segment_index for "
+        "segmented reductions",
+        std::invalid_argument);
       auto const view = jit::as_column_view(input);
       CUDF_EXPECTS(is_fixed_width(view.type()) || is_dictionary(view.type()) ||
                      view.type().id() == type_id::STRING,
@@ -229,10 +234,9 @@ struct reflection {
                                   std::string_view type_macro,
                                   std::ranges::input_range auto&& first,
                                   std::span<std::string const> second,
-                                  std::string_view symbol,
-                                  int32_t num_indices = 0)
+                                  std::string_view symbol)
   {
-    std::vector<std::string> parameters(num_indices, "cudf::size_type");
+    std::vector<std::string> parameters;
     std::ranges::copy(first, std::back_inserter(parameters));
     parameters.insert(parameters.end(), second.begin(), second.end());
     auto signature = std::format("cudf::errc({})", detail::string_join(parameters, {}, ", "));
@@ -279,44 +283,36 @@ struct reflection {
       rtcx::reflect(config.block_size),
       config.group_size != 0 ? rtcx::reflect(config.group_size) : rtcx::reflect(config.warp_reduce),
       rtcx::reflect_template("cudf::reduce_state", state_types)};
-    auto kernel_name = kind == reduction_kind::scalar ? "cudf::reduce_kernel"
-                       : config.group_size != 0       ? "cudf::small_groups_segmented_reduce_kernel"
-                                                      : "cudf::segmented_reduce_kernel";
+    auto kernel_name = !segmented               ? "cudf::reduce_kernel"
+                       : config.group_size != 0 ? "cudf::small_groups_segmented_reduce_kernel"
+                                                : "cudf::segmented_reduce_kernel";
     return {
       .state_types  = state_types,
       .state_layout = layout,
       .config       = config,
       .instance     = rtcx::reflect_template(kernel_name, arguments),
-      .callbacks    = {callback("__cudf_reduce_init",
-                             "CUDF_REDUCE_INIT_UDF_TYPE",
-                             state_pointers,
-                                {},
-                             udf.init,
-                             segmented && udf.indexed_init ? 1 : 0),
-                       callback("__cudf_reduce_update",
-                             "CUDF_REDUCE_UPDATE_UDF_TYPE",
-                             state_pointers,
-                             input_types,
-                             udf.update,
-                             segmented && udf.indexed_update ? 2 : 0),
-                       callback("__cudf_reduce_merge",
-                             "CUDF_REDUCE_MERGE_UDF_TYPE",
-                             state_pointers,
-                             state_types,
-                             udf.merge,
-                             segmented && udf.indexed_merge ? 1 : 0),
-                       callback("__cudf_reduce_finalize",
-                             "CUDF_REDUCE_FINALIZE_UDF_TYPE",
-                             output_pointers,
-                             state_types,
-                             udf.finalize,
-                             segmented && udf.indexed_finalize ? 1 : 0),
-                       callback("__cudf_reduce_filter",
-                             "CUDF_REDUCE_FILTER_UDF_TYPE",
-                             filter_outputs,
-                             filter_types,
-                             udf.filter.empty() ? "__cudf_all_true" : udf.filter,
-                             segmented && udf.indexed_filter && !udf.filter.empty() ? 2 : 0)}};
+      .callbacks    = {
+        callback("__cudf_reduce_init", "CUDF_REDUCE_INIT_UDF_TYPE", state_pointers, {}, udf.init),
+        callback("__cudf_reduce_update",
+                 "CUDF_REDUCE_UPDATE_UDF_TYPE",
+                 state_pointers,
+                 input_types,
+                 udf.update),
+        callback("__cudf_reduce_merge",
+                 "CUDF_REDUCE_MERGE_UDF_TYPE",
+                 state_pointers,
+                 state_types,
+                 udf.merge),
+        callback("__cudf_reduce_finalize",
+                 "CUDF_REDUCE_FINALIZE_UDF_TYPE",
+                 output_pointers,
+                 state_types,
+                 udf.finalize),
+        callback("__cudf_reduce_filter",
+                 "CUDF_REDUCE_FILTER_UDF_TYPE",
+                 filter_outputs,
+                 filter_types,
+                 udf.filter.empty() ? "__cudf_all_true" : udf.filter)}};
   }
 };
 
@@ -406,18 +402,17 @@ struct scope_t {
   std::vector<output_t> outputs;
   cuda::host_buffer<column_device_view_core> host_inputs;
   cuda::host_buffer<mutable_column_device_view_core> host_outputs;
-  cuda::host_buffer<bitmask_type> host_masks;
-  cuda::host_buffer<string_view> host_strings;
-  cuda::host_buffer<detail::packed_evaluation_status> host_errors;
-  cuda::device_buffer<detail::packed_evaluation_status> errors;
+  cuda::host_buffer<size_type> host_null_counts;
+  cuda::device_buffer<size_type> null_counts;
+  cuda::host_buffer<detail::packed_evaluation_status> host_status;
+  cuda::device_buffer<detail::packed_evaluation_status> status;
+  size_type num_rows;
   size_t filter_offset;
   cuda::stream_ref stream;
   memory_resources mr;
 
-  static output_t allocate_output(data_type type,
-                                  bool nullable,
-                                  cuda::stream_ref stream,
-                                  memory_resources mr)
+  static output_t allocate_output(
+    data_type type, size_type num_rows, bool nullable, cuda::stream_ref stream, memory_resources mr)
   {
     auto const is_string = type.id() == type_id::STRING;
     return {
@@ -425,12 +420,12 @@ struct scope_t {
       .data = cuda::device_buffer<std::byte>(
         stream,
         is_string ? mr.get_temporary_mr() : mr.get_output_mr(),
-        is_string ? sizeof(string_view) : size_of(type),
+        static_cast<size_t>(num_rows) * (is_string ? sizeof(string_view) : size_of(type)),
         cuda::no_init,
         cuda::std::execution::prop{cuda::allocation_alignment,
                                    is_string ? alignof(string_view) : align_of(type)}),
-      .null_mask = create_null_mask(1,
-                                    nullable ? mask_state::UNINITIALIZED : mask_state::UNALLOCATED,
+      .null_mask = create_null_mask(num_rows,
+                                    nullable ? mask_state::ALL_VALID : mask_state::UNALLOCATED,
                                     stream,
                                     mr.get_output_mr())};
   }
@@ -444,20 +439,15 @@ struct scope_t {
           memory_resources mr)
     : input_views(
         stream, mr.get_temporary_mr(), inputs.size() + filter_inputs.size(), cuda::no_init),
-      output_views(stream, mr.get_temporary_mr(), num_segments * types.size(), cuda::no_init),
+      output_views(stream, mr.get_temporary_mr(), types.size(), cuda::no_init),
       host_inputs(stream, get_pinned_memory_resource(), input_views.size(), cuda::no_init),
       host_outputs(stream, get_pinned_memory_resource(), output_views.size(), cuda::no_init),
-      host_masks(
-        stream, get_pinned_memory_resource(), nullable ? output_views.size() : 0, cuda::no_init),
-      host_strings(
-        stream,
-        get_pinned_memory_resource(),
-        std::ranges::any_of(types, [](auto type) { return type.id() == type_id::STRING; })
-          ? output_views.size()
-          : 0,
-        cuda::no_init),
-      host_errors(stream, get_pinned_memory_resource(), num_segments, cuda::no_init),
-      errors(stream, mr.get_temporary_mr(), num_segments, cuda::no_init),
+      host_null_counts(
+        stream, get_pinned_memory_resource(), nullable ? types.size() : 0, cuda::no_init),
+      null_counts(stream, mr.get_temporary_mr(), host_null_counts.size(), cuda::no_init),
+      host_status(stream, get_pinned_memory_resource(), 1, cuda::no_init),
+      status(stream, mr.get_temporary_mr(), 1, cuda::no_init),
+      num_rows(num_segments),
       filter_offset(inputs.size()),
       stream(stream),
       mr(mr)
@@ -477,20 +467,23 @@ struct scope_t {
     append_inputs(filter_inputs, filter_offset);
     outputs.reserve(output_views.size());
 
-    for (size_type segment = 0; segment < num_segments; ++segment) {
-      for (auto type : types) {
-        auto output                         = allocate_output(type, nullable, stream, mr);
-        host_outputs.data()[outputs.size()] = mutable_column_device_view::create(
-          type, 1, output.data.data(), output.null_mask.data(), 0, nullptr, 0);
-        outputs.push_back(std::move(output));
-      }
+    for (auto type : types) {
+      auto output = allocate_output(type, num_segments, nullable, stream, mr);
+      host_outputs.data()[outputs.size()] = mutable_column_device_view::create(
+        type, num_segments, output.data.data(), output.null_mask.data(), 0, nullptr, 0);
+      outputs.push_back(std::move(output));
     }
 
-    std::fill_n(host_errors.data(), host_errors.size(), detail::evaluation_status::success);
+    std::fill_n(host_null_counts.data(), host_null_counts.size(), size_type{0});
+    detail::cuda_memcpy_async<size_type>(
+      null_counts,
+      host_span<size_type const>{host_null_counts.data(), host_null_counts.size(), true},
+      stream);
+    std::fill_n(host_status.data(), host_status.size(), detail::evaluation_status::success);
     detail::cuda_memcpy_async<detail::packed_evaluation_status>(
-      errors,
+      status,
       host_span<detail::packed_evaluation_status const>{
-        host_errors.data(), host_errors.size(), true},
+        host_status.data(), host_status.size(), true},
       stream);
     detail::cuda_memcpy_async<column_device_view_core>(
       input_views,
@@ -503,66 +496,38 @@ struct scope_t {
       stream);
   }
 
-  static std::unique_ptr<column> finalize_string(output_t& output,
-                                                 string_view value,
-                                                 size_type nulls,
-                                                 cuda::stream_ref stream,
-                                                 memory_resources mr)
-  {
-    auto bytes   = nulls == 0 ? value.size_bytes() : size_type{0};
-    auto offsets = detail::make_device_buffer(std::vector<size_type>{0, bytes}, stream, mr);
-    auto offsets_column =
-      std::make_unique<column>(data_type{type_id::INT32},
-                               2,
-                               std::move(offsets),
-                               create_null_mask(0, mask_state::UNALLOCATED, stream, mr),
-                               0);
-    cuda::device_buffer<char> chars(stream, mr.get_output_mr(), bytes, cuda::no_init);
-    if (bytes != 0) {
-      CUDF_CUDA_TRY(detail::memcpy_async(chars.data(), value.data(), bytes, stream));
-    }
-    return make_strings_column(
-      1, std::move(offsets_column), std::move(chars), nulls, std::move(output.null_mask));
-  }
-
   std::vector<std::unique_ptr<column>> finalize()
   {
     detail::cuda_memcpy_async<detail::packed_evaluation_status>(
-      host_span<detail::packed_evaluation_status>{host_errors.data(), host_errors.size(), true},
-      device_span<detail::packed_evaluation_status const>{errors.data(), errors.size()},
+      host_span<detail::packed_evaluation_status>{host_status.data(), host_status.size(), true},
+      device_span<detail::packed_evaluation_status const>{status.data(), status.size()},
       stream);
 
-    for (auto col : std::views::iota(size_t{0}, outputs.size())) {
-      if (outputs[col].nullable()) {
-        detail::cuda_memcpy_async<bitmask_type>(
-          host_span<bitmask_type>{host_masks.data() + col, 1, true},
-          device_span<bitmask_type const>{outputs[col].null_mask.data(), 1},
-          stream);
-      }
-      if (outputs[col].type.id() == type_id::STRING) {
-        detail::cuda_memcpy_async<string_view>(
-          host_span<string_view>{host_strings.data() + col, 1, true},
-          device_span<string_view const>{
-            reinterpret_cast<string_view const*>(outputs[col].data.data()), 1},
-          stream);
-      }
-    }
+    detail::cuda_memcpy_async<size_type>(
+      host_span<size_type>{host_null_counts.data(), host_null_counts.size(), true},
+      device_span<size_type const>{null_counts.data(), null_counts.size()},
+      stream);
 
     detail::sync_stream(stream);
 
-    auto status = *std::min_element(host_errors.data(), host_errors.data() + host_errors.size());
-    detail::handle_evaluation_status(status, {}, "Reduction UDF evaluation");
+    detail::handle_evaluation_status(*host_status.data(), {}, "Reduction UDF evaluation");
 
     std::vector<std::unique_ptr<column>> columns;
 
     for (auto col : std::views::iota(size_t{0}, outputs.size())) {
       auto& output   = outputs[col];
-      auto num_nulls = (output.nullable() && host_masks.data()[col] == 0) ? 1 : 0;
+      auto num_nulls = output.nullable() ? host_null_counts.data()[col] : size_type{0};
       if (output.type.id() == type_id::STRING) {
-        columns.push_back(finalize_string(output, host_strings.data()[col], num_nulls, stream, mr));
+        auto* views = reinterpret_cast<string_view const*>(output.data.data());
+        columns.push_back(strings::detail::make_strings_column(
+          device_span<string_view const>{views, static_cast<size_t>(num_rows)},
+          std::move(output.null_mask),
+          num_nulls,
+          stream,
+          mr));
       } else {
         columns.push_back(std::make_unique<column>(
-          output.type, 1, std::move(output.data), std::move(output.null_mask), num_nulls));
+          output.type, num_rows, std::move(output.data), std::move(output.null_mask), num_nulls));
       }
     }
 
@@ -613,10 +578,11 @@ void launch_reduce(kernel_ref kernel,
                        scope.input_views.data(),
                        scope.input_views.data() + scope.filter_offset,
                        scope.output_views.data(),
+                       scope.null_counts.data(),
                        source,
                        destination,
                        scratch.data(),
-                       scope.errors.data());
+                       scope.status.data());
   };
 
   launch(reduce_phase::REDUCE, grid == 1, num_rows, grid, nullptr, partials.data());
@@ -645,7 +611,7 @@ void launch_segmented_reduce(kernel_ref kernel,
       cuda::ceil_div(max_segment_size, config.block_size * segment_rows_per_thread);
     auto const occupancy_blocks = cuda::ceil_div(occupancy.min_grid_size, num_segments);
     blocks_per_segment =
-      std::clamp(std::min(work_blocks, occupancy_blocks), 1, max_blocks_per_segment);
+      std::clamp(std::min<int32_t>(work_blocks, occupancy_blocks), 1, max_blocks_per_segment);
   }
 
   auto const tiles = static_cast<int64_t>(num_segments) * blocks_per_segment;
@@ -671,11 +637,12 @@ void launch_segmented_reduce(kernel_ref kernel,
                        scope.input_views.data(),
                        scope.input_views.data() + scope.filter_offset,
                        scope.output_views.data(),
+                       scope.null_counts.data(),
                        blocks_per_segment,
                        source,
                        destination,
                        scratch.data(),
-                       scope.errors.data());
+                       scope.status.data());
   };
 
   launch(reduce_phase::REDUCE, nullptr, partials.data());
@@ -703,7 +670,8 @@ void launch_small_groups_segmented_reduce(kernel_ref kernel,
                      scope.input_views.data(),
                      scope.input_views.data() + scope.filter_offset,
                      scope.output_views.data(),
-                     scope.errors.data());
+                     scope.null_counts.data(),
+                     scope.status.data());
 }
 
 }  // namespace
@@ -718,7 +686,7 @@ std::vector<std::unique_ptr<column>> reduce(reduce_udf const& udf,
 {
   CUDF_FUNC_RANGE();
 
-  perform_checks(udf, inputs, filter_inputs, state_types, types);
+  perform_checks(udf, inputs, filter_inputs, state_types, types, reduction_kind::scalar);
 
   auto rows =
     std::max(inputs.empty() ? size_type{0} : jit::get_projection_size(inputs),
@@ -745,7 +713,7 @@ std::vector<std::unique_ptr<column>> segmented_reduce(reduce_udf const& udf,
 {
   CUDF_FUNC_RANGE();
 
-  perform_checks(udf, inputs, filter_inputs, state_types, types);
+  perform_checks(udf, inputs, filter_inputs, state_types, types, reduction_kind::segmented);
   CUDF_EXPECTS(!offsets.empty() &&
                  offsets.size() - 1 <= static_cast<size_t>(std::numeric_limits<size_type>::max()),
                "Offsets must contain num_segments + 1 entries",
@@ -755,7 +723,13 @@ std::vector<std::unique_ptr<column>> segmented_reduce(reduce_udf const& udf,
                std::invalid_argument);
 
   auto segments = static_cast<size_type>(offsets.size() - 1);
-  if (segments == 0) { return {}; }
+  if (segments == 0) {
+    std::vector<std::unique_ptr<column>> outputs;
+    for (auto type : types) {
+      outputs.push_back(make_empty_column(type));
+    }
+    return outputs;
+  }
 
   auto optional_values    = udf.is_null_aware == null_aware::YES;
   auto [compiled, config] = get_kernel(

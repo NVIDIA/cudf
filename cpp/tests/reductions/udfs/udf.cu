@@ -377,101 +377,23 @@ WIDE_UDFS(48)
 #undef FIELDS24
 #undef FIELDS8
 
-__device__ errc tpch_q6_sales_segment_init(size_type,
-                                           optional<int64_t>* sum,
-                                           optional<int64_t>* count)
-{
-  return sum_count_avg_init(sum, count);
-}
-
-__device__ errc sum_segment_update(
-  size_type, size_type, optional<int64_t>* sum, optional<int64_t>* count, optional<int32_t> value)
-{
-  return sum_update(sum, count, value);
-}
-
-__device__ errc tpch_q6_sales_segment_update(size_type,
-                                             size_type,
-                                             optional<int64_t>* sum,
-                                             optional<int64_t>* count,
-                                             optional<int32_t> price,
-                                             optional<int32_t> quantity,
-                                             optional<bool> active)
-{
-  return filtered_product_update(sum, count, price, quantity, active);
-}
-
-__device__ errc tpch_q6_sales_segment_merge(size_type,
-                                            optional<int64_t>* sum,
-                                            optional<int64_t>* count,
-                                            optional<int64_t> other_sum,
-                                            optional<int64_t> other_count)
-{
-  return sum_count_avg_merge(sum, count, other_sum, other_count);
-}
-
-__device__ errc tpch_q6_sales_segment_finalize(size_type,
-                                               optional<int64_t>* out_sum,
-                                               optional<int64_t>* out_count,
-                                               optional<double>* out_average,
-                                               optional<int64_t> sum,
-                                               optional<int64_t> count)
-{
-  return sum_count_avg_finalize(out_sum, out_count, out_average, sum, count);
-}
-
-__device__ errc segment_mask_filter(size_type segment,
+__device__ errc segment_mask_filter(bool* selected,
                                     size_type row,
-                                    bool* selected,
-                                    void* user_data)
+                                    void* user_data,
+                                    size_type segment)
 {
   auto const error = mask_filter(selected, row, user_data);
   *selected        = *selected && segment != 1;
   return error;
 }
 
-__device__ errc checked_segment_mask_update(
-  size_type, size_type, optional<int64_t>* sum, optional<int64_t>* count, optional<int32_t> value)
-{
-  return nonnegative_sum_update(sum, count, value);
-}
-
-__device__ errc checked_segment_update(size_type segment,
-                                       size_type,
-                                       optional<int64_t>* sum,
+__device__ errc checked_segment_update(optional<int64_t>* sum,
                                        optional<int64_t>* count,
-                                       optional<int32_t> value)
+                                       optional<int32_t> value,
+                                       size_type segment)
 {
   if (segment == 2 && value && *value < 0) { return errc::ARITHMETIC_OVERFLOW; }
   return sum_update(sum, count, value);
-}
-
-__device__ errc string_max_segment_init(size_type, optional<string_view>* state)
-{
-  return string_max_init(state);
-}
-
-__device__ errc string_max_segment_update(size_type,
-                                          size_type,
-                                          optional<string_view>* state,
-                                          optional<string_view> value)
-{
-  return string_max_update(state, value);
-}
-
-__device__ errc string_max_segment_merge(size_type,
-                                         optional<string_view>* state,
-                                         optional<string_view> value)
-{
-  return string_max_merge(state, value);
-}
-
-__device__ errc string_max_segment_finalize(size_type,
-                                            optional<string_view>* output,
-                                            optional<int32_t>* length,
-                                            optional<string_view> state)
-{
-  return string_max_finalize(output, length, state);
 }
 
 }  // extern "C"

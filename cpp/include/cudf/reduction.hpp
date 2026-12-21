@@ -332,13 +332,6 @@ struct reduce_udf {
   std::string_view finalize{};                ///< Symbol that writes the outputs from the state
   std::string_view filter{};                  ///< Optional symbol that selects rows
   null_aware is_null_aware = null_aware::NO;  ///< Whether values are passed as optionals
-
-  // Used only by segmented_reduce; scalar reductions use row_index pseudo-inputs.
-  bool indexed_update   = false;  ///< Prefix segmented update with segment and row indices
-  bool indexed_filter   = false;  ///< Prefix segmented filter with segment and row indices
-  bool indexed_init     = false;  ///< Prefix segmented init with the segment index
-  bool indexed_merge    = false;  ///< Prefix segmented merge with the segment index
-  bool indexed_finalize = false;  ///< Prefix segmented finalize with the segment index
 };
 
 /**
@@ -366,21 +359,28 @@ std::vector<std::unique_ptr<column>> reduce(
   cudf::memory_resources mr                   = cudf::get_current_device_resource_ref());
 
 /**
- * @brief Reduces each segment, returning independent single-row columns in segment/output order.
+ * @brief Reduces each segment, returning one column per output type and one row per segment.
  *
- * Segment i covers [offsets[i], offsets[i+1]); equal offsets describe an empty segment.
- * Offsets must contain at least one entry, be nonnegative/nondecreasing and stay within input
- * bounds. The first offset may be nonzero and the last need not cover every input row.
+ * Segment `i` contains the rows from `offsets[i]` up to, but not including, `offsets[i + 1]`.
+ * Equal consecutive offsets define an empty segment. Offsets must contain at least one entry.
+ * They must be nonnegative, sorted in ascending order, and within the input bounds. Segments
+ * do not have to cover the entire input: the first offset may be nonzero, and the last may be
+ * less than the input size. When there are no column inputs, the offsets define the row bounds.
  *
- * Results use result[segment * outputs.size() + output]. Zero segments return an empty vector;
- * empty or fully filtered segments finalize the identity. Other contracts follow @ref reduce,
- * with indices supplied only to callbacks whose indexing flags are enabled. Indexed init,
- * merge, and finalize callbacks receive a leading segment index; indexed filter and update
- * callbacks receive leading segment and input-row indices. Indices use `cudf::size_type` and
- * are never optional. A `row_index` pseudo-input supplies the input row in the ordinary input
- * order, just as it does for scalar reductions. Callback failures include the input row for
- * filter and update errors.
- * With no column inputs, offsets define row bounds.
+ * Each returned column corresponds to an output type and contains `offsets.size() - 1` rows.
+ * Row `i` holds the result for segment `i`. A single offset defines zero segments and returns
+ * one empty column of each requested output type. Empty segments and segments whose rows are
+ * all filtered out produce the result of finalizing the state created by the init callback.
+ *
+ * Use a `row_index` pseudo-input to pass the input row number to a callback, or a `segment_index`
+ * pseudo-input to pass the segment number. Segment numbering includes empty segments. Both
+ * indices are non-nullable `cudf::size_type` values, even for null-aware callbacks. You can place
+ * either pseudo-input anywhere in `inputs` or `filter_inputs` to control its callback argument
+ * position.
+ *
+ * Init, merge, and finalize callbacks have the same signatures as in @ref reduce. Errors from
+ * filter and update callbacks report the input row where they occurred. All other requirements
+ * follow @ref reduce.
  *
  * @throws std::invalid_argument for mismatched lengths, unsupported state/output types,
  * empty/oversized offsets, or a negative maximum-length hint
@@ -394,7 +394,7 @@ std::vector<std::unique_ptr<column>> reduce(
  * @param filter_inputs Inputs for the filter callback; empty by default
  * @param stream Execution stream
  * @param mr Output and temporary memory resources
- * @return One single-row column per segment/output pair
+ * @return One column per output type, each with one row per segment
  */
 std::vector<std::unique_ptr<column>> segmented_reduce(
   reduce_udf const& udf,

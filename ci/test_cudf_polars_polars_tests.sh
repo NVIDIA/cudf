@@ -92,6 +92,9 @@ rapids-logger "Run polars tests"
 trap ERR
 set -e
 
+# PR CI runs a single unsharded polars test job, so summarize fallback diagnostics inline
+# to avoid a separate runner. Nightly CI shards across multiple jobs and still aggregates
+# reports in a dedicated summary job (see test.yaml).
 if [[ "${CI:-false}" == "true" && "${RAPIDS_BUILD_TYPE:-}" == "pull-request" && -n "${RAPIDS_ARTIFACTS_DIR:-}" ]]; then
     rapids-logger "Summarize polars fallback diagnostics"
     report_dir=$(mktemp -d)

@@ -11,6 +11,7 @@ import java.util.*;
 import java.util.stream.IntStream;
 
 import static ai.rapids.cudf.HostColumnVector.OFFSET_SIZE;
+import static ai.rapids.cudf.References.reachabilityFence;
 
 /**
  * This class represents the column_view of a column analogous to its cudf cpp counterpart.
@@ -1205,50 +1206,113 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Transform one or more columns using a custom function that produces one or more columns.
-   * The UDF takes a pointer to each output, in the order of {@code outputs}, followed by the
-   * value of each input, in the order of {@code inputs}, for example
-   * {@code __device__ void f(double* out, int a, double b)}.  Output types are not checked
-   * against the UDF, as in {@link #transform(String, boolean, DType)}.
+   * The UDF follows the ABI described by {@link TransformUDF}: it takes a pointer to each
+   * output, in the order of {@code outputs}, then the row index if
+   * {@link TransformUDF#isIndexed()}, then the value of each input, in the order of
+   * {@code inputs}, for example
+   * {@code __device__ cudf::errc f(double* out, int a, double b)}.  The type of each output
+   * parameter must match the type of its output; DECIMAL outputs store their unscaled value.
    * <p>
-   * Without {@code isNullAware}, the UDF takes plain values.  If any output is
-   * {@link OutputNullability#PRESERVE}, the UDF is not called for rows where an input is null:
-   * those rows are null in the {@code PRESERVE} outputs and undefined in the others.  Otherwise
-   * the UDF is called for every row, including rows where an input is null.
+   * Without {@link TransformUDF#isNullAware()}, the UDF takes plain values.  If an input has a
+   * validity vector and any output is {@link OutputNullability#PRESERVE}, the UDF is not called
+   * for rows where an input is null: those rows are null in the {@code PRESERVE} outputs and
+   * undefined in the {@link OutputNullability#ALL_VALID} ones.  Otherwise the UDF is called for
+   * every row, including rows where an input is null.
    * <p>
-   * With {@code isNullAware}, the outputs are {@code cuda::std::optional<T>*} and the inputs
-   * {@code cuda::std::optional<T>}; the UDF is called for every row and decides which are null.
+   * With {@link TransformUDF#isNullAware()}, the outputs are {@code cuda::std::optional<T>*} and
+   * the inputs {@code cuda::std::optional<T>}; the UDF is called for every row and decides which
+   * are null.
    * <p>
-   * The UDF may return an integer instead of {@code void}.  A non-zero value is read as a
-   * {@code cudf::errc}, and makes this method throw a {@link CudfException}.
+   * A STRING output is a {@code cudf::string_view} pointer.  The string_view must point to
+   * device memory that stays valid until this method returns, such as the characters of a STRING
+   * input; the characters are copied into the result column.
+   * <p>
+   * The UDF returns a {@code cudf::errc}; any value other than {@code cudf::errc::SUCCESS} makes
+   * this method throw a {@link CudfException}.
+   * <p>
+   * The columns are borrowed, not retained: they, and the column vectors backing any derived
+   * views, must stay open until this method returns.
    * @param inputs the input columns, all with the same row count.  At least one is required.
-   * @param udf the function applied to every row
-   * @param isPtx is the code of the function ptx? true or C/C++ false.
-   * @param isNullAware whether the UDF takes and produces optional values
+   * @param udf the function applied to every row; see {@link TransformUDF} for its contract
    * @param outputs the type and nullability of each output column.  At least one is required.
    * @return a table with one column per output, in the order of {@code outputs}
+   * @throws NullPointerException if the input array, an input, the UDF, the output array, or an
+   *                              output is null
+   * @throws IllegalArgumentException if no inputs or no outputs are given, the input row counts
+   *                                  differ, or a UDF that is not null-aware has both a
+   *                                  {@code PRESERVE} output and an {@code ALL_VALID} STRING
+   *                                  output
+   * @throws IllegalStateException if an input is closed
    */
-  public static Table transform(ColumnView[] inputs, String udf, boolean isPtx,
-      boolean isNullAware, TransformOutput... outputs) {
-    if (inputs == null || inputs.length == 0) {
-      throw new IllegalArgumentException("transform requires at least one input column");
-    }
-    if (outputs == null || outputs.length == 0) {
-      throw new IllegalArgumentException("transform requires at least one output");
-    }
-    long[] inputHandles = new long[inputs.length];
-    for (int i = 0; i < inputs.length; i++) {
-      inputHandles[i] = inputs[i].getNativeView();
+  public static Table transform(ColumnView[] inputs, TransformUDF udf,
+      TransformOutput... outputs) {
+    long[] inputHandles = getColumnViewHandles(inputs);
+    Objects.requireNonNull(udf, "udf");
+    if (Objects.requireNonNull(outputs, "outputs").length == 0) {
+      throw new IllegalArgumentException("At least one output is required");
     }
     int[] outputTypeIds = new int[outputs.length];
     int[] outputScales = new int[outputs.length];
     int[] outputNullabilities = new int[outputs.length];
+    boolean hasPreserveOutput = false;
+    boolean hasAllValidStringOutput = false;
     for (int i = 0; i < outputs.length; i++) {
-      outputTypeIds[i] = outputs[i].getType().getTypeId().getNativeId();
-      outputScales[i] = outputs[i].getType().getScale();
-      outputNullabilities[i] = outputs[i].getNullability().nativeId;
+      TransformOutput output = Objects.requireNonNull(outputs[i], "output " + i + " is null");
+      DType type = output.getType();
+      outputTypeIds[i] = type.getTypeId().getNativeId();
+      outputScales[i] = type.getScale();
+      outputNullabilities[i] = output.getNullability().nativeId;
+      if (output.getNullability() == OutputNullability.PRESERVE) {
+        hasPreserveOutput = true;
+      } else if (type.equals(DType.STRING)) {
+        hasAllValidStringOutput = true;
+      }
     }
-    return new Table(transformColumns(inputHandles, udf, isPtx, isNullAware, outputTypeIds,
-        outputScales, outputNullabilities));
+    // TODO remove once libcudf handles it. A null-unaware UDF is not called for the rows that are
+    // null in a PRESERVE output, but libcudf still builds an ALL_VALID STRING output from every
+    // row, including the cudf::string_view values the UDF never wrote.
+    if (!udf.isNullAware() && hasPreserveOutput && hasAllValidStringOutput) {
+      throw new IllegalArgumentException("A UDF that is not null-aware cannot have both a "
+          + "PRESERVE output and an ALL_VALID STRING output");
+    }
+    LtoFragment[] fragments = udf.getFragments();
+    byte[][] modules = new byte[fragments.length][];
+    int[] binaryTypes = new int[fragments.length];
+    for (int i = 0; i < fragments.length; ++i) {
+      modules[i] = fragments[i].getData();
+      binaryTypes[i] = fragments[i].getBinaryType().getNativeId();
+    }
+    try {
+      return new Table(transformColumns(inputHandles, udf.getSymbol(), modules, binaryTypes,
+          udf.isNullAware(), udf.isIndexed(), outputTypeIds, outputScales,
+          outputNullabilities));
+    } finally {
+      reachabilityFence(inputs);
+    }
+  }
+
+  /**
+   * Gets the native views of non-empty, open columns with the same row count.  Matches the
+   * checks of {@code CompiledExpression.getColumnViewHandles}.
+   */
+  private static long[] getColumnViewHandles(ColumnView[] columns) {
+    if (Objects.requireNonNull(columns, "columns").length == 0) {
+      throw new IllegalArgumentException("At least one column is required");
+    }
+    long rowCount = Objects.requireNonNull(columns[0], "column 0 is null").getRowCount();
+    long[] viewHandles = new long[columns.length];
+    for (int i = 0; i < columns.length; i++) {
+      ColumnView column = Objects.requireNonNull(columns[i], "column " + i + " is null");
+      viewHandles[i] = column.getNativeView();
+      if (viewHandles[i] == 0) {
+        throw new IllegalStateException("Column " + i + " is closed");
+      }
+      if (column.getRowCount() != rowCount) {
+        throw new IllegalArgumentException("Column " + i + " has " + column.getRowCount() +
+            " rows, but column 0 has " + rowCount);
+      }
+    }
+    return viewHandles;
   }
 
   /**
@@ -5308,8 +5372,9 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
                                        int outputTypeId, int outputScale, boolean hasUserData,
                                        long userDataAddress, long stringOffsetsViewHandle);
 
-  private static native long[] transformColumns(long[] inputHandles, String udf, boolean isPtx,
-      boolean isNullAware, int[] outputTypeIds, int[] outputScales, int[] outputNullabilities);
+  private static native long[] transformColumns(long[] inputHandles, String symbol,
+      byte[][] modules, int[] binaryTypes, boolean nullAware, boolean indexed,
+      int[] outputTypeIds, int[] outputScales, int[] outputNullabilities);
 
   private static native long clamper(long nativeView, long loScalarHandle, long loScalarReplaceHandle,
                                      long hiScalarHandle, long hiScalarReplaceHandle);

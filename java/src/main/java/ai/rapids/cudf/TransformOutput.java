@@ -7,7 +7,7 @@ package ai.rapids.cudf;
 
 /**
  * The type and nullability of one output column of
- * {@link ColumnView#transform(ColumnView[], String, boolean, boolean, TransformOutput...)}.
+ * {@link ColumnView#transform(ColumnView[], TransformUDF, TransformOutput...)}.
  * Mirrors {@code cudf::transform_output}.
  */
 public final class TransformOutput {

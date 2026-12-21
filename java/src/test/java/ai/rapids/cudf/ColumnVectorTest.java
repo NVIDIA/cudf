@@ -369,40 +369,35 @@ public class ColumnVectorTest extends CudfTestBase {
     }
   }
 
-  private static Table transformColumns(String udf, boolean isNullAware, ColumnView[] inputs,
+  private static Table transformColumns(String symbol, boolean nullAware, ColumnView[] inputs,
       TransformOutput... outputs) {
-    return ColumnView.transform(inputs, udf, false, isNullAware, outputs);
+    return ColumnView.transform(inputs, new TransformUDF(symbol, nullAware, false, udfFragment),
+        outputs);
   }
 
   @Test
   void testTransformColumnsSingleInputMatchesInstanceTransform() {
+    TransformUDF udf = new TransformUDF("mulsub", udfFragment);
     try (ColumnVector cv = ColumnVector.fromBoxedInts(2, 3, null, 4);
-         Table fromPtx = ColumnView.transform(new ColumnView[]{cv}, ptx, true, false,
+         Table result = ColumnView.transform(new ColumnView[]{cv}, udf,
              new TransformOutput(DType.INT32));
-         Table fromCuda = ColumnView.transform(new ColumnView[]{cv}, cuda, false, false,
-             new TransformOutput(DType.INT32));
-         ColumnVector expected = cv.transform(cuda, false)) {
-      assertColumnsAreEqual(expected, fromPtx.getColumn(0));
-      assertColumnsAreEqual(expected, fromCuda.getColumn(0));
+         ColumnVector expected = cv.transform(udf, DType.INT32, null, null)) {
+      assertColumnsAreEqual(expected, result.getColumn(0));
     }
   }
 
   @Test
   void testTransformColumnsMultipleInputs() {
-    String udf = "__device__ inline void f(double* out, int a, long long b, double c) {" +
-        "*out = a + b * c;" +
-        "}";
-    String subtract = "__device__ inline void f(int* out, int a, int b) { *out = a - b; }";
     try (ColumnVector a = ColumnVector.fromInts(1, -2, 3);
          ColumnVector b = ColumnVector.fromLongs(10L, 20L, 1L << 40);
          ColumnVector c = ColumnVector.fromDoubles(0.5, -0.25, 2.0);
          ColumnVector x = ColumnVector.fromInts(10, 20);
          ColumnVector y = ColumnVector.fromInts(1, 2);
-         Table result = transformColumns(udf, false, new ColumnView[]{a, b, c},
+         Table result = transformColumns("add_mul", false, new ColumnView[]{a, b, c},
              new TransformOutput(DType.FLOAT64));
-         Table xy = transformColumns(subtract, false, new ColumnView[]{x, y},
+         Table xy = transformColumns("subtract", false, new ColumnView[]{x, y},
              new TransformOutput(DType.INT32));
-         Table yx = transformColumns(subtract, false, new ColumnView[]{y, x},
+         Table yx = transformColumns("subtract", false, new ColumnView[]{y, x},
              new TransformOutput(DType.INT32));
          ColumnVector expected = ColumnVector.fromDoubles(6.0, -7.0, 3.0 + (1L << 41));
          ColumnVector expectedXy = ColumnVector.fromInts(9, 18);
@@ -414,17 +409,23 @@ public class ColumnVectorTest extends CudfTestBase {
   }
 
   @Test
+  void testTransformColumnsIndexed() {
+    try (ColumnVector a = ColumnVector.fromInts(1, 2, 3);
+         ColumnVector b = ColumnVector.fromInts(10, 20, 30);
+         Table result = ColumnView.transform(new ColumnView[]{a, b},
+             new TransformUDF("add_row", false, true, udfFragment),
+             new TransformOutput(DType.INT32));
+         ColumnVector expected = ColumnVector.fromInts(11, 122, 233)) {
+      assertColumnsAreEqual(expected, result.getColumn(0));
+    }
+  }
+
+  @Test
   void testTransformColumnsMultipleOutputs() {
-    String udf = "__device__ inline void f(long long* sum, double* half, bool* positive," +
-        " cudf::string_view* sign, int a, int b) {" +
-        "*sum = static_cast<long long>(a) + b;" +
-        "*half = a / 2.0;" +
-        "*positive = a > 0;" +
-        "*sign = a < 0 ? cudf::string_view{\"-\", 1} : cudf::string_view{\"+\", 1};" +
-        "}";
     try (ColumnVector a = ColumnVector.fromInts(3, -4, Integer.MAX_VALUE);
          ColumnVector b = ColumnVector.fromInts(1, 2, Integer.MAX_VALUE);
-         Table result = transformColumns(udf, false, new ColumnView[]{a, b},
+         Table result = transformColumns("sum_half_positive_sign", false,
+             new ColumnView[]{a, b},
              new TransformOutput(DType.INT64), new TransformOutput(DType.FLOAT64),
              new TransformOutput(DType.BOOL8), new TransformOutput(DType.STRING));
          Table expected = new Table.TestBuilder()
@@ -438,13 +439,26 @@ public class ColumnVectorTest extends CudfTestBase {
   }
 
   @Test
+  void testTransformColumnsDecimalOutputs() {
+    // Each output keeps its own scale.
+    try (ColumnVector a = ColumnVector.fromInts(123, -5, 0);
+         Table result = transformColumns("to_decimals", false, new ColumnView[]{a},
+             new TransformOutput(DType.create(DType.DTypeEnum.DECIMAL64, -2)),
+             new TransformOutput(DType.create(DType.DTypeEnum.DECIMAL32, -1)));
+         ColumnVector expectedHundredths = ColumnVector.decimalFromLongs(-2, 12300L, -500L, 0L);
+         ColumnVector expectedTenths = ColumnVector.decimalFromInts(-1, 1230, -50, 0)) {
+      assertColumnsAreEqual(expectedHundredths, result.getColumn(0));
+      assertColumnsAreEqual(expectedTenths, result.getColumn(1));
+    }
+  }
+
+  @Test
   void testTransformColumnsNullUnaware() {
-    String udf = "__device__ inline void f(int* out, int a, int b) { *out = a + b; }";
     try (ColumnVector a = ColumnVector.fromBoxedInts(1, null, 3, null);
          ColumnVector b = ColumnVector.fromBoxedInts(10, 20, null, null);
-         Table nullable = transformColumns(udf, false, new ColumnView[]{a, b},
+         Table nullable = transformColumns("add", false, new ColumnView[]{a, b},
              new TransformOutput(DType.INT32, OutputNullability.PRESERVE));
-         Table allValid = transformColumns(udf, false, new ColumnView[]{a, b},
+         Table allValid = transformColumns("add", false, new ColumnView[]{a, b},
              new TransformOutput(DType.INT32, OutputNullability.ALL_VALID));
          ColumnVector expectedNullable = ColumnVector.fromBoxedInts(11, null, null, null);
          HostColumnVector allValidHost = allValid.getColumn(0).copyToHost()) {
@@ -457,19 +471,28 @@ public class ColumnVectorTest extends CudfTestBase {
   }
 
   @Test
+  void testTransformColumnsNullUnawareMixedNullability() {
+    // One call with a PRESERVE and an ALL_VALID output. The UDF is not called for the rows that
+    // are null in the PRESERVE output, so the ALL_VALID output is defined only in the others.
+    try (ColumnVector a = ColumnVector.fromBoxedInts(1, null, 3, 4);
+         ColumnVector b = ColumnVector.fromBoxedInts(10, 20, null, 40);
+         Table result = transformColumns("add_twice", false, new ColumnView[]{a, b},
+             new TransformOutput(DType.INT32, OutputNullability.PRESERVE),
+             new TransformOutput(DType.INT32, OutputNullability.ALL_VALID));
+         ColumnVector expectedPreserved = ColumnVector.fromBoxedInts(11, null, null, 44);
+         HostColumnVector allValidHost = result.getColumn(1).copyToHost()) {
+      assertColumnsAreEqual(expectedPreserved, result.getColumn(0));
+      assertFalse(result.getColumn(1).hasValidityVector());
+      assertEquals(11, allValidHost.getInt(0));
+      assertEquals(44, allValidHost.getInt(3));
+    }
+  }
+
+  @Test
   void testTransformColumnsNullAware() {
-    // The first output is null when a is null or b is negative, including for rows where no
-    // input is null. The second output replaces a null a with -1 and is never null.
-    String udf = "__device__ inline void f(cuda::std::optional<long long>* product," +
-        " cuda::std::optional<int>* aOrDefault," +
-        " cuda::std::optional<int> a, cuda::std::optional<long long> b) {" +
-        "if (a.has_value() && b.has_value() && *b >= 0) { *product = *a * *b; }" +
-        "else { *product = cuda::std::nullopt; }" +
-        "*aOrDefault = a.value_or(-1);" +
-        "}";
     try (ColumnVector a = ColumnVector.fromBoxedInts(2, null, 3, 4, null);
          ColumnVector b = ColumnVector.fromBoxedLongs(10L, 10L, -1L, null, null);
-         Table result = transformColumns(udf, true, new ColumnView[]{a, b},
+         Table result = transformColumns("product_and_default", true, new ColumnView[]{a, b},
              new TransformOutput(DType.INT64, OutputNullability.PRESERVE),
              new TransformOutput(DType.INT32, OutputNullability.ALL_VALID));
          ColumnVector expectedProduct = ColumnVector.fromBoxedLongs(20L, null, null, null, null);
@@ -482,10 +505,9 @@ public class ColumnVectorTest extends CudfTestBase {
 
   @Test
   void testTransformColumnsZeroRows() {
-    String udf = "__device__ inline void f(long long* out, int a, long long b) { *out = a + b; }";
     try (ColumnVector a = ColumnVector.fromInts();
          ColumnVector b = ColumnVector.fromLongs();
-         Table result = transformColumns(udf, false, new ColumnView[]{a, b},
+         Table result = transformColumns("add_to_long", false, new ColumnView[]{a, b},
              new TransformOutput(DType.INT64))) {
       assertEquals(0, result.getRowCount());
       assertEquals(DType.INT64, result.getColumn(0).getType());
@@ -494,22 +516,15 @@ public class ColumnVectorTest extends CudfTestBase {
 
   @Test
   void testTransformColumnsUdfError() {
-    String udf = "__device__ inline int f(cuda::std::optional<int>* out," +
-        " cuda::std::optional<int> a, cuda::std::optional<int> b) {" +
-        "if (!a.has_value() || !b.has_value()) { *out = cuda::std::nullopt; return 0; }" +
-        "if (*b == 0) { return 2; }" +  // cudf::errc::DIVISION_BY_ZERO
-        "*out = *a / *b;" +
-        "return 0;" +
-        "}";
     try (ColumnVector a = ColumnVector.fromBoxedInts(10, 20, null);
          ColumnVector b = ColumnVector.fromBoxedInts(2, 4, 0);
          ColumnVector zero = ColumnVector.fromBoxedInts(2, 0, 5);
-         Table result = transformColumns(udf, true, new ColumnView[]{a, b},
-             new TransformOutput(DType.INT32));
+         Table result = transformColumns("checked_divide_optional", true,
+             new ColumnView[]{a, b}, new TransformOutput(DType.INT32));
          ColumnVector expected = ColumnVector.fromBoxedInts(5, 5, null)) {
       assertColumnsAreEqual(expected, result.getColumn(0));
       CudfException ex = assertThrows(CudfException.class, () ->
-          transformColumns(udf, true, new ColumnView[]{a, zero},
+          transformColumns("checked_divide_optional", true, new ColumnView[]{a, zero},
               new TransformOutput(DType.INT32)).close());
       assertTrue(ex.getMessage().contains("DIVISION_BY_ZERO"), ex.getMessage());
     }
@@ -517,23 +532,18 @@ public class ColumnVectorTest extends CudfTestBase {
 
   @Test
   void testTransformColumnsReleasesDeviceMemory() {
-    String udf = "__device__ inline int f(int* out, int a, int b) {" +
-        "if (b == 0) { return 2; }" +
-        "*out = a / b;" +
-        "return 0;" +
-        "}";
     try (ColumnVector a = ColumnVector.fromInts(10, 20, 30);
          ColumnVector b = ColumnVector.fromInts(1, 2, 3);
          ColumnVector zero = ColumnVector.fromInts(1, 0, 3)) {
       // The first call compiles the kernel; only the following calls are measured.
-      transformColumns(udf, false, new ColumnView[]{a, b}, new TransformOutput(DType.INT32))
-          .close();
+      transformColumns("checked_divide", false, new ColumnView[]{a, b},
+          new TransformOutput(DType.INT32)).close();
       long before = Rmm.getTotalBytesAllocated();
       for (int i = 0; i < 10; i++) {
-        transformColumns(udf, false, new ColumnView[]{a, b}, new TransformOutput(DType.INT32))
-            .close();
+        transformColumns("checked_divide", false, new ColumnView[]{a, b},
+            new TransformOutput(DType.INT32)).close();
         assertThrows(CudfException.class, () ->
-            transformColumns(udf, false, new ColumnView[]{a, zero},
+            transformColumns("checked_divide", false, new ColumnView[]{a, zero},
                 new TransformOutput(DType.INT32)).close());
       }
       assertEquals(before, Rmm.getTotalBytesAllocated());
@@ -541,28 +551,60 @@ public class ColumnVectorTest extends CudfTestBase {
   }
 
   @Test
+  void testTransformColumnsRejectsNullUnawarePreserveWithAllValidString() {
+    TransformOutput preserve = new TransformOutput(DType.INT32, OutputNullability.PRESERVE);
+    TransformOutput allValidString =
+        new TransformOutput(DType.STRING, OutputNullability.ALL_VALID);
+    try (ColumnVector a = ColumnVector.fromBoxedInts(1, null, 3)) {
+      IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () ->
+          transformColumns("sum_half_positive_sign", false, new ColumnView[]{a, a},
+              preserve, allValidString));
+      assertEquals("A UDF that is not null-aware cannot have both a PRESERVE output and an "
+          + "ALL_VALID STRING output", ex.getMessage());
+      // Rejected whatever the output order, and also when the inputs have no nulls.
+      try (ColumnVector noNulls = ColumnVector.fromInts(1, 2, 3)) {
+        assertThrows(IllegalArgumentException.class, () ->
+            transformColumns("sum_half_positive_sign", false, new ColumnView[]{noNulls, noNulls},
+                allValidString, preserve));
+      }
+    }
+  }
+
+  @Test
   void testTransformColumnsRejectsInvalidArguments() {
-    String udf = "__device__ inline void f(int* out, int a, int b) { *out = a + b; }";
     TransformOutput int32 = new TransformOutput(DType.INT32);
     try (ColumnVector a = ColumnVector.fromInts(1, 2, 3);
          ColumnVector shorter = ColumnVector.fromInts(1, 2);
          ColumnVector list = ColumnVector.fromLists(
              new ListType(true, new BasicType(true, DType.INT32)),
              Arrays.asList(1, 2), Arrays.asList(3), Arrays.asList(4))) {
-      assertThrows(IllegalArgumentException.class, () ->
-          transformColumns(udf, false, new ColumnView[0], int32));
-      assertThrows(IllegalArgumentException.class, () ->
-          transformColumns(udf, false, new ColumnView[]{a, a}));
       IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () ->
-          new TransformOutput(DType.LIST));
+          transformColumns("add", false, new ColumnView[0], int32));
+      assertEquals("At least one column is required", ex.getMessage());
+      ex = assertThrows(IllegalArgumentException.class, () ->
+          transformColumns("add", false, new ColumnView[]{a, a}));
+      assertEquals("At least one output is required", ex.getMessage());
+      ex = assertThrows(IllegalArgumentException.class, () ->
+          transformColumns("add", false, new ColumnView[]{a, shorter}, int32));
+      assertEquals("Column 1 has 2 rows, but column 0 has 3", ex.getMessage());
+      ex = assertThrows(IllegalArgumentException.class, () -> new TransformOutput(DType.LIST));
       assertEquals("transform only supports fixed-width and STRING output types, got LIST",
           ex.getMessage());
+      assertThrows(NullPointerException.class, () ->
+          transformColumns("add", false, new ColumnView[]{a, null}, int32));
+      assertThrows(NullPointerException.class, () ->
+          ColumnView.transform(new ColumnView[]{a, a}, null, int32));
+      assertThrows(NullPointerException.class, () ->
+          transformColumns("add", false, new ColumnView[]{a, a}, int32, null));
       // Checked by libcudf.
       assertThrows(CudfException.class, () ->
-          transformColumns(udf, false, new ColumnView[]{a, shorter}, int32).close());
-      assertThrows(CudfException.class, () ->
-          transformColumns(udf, false, new ColumnView[]{a, list}, int32).close());
+          transformColumns("add", false, new ColumnView[]{a, list}, int32).close());
     }
+    ColumnVector closed = ColumnVector.fromInts(1, 2, 3);
+    closed.close();
+    IllegalStateException ex = assertThrows(IllegalStateException.class, () ->
+        transformColumns("add", false, new ColumnView[]{closed}, new TransformOutput(DType.INT32)));
+    assertEquals("Column 0 is closed", ex.getMessage());
   }
 
   @Test

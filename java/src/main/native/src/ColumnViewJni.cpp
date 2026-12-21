@@ -131,6 +131,38 @@ cudf::datetime::rounding_frequency as_rounding_freq(jint freq)
   }
 }
 
+/**
+ * @brief The compiled modules of a Java TransformUDF, copied from the JVM, and the fragments that
+ * view them. The fragments are valid while this object is alive.
+ */
+struct udf_fragments {
+  std::vector<std::vector<uint8_t>> modules;
+  std::vector<cudf::lto_fragment> fragments;
+};
+
+udf_fragments read_udf_fragments(JNIEnv* env, jobjectArray j_fragments, jintArray j_binary_types)
+{
+  cudf::jni::native_jobjectArray<jbyteArray> n_modules(env, j_fragments);
+  cudf::jni::native_jintArray binary_types(env, j_binary_types);
+  CUDF_EXPECTS(n_modules.size() > 0 && n_modules.size() == binary_types.size(),
+               "A UDF requires a binary type for each compiled module",
+               std::invalid_argument);
+  udf_fragments result;
+  result.modules.reserve(n_modules.size());
+  result.fragments.reserve(n_modules.size());
+  for (int i = 0; i < n_modules.size(); ++i) {
+    auto const module_array = n_modules[i];
+    {
+      cudf::jni::native_jbyteArray n_module(env, module_array);
+      result.modules.push_back(n_module.to_vector<uint8_t>());
+    }
+    env->DeleteLocalRef(module_array);
+    result.fragments.push_back(
+      {static_cast<cudf::lto_binary_type>(binary_types[i]), result.modules.back()});
+  }
+  return result;
+}
+
 }  // anonymous namespace
 
 extern "C" {
@@ -1571,23 +1603,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_transform(JNIEnv* env,
     cudf::jni::auto_set_device(env);
     cudf::column_view* column = reinterpret_cast<cudf::column_view*>(handle);
     cudf::jni::native_jstring n_j_symbol(env, j_symbol);
-    std::string n_symbol = n_j_symbol;
-    cudf::jni::native_jobjectArray<jbyteArray> n_modules(env, j_fragments);
-    cudf::jni::native_jintArray binary_types(env, j_binary_types);
-    CUDF_EXPECTS(n_modules.size() > 0 && n_modules.size() == binary_types.size(),
-                 "A UDF requires a binary type for each compiled module",
-                 std::invalid_argument);
-    std::vector<std::vector<uint8_t>> modules;
-    std::vector<cudf::lto_fragment> fragments;
-    for (int i = 0; i < n_modules.size(); ++i) {
-      auto const module_array = n_modules[i];
-      {
-        cudf::jni::native_jbyteArray n_module(env, module_array);
-        modules.push_back(n_module.to_vector<uint8_t>());
-      }
-      env->DeleteLocalRef(module_array);
-      fragments.push_back({static_cast<cudf::lto_binary_type>(binary_types[i]), modules.back()});
-    }
+    std::string n_symbol   = n_j_symbol;
+    auto const udf_modules = read_udf_fragments(env, j_fragments, j_binary_types);
     std::vector<cudf::transform_input> inputs;
     if (j_indexed) { inputs.emplace_back(cudf::row_index{}); }
     // An empty buffer can have a null address and must still be passed to the UDF.
@@ -1602,61 +1619,67 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_transform(JNIEnv* env,
       string_offsets.push_back(std::make_unique<cudf::column>(cudf::column_view{
         offsets.type(), offsets.size(), offsets.head(), nullptr, 0, offsets.offset()}));
     }
+    auto const udf = cudf::transform_udf{
+      n_symbol, udf_modules.fragments, j_null_aware ? cudf::null_aware::YES : cudf::null_aware::NO};
     return release_as_jlong(std::move(
-      cudf::transform(
-        cudf::transform_udf{
-          n_symbol, fragments, j_null_aware ? cudf::null_aware::YES : cudf::null_aware::NO},
-        inputs,
-        std::array{cudf::transform_output{cudf::jni::make_data_type(j_dtype, j_scale),
-                                          cudf::output_nullability::PRESERVE}},
-        std::move(string_offsets),
-        std::nullopt)
+      cudf::transform(udf,
+                      inputs,
+                      std::array{cudf::transform_output{cudf::jni::make_data_type(j_dtype, j_scale),
+                                                        cudf::output_nullability::PRESERVE}},
+                      std::move(string_offsets),
+                      std::nullopt)
         ->release()
         .front()));
   }
   JNI_CATCH(env, 0);
 }
 
+// transformColumns casts ai.rapids.cudf.OutputNullability.nativeId directly to
+// cudf::output_nullability.
+static_assert(static_cast<int32_t>(cudf::output_nullability::PRESERVE) == 0 &&
+                static_cast<int32_t>(cudf::output_nullability::ALL_VALID) == 1,
+              "cudf::output_nullability values must match ai.rapids.cudf.OutputNullability");
+
 JNIEXPORT jlongArray JNICALL
 Java_ai_rapids_cudf_ColumnView_transformColumns(JNIEnv* env,
                                                 jclass,
                                                 jlongArray j_input_handles,
-                                                jstring j_udf,
-                                                jboolean j_is_ptx,
-                                                jboolean j_is_null_aware,
+                                                jstring j_symbol,
+                                                jobjectArray j_fragments,
+                                                jintArray j_binary_types,
+                                                jboolean j_null_aware,
+                                                jboolean j_indexed,
                                                 jintArray j_output_type_ids,
                                                 jintArray j_output_scales,
                                                 jintArray j_output_nullabilities)
 {
-  JNI_NULL_CHECK(env, j_udf, "udf is null", nullptr);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
+    cudf::jni::native_jstring n_j_symbol(env, j_symbol);
+    std::string n_symbol   = n_j_symbol;
+    auto const udf_modules = read_udf_fragments(env, j_fragments, j_binary_types);
     cudf::jni::native_jpointerArray<cudf::column_view> n_inputs(env, j_input_handles);
     cudf::jni::native_jintArray n_type_ids(env, j_output_type_ids);
     cudf::jni::native_jintArray n_scales(env, j_output_scales);
     cudf::jni::native_jintArray n_nullabilities(env, j_output_nullabilities);
-    cudf::jni::native_jstring n_j_udf(env, j_udf);
-    std::string n_udf = n_j_udf;
 
-    auto const input_views = n_inputs.get_dereferenced();
-    std::vector<cudf::transform_input> inputs(input_views.begin(), input_views.end());
+    std::vector<cudf::transform_input> inputs;
+    inputs.reserve(n_inputs.size() + 1);
+    if (j_indexed) { inputs.emplace_back(cudf::row_index{}); }
+    for (auto const& view : n_inputs.get_dereferenced()) {
+      inputs.emplace_back(view);
+    }
     std::vector<cudf::transform_output> outputs;
     outputs.reserve(n_type_ids.size());
     for (int i = 0; i < n_type_ids.size(); i++) {
       outputs.push_back({cudf::jni::make_data_type(n_type_ids[i], n_scales[i]),
                          static_cast<cudf::output_nullability>(n_nullabilities[i])});
     }
+    auto const udf = cudf::transform_udf{
+      n_symbol, udf_modules.fragments, j_null_aware ? cudf::null_aware::YES : cudf::null_aware::NO};
     return cudf::jni::convert_table_for_return(
-      env,
-      cudf::transform(n_udf,
-                      j_is_ptx ? cudf::udf_source_type::PTX : cudf::udf_source_type::CUDA,
-                      j_is_null_aware ? cudf::null_aware::YES : cudf::null_aware::NO,
-                      std::nullopt,
-                      inputs,
-                      outputs,
-                      {},
-                      std::nullopt));
+      env, cudf::transform(udf, inputs, outputs, {}, std::nullopt));
   }
   JNI_CATCH(env, nullptr);
 }

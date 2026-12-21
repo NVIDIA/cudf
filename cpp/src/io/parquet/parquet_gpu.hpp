@@ -361,7 +361,8 @@ enum class nz_map_kind : uint8_t {
 /**
  * @brief Per-page nz map scratch
  *
- * Contains a valid-rank map computed from the definition levels for later decode kernels to use
+ * Contains a valid-rank map computed from the definition levels and, on a list page, the repetition
+ * levels, for later decode kernels to use
  *
  * Reached through a pointer on `PageInfo`, like `PageNestingInfo`, rather than copied into a
  * per-kernel shared-memory struct: the map is indexed by rank straight out of global memory.
@@ -379,7 +380,8 @@ struct page_nz_map {
   int32_t* level_null_counts{};
   // Negative until the producer runs; the page's valid count afterwards.
   int32_t nz_count{not_yet_produced};
-  // A list page's leaf value count, nulls included, which the offsets and the null fill need.
+  // The number of leaf values a list page contributes, nulls included. The consumers set the leaf
+  // depth's `value_count` from it.
   int32_t leaf_value_count{};
 };
 
@@ -1278,7 +1280,7 @@ void preprocess_levels(cudf::detail::hostdevice_span<PageInfo> pages,
                        cuda::stream_ref stream);
 
 /**
- * @brief Launches the kernels that compute the flat and struct nz maps
+ * @brief Launches the kernels that compute the flat, struct and list nz maps
  *
  * Runs once per output chunk, before the decode kernels, over the pages `classify_nz_map_kind`
  * selected a consumer for. Writes `page_nz_map::nz_idx` / `nz_count` and the leaf column's null

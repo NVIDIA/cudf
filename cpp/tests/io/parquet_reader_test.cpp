@@ -835,7 +835,8 @@ TEST_F(ParquetReaderTest, NzMapListMatchesLevelDecoder)
   auto const l4 = make_list(
     l4_offsets, l4_shape, struct_col{{l4_plain, l4_ints, l4_dba}, nulls_at(10, 3)}.release());
 
-  // 5: struct<list<int>>. The struct's null rows are the list's.
+  // 5: struct<list<int>>. The list is null on the struct's null rows, so those rows hold no list
+  // values.
   list_shape const s5_list_shape{5, 29, 5};
   auto const s5_list_offsets = list_offsets(num_rows, s5_list_shape);
   std::vector<std::unique_ptr<cudf::column>> s5_children;
@@ -847,7 +848,8 @@ TEST_F(ParquetReaderTest, NzMapListMatchesLevelDecoder)
   struct_col s5{std::move(s5_children), std::vector<bool>(s5_valid, s5_valid + num_rows)};
 
   // 6: a required list of required values, with no empty lists, so `maybe_has_nulls`
-  // short-circuits and the map is the identity.
+  // short-circuits and the map is the identity. `null_rem` is `num_rows`, past the last row, so the
+  // list is never null.
   list_shape const l6_shape{4, num_rows + 1, num_rows, 1};
   auto const l6_offsets = list_offsets(num_rows, l6_shape);
   auto const l6 =
@@ -909,8 +911,8 @@ TEST_F(ParquetReaderTest, NzMapListMatchesLevelDecoder)
   }
   deep_md->set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
 
-  // A chunked read of a list of DELTA_BYTE_ARRAY strings on the level-decoding kernel pads the
-  // last string of a chunk with trailing bytes, so that arm leaves those columns out.
+  // With the map off, the chunked reads leave out columns 2 and 4. The level-decoding kernel pads
+  // the last DELTA_BYTE_ARRAY string of a chunk in a list with trailing bytes.
   // TODO: Compare every column once that is fixed (https://github.com/NVIDIA/cudf/issues/25707).
   std::vector<cudf::size_type> const level_decoder_chunked_cols{0, 1, 3, 5, 6, 7, 8, 9};
 
@@ -977,6 +979,8 @@ TEST_F(ParquetReaderTest, NzMapListMatchesLevelDecoder)
         } else {
           CUDF_TEST_EXPECT_TABLES_EQUIVALENT(lhs.select(level_decoder_chunked_cols),
                                              rhs.select(level_decoder_chunked_cols));
+          EXPECT_TRUE(cudf::tables_equal(lhs.select(level_decoder_chunked_cols),
+                                         rhs.select(level_decoder_chunked_cols)));
         }
       };
       expect_chunked_equal(
@@ -1004,10 +1008,10 @@ TEST_F(ParquetReaderTest, NzMapListMatchesLevelDecoder)
 
 TEST_F(ParquetReaderTest, NzMapListRowSpansPages)
 {
-  // Reads list rows that span V1 pages, with the nz map off and on. Each file's pages hold 11, 24
-  // and 23 levels, so row 1 starts in the first page, fills the second, which starts no row, and
-  // ends in the third. The libcudf writer starts every page at a row, so the files are built by
-  // hand, one list column per DELTA encoding.
+  // Reads list rows that span V1 pages, with the nz map off and on. Each file has three pages of
+  // 11, 24 and 23 levels. Row 1 starts in the first page and ends in the third. The second page
+  // holds only row 1's values. The libcudf writer starts every page at a row, so the files are
+  // built by hand, one list column per DELTA encoding.
   namespace pq = cudf::io::parquet;
   // Rows hold 3, 48, 3, null, 2 and 0 values. Leaf k is null where k % 5 == 0.
   std::vector<std::optional<int>> const list_sizes{3, 48, 3, std::nullopt, 2, 0};

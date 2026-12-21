@@ -145,7 +145,8 @@ void bench_read_encoding(nvbench::state& state,
     // With a `struct_depth` axis, each column is a struct of `d_types` leaves.
     auto const struct_depth =
       static_cast<cudf::size_type>(state.get_int64_or_default("struct_depth", 0));
-    // With a `list_depth` axis, each column is a list of the column's `d_types` leaf.
+    // With a `list_depth` axis, each column is a list of `d_types.front()` values nested
+    // `list_depth` deep.
     auto const list_depth =
       static_cast<cudf::size_type>(state.get_int64_or_default("list_depth", 0));
     auto const leaf_types = cycle_dtypes(struct_depth > 0 ? std::vector{cudf::type_id::STRUCT}

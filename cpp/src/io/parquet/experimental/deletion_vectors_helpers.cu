@@ -67,8 +67,6 @@ std::unique_ptr<cudf::column> compute_row_index_column(
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
-  auto const num_row_groups = static_cast<size_type>(row_group_num_rows.size());
-
   if (row_group_offsets.empty()) {
     auto row_indices =
       cuda::device_buffer<size_t>(stream, mr.get_output_mr(), num_rows, cuda::no_init);
@@ -86,7 +84,7 @@ std::unique_ptr<cudf::column> compute_row_index_column(
   }
 
   auto row_group_span_offsets =
-    cudf::detail::make_host_vector<size_type>(num_row_groups + 1, stream);
+    cudf::detail::make_host_vector<size_type>(row_group_num_rows.size() + 1, stream);
   row_group_span_offsets[0] = 0;
   std::inclusive_scan(
     row_group_num_rows.begin(), row_group_num_rows.end(), row_group_span_offsets.begin() + 1);
@@ -94,6 +92,7 @@ std::unique_ptr<cudf::column> compute_row_index_column(
   CUDF_EXPECTS(row_group_span_offsets.back() == num_rows,
                "Encountered a mismatch in the number of rows in the row index column and the "
                "number of rows in the row group(s)");
+  if (num_rows == 0) { return cudf::make_empty_column(cudf::type_id::UINT64); }
 
   auto row_indices =
     cuda::device_buffer<size_t>(stream, mr.get_output_mr(), num_rows, cuda::no_init);
@@ -113,11 +112,17 @@ std::unique_ptr<cudf::column> compute_row_index_column(
   auto in_iter =
     cuda::make_zip_iterator(d_row_group_offsets.begin(), cuda::counting_iterator<size_type>(0));
   auto out_iter = cuda::make_zip_iterator(row_indices_iter, row_group_keys.begin());
-  thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
-                  in_iter,
-                  in_iter + num_row_groups,
-                  d_row_group_span_offsets.begin(),
-                  out_iter);
+
+  // Empty row groups share the next span offset or point past the last row.
+  thrust::scatter_if(
+    cudf::detail::exec_policy_nosync(stream, mr),
+    in_iter,
+    in_iter + row_group_num_rows.size(),
+    d_row_group_span_offsets.begin(),
+    cuda::counting_iterator<size_type>(0),
+    out_iter,
+    cuda::proclaim_return_type<bool>([spans = d_row_group_span_offsets.data()] __device__(
+                                       size_type i) { return spans[i + 1] > spans[i]; }));
 
   thrust::inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                          row_group_keys.begin(),

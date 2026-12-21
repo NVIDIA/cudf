@@ -4,6 +4,7 @@
  */
 
 #include "hybrid_scan_common.hpp"
+#include "hybrid_scan_composer.hpp"
 #include "tests/io/parquet_common.hpp"
 
 #include <cudf_test/base_fixture.hpp>
@@ -718,6 +719,71 @@ TEST_F(HybridScanFiltersTest, FilterColumnSelection)
                 .build();
     test_filter_column_selection(options);
   }
+
+  // Pandas index columns are selected with the filter columns only
+  {
+    auto col0 = cudf::test::fixed_width_column_wrapper<T>{1};
+    auto col1 = cudf::test::fixed_width_column_wrapper<T>{2};
+    auto col2 = cudf::test::fixed_width_column_wrapper<T>{3};
+    std::vector<char> buffer;
+    cudf::io::write_parquet(cudf::io::parquet_writer_options::builder(
+                              cudf::io::sink_info{&buffer}, cudf::table_view{{col0, col1, col2}})
+                              .key_value_metadata({{{"pandas", R"("index_columns": ["_col1"])"}}})
+                              .build());
+
+    auto col_name = cudf::ast::column_name_reference("_col0");
+    auto filter_expression =
+      cudf::ast::operation(cudf::ast::ast_operator::LESS, col_name, literal1);
+    auto const options = cudf::io::parquet_reader_options::builder()
+                           .filter(filter_expression)
+                           .column_names({"_col1", "_col2"})
+                           .build();
+    auto const footer = cudf::io::parquet::fetch_footer_to_host(
+      *cudf::io::datasource::create(cudf::host_span<std::byte const>(
+        reinterpret_cast<std::byte const*>(buffer.data()), buffer.size())));
+    auto const reader =
+      std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(*footer, options);
+    auto const row_groups = reader->all_row_groups(options);
+    EXPECT_EQ(reader->filter_column_chunks_byte_ranges(row_groups, options).size(), 2);
+    EXPECT_EQ(reader->payload_column_chunks_byte_ranges(row_groups, options).size(), 1);
+  }
+}
+
+TEST_F(HybridScanFiltersTest, CaseInsensitiveFilterByColumnIndex)
+{
+  auto col0        = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3, 4, 5};
+  auto col1        = cudf::test::strings_column_wrapper{"v", "w", "x", "y", "z"};
+  auto const table = cudf::table_view{{col0, col1}};
+
+  std::vector<char> buffer;
+  cudf::io::table_input_metadata metadata(table);
+  metadata.column_metadata[0].set_name("a");
+  metadata.column_metadata[1].set_name("A");
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, table)
+      .metadata(std::move(metadata))
+      .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
+      .build());
+
+  // Filter on column 1 (`A`) by index
+  auto literal_value = cudf::string_scalar("y");
+  auto literal       = cudf::ast::literal(literal_value);
+  auto col_ref       = cudf::ast::column_reference(1);
+  auto filter        = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, literal);
+
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  auto datasource   = cudf::io::datasource::create(cudf::host_span<std::byte const>(
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()));
+
+  auto const predicate = cudf::test::fixed_width_column_wrapper<bool>{0, 0, 0, 1, 0}.release();
+  auto const expected  = cudf::apply_retention_mask(table, predicate->view());
+
+  // `A` is the filter column and `a` the payload column
+  auto const [filter_table, payload_table] =
+    hybrid_scan(*datasource, filter, {}, false, false, stream, mr);
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(filter_table->view(), expected->select({1}));
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(payload_table->view(), expected->select({0}));
 }
 
 template <typename T>

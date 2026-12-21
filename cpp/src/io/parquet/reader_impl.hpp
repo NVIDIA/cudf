@@ -574,7 +574,15 @@ class reader_impl {
    * @return Names of columns to be read from the file if specified, `nullopt` otherwise
    */
   [[nodiscard]] std::optional<std::vector<std::string>> get_column_projection(
-    parquet_reader_options const& options) const;
+    parquet_reader_options const& options);
+
+  /**
+   * @brief Returns the column path resolver for the schema, building it if needed
+   *
+   * @param case_sensitive_names Whether column names are matched case-sensitively
+   * @return The column path resolver
+   */
+  [[nodiscard]] column_path_resolver const& get_column_path_resolver(bool case_sensitive_names);
 
   cuda::stream_ref _stream;
   cudf::memory_resources _mr;
@@ -606,7 +614,10 @@ class reader_impl {
   } _options;
 
   // Converts the input filter to AST output filter.
-  parquet_filter_normalizer _expr_conv{std::nullopt, table_metadata{}, true};
+  parquet_filter_normalizer _expr_conv{};
+
+  // Resolves column names to the column paths in the schema
+  std::optional<column_path_resolver> _column_path_resolver;
 
   std::vector<std::unique_ptr<datasource>> _sources;
   std::shared_ptr<aggregate_reader_metadata> _metadata;

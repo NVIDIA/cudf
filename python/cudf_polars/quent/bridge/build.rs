@@ -6,11 +6,10 @@ use std::path::{Path, PathBuf};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     quent_build_info::emit_source();
 
-    let quent = quent_build_info::quent();
-    println!(
-        "cargo:rustc-env=CUDF_POLARS_QUENT_REVISION={}",
-        quent.commit.unwrap_or(quent.version)
-    );
+    let quent_revision = quent_build_info::quent()
+        .commit
+        .expect("quent-build-info did not capture a git commit for the quent dependency");
+    println!("cargo:rustc-env=CUDF_POLARS_QUENT_REVISION={quent_revision}");
 
     let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../model.yaml");
     println!("cargo:rerun-if-changed={}", model.display());

@@ -3218,23 +3218,30 @@ TEST_F(OrcWriterTest, NoNullsAsNonNullable)
 
 TEST_F(OrcWriterTest, SlicedStringColumn)
 {
-  std::vector<char const*> strings{"a", "bc", "def", "longer", "strings", "at the end"};
-  str_col col(strings.begin(), strings.end());
-  table_view expected({col});
-
-  // Slice the table to include the longer strings
-  auto expected_slice = cudf::slice(expected, {2, 6});
-
-  auto filepath = temp_env->get_temp_filepath("SlicedTable.orc");
-  cudf::io::orc_writer_options out_opts =
-    cudf::io::orc_writer_options::builder(cudf::io::sink_info{filepath}, expected_slice);
-  cudf::io::write_orc(out_opts);
-
-  cudf::io::orc_reader_options in_opts =
-    cudf::io::orc_reader_options::builder(cudf::io::source_info{filepath});
-  auto result = cudf::io::read_orc(in_opts);
-
-  CUDF_TEST_EXPECT_TABLES_EQUAL(expected_slice, result.tbl->view());
+  for (bool const repetitive : {false, true}) {
+    std::vector<std::string> values;
+    std::vector<uint8_t> valid;
+    for (int i = 0; i < 4096; ++i) {
+      auto const row    = repetitive ? i % 43 : i;
+      auto const length = (row * 13) % 513;
+      std::string value = std::to_string(row);
+      value.resize(length, static_cast<char>('a' + row % 26));
+      values.push_back(value);
+      valid.push_back(i % 13 != 0);
+    }
+    str_col column(values.begin(), values.end(), valid.begin());
+    cudf::column_view const view = column;
+    auto const expected          = cudf::slice(table_view({view}), {2, view.size() - 1}).front();
+    for (auto const compression :
+         {cudf::io::compression_type::NONE, cudf::io::compression_type::SNAPPY}) {
+      auto const file = temp_env->get_temp_filepath("SlicedTable.orc");
+      cudf::io::write_orc(cudf::io::orc_writer_options::builder(cudf::io::sink_info{file}, expected)
+                            .compression(compression));
+      auto const output =
+        cudf::io::read_orc(cudf::io::orc_reader_options::builder(cudf::io::source_info{file}));
+      CUDF_TEST_EXPECT_TABLES_EQUAL(expected, output.tbl->view());
+    }
+  }
 }
 
 TEST_F(OrcWriterTest, EmptyChildStringColumn)

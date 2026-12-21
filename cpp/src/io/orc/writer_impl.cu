@@ -402,10 +402,7 @@ intermediate_statistics::intermediate_statistics(orc_table_view const& table,
                                                  cudf::memory_resources mr)
   : stripe_stat_chunks(stream, mr.get_temporary_mr(), 0, cuda::no_init)
 {
-  std::transform(
-    table.columns.begin(), table.columns.end(), std::back_inserter(col_types), [](auto const& col) {
-      return col.type();
-    });
+  std::ranges::transform(table.columns, std::back_inserter(col_types), &orc_column_view::type);
 }
 
 void persisted_statistics::persist(uint64_t num_table_rows,
@@ -508,10 +505,7 @@ file_segmentation calculate_segmentation(host_span<orc_column_view const> column
       });
 
     auto const rowgroup_rows_max =
-      std::max_element(rowgroup_bounds[rg_idx].begin(),
-                       rowgroup_bounds[rg_idx].end(),
-                       [](auto& l, auto& r) { return l.size() < r.size(); })
-        ->size();
+      std::ranges::max(rowgroup_bounds[rg_idx], {}, &rowgroup_rows::size).size();
     // Check if adding the current rowgroup to the stripe will make the stripe too large or long
     if ((rg_idx > stripe_start) && (stripe_bytes + rowgroup_total_bytes > max_stripe_size.bytes ||
                                     stripe_rows + rowgroup_rows_max > max_stripe_size.rows)) {
@@ -612,15 +606,17 @@ orc_streams create_streams(host_span<orc_column_view> columns,
       }
     }();
 
-    auto RLE_column_size = [&](TypeKind type_kind) {
+    auto column_size = [&](auto rowgroup_size) {
       return std::accumulate(
         cuda::counting_iterator<size_t>{0},
         cuda::counting_iterator{segmentation.num_rowgroups()},
         0ul,
         [&](auto data_size, auto rg_idx) {
-          return data_size +
-                 rle_stream_size(type_kind, segmentation.rowgroups[rg_idx][column.index()].size());
+          return data_size + rowgroup_size(segmentation.rowgroups[rg_idx][column.index()].size());
         });
+    };
+    auto RLE_column_size = [&](TypeKind type_kind) {
+      return column_size([&](auto num_rows) { return rle_stream_size(type_kind, num_rows); });
     };
 
     auto const kind = column.orc_kind();
@@ -708,8 +704,12 @@ orc_streams create_streams(host_span<orc_column_view> columns,
         // varint values (NO RLE)
         // data_stream_size = decimal_column_sizes.at(column.index());
         add_stream(CI_DATA, DATA, TypeKind::DECIMAL, decimal_column_sizes.at(column.index()));
-        // scale stream TODO: compute exact size since all elems are equal
-        add_RLE_stream(CI_DATA2, SECONDARY, TypeKind::INT);
+        // All scales are equal, so the encoder writes each batch of up to `encode_block_size` rows
+        // as a single run of at most a two-byte header and two varints
+        add_stream(CI_DATA2, SECONDARY, TypeKind::INT, column_size([](auto num_rows) {
+                     return cuda::ceil_div(num_rows, encode_block_size) *
+                            (2 + 2 * max_varint_size<uint32_t>());
+                   }));
         column.set_orc_encoding(DIRECT_V2);
         break;
       case TypeKind::LIST:
@@ -1138,29 +1138,29 @@ std::pair<encoded_data, std::vector<extent_info>> encode_columns(
     std::move(extent_storage)};
 }
 
-// TODO: remove StripeInformation from this function and return strm_desc instead
 /**
- * @brief Returns stripe information after compacting columns' individual data
- * chunks into contiguous data streams.
+ * @brief Compacts columns' individual data chunks into contiguous data streams.
  *
  * @param[in] num_index_streams Total number of index streams
  * @param[in] segmentation stripe and rowgroup ranges
  * @param[in] extents Extent descriptions [stripe][data_stream]; extents marked transient are held
  * in `enc_data->transient_buffer` and must all be gathered
  * @param[in,out] enc_data ORC per-chunk streams of encoded data
- * @param[in,out] strm_desc List of stream descriptors [stripe][data_stream]
  * @param[in] stream CUDA stream used for device memory operations and kernel launches
- * @return The stripes' information
+ * @return Stream descriptors [stripe][data_stream]
  */
-std::vector<StripeInformation> gather_stripes(size_t num_index_streams,
-                                              file_segmentation const& segmentation,
-                                              host_2dspan<extent_info const> extents,
-                                              encoded_data* enc_data,
-                                              hostdevice_2dvector<stripe_stream>* strm_desc,
-                                              cuda::stream_ref stream,
-                                              cudf::memory_resources mr)
+hostdevice_2dvector<stripe_stream> gather_stripes(size_t num_index_streams,
+                                                  file_segmentation const& segmentation,
+                                                  host_2dspan<extent_info const> extents,
+                                                  encoded_data* enc_data,
+                                                  cuda::stream_ref stream,
+                                                  cudf::memory_resources mr)
 {
-  if (segmentation.num_stripes() == 0) { return {}; }
+  hostdevice_2dvector<stripe_stream> strm_desc(segmentation.num_stripes(),
+                                               extents.size().second - num_index_streams,
+                                               stream,
+                                               mr.as_temporary());
+  if (segmentation.num_stripes() == 0) { return strm_desc; }
 
   auto const num_streams_in_data = enc_data->data[0].size();
 
@@ -1220,7 +1220,6 @@ std::vector<StripeInformation> gather_stripes(size_t num_index_streams,
     stream, mr.get_temporary_mr(), std::max<size_t>(gather_total, 1), cuda::no_init);
 
   // Build strm_desc entries and record gather destination spans.
-  std::vector<StripeInformation> stripes(segmentation.num_stripes());
   for (auto const& stripe : segmentation.stripes) {
     for (size_t col_idx = 0; col_idx < enc_data->streams.size().first; col_idx++) {
       auto const& col_streams = (enc_data->streams)[col_idx];
@@ -1238,7 +1237,7 @@ std::vector<StripeInformation> gather_stripes(size_t num_index_streams,
           extent.view = device_span<uint8_t>{dst_ptr, extent.size};
         }
 
-        auto* ss           = &(*strm_desc)[stripe.id][stream_id - num_index_streams];
+        auto* ss           = &strm_desc[stripe.id][stream_id - num_index_streams];
         ss->data_ptr       = dst_ptr;  // null when not gathered; init_batched_memcpy_kernel skips
         ss->stream_size    = extent.size;
         ss->first_chunk_id = stripe.first;
@@ -1247,16 +1246,11 @@ std::vector<StripeInformation> gather_stripes(size_t num_index_streams,
         ss->stream_type    = k;
       }
     }
-
-    stripes[stripe.id].numberOfRows =
-      stripe.size == 0 ? 0
-                       : segmentation.rowgroups[stripe.first + stripe.size - 1][0].end -
-                           segmentation.rowgroups[stripe.first][0].begin;
   }
 
-  strm_desc->host_to_device_async(stream);
-  compact_orc_data_streams(*strm_desc, enc_data->streams, stream, mr);
-  strm_desc->device_to_host_async(stream);
+  strm_desc.host_to_device_async(stream);
+  compact_orc_data_streams(strm_desc, enc_data->streams, stream, mr);
+  strm_desc.device_to_host_async(stream);
   enc_data->streams.device_to_host(stream);
 
   // Replace data views for gathered (stripe, stream) with the gathered-arena
@@ -1273,7 +1267,7 @@ std::vector<StripeInformation> gather_stripes(size_t num_index_streams,
   enc_data->transient_buffer =
     cuda::device_buffer<uint8_t>{stream, mr.get_temporary_mr(), 0, cuda::no_init};
 
-  return stripes;
+  return strm_desc;
 }
 
 void set_stat_desc_leaf_cols(device_span<orc_column_device_view const> columns,
@@ -2035,10 +2029,7 @@ orc_table_view make_orc_table_view(table_view const& table,
   }
 
   auto type_kinds = cudf::detail::make_empty_host_vector<TypeKind>(orc_columns.size(), stream);
-  std::transform(
-    orc_columns.cbegin(), orc_columns.cend(), std::back_inserter(type_kinds), [](auto& orc_column) {
-      return orc_column.orc_kind();
-    });
+  std::ranges::transform(orc_columns, std::back_inserter(type_kinds), &orc_column_view::orc_kind);
   auto const d_type_kinds =
     cudf::detail::make_device_buffer_async(type_kinds, stream, mr.as_temporary());
 
@@ -2696,16 +2687,20 @@ auto convert_table_to_orc_data(table_view const& input,
 
   // Assemble individual disparate column chunks into contiguous data streams
   size_type const num_index_streams = (orc_table.num_columns() + 1);
-  auto const num_data_streams       = streams.size() - num_index_streams;
-  hostdevice_2dvector<stripe_stream> strm_descs(
-    segmentation.num_stripes(), num_data_streams, stream, mr.as_temporary());
-  auto stripes = gather_stripes(num_index_streams,
-                                segmentation,
-                                host_2dspan<extent_info const>{extents, streams.size()},
-                                &enc_data,
-                                &strm_descs,
-                                stream,
-                                mr);
+  auto strm_descs                   = gather_stripes(num_index_streams,
+                                   segmentation,
+                                   host_2dspan<extent_info const>{extents, streams.size()},
+                                   &enc_data,
+                                   stream,
+                                   mr);
+
+  std::vector<StripeInformation> stripes(segmentation.num_stripes());
+  for (auto const& stripe : segmentation.stripes) {
+    stripes[stripe.id].numberOfRows =
+      stripe.size == 0 ? 0
+                       : segmentation.rowgroups[stripe.first + stripe.size - 1][0].end -
+                           segmentation.rowgroups[stripe.first][0].begin;
+  }
 
   if (num_rows == 0) {
     return std::tuple{std::move(enc_data),

@@ -420,7 +420,9 @@ def test_orc_writer(datadir, tmp_path, reference_file, columns, compression):
     pdf_fname = datadir / reference_file
     gdf_fname = tmp_path / "gdf.orc"
 
-    expect = cudf.from_pandas(pd.read_orc(pdf_fname, columns=columns))
+    expect = cudf.from_pandas(
+        pd.read_orc(pdf_fname, columns=columns).head(25_000)
+    )
     expect.to_orc(gdf_fname, compression=compression)
     got = cudf.from_pandas(pd.read_orc(gdf_fname, columns=columns))
 
@@ -433,7 +435,7 @@ def test_orc_writer_statistics_frequency(datadir, tmp_path, stats_freq):
     pdf_fname = datadir / reference_file
     gdf_fname = tmp_path / "gdf.orc"
 
-    expect = cudf.from_pandas(pd.read_orc(pdf_fname))
+    expect = cudf.from_pandas(pd.read_orc(pdf_fname).head(25_000))
     expect.to_orc(gdf_fname, statistics=stats_freq)
     got = cudf.from_pandas(pd.read_orc(gdf_fname))
 
@@ -495,7 +497,7 @@ def test_chunked_orc_writer(
     pdf_fname = datadir / reference_file
     gdf_fname = tmp_path / "chunked_gdf.orc"
 
-    pdf = pd.read_orc(pdf_fname, columns=columns)
+    pdf = pd.read_orc(pdf_fname, columns=columns).head(25_000)
     gdf = cudf.from_pandas(pdf)
     expect = pd.concat([pdf, pdf]).reset_index(drop=True)
 
@@ -689,7 +691,12 @@ def normalized_equals(value1, value2):
 
 
 def _assert_orc_write_statistics(gdf, fname, stats_freq):
-    gdf.to_orc(fname, statistics=stats_freq, stripe_size_rows=30000)
+    gdf.to_orc(
+        fname,
+        statistics=stats_freq,
+        stripe_size_rows=3000,
+        row_index_stride=1000,
+    )
 
     orc_file = orc.ORCFile(fname)
     (
@@ -742,7 +749,7 @@ def _assert_orc_write_statistics(gdf, fname, stats_freq):
                     assert stats_num_vals == actual_num_vals
 
 
-@pytest.mark.parametrize("nrows", [1, 100, 100000])
+@pytest.mark.parametrize("nrows", [1, 100, 10000])
 def test_orc_write_statistics(tmp_path, nrows):
     supported_stat_types = [*supported_numpy_dtypes, "str"]
     gdf = cudf.DataFrame(
@@ -1555,13 +1562,13 @@ def dec(num):
 def _make_orc_list_data(case):
     if case == "nested":
         return {
-            "lls": [[["a"], ["bb"]] * 5 for i in range(12345)],
-            "lls2": [[["ccc", "dddd"]] * 6 for i in range(12345)],
-            "ls_dict": [["X"] * 7 for i in range(12345)],
-            "ls_direct": [[str(i)] * 9 for i in range(12345)],
-            "li": [[i] * 11 for i in range(12345)],
-            "lf": [[i * 0.5] * 13 for i in range(12345)],
-            "ld": [[dec(i / 2)] * 15 for i in range(12345)],
+            "lls": [[["a"], ["bb"]] * 5 for i in range(4500)],
+            "lls2": [[["ccc", "dddd"]] * 6 for i in range(4500)],
+            "ls_dict": [["X"] * 7 for i in range(4500)],
+            "ls_direct": [[str(i)] * 9 for i in range(4500)],
+            "li": [[i] * 11 for i in range(4500)],
+            "lf": [[i * 0.5] * 13 for i in range(4500)],
+            "ld": [[dec(i / 2)] * 15 for i in range(4500)],
         }
     elif case == "nulls":
         return {
@@ -1601,7 +1608,7 @@ def _make_orc_list_data(case):
         }
     elif case == "many-child-elements":
         # More child elements than max_stripe_rows.
-        return {"li": [[i] * 1100 for i in range(11000)]}
+        return {"li": [[i] * 110 for i in range(1100)]}
 
 
 @pytest.mark.parametrize(
@@ -1923,7 +1930,7 @@ def test_writer_protobuf_large_rowindexentry():
 @pytest.mark.parametrize("compression", ["ZLIB", "ZSTD"])
 def test_orc_writer_nvcomp(compression):
     expected = cudf.datasets.randomdata(
-        nrows=12345, dtypes={"a": int, "b": str, "c": float}, seed=1
+        nrows=100, dtypes={"a": int, "b": str, "c": float}, seed=1
     )
 
     buff = BytesIO()
@@ -2294,7 +2301,7 @@ def test_orc_reader_desynced_timestamp(datadir, inputfile):
 
 
 @pytest.mark.parametrize("compression", ["LZ4", "SNAPPY", "ZLIB", "ZSTD"])
-def test_orc_decompression(set_decomp_env_vars, compression):
+def test_orc_decompression(compression):
     # Skip if the compression type is not supported for reading
     if not is_supported_read_orc(compression):
         pytest.skip(

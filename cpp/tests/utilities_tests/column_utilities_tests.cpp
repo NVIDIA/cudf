@@ -262,6 +262,26 @@ TEST_F(ColumnUtilitiesEquivalenceTest, DistinctMemoryResources)
   harness.expect_no_live_allocations(stream);
 }
 
+TEST_F(ColumnUtilitiesEquivalenceTest, ColumnsEqualWithStreamAndResources)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> lhs({1, 2, 3, 4}, {true, false, true, true});
+  cudf::test::fixed_width_column_wrapper<int32_t> rhs({1, 5, 3, 4}, {true, false, true, true});
+
+  auto harness      = cudf::test::memory_resource_test_harness{};
+  auto const mr     = harness.resources();
+  auto const stream = cudf::test::get_default_stream();
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(lhs, rhs, stream, mr);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(lhs, rhs, stream);
+
+  harness.expect_resource_usage(
+    /*expected_output_bytes=*/0,
+    {cudf::test::output_allocation_expectation::EXACT,
+     cudf::test::temporary_allocation_expectation::SOME},
+    stream);
+  harness.expect_no_live_allocations(stream);
+}
+
 struct ColumnUtilitiesStringsTest : public cudf::test::BaseFixture {};
 
 TEST_F(ColumnUtilitiesStringsTest, StringsToHost)

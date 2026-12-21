@@ -107,13 +107,13 @@
 - Operations incorrectly ordered on different streams without events or explicit dependencies
 
 ### Binary Size & Compile Time
-Flag these only in code the PR adds or changes. Ask for a measured change in library size instead of guessing one from the source.
+Flag these only in code the PR adds or changes. Ask for a measured change in library size instead of guessing one from the source, and never sacrifice compile-time type safety or operator constraints for smaller binaries.
 - Code that includes a heavy `.cuh` header (e.g., `<cudf/detail/gather.cuh>`, sort, hash or reduction implementations) and instantiates its templates again when a precompiled overload in `<cudf/detail/*.hpp>` or an explicitly instantiated function in a `.cu` file already does the job. Exception: a bandwidth-bound path where the precompiled version would need an extra temporary buffer
 - New kernel template parameters for a flag or enum that has the same value for every thread (e.g., column vs scalar operand, sort direction, sorted vs indirect indices). A runtime flag can often replace them and cut the number of instantiations; ask for binary size and runtime numbers
 - Column type independent kernels (e.g., `valid_if` null-mask work) called inside `type_dispatcher` instead of once outside it
 - Aggregations that ignore values (e.g., `COUNT_VALID`, `COUNT_ALL`, `ROW_NUMBER`) instantiated for every input type instead of one fixed type
-- Template code compiled for type or operator combinations that can never run (e.g., rescaling when scales are already checked equal, or pairs rejected by host checks). Constrain that path with `if constexpr` (putting the dead path in `else`) or a `requires` clause so it is not compiled
-- Large per-row functors (e.g., cryptographic hashes) passed to `thrust::for_each`, which inlines the functor twice (full and partial tiles). A simple grid-stride kernel is fine if it measurably shrinks the binary
+- Template code compiled for type or operator combinations that are statically known to never run (e.g., rescaling inside an equal-scale comparator specialization, or type/operator pairs excluded by traits). Constrain that path with `if constexpr` (putting the dead path in `else`) or a `requires` clause so it is not compiled
+- Large per-row functors (e.g., cryptographic hashes) passed to `thrust::for_each`, which inlines the functor twice (full and partial tiles). A simple grid-stride kernel is fine if it measurably shrinks the binary without a measured runtime regression
 
 ### Type Dispatch Patterns
 - New code using `CUDF_ENABLE_IF` or `std::enable_if_t` instead of C++20 concepts and `requires` clauses
@@ -230,7 +230,7 @@ Suggested fix:
 - "Memory Management: Proper cleanup of GPU resources is important..."
 
 **Unsafe or regressive binary-size suggestions** (avoid):
-- Suggesting `cudf::bit_cast` to treat timestamp or duration columns as their integer type to share instantiations. This skips the compile-time checks on which operators those types allow. Likewise, never suggest `reinterpret_cast` on their storage, which breaks strict aliasing
+- Sacrificing compile-time type checking to share instantiations (e.g., suggesting `cudf::bit_cast` to treat timestamp or duration columns as their integer type, which bypasses compile-time checks on allowed operators, or `reinterpret_cast` on their storage, which breaks strict aliasing)
 - Suggesting a null-aware iterator (`nullate::DYNAMIC`, `make_optional_iterator`) for a column with no nulls. CUB can vectorize loads from a raw `T const*` but not through such an iterator
 
 **Subjective style** (ignore):

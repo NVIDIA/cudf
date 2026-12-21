@@ -153,6 +153,16 @@ struct gkprog_device {
                                                  uint8_t const* codepoint_flags) const;
   [[nodiscard]] __device__ glushkov_state_t compute_follow_impl(glushkov_state_t const state) const;
   [[nodiscard]] __device__ glushkov_state_t compute_reach_impl(char32_t const c) const;
+  [[nodiscard]] __device__ match_result rescan_starts(string_view const d_str,
+                                                      string_view::const_iterator itr,
+                                                      int32_t pos,
+                                                      int32_t end_pos,
+                                                      int64_t max_steps,
+                                                      bool& exhausted) const;
+  [[nodiscard]] __device__ match_result cohort_find(string_view const d_str,
+                                                    string_view::const_iterator scan_itr,
+                                                    int32_t scan_pos,
+                                                    match_result const phase1_match) const;
 };
 
 /**
@@ -168,7 +178,11 @@ struct gkprog_device {
  *     greedily until state dies.
  *   Phase 2 (BEGIN_END only): rescan from inject_start_pos, trying each valid
  *     start position with a single-seed NFA until one reaches accept.  The
- *     earliest start that accepts gives the leftmost match.
+ *     earliest start that accepts gives the leftmost match.  This rescan has a
+ *     budget proportional to the scanned region; when a long run of failing
+ *     starts exhausts it, a cohort scan advances one state per start position
+ *     together (bits held by an earlier cohort are removed from later ones),
+ *     which is O(n * live cohorts) rather than O(n^2).
  *   END_ONLY (contains_re, matches_re): phase 1 result is returned directly;
  *     the start position is not needed so phase 2 is skipped.
  *
@@ -365,12 +379,11 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
   // inject_start_pos records the earliest position where seeds were injected
   // since state was last 0.  Phase 2 rescans from there to pinpoint the start.
   //
-  // Phase 2 (BEGIN_END only): rescan from inject_start_pos, trying each valid
-  // start position with a single-seed NFA (mirrors the anchored inner loop).
-  // The first start whose NFA reaches accept gives the leftmost match.
+  // Phase 2 (BEGIN_END only): rescan from inject_start_pos to find the
+  // leftmost start for the match (see below).
   //
-  // Cost: O(n) for phase 1; O(gap + match_length) per match for phase 2.
-  // Each character is processed at most twice overall.
+  // Cost: O(n) for phase 1; O(gap + match_length) per match for phase 2, times
+  // the number of live cohorts when the cohort scan is needed.
 
   glushkov_state_t state = 0;
   match_result cur_match{};
@@ -431,15 +444,49 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
 
   // --- Phase 2: find the earliest match start (BEGIN_END only) ---
   //
-  // Rescan from inject_start_pos.  For each position where first_set
-  // matches, run a single-seed NFA forward.  The first start whose NFA
-  // reaches accept gives the leftmost match with greedy extension.
+  // The leftmost match is the first start, from inject_start_pos, whose single-seed NFA
+  // reaches accept. Running the single-seed NFA from each start in turn is cheapest when an
+  // early start matches, but each failing start can run on until its NFA dies, so a long run
+  // of failing starts costs O(n^2) (e.g. (a+b|c) on a long run of 'a' followed by 'c').
+  // The per-start rescan is therefore tried first with a budget proportional to the scanned
+  // region, and the linear cohort scan below is used when the budget runs out.
 
-  auto rescan_itr = inject_start_itr;
-  for (int32_t s = inject_start_pos; s < cur_match->second; ++s, ++rescan_itr) {
-    char32_t const c      = *rescan_itr;
-    auto const reach      = compute_reach_impl(c);
-    glushkov_state_t seed = first_set & reach;
+  // The successful start's run can extend (greedily) to where phase 1 stopped, so the budget is
+  // based on the length of the region phase 1 scanned rather than on the match end.
+  auto const budget = 2 * static_cast<int64_t>(itr.position() - inject_start_pos) + 32;
+  bool exhausted    = false;
+  auto const quick =
+    rescan_starts(d_str, inject_start_itr, inject_start_pos, cur_match->second, budget, exhausted);
+  if (!exhausted) { return quick ? quick : cur_match; }
+
+  // The per-start rescan ran out of budget: use the linear cohort scan instead.
+  return cohort_find(d_str, inject_start_itr, inject_start_pos, cur_match);
+}
+
+/**
+ * @brief Runs a single-seed NFA from each start position in turn and returns the first match
+ *
+ * @param d_str Input string
+ * @param itr Position of the first start to consider
+ * @param pos Character position of @p itr
+ * @param end_pos Starts at or after this character position are not tried
+ * @param max_steps Stop and set @p exhausted once the failed starts have processed more than
+ *        this many characters in total
+ * @param[out] exhausted Set to true if the search stopped because of @p max_steps
+ * @return The leftmost match or nullopt
+ */
+__device__ __forceinline__ match_result
+gkprog_device::rescan_starts(string_view const d_str,
+                             string_view::const_iterator itr,
+                             int32_t pos,
+                             int32_t end_pos,
+                             int64_t max_steps,
+                             bool& exhausted) const
+{
+  auto const size_bytes = d_str.size_bytes();
+  int64_t steps         = 0;
+  for (int32_t s = pos; s < end_pos; ++s, ++itr) {
+    glushkov_state_t seed = first_set & compute_reach_impl(*itr);
     if (seed == 0) { continue; }
 
     // Check immediate accept (single-position pattern, e.g. `\d`).
@@ -450,10 +497,11 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
     }
 
     // Advance the single-seed NFA forward.
-    auto scan_itr = rescan_itr;
-    ++scan_itr;
-    for (int32_t p = s + 1; scan_itr.byte_offset() < size_bytes; ++p, ++scan_itr) {
-      seed = compute_follow_impl(seed) & compute_reach_impl(*scan_itr);
+    auto run_itr = itr;
+    ++run_itr;
+    int32_t p = s + 1;
+    for (; run_itr.byte_offset() < size_bytes; ++p, ++run_itr) {
+      seed = compute_follow_impl(seed) & compute_reach_impl(*run_itr);
       if (seed == 0) { break; }
       if (seed & accept_mask) {
         greedy_end = p + 1;
@@ -462,10 +510,101 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
     }
 
     if (greedy_end >= 0) { return match_pair{s, greedy_end}; }
-  }
 
-  // Fallback: should not reach here if phase 1 detected a match correctly.
-  return cur_match;
+    // The budget is checked between starts: a single run cannot exceed the row, so the total
+    // stays linear while the inner loop has no extra work.
+    steps += p - s;
+    if (steps > max_steps) {
+      exhausted = true;
+      return {};
+    }
+  }
+  return {};
+}
+
+/**
+ * @brief Finds the leftmost (greedy) match with one NFA state (cohort) per start position
+ *
+ * Scans from @p scan_itr with all cohorts advanced together. The result is the same as
+ * rescan_starts, but the cost is O(n * live cohorts) instead of O(n^2) for a long run of
+ * failing starts.
+ *
+ * A state bit held by an earlier cohort is removed from later cohorts: the future of a bit
+ * depends only on the input, so if the earlier cohort accepts it wins (leftmost start), and if
+ * it fails the bit fails in the later cohort too. The cohorts are therefore disjoint and
+ * non-empty, so there are at most num_states of them, which fits in one cohort per state bit.
+ * Once a cohort accepts, all later cohorts are dropped and no new ones are started, so the
+ * remaining cohorts are earlier ones that may still accept.
+ *
+ * This is only called when the budgeted rescan in find() runs out, so its cohorts are held in
+ * local memory rather than registers (indexing them dynamically keeps them there).
+ *
+ * @param d_str Input string
+ * @param scan_itr Position to start scanning from
+ * @param scan_pos Character position of @p scan_itr
+ * @param phase1_match The match found by phase 1 of find(); its end bounds the starts to try
+ *        and it is returned if no match is found
+ * @return The leftmost match
+ */
+__device__ __forceinline__ match_result
+gkprog_device::cohort_find(string_view const d_str,
+                           string_view::const_iterator scan_itr,
+                           int32_t scan_pos,
+                           match_result const phase1_match) const
+{
+  // The cohorts are disjoint non-empty sets of state bits, so there can be no more than this.
+  constexpr int max_cohorts = sizeof(glushkov_state_t) * 8;
+  cuda::std::array<glushkov_state_t, max_cohorts> cohort_state;
+  cuda::std::array<int32_t, max_cohorts> cohort_start;
+  int num_cohorts = 0;  // in start order; dead cohorts are removed
+
+  auto const size_bytes = d_str.size_bytes();
+  auto itr              = scan_itr;
+  int32_t best_start    = -1;  // start and end of the best match so far
+  int32_t best_end      = -1;
+
+  for (int32_t pos = scan_pos; itr.byte_offset() < size_bytes; ++pos, ++itr) {
+    auto const reach = compute_reach_impl(*itr);
+
+    // advance the cohorts, removing bits held by earlier cohorts and dropping dead cohorts
+    glushkov_state_t held = 0;
+    int live              = 0;
+    for (int i = 0; i < num_cohorts; ++i) {
+      auto const state = compute_follow_impl(cohort_state[i]) & reach & ~held;
+      if (state) {
+        held |= state;
+        cohort_state[live] = state;
+        cohort_start[live] = cohort_start[i];
+        ++live;
+      }
+    }
+    num_cohorts = live;
+
+    // start a cohort at this position until a match is found
+    if (best_start < 0) {
+      auto const seed = first_set & reach & ~held;
+      if (seed) {
+        cohort_state[num_cohorts] = seed;
+        cohort_start[num_cohorts] = pos;
+        ++num_cohorts;
+      }
+    }
+
+    // the earliest accepting cohort becomes the best match; later cohorts can no longer win
+    for (int i = 0; i < num_cohorts; ++i) {
+      if (cohort_state[i] & accept_mask) {
+        best_start      = cohort_start[i];
+        best_end        = pos + 1;
+        cohort_state[i] = priority_kill(cohort_state[i], accept_mask);
+        num_cohorts     = i + 1;
+        break;
+      }
+    }
+
+    // done when the best cohort's greedy extension and every earlier cohort have died
+    if (best_start >= 0 && num_cohorts == 0) { break; }
+  }
+  return best_start >= 0 ? match_pair{best_start, best_end} : phase1_match;
 }
 
 __device__ inline void gkprog_device::store(void* buffer) const

@@ -26,6 +26,9 @@ import ai.rapids.cudf.ast.TableReference;
 import com.google.common.base.Charsets;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.column.statistics.Statistics;
@@ -69,6 +72,7 @@ import static ai.rapids.cudf.Table.removeNullMasksIfNeeded;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -352,6 +356,25 @@ public class TableTest extends CudfTestBase {
       assertEquals(5, t.getRowCount());
       assertEquals(0, t.getNumberOfColumns());
       assertEquals(0, t.getDeviceMemorySize());
+    }
+  }
+
+  /** A zero-column table keeps its row count when written to Arrow IPC. */
+  @Test
+  void testArrowIPCWriteZeroColumnTable() throws IOException {
+    File file = File.createTempFile("zero-columns", ".arrow");
+    file.deleteOnExit();
+    try (Table t = new Table(3);
+         TableWriter writer = Table.writeArrowIPCChunked(ArrowIPCWriterOptions.DEFAULT, file)) {
+      writer.write(t);
+    }
+    try (BufferAllocator allocator = new RootAllocator();
+         FileInputStream in = new FileInputStream(file);
+         ArrowStreamReader reader = new ArrowStreamReader(in, allocator)) {
+      assertTrue(reader.loadNextBatch());
+      assertEquals(0, reader.getVectorSchemaRoot().getFieldVectors().size());
+      assertEquals(3, reader.getVectorSchemaRoot().getRowCount());
+      assertFalse(reader.loadNextBatch());
     }
   }
 

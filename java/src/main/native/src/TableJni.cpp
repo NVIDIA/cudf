@@ -1201,6 +1201,7 @@ cudf::column_view with_string_keyed_empty_dictionaries(
 cudf::table_view with_string_keyed_empty_dictionaries(
   cudf::table_view const& table, std::vector<std::unique_ptr<cudf::column>>& owned)
 {
+  if (std::none_of(table.begin(), table.end(), has_childless_dictionary)) { return table; }
   std::vector<cudf::column_view> columns;
   columns.reserve(table.num_columns());
   std::transform(table.begin(),
@@ -1209,7 +1210,7 @@ cudf::table_view with_string_keyed_empty_dictionaries(
                  [&owned](cudf::column_view const& column) {
                    return with_string_keyed_empty_dictionaries(column, owned);
                  });
-  return cudf::table_view{columns};
+  return cudf::table_view{columns, table.num_rows()};
 }
 
 }  // namespace

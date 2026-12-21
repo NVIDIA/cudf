@@ -108,3 +108,25 @@ def test_dataframe_first_last_valid_index_categorical_nan_and_null(method):
     result = getattr(gdf, method)()
     assert result == expected
     assert type(result) is type(expected)
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        pd.IntervalIndex([np.nan, pd.Interval(0.0, 1.0), np.nan]),
+        pd.CategoricalIndex([None, 7, None]),
+    ],
+)
+@pytest.mark.parametrize("values", [[1, 2, 3], [1, None, 3], [None, 2, None]])
+@pytest.mark.parametrize("method", ["first_valid_index", "last_valid_index"])
+def test_dataframe_first_last_valid_index_missing_label(index, values, method):
+    # The row is selected by its data, so its label can be missing. pandas
+    # returns NaN for a missing interval or categorical label.
+    pdf = pd.DataFrame({"a": values}, index=index, dtype="Int64")
+    gdf = cudf.from_pandas(pdf)
+    result = getattr(gdf, method)()
+    expected = getattr(pdf, method)()
+    if pd.isna(expected):
+        assert isinstance(result, float) and np.isnan(result)
+    else:
+        assert result == expected

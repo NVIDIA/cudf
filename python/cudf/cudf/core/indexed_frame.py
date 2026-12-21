@@ -2288,8 +2288,15 @@ class IndexedFrame(Frame):
             # ``IntervalIndex.__getitem__`` does not support scalar keys yet,
             # so read the interval directly from the index column.
             if isinstance(self.index, cudf.IntervalIndex):
-                return self.index._column.element_indexing(position)
-            return self.index[position]
+                label = self.index._column.element_indexing(position)
+            else:
+                label = self.index[position]
+            if label is pd.NA and isinstance(
+                self.index, (cudf.IntervalIndex, cudf.CategoricalIndex)
+            ):
+                # pandas returns NaN for a missing interval or categorical label.
+                return np.nan
+            return label
 
         # A row is valid if any of its values is not NA.
         is_valid = None

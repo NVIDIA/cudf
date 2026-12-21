@@ -12,8 +12,7 @@ std::unique_ptr<scalar> argmax(column_view const& input,
                                cuda::stream_ref stream,
                                cudf::memory_resources mr)
 {
-  return type_dispatcher(
-    dispatch_type, simple::detail::arg_minmax_dispatcher<aggregation::ARGMAX>{}, input, stream, mr);
+  return arg_minmax(input, dispatch_type, false, nan_semantics::UNORDERED, stream, mr);
 }
 
 }  // namespace cudf::reduction::detail

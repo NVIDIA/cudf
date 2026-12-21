@@ -30,6 +30,7 @@
 #include <rmm/cuda_device.hpp>
 
 #include <cuda/buffer>
+#include <cuda/cmath>
 #include <cuda/stream>
 #include <thrust/sequence.h>
 
@@ -123,8 +124,7 @@ std::pair<std::unique_ptr<cuda::device_buffer<cudf::bitmask_type>>, size_type> g
   // The copy reads copy_size bytes from bit offset bit_index, which can exceed the padded size of
   // the num_rows-bit output.
   auto const source_words = std::max<size_t>(
-    padded_words,
-    cudf::detail::div_rounding_up_safe(static_cast<size_t>(copy_size), sizeof(bitmask_type)));
+    padded_words, cuda::ceil_div(static_cast<size_t>(copy_size), sizeof(bitmask_type)));
   auto mask =
     cuda::device_buffer<bitmask_type>(stream, mr.get_temporary_mr(), source_words, cuda::no_init);
   CUDF_CUDA_TRY(cudf::detail::memcpy_async(mask.data(), bitmap + offset_index, copy_size, stream));
@@ -211,8 +211,7 @@ std::unique_ptr<column> dispatch_copy_from_arrow_host::operator()<bool>(ArrowSch
   auto const copy_size    = cudf::detail::div_rounding_up_safe(num_rows + bit_index, bits_in_byte);
 
   // A slice with a bit offset can need one more source word than its output.
-  auto const source_words =
-    cudf::detail::div_rounding_up_safe(static_cast<size_t>(copy_size), sizeof(bitmask_type));
+  auto const source_words = cuda::ceil_div(static_cast<size_t>(copy_size), sizeof(bitmask_type));
   auto data =
     cuda::device_buffer<bitmask_type>(stream, mr.get_temporary_mr(), source_words, cuda::no_init);
   CUDF_CUDA_TRY(

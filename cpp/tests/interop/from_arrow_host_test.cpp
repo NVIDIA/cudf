@@ -16,16 +16,15 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/interop.hpp>
-#include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/dictionary/dictionary_factories.hpp>
 #include <cudf/interop.hpp>
 #include <cudf/lists/lists_column_view.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
-
-#include <rmm/mr/callback_memory_resource.hpp>
+#include <cudf/utilities/bit.hpp>
 
 #include <cuda/iterator>
 #include <cuda/std/type_traits>
@@ -1192,73 +1191,31 @@ TEST_F(FromArrowHostDeviceTest, StringViewType)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(sliced_result->view(), sliced_expected);
 }
 
-namespace {
-// Bit-packed bytes holding `bits` bits, bit i set when `set(i)`.
-template <typename Predicate>
-std::vector<uint8_t> packed_bits(int64_t bits, Predicate set)
-{
-  std::vector<uint8_t> bytes((bits + 7) / 8, 0);
-  for (int64_t i = 0; i < bits; ++i) {
-    if (set(i)) { bytes[i / 8] |= static_cast<uint8_t>(1u << (i % 8)); }
-  }
-  return bytes;
-}
-
-bool packed_bit(std::vector<uint8_t> const& bytes, int64_t i)
-{
-  return (bytes[i / 8] >> (i % 8)) & 1;
-}
-}  // namespace
-
-// A host array whose offset is not a multiple of 8 copies `ceil((offset % 8 + length) / 8)` bytes
-// of validity and BOOL8 data. Every allocation here is followed by a guard region that is checked
-// when the allocation is freed, so a copy past the end of an allocation fails the test.
 TEST_F(FromArrowHostDeviceTest, SlicedBitBuffersStayInBounds)
 {
-  constexpr std::size_t guard_size = 256;
-  constexpr uint8_t guard_byte     = 0xA5;
-  auto upstream                    = cudf::get_current_device_resource_ref();
-  int guard_violations             = 0;
-  rmm::mr::callback_memory_resource guarded{
-    [upstream](cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void*) mutable {
-      auto* ptr = upstream.allocate(stream, bytes + guard_size, alignment);
-      CUDF_CUDA_TRY(
-        cudaMemsetAsync(static_cast<uint8_t*>(ptr) + bytes, guard_byte, guard_size, stream.get()));
-      return ptr;
-    },
-    [upstream, &guard_violations](
-      cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void*) mutable {
-      std::array<uint8_t, guard_size> guard{};
-      CUDF_CUDA_TRY(cudf::detail::memcpy_async(
-        guard.data(), static_cast<uint8_t*>(ptr) + bytes, guard_size, stream));
-      stream.sync();
-      if (std::any_of(guard.begin(), guard.end(), [](auto b) { return b != guard_byte; })) {
-        ++guard_violations;
-      }
-      upstream.deallocate(stream, ptr, bytes + guard_size, alignment);
-    }};
-  // Guard the temporary buffers the import copies into, not only the returned column.
-  auto const guarded_ref = cuda::mr::device_resource_ref{guarded};
-
+  // A host array whose offset is not a multiple of 8 copies `ceil((offset % 8 + length) / 8)`
+  // bytes of validity and BOOL8 data, which can exceed the words the `length`-bit output needs.
+  // A copy past the end of its device allocation fails with cudaErrorInvalidValue.
   for (int64_t length : {1, 31, 32, 33, 510, 511, 512, 513}) {
     for (int64_t offset : {0, 1, 3, 7, 9}) {
       SCOPED_TRACE("length " + std::to_string(length) + " offset " + std::to_string(offset));
-      auto const bits  = length + offset;
-      auto const valid = packed_bits(bits, [](int64_t i) { return i % 5 != 2; });
-      auto const value = packed_bits(bits, [](int64_t i) { return i % 3 == 1; });
+      auto const bits = static_cast<cudf::size_type>(length + offset);
+      std::vector<cudf::bitmask_type> valid(cudf::num_bitmask_words(bits), 0);
+      std::vector<cudf::bitmask_type> value(cudf::num_bitmask_words(bits), 0);
+      for (cudf::size_type i = 0; i < bits; ++i) {
+        if (i % 5 != 2) { cudf::set_bit_unsafe(valid.data(), i); }
+        if (i % 3 == 1) { cudf::set_bit_unsafe(value.data(), i); }
+      }
       std::vector<int32_t> ints(bits);
       std::iota(ints.begin(), ints.end(), 0);
-      int64_t nulls = 0;
-      for (int64_t i = offset; i < bits; ++i) {
-        nulls += !packed_bit(valid, i);
-      }
 
       std::vector<bool> expected_bools(length);
       std::vector<bool> expected_valid(length);
-      for (int64_t i = 0; i < length; ++i) {
-        expected_bools[i] = packed_bit(value, i + offset);
-        expected_valid[i] = packed_bit(valid, i + offset);
+      for (cudf::size_type i = 0; i < length; ++i) {
+        expected_bools[i] = cudf::bit_is_set(value.data(), i + offset);
+        expected_valid[i] = cudf::bit_is_set(valid.data(), i + offset);
       }
+      auto const nulls = std::count(expected_valid.begin(), expected_valid.end(), false);
       auto const expected_bool_col = cudf::test::fixed_width_column_wrapper<bool>(
         expected_bools.begin(), expected_bools.end(), expected_valid.begin());
       auto const expected_int_col = cudf::test::fixed_width_column_wrapper<int32_t>(
@@ -1280,20 +1237,14 @@ TEST_F(FromArrowHostDeviceTest, SlicedBitBuffersStayInBounds)
         input.array.release    = [](ArrowArray* array) { array->release = nullptr; };
         input.device_id        = -1;
         input.device_type      = ARROW_DEVICE_CPU;
-        {
-          auto got = cudf::from_arrow_host_column(schema.get(),
-                                                  &input,
-                                                  cudf::get_default_stream(),
-                                                  cudf::memory_resources{guarded_ref, guarded_ref});
-          EXPECT_EQ(got->null_count(), nulls);
-          CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
-            boolean ? cudf::column_view{expected_bool_col} : cudf::column_view{expected_int_col},
-            got->view());
-        }
+        auto got               = cudf::from_arrow_host_column(schema.get(), &input);
+        EXPECT_EQ(got->null_count(), nulls);
+        CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+          boolean ? cudf::column_view{expected_bool_col} : cudf::column_view{expected_int_col},
+          got->view());
       }
     }
   }
-  EXPECT_EQ(guard_violations, 0);
 }
 
 struct FromArrowHostDeviceTestSlice

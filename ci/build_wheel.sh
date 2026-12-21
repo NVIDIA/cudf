@@ -162,22 +162,28 @@ wait_for_builds "$!" libcudf-serial-build.log
 # parallel. RAPIDS_PY_API only affects --stable builds (pylibcudf), so exporting
 # it here is a no-op for the libcudf-streaming C++ wheel.
 export RAPIDS_PY_API="cp${RAPIDS_PY_VERSION//./}"
-run_logged_build libcudf-streaming-parallel-build.log \
-  build_libcudf_streaming_wheel &
-libcudf_streaming_pid=$!
-
 run_logged_build pylibcudf-parallel-build.log \
   build_pylibcudf_wheel &
 pylibcudf_pid=$!
 
-# cudf-streaming requires both wheels. Join their builds before its resolver
-# reads the constraint file they each appended to.
-wait_for_builds \
-  "${libcudf_streaming_pid}" libcudf-streaming-parallel-build.log \
-  "${pylibcudf_pid}" pylibcudf-parallel-build.log
+if [[ "${INCLUDE_STREAMING:-true}" == "true" ]]; then
+  run_logged_build libcudf-streaming-parallel-build.log \
+    build_libcudf_streaming_wheel &
+  libcudf_streaming_pid=$!
 
-run_logged_build cudf-streaming-parallel-build.log \
-  build_cudf_streaming_wheel &
-wait_for_builds \
-  "$!" cudf-streaming-parallel-build.log \
-  "${extra_builds[@]}"
+  # cudf-streaming requires both wheels. Join their builds before its resolver
+  # reads the constraint file they each appended to.
+  wait_for_builds \
+    "${libcudf_streaming_pid}" libcudf-streaming-parallel-build.log \
+    "${pylibcudf_pid}" pylibcudf-parallel-build.log
+
+  run_logged_build cudf-streaming-parallel-build.log \
+    build_cudf_streaming_wheel &
+  wait_for_builds \
+    "$!" cudf-streaming-parallel-build.log \
+    "${extra_builds[@]}"
+else
+  wait_for_builds \
+    "${pylibcudf_pid}" pylibcudf-parallel-build.log \
+    "${extra_builds[@]}"
+fi

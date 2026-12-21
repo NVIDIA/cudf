@@ -274,6 +274,32 @@ jobs:
       packages: read
       pull-requests: read
     uses: $/.github/workflows/package-build.yaml
+    if: >
+      fromJSON(needs.changed-files.outputs.changed_file_groups).build_docs ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_common ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_examples ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_libcudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_streaming ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_pandas_third_party_integration ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_notebooks ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_builds ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_common ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_cudf_tests ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_pylibcudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming_runner ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cuml ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_dask_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_other
     with:
       package-format: conda
       build_type: pull-request
@@ -290,7 +316,54 @@ jobs:
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_streaming)
         && 'ci/build_conda.sh' || 'ci/build_conda_runtime.sh' }}
       matrix_filter: group_by({CUDA_VER, ARCH}) | map(min_by(.PY_VER | split(".") | map(tonumber)))
-      include-noarch: true
+      include-python: >-
+        ${{
+        fromJSON(needs.changed-files.outputs.changed_file_groups).build_docs ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_pandas_third_party_integration ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_notebooks ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_builds ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_common ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_cudf_tests ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_pylibcudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming_runner ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cuml ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_dask_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_other
+        }}
+      include-noarch: >-
+        ${{
+        fromJSON(needs.changed-files.outputs.changed_file_groups).build_docs ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_pandas_third_party_integration ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_notebooks ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_builds ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_common ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_cudf_tests ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_pylibcudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming_runner ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cuml ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_dask_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_other
+        }}
       include-quent: >-
         ${{
         fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
@@ -722,6 +795,24 @@ jobs:
       packages: read
       pull-requests: read
     uses: $/.github/workflows/package-build.yaml
+    if: >
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_pandas_pandas_tests ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_polars ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf_polars ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_dask_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_wheel_dask_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).unit_tests_cudf_pandas
     with:
       package-format: wheel
       # Build all non-noarch wheels for each CUDA x ARCH x minimum Python.
@@ -730,6 +821,21 @@ jobs:
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
       node_type: cpu16
       include-noarch: true
+      include-streaming: >-
+        ${{
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_polars ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf_polars
+        }}
       include-quent: >-
         ${{
         fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||

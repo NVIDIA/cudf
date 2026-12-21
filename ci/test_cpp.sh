@@ -46,6 +46,7 @@ if (( SUITEERROR == 0 )) && [[ "${RUN_EXAMPLES_TESTS}" == "true" ]]; then
     SUITEERROR=$?
 fi
 
+# Stop MPS before distributed MPI/UCXX streaming tests to avoid interfering with multi-rank setup.
 stop_cuda_mps
 
 if (( SUITEERROR == 0 )) && [[ "${RUN_LIBCUDF_STREAMING_TESTS}" == "true" ]]; then

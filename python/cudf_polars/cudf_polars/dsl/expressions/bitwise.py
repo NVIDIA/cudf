@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from enum import IntEnum, auto
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
@@ -20,6 +20,13 @@ if TYPE_CHECKING:
     from cudf_polars.containers import DataFrame
 
 __all__ = ["BitwiseFunction"]
+
+_UNSIGNED_TYPE: dict[plc.TypeId, plc.DataType] = {
+    plc.TypeId.INT8: plc.DataType(plc.TypeId.UINT8),
+    plc.TypeId.INT16: plc.DataType(plc.TypeId.UINT16),
+    plc.TypeId.INT32: plc.DataType(plc.TypeId.UINT32),
+    plc.TypeId.INT64: plc.DataType(plc.TypeId.UINT64),
+}
 
 
 class BitwiseFunction(Expr):
@@ -47,10 +54,6 @@ class BitwiseFunction(Expr):
     __slots__ = ("name", "options")
     _non_child = ("dtype", "name", "options")
 
-    _valid_ops: ClassVar[frozenset[Name]] = frozenset(
-        {Name.CountOnes, Name.CountZeros, Name.LeadingOnes, Name.LeadingZeros}
-    )
-
     def __init__(
         self,
         dtype: DataType,
@@ -63,10 +66,6 @@ class BitwiseFunction(Expr):
         self.name = name
         self.children = children
         self.is_pointwise = True
-        if self.name not in self._valid_ops:
-            raise NotImplementedError(
-                f"BitwiseFunction.{self.name.name} is not supported"
-            )
         (child,) = children
         input_type = child.dtype.polars_type
         if not (input_type.is_integer() or isinstance(input_type, pl.Boolean)):
@@ -136,7 +135,53 @@ class BitwiseFunction(Expr):
                     plc.DataType(plc.TypeId.INT32),
                     stream=df.stream,
                 )
-        elif self.name == self.Name.CountZeros:
+        elif self.name in {
+            self.Name.TrailingOnes,
+            self.Name.TrailingZeros,
+        } and not isinstance(child.dtype.polars_type, pl.Boolean):
+            col = column.obj
+            if (unsigned_type := _UNSIGNED_TYPE.get(col.type().id())) is not None:
+                # Signed addition can overflow, but unsigned addition wraps.
+                col = plc.unary.bit_cast(col, unsigned_type)
+            op = plc.expressions.Operation
+            ast = plc.expressions.ASTOperator
+            u = plc.expressions.ColumnReference(0)
+            # The AST interpreter promotes narrow integers to INT32 but the JIT
+            # does not. Both masks have matching operand types either way.
+            if self.name == self.Name.TrailingOnes:
+                # ~(~u | (u + 1)) == u & ~(u + 1)
+                one = plc.expressions.Literal(
+                    plc.Scalar.from_py(1, col.type(), stream=df.stream)
+                )
+                mask = op(
+                    ast.BIT_INVERT,
+                    op(
+                        ast.BITWISE_OR,
+                        op(ast.BIT_INVERT, u),
+                        op(ast.ADD, u, one),
+                    ),
+                )
+            else:
+                # all_ones has every bit of the input width set, so
+                # (u ^ all_ones) & (u + all_ones) == ~u & (u - 1)
+                bit_width = 8 * plc.types.size_of(col.type())
+                all_ones = plc.expressions.Literal(
+                    plc.Scalar.from_py(
+                        (1 << bit_width) - 1, col.type(), stream=df.stream
+                    )
+                )
+                mask = op(
+                    ast.BITWISE_AND,
+                    op(ast.BITWISE_XOR, u, all_ones),
+                    op(ast.ADD, u, all_ones),
+                )
+            result = plc.transform.compute_column(
+                plc.Table([col]), mask, stream=df.stream
+            )
+            result = plc.unary.unary_operation(
+                result, plc.unary.UnaryOperator.BIT_COUNT, stream=df.stream
+            )
+        elif self.name in {self.Name.CountZeros, self.Name.TrailingZeros}:
             result = plc.unary.unary_operation(
                 column.obj, plc.unary.UnaryOperator.BIT_COUNT, stream=df.stream
             )

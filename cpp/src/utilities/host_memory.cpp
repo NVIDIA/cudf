@@ -89,6 +89,62 @@ class pinned_pool_with_fallback_memory_resource {
     std::unordered_set<void*> allocations;
   };
 
+  // Lazily created per-device non-blocking streams used to order synchronous pinned
+  // allocations without draining unrelated work on the default stream. Streams are
+  // intentionally leaked at process exit to avoid racing CUDA driver teardown.
+  struct sync_stream_state {
+    std::mutex mutex;
+    std::size_t num_devices;
+    std::unique_ptr<std::atomic<cudaStream_t>[]> streams;
+
+    explicit sync_stream_state(std::size_t count)
+      : num_devices{count}, streams{std::make_unique<std::atomic<cudaStream_t>[]>(count)}
+    {
+      for (std::size_t i = 0; i < count; ++i) {
+        streams[i].store(nullptr, std::memory_order_relaxed);
+      }
+    }
+
+    cudaError_t try_get(cudaStream_t& out) noexcept
+    {
+      int device_id = 0;
+      if (auto const err = cudaGetDevice(&device_id); err != cudaSuccess) { return err; }
+      if (device_id < 0 || static_cast<std::size_t>(device_id) >= num_devices) {
+        return cudaErrorInvalidDevice;
+      }
+
+      auto const idx = static_cast<std::size_t>(device_id);
+      auto* stream   = streams[idx].load(std::memory_order_acquire);
+      if (stream == nullptr) {
+        std::lock_guard lock{mutex};
+        stream = streams[idx].load(std::memory_order_relaxed);
+        if (stream == nullptr) {
+          if (auto const err = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+              err != cudaSuccess) {
+            return err;
+          }
+          streams[idx].store(stream, std::memory_order_release);
+        }
+      }
+      out = stream;
+      return cudaSuccess;
+    }
+
+    cuda::stream_ref get()
+    {
+      cudaStream_t stream{};
+      CUDF_CUDA_TRY(try_get(stream));
+      return cuda::stream_ref{stream};
+    }
+
+    std::optional<cuda::stream_ref> try_get() noexcept
+    {
+      cudaStream_t stream{};
+      if (try_get(stream) != cudaSuccess) { return std::nullopt; }
+      return cuda::stream_ref{stream};
+    }
+  };
+
  private:
   upstream_mr upstream_mr_{};
   size_t initial_pool_size_{0};
@@ -98,6 +154,8 @@ class pinned_pool_with_fallback_memory_resource {
 
   // Wrapped in shared_ptr so the outer class is copyable (required by any_resource)
   std::shared_ptr<fallback_state> fallback_{std::make_shared<fallback_state>()};
+  std::shared_ptr<sync_stream_state> sync_streams_{std::make_shared<sync_stream_state>(
+    static_cast<std::size_t>(std::max(0, rmm::get_num_cuda_devices())))};
 
   struct allocation {
     void* ptr;
@@ -130,35 +188,21 @@ class pinned_pool_with_fallback_memory_resource {
     }
   }
 
-  // Returns true when a non-empty allocation was returned to the stream-ordered pool.
-  bool deallocate_impl(cuda::stream_ref stream,
-                       void* ptr,
-                       std::size_t bytes,
-                       std::size_t alignment) noexcept
+  // Returns true when a non-empty fallback allocation was returned to the upstream resource.
+  bool try_deallocate_fallback(cuda::stream_ref stream,
+                               void* ptr,
+                               std::size_t bytes,
+                               std::size_t alignment) noexcept
   {
-    if (max_pool_size_ == 0) {
-      upstream_mr_.deallocate(stream, ptr, bytes, alignment);
-      return false;
-    }
-
-    if (ptr == nullptr || bytes == 0) { return false; }
-
-    bool is_fallback{false};
     {
       std::shared_lock lock(fallback_->mutex);
-      is_fallback = fallback_->allocations.find(ptr) != fallback_->allocations.end();
+      if (fallback_->allocations.find(ptr) == fallback_->allocations.end()) { return false; }
     }
-
-    if (is_fallback) {
-      {
-        std::unique_lock lock(fallback_->mutex);
-        fallback_->allocations.erase(ptr);
-      }
-      upstream_mr_.deallocate(stream, ptr, bytes, alignment);
-      return false;
+    {
+      std::unique_lock lock(fallback_->mutex);
+      fallback_->allocations.erase(ptr);
     }
-
-    pool_->deallocate(stream, ptr, bytes, alignment);
+    upstream_mr_.deallocate(stream, ptr, bytes, alignment);
     return true;
   }
 
@@ -192,15 +236,21 @@ class pinned_pool_with_fallback_memory_resource {
 
   void* allocate_sync(std::size_t bytes, std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
   {
-    auto const stream           = cudf::get_default_stream();
+    if (bytes == 0) { return nullptr; }
+    if (max_pool_size_ == 0) {
+      return upstream_mr_.allocate(cudf::get_default_stream(), bytes, alignment);
+    }
+
+    auto const stream           = sync_streams_->get();
     auto const [ptr, from_pool] = allocate_impl(stream, bytes, alignment);
     // Only stream-ordered pool blocks can carry dependencies from their previous use.
-    // The upstream pinned resource returns fresh, immediately usable host memory.
+    // Allocating on a dedicated non-blocking stream waits only on a recycled block's
+    // release event rather than draining unrelated work queued on the default stream.
     if (from_pool && ptr != nullptr) {
       try {
         cudf::detail::sync_stream(stream);
       } catch (...) {
-        deallocate(stream, ptr, bytes, alignment);
+        pool_->deallocate(stream, ptr, bytes, alignment);
         throw;
       }
     }
@@ -211,18 +261,31 @@ class pinned_pool_with_fallback_memory_resource {
                        std::size_t bytes,
                        std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
   {
-    auto const stream = cudf::get_default_stream();
-    if (deallocate_impl(stream, ptr, bytes, alignment)) {
-      // Cannot throw from a noexcept deallocator; wait for stream-ordered pool release to finish.
-      auto const err = cudaStreamSynchronize(stream.get());
-      if (err != cudaSuccess) {
-        try {
-          CUDF_LOG_ERROR("cudaStreamSynchronize failed in deallocate_sync: %s (%s)",
-                         cudaGetErrorName(err),
-                         cudaGetErrorString(err));
-        } catch (...) {
-        }
+    if (ptr == nullptr || bytes == 0) { return; }
+
+    auto const default_stream = cudf::get_default_stream();
+    if (max_pool_size_ == 0) {
+      upstream_mr_.deallocate(default_stream, ptr, bytes, alignment);
+      return;
+    }
+
+    if (try_deallocate_fallback(default_stream, ptr, bytes, alignment)) { return; }
+
+    // Wait for default-stream work referencing `ptr` before returning the block to the
+    // dedicated sync stream's free list so later `allocate_sync` calls do not inherit
+    // `default_stream` dependencies.
+    auto const err = cudaStreamSynchronize(default_stream.get());
+    if (err == cudaSuccess) {
+      auto const target_stream = sync_streams_->try_get().value_or(default_stream);
+      pool_->deallocate(target_stream, ptr, bytes, alignment);
+    } else {
+      try {
+        CUDF_LOG_ERROR("cudaStreamSynchronize failed in deallocate_sync: %s (%s)",
+                       cudaGetErrorName(err),
+                       cudaGetErrorString(err));
+      } catch (...) {
       }
+      pool_->deallocate(default_stream, ptr, bytes, alignment);
     }
   }
 
@@ -238,7 +301,16 @@ class pinned_pool_with_fallback_memory_resource {
                   std::size_t bytes,
                   std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
   {
-    deallocate_impl(stream, ptr, bytes, alignment);
+    if (ptr == nullptr || bytes == 0) { return; }
+
+    if (max_pool_size_ == 0) {
+      upstream_mr_.deallocate(stream, ptr, bytes, alignment);
+      return;
+    }
+
+    if (try_deallocate_fallback(stream, ptr, bytes, alignment)) { return; }
+
+    pool_->deallocate(stream, ptr, bytes, alignment);
   }
 
   bool operator==(pinned_pool_with_fallback_memory_resource const& other) const noexcept

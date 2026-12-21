@@ -1483,7 +1483,7 @@ __device__ void zero_fill_null_positions_shared(
   auto const& ni             = s->nesting.nesting_info[leaf_level_index];
 
   // Check if this leaf has a validity map to zero out nulls
-  if ((ni.valid_map == nullptr) || (num_values == 0)) { return; }
+  if ((ni.valid_map == nullptr) || (num_values <= 0)) { return; }
 
   auto const data_out = ni.data_out;
 
@@ -1509,8 +1509,10 @@ __device__ void zero_fill_null_positions_shared(
   // This is the dense path: one value per thread and one loop iteration per block of values.
   // Cast to int64 because a large page can push num_values * dtype_len past INT32_MAX.
   if (static_cast<int64_t>(ni.null_count) * dtype_len * 2 > static_cast<int64_t>(num_values)) {
-    for (int i = t; i < num_values; i += block_size) {
-      if (not cudf::bit_is_set(ni.valid_map, start_bit_idx + i)) {
+    // `i` is unsigned because `i + block_size` can pass INT32_MAX on the last pass when
+    // `num_values` is near INT32_MAX. Every `i` that enters the body is below `num_values`.
+    for (uint32_t i = t; i < static_cast<uint32_t>(num_values); i += block_size) {
+      if (not cudf::bit_is_set(ni.valid_map, start_bit_idx + static_cast<int>(i))) {
         cuda::std::memset(data_out + (static_cast<size_t>(i) * dtype_len), 0, dtype_len);
       }
     }

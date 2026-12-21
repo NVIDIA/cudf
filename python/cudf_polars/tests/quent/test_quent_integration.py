@@ -16,9 +16,9 @@ from unittest.mock import MagicMock
 import pytest
 
 import polars as pl
-from polars.testing import assert_frame_equal
 
 from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.testing.asserts import assert_gpu_result_equal
 from cudf_polars.utils.config import ConfigOptions
 
 pytest.importorskip("cudf_polars_quent")
@@ -164,9 +164,9 @@ def test_reservation_recording_and_balances_are_query_scoped(
     quent_context: QuentConfig,
     streaming_engine_factory: Callable[[StreamingOptions], StreamingEngine],
 ) -> None:
-    expected = pl.DataFrame({"x": [1, 2, 3]})
+    df = pl.DataFrame({"x": [1, 2, 3]})
     path = tmp_path / "input.parquet"
-    expected.write_parquet(path)
+    df.write_parquet(path)
     query = pl.scan_parquet(path)
 
     # Artificially low max_reservation_events to ensure that we drop events
@@ -178,7 +178,7 @@ def test_reservation_recording_and_balances_are_query_scoped(
         root = engine._quent_output_root
         assert root is not None
         for _ in range(2):
-            assert_frame_equal(query.collect(engine=engine), expected)
+            assert_gpu_result_equal(query, engine=engine)
     finally:
         # Flush Quent without closing the shared engine.
         streaming_engine_factory(StreamingOptions(quent_context=None))

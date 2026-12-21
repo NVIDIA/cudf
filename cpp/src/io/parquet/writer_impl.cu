@@ -2679,6 +2679,14 @@ void writer::impl::write(table_view const& input, std::vector<partition_info> co
   _last_write_successful = false;
   CUDF_EXPECTS(not _closed, "Data has already been flushed to out and closed");
 
+  for (auto const& part : partitions) {
+    CUDF_EXPECTS(part.start_row >= 0 and part.num_rows >= 0 and
+                   (part.num_rows == 0 or (part.start_row <= input.num_rows() and
+                                           part.num_rows <= input.num_rows() - part.start_row)),
+                 "Partition row range is out of bounds for input table",
+                 std::out_of_range);
+  }
+
   if (not _table_meta) { _table_meta = std::make_unique<table_input_metadata>(input); }
   fill_table_meta(*_table_meta);
 

@@ -27,6 +27,7 @@ class BrowserBundleInfo:
     event_count: int
     schema_digest: str
     format_version: int
+    quent_revision: str
 
 
 def write_quent_browser_bundle(export_root: Path, output: Path) -> BrowserBundleInfo:
@@ -41,6 +42,7 @@ def write_quent_browser_bundle(export_root: Path, output: Path) -> BrowserBundle
         event_count=summary["event_count"],
         schema_digest=summary["schema_digest"],
         format_version=summary["format_version"],
+        quent_revision=cudf_polars_quent.QUENT_REVISION,
     )
 
 

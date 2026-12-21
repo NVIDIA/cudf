@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace cudf {
 
@@ -396,6 +397,25 @@ dispatch_tuple_t get_column(ArrowSchemaView* schema,
     input->length <= static_cast<std::int64_t>(std::numeric_limits<cudf::size_type>::max()),
     "Number of rows exceeds cuDF's maximum supported row count (cudf::size_type).",
     std::overflow_error);
+
+  ArrowArray normalized = *input;
+  if (skip_mask) {
+    normalized.null_count = 0;
+    input                 = &normalized;
+  } else if (type.id() != type_id::EMPTY && input->null_count == -1) {
+    CUDF_EXPECTS(
+      input->offset >= 0 && input->length >= 0 &&
+        std::in_range<size_type>(static_cast<std::uint64_t>(input->offset) + input->length),
+      "Arrow bitmap range exceeds cuDF's supported row bounds",
+      std::overflow_error);
+    normalized.null_count = cudf::detail::null_count(
+      static_cast<bitmask_type const*>(input->buffers[validity_buffer_idx]),
+      static_cast<size_type>(input->offset),
+      static_cast<size_type>(input->offset + input->length),
+      stream,
+      mr.as_temporary());
+    input = &normalized;
+  }
 
   return type.id() != type_id::EMPTY
            ? std::move(type_dispatcher(

@@ -10,6 +10,7 @@
 #include <cudf_test/testing_main.hpp>
 
 #include <cudf/column/column.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
@@ -76,6 +77,26 @@ TEST_F(TextGenerateNgramsTest, NgramsWithNulls)
     LCW expected(
       {{"the"}, {"fox"}, {}, {"jum", "ump", "mpe", "ped"}, {"ove", "ver"}, {}, {"the"}, {"dog"}});
     auto const results = nvtext::generate_character_ngrams(sv, 3);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
+}
+
+TEST_F(TextGenerateNgramsTest, NgramsSliced)
+{
+  cudf::test::strings_column_wrapper input({"aa", "bb", "", "cc", "", "dd", "ee"},
+                                           cudf::test::iterators::null_at(4));
+  auto const separator = cudf::string_scalar("_");
+
+  {
+    auto const sliced  = cudf::slice(input, {2, 6}).front();
+    auto const results = nvtext::generate_ngrams(cudf::strings_column_view(sliced), 2, separator);
+    cudf::test::strings_column_wrapper expected{"cc_dd"};
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
+  {
+    auto const sliced  = cudf::slice(input, {3, 7}).front();
+    auto const results = nvtext::generate_ngrams(cudf::strings_column_view(sliced), 2, separator);
+    cudf::test::strings_column_wrapper expected{"cc_dd", "dd_ee"};
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }
 }

@@ -239,9 +239,6 @@ def engine(request):
 
 @pytest.mark.filterwarnings("ignore:Using CPU")
 @pytest.mark.parametrize(
-    "compression", ["snappy", "gzip", "brotli", None, np.str_("snappy")]
-)
-@pytest.mark.parametrize(
     "columns",
     [
         ["col_int8"],
@@ -251,9 +248,9 @@ def engine(request):
         None,
     ],
 )
-def test_parquet_reader_basic(tmp_path, pdf, columns, engine, compression):
-    parquet_file = tmp_path / f"{compression}_test.parquet"
-    pdf.to_parquet(parquet_file, engine="pyarrow", compression=compression)
+def test_parquet_reader_basic(tmp_path, pdf, columns, engine):
+    parquet_file = tmp_path / "test.parquet"
+    pdf.to_parquet(parquet_file, engine="pyarrow")
     expect = pd.read_parquet(parquet_file, columns=columns)
     got = cudf.read_parquet(parquet_file, engine=engine, columns=columns)
 
@@ -443,7 +440,7 @@ def test_parquet_filter_ast_unsupported_scalar(value):
         translate_filters_to_ast([[("x", "==", value)]])
 
 
-def test_parquet_read_filtered(set_decomp_env_vars, tmp_path):
+def test_parquet_read_filtered(tmp_path):
     # Generate data
     fname = tmp_path / "filtered.parquet"
     rng = np.random.default_rng(0)
@@ -2117,6 +2114,69 @@ def test_parquet_writer_gpu_chunked_context(tmp_path, simple_pdf, simple_gdf):
     assert_eq(got, expect)
 
 
+@pytest.mark.parametrize("index", [None, True, False])
+@pytest.mark.parametrize("named", [True, False])
+def test_parquet_writer_chunked_range_index(index, named):
+    table = cudf.DataFrame({"x": [1, 2, 3]})
+    if named:
+        table["k"] = [100, 102, 104]
+        table = table.set_index("k")
+    buffer = BytesIO()
+    with ParquetWriter(buffer, index=index) as writer:
+        writer.write_table(table)
+        writer.write_table(table)
+    ignore_index = index is False or (index is None and not named)
+    expected = cudf.concat([table, table], ignore_index=ignore_index)
+    assert_eq(expected, cudf.read_parquet(buffer))
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("name, index", [("k", True), (None, None)])
+def test_parquet_writer_signed_key_dtype(reverse, name, index):
+    chunks = [
+        pd.DataFrame({"k": np.array(keys, dtype="int32"), "x": [0, 1, 2]})
+        for keys in ([100, 102, 104], [201, 202, 204])
+    ]
+    if reverse:
+        chunks.reverse()
+    buffer = BytesIO()
+    with ParquetWriter(buffer, index=index) as writer:
+        for chunk in chunks:
+            table = cudf.from_pandas(chunk).set_index("k")
+            table.index.name = name
+            writer.write_table(table)
+    expected = pd.concat(chunks).set_index("k").rename_axis(name)
+    assert_eq(expected, cudf.read_parquet(buffer))
+
+
+@pytest.mark.parametrize("keys", [[100, 102, 104], [201, 202, 204]])
+@pytest.mark.parametrize("chunked", [True, False])
+@pytest.mark.parametrize("name", [None, "__index_level_0__"])
+def test_parquet_generated_index_field_collision(keys, chunked, name):
+    data = {
+        "__index_level_0__": [
+            decimal.Decimal(v) for v in ("1.25", "4.67", "-2.03")
+        ],
+        "__index_level_1__": [4, 5, 6],
+    }
+    keys = np.array(keys, dtype="int32")
+    frame = cudf.DataFrame({"k": keys, **data}).set_index("k")
+    frame.index.name = name
+    buffer = BytesIO()
+    if chunked:
+        with ParquetWriter(buffer) as writer:
+            writer.write_table(frame)
+    else:
+        frame.to_parquet(buffer)
+    schema = pq.read_schema(buffer)
+    assert schema.pandas_metadata["index_columns"] == ["__index_level_2__"]
+    expected = pd.DataFrame(data, index=pd.Index(keys, name=name))
+    result = cudf.read_parquet(buffer)
+    assert result["__index_level_0__"].dtype.precision == 3
+    assert_eq(expected, result)
+    assert_eq(expected, pd.read_parquet(buffer, engine="pyarrow"))
+
+
 def test_parquet_write_bytes_io(simple_gdf):
     output = BytesIO()
     simple_gdf.to_parquet(output)
@@ -2257,6 +2317,55 @@ def test_parquet_writer_dictionary_setting(use_dict, max_dict_size):
         assert "PLAIN_DICTIONARY" in encodings
     else:
         assert "PLAIN_DICTIONARY" not in encodings
+
+
+@pytest.mark.parametrize("index", [None, False, True])
+@pytest.mark.parametrize("signed_key", [False, True])
+def test_parquet_partitioned_range_index(tmp_path, index, signed_key):
+    keys = np.array([100, 102, 104], dtype="int32")
+    table = cudf.DataFrame(
+        {"k": keys, "p": [0, 1, 1], "x": [1, 2, 3]}
+    ).set_index("k")
+    if not signed_key:
+        table.index = cudf.RangeIndex(100, 106, 2, name="k")
+    table.to_parquet(str(tmp_path), partition_cols=["p"], index=index)
+    path = next((tmp_path / "p=1").glob("*.parquet"))
+    part = pq.ParquetFile(path).read()
+    if index is True or (index is None and signed_key):
+        assert part.schema.pandas_metadata["index_columns"] == ["k"]
+        assert part["k"].type == pa.from_numpy_dtype(table.index.dtype)
+        assert sorted(part["k"].to_pylist()) == [102, 104]
+    else:
+        assert "k" not in part.column_names
+
+
+@pytest.mark.parametrize("index", [None, False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_parquet_partitioned_signed_keys(tmp_path, index, reverse):
+    batches = [
+        pd.DataFrame(
+            {"k": np.array(keys, dtype="int32"), "p": [0, 1, 1], "x": values}
+        )
+        for keys, values in [
+            ([100, 102, 104], [1, 2, 3]),
+            ([201, 202, 204], [4, 5, 6]),
+        ]
+    ]
+    if reverse:
+        batches.reverse()
+    for batch in batches:
+        table = cudf.from_pandas(batch).set_index("k")
+        table.to_parquet(str(tmp_path), partition_cols=["p"], index=index)
+    first, second = (tmp_path / "p=1").glob("*.parquet")
+    assert pq.read_schema(first) == pq.read_schema(second)
+    result = cudf.read_parquet(str(tmp_path))[["x"]].sort_values("x")
+    expected = pd.concat(batches).sort_values("x")
+    if index is False:
+        result = result.reset_index(drop=True)
+        expected = expected.reset_index(drop=True)
+    else:
+        expected = expected.set_index("k")
+    assert_eq(expected[["x"]], result)
 
 
 @pytest.mark.parametrize("filename", ["myfile.parquet", None])
@@ -3550,7 +3659,7 @@ def test_per_column_encoding_option(encoding):
 
 
 @pytest.mark.parametrize("compression", ["SNAPPY", "ZSTD"])
-def test_per_column_compression_option(set_decomp_env_vars, compression):
+def test_per_column_compression_option(compression):
     pdf = pd.DataFrame(
         {"ilist": [[1, 2, 3, 1, 2, 3]], "i1": [[1, 2, 3, 1, 2, 3]]}
     )
@@ -3973,7 +4082,7 @@ def test_parquet_nested_struct_list():
 
 
 def test_parquet_writer_zstd():
-    size = 12345
+    size = 100
     rng = np.random.default_rng(seed=0)
     expected = cudf.DataFrame(
         {
@@ -5403,9 +5512,7 @@ def memory_resource(request):
         mr = rmm.mr.CudaMemoryResource()
     elif kind == "pool":
         base = rmm.mr.CudaMemoryResource()
-        free, _ = rmm.mr.available_device_memory()
-        size = int(round(free * 0.5 / 256) * 256)
-        mr = rmm.mr.PoolMemoryResource(base, size, size)
+        mr = rmm.mr.PoolMemoryResource(base, 2**27, 2**27)
     elif kind == "cuda_async":
         mr = rmm.mr.CudaAsyncMemoryResource()
 

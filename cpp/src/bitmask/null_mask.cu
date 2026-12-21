@@ -383,13 +383,6 @@ cuda::device_buffer<cudf::bitmask_type> copy_bitmask(bitmask_type const* mask,
   auto const number_of_mask_words = num_bitmask_words(end_bit - begin_bit);
   dest_mask =
     cudf::create_null_mask(end_bit - begin_bit, cudf::mask_state::UNINITIALIZED, stream, mr);
-  // Producers initialize logical mask words, not arbitrary allocation padding.
-  if (dest_mask.size() > static_cast<std::size_t>(number_of_mask_words)) {
-    CUDF_CUDA_TRY(cudaMemsetAsync(dest_mask.data() + number_of_mask_words,
-                                  0,
-                                  (dest_mask.size() - number_of_mask_words) * sizeof(bitmask_type),
-                                  stream.get()));
-  }
   if (begin_bit == 0) {
     CUDF_CUDA_TRY(detail::memcpy_async(
       dest_mask.data(), mask, number_of_mask_words * sizeof(bitmask_type), stream));

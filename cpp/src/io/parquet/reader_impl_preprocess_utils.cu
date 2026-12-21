@@ -343,13 +343,6 @@ cudf::detail::hostdevice_vector<PageInfo> sort_pages(device_span<PageInfo const>
                              sort_indices.begin(),
                              cuda::std::less<int>());
   auto pass_pages = cudf::detail::hostdevice_vector<PageInfo>(unsorted_pages.size(), stream, mr);
-  // The gather assigns `PageInfo` member by member, which leaves the padding of the gathered pages
-  // unwritten although the unsorted pages are zeroed. Zero them too, since they are later copied to
-  // the host as whole objects.
-  if (!unsorted_pages.empty()) {
-    CUDF_CUDA_TRY(
-      cudaMemsetAsync(pass_pages.device_ptr(), 0, unsorted_pages.size_bytes(), stream.get()));
-  }
   thrust::gather(cudf::detail::exec_policy_nosync(stream, mr),
                  sort_indices.begin(),
                  sort_indices.end(),
@@ -691,10 +684,6 @@ void decode_page_headers_impl(pass_intermediate_data& pass,
                                                            mr)
                                  .second;
   auto const num_page_counts = page_counts_end - page_counts.begin();
-  // The exclusive scan includes one terminal item for the final offset.
-  // reduce_by_key writes the group counts only; initialize that extra input.
-  CUDF_CUDA_TRY(
-    cudaMemsetAsync(page_counts.data() + num_page_counts, 0, sizeof(size_type), stream.get()));
   pass.page_offsets =
     cuda::device_buffer<size_type>(stream, temp_mr, num_page_counts + 1, cuda::no_init);
   thrust::exclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),

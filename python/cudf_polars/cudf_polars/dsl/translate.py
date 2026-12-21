@@ -1483,6 +1483,29 @@ def _(
         translator._list_literals_as_elements = previous
 
 
+def _prepare_atan2_operand(operand: expr.Expr, dtype: DataType) -> expr.Expr:
+    """
+    Cast an ``atan2`` operand to ``dtype`` when libcudf cannot handle it.
+
+    libcudf rejects Decimal and chrono inputs, and widens Float32+Float64 to
+    double instead of narrowing. Leave String uncast so BinOp falls back to CPU
+    instead of using libcudf's permissive float parser.
+    """
+    plc_type = operand.dtype.plc_type
+    if (
+        plc.traits.is_fixed_point(plc_type)
+        or plc.traits.is_chrono(plc_type)
+        or (
+            plc.traits.is_floating_point(plc_type)
+            and plc.types.size_of(plc_type) > plc.types.size_of(dtype.plc_type)
+        )
+    ):
+        if isinstance(operand, expr.Literal):
+            return operand.astype(dtype)
+        return expr.Cast(dtype, strict=False, value=operand)
+    return operand
+
+
 def _translate_function(
     node: plrs._expr_nodes.Function,
     translator: Translator,
@@ -1492,6 +1515,62 @@ def _translate_function(
     name, *options = node.function_data
     options = tuple(options)
     if isinstance(name, plrs._expr_nodes.StringFunction):
+        if name is plrs._expr_nodes.StringFunction.Format:
+            format_string, offsets = options
+            num_unwrapped_implodes = translator._num_unwrapped_implodes
+            input_exprs = [
+                translator.translate_expr(n=n, schema=schema) for n in node.input
+            ]
+            if translator._num_unwrapped_implodes != num_unwrapped_implodes:
+                raise NotImplementedError(
+                    "Formatting an implode in group_by or rolling is not supported"
+                )
+            string_dtype = DataType(pl.String())
+            segments: list[expr.Expr] = []
+            text = format_string.encode("utf-8")
+            previous_offset = 0
+            for offset, child in zip(offsets, input_exprs, strict=True):
+                literal = text[previous_offset:offset].decode("utf-8")
+                if literal:
+                    segments.append(expr.Literal(string_dtype, literal))
+                if any(
+                    plc.traits.is_floating_point(operand.dtype.plc_type)
+                    for operand in traversal([child])
+                ):
+                    raise NotImplementedError(
+                        "Formatting floating-point values is not supported"
+                    )
+                formatted_child: expr.Expr
+                if child.dtype != string_dtype:
+                    formatted_child = expr.Cast(string_dtype, strict=False, value=child)
+                else:
+                    formatted_child = child
+                segments.append(formatted_child)
+                previous_offset = offset
+            literal = text[previous_offset:].decode("utf-8")
+            if literal:
+                segments.append(expr.Literal(string_dtype, literal))
+            formatted_expr = expr.StringFunction(
+                dtype,
+                expr.StringFunction.Name.ConcatHorizontal,
+                ("", False, True),
+                *segments,
+            )
+            if isinstance(
+                translator.config_options.executor, config.StreamingExecutor
+            ) and any(
+                isinstance(operand, expr.LiteralColumn)
+                or (
+                    isinstance(operand, expr.UnaryFunction)
+                    and operand.name in {"drop_nulls", "unique"}
+                )
+                for operand in traversal(segments)
+            ):
+                raise NotImplementedError(
+                    "Formatting Series literals or length-changing expressions "
+                    "is not supported by the streaming executor"
+                )
+            return formatted_expr
         if name in {
             plrs._expr_nodes.StringFunction.StripChars,
             plrs._expr_nodes.StringFunction.StripCharsStart,
@@ -1746,6 +1825,14 @@ def _translate_function(
                 else plc.binaryop.BinaryOperator.POW,
                 base,
                 exponent,
+            )
+        elif name == "atan2":
+            y, x = children
+            return expr.BinOp(
+                dtype,
+                plc.binaryop.BinaryOperator.ATAN2,
+                _prepare_atan2_operand(y, dtype),
+                _prepare_atan2_operand(x, dtype),
             )
         elif name == "decimal_mul":
             return expr.BinOp(dtype, plc.binaryop.BinaryOperator.MUL, *children)

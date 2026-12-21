@@ -351,6 +351,57 @@ public class TableTest extends CudfTestBase {
   }
 
   @Test
+  void testTableFromPointersFreesColumnsOnFailure() {
+    try (ColumnVector three = ColumnVector.fromInts(1, 2, 3);
+         ColumnVector two = ColumnVector.fromInts(1, 2)) {
+      long before = Rmm.getTotalBytesAllocated();
+      long[] handles = new long[2];
+      try {
+        // The row counts differ, so creating the table view fails after both columns are wrapped.
+        handles[0] = ColumnView.copyColumnViewToCV(three.getNativeView());
+        handles[1] = ColumnView.copyColumnViewToCV(two.getNativeView());
+        assertTrue(Rmm.getTotalBytesAllocated() > before);
+        CudfException thrown = assertThrows(CudfException.class, () -> new Table(handles));
+        assertEquals(0, thrown.getSuppressed().length);
+        assertEquals(before, Rmm.getTotalBytesAllocated());
+        assertArrayEquals(new long[handles.length], handles);
+      } finally {
+        // Only reached with non-zero handles if an assertion above failed.
+        for (long handle : handles) {
+          if (handle != 0) {
+            ColumnVector.deleteCudfColumn(handle);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void testTableFromColumnsKeepsErrorWhenReleaseFails() {
+    RuntimeException releaseFailure = new IllegalArgumentException("release");
+    try (ColumnVector first = ColumnVector.fromInts(1, 2, 3);
+         ColumnVector last = ColumnVector.fromInts(4, 5, 6)) {
+      ColumnVector closed = ColumnVector.fromInts(7, 8, 9);
+      closed.close();
+      // Releasing the reference taken on first fails; closed is never referenced, and last is
+      // never reached.
+      first.setEventHandler((column, refCount) -> {
+        throw releaseFailure;
+      });
+      try {
+        IllegalStateException thrown = assertThrows(IllegalStateException.class,
+            () -> new Table(3, first, closed, last));
+        assertEquals("Column is already closed", thrown.getMessage());
+        assertArrayEquals(new Throwable[] {releaseFailure}, thrown.getSuppressed());
+        assertEquals(1, first.getRefCount());
+        assertEquals(1, last.getRefCount());
+      } finally {
+        first.setEventHandler(null);
+      }
+    }
+  }
+
+  @Test
   void testZeroColumnTable() {
     try (Table t = new Table(5)) {
       assertEquals(5, t.getRowCount());

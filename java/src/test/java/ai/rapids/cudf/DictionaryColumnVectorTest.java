@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 
 import static ai.rapids.cudf.AssertUtils.assertColumnsAreEqual;
 import static org.junit.jupiter.api.Assertions.*;
@@ -200,6 +201,50 @@ public class DictionaryColumnVectorTest extends CudfTestBase {
           }
         }
       }
+    }
+  }
+
+  /**
+   * A DICTIONARY32 view built from a sliced indices view must read the slice's rows everywhere:
+   * decoding, the indices accessor, device copies and host copies.
+   */
+  @Test
+  void testDictionaryViewFromSlicedIndices() {
+    try (ColumnVector keys = ColumnVector.fromStrings("A", "B");
+         ColumnVector allIndices = ColumnVector.fromInts(0, 1, 0, 1);
+         ColumnVector validitySource = ColumnVector.fromBoxedInts(1, null)) {
+      ColumnView[] parts = allIndices.splitAsViews(1, 3);
+      try {
+        ColumnView indices = parts[1];
+        verifySlicedIndicesDictionary(keys, indices, Optional.of(0L), null, "B", "A");
+        verifySlicedIndicesDictionary(keys, indices, Optional.of(1L), validitySource.getValid(),
+            "B", null);
+      } finally {
+        for (ColumnView part : parts) {
+          part.close();
+        }
+      }
+    }
+  }
+
+  private static void verifySlicedIndicesDictionary(ColumnView keys, ColumnView indices,
+      Optional<Long> nullCount, BaseDeviceMemoryBuffer validity, String... expectedValues) {
+    try (ColumnVector expectedIndices = ColumnVector.fromInts(1, 0);
+         ColumnVector expected = ColumnVector.fromStrings(expectedValues);
+         ColumnView dict = new ColumnView(DType.DICTIONARY32, indices.getRowCount(), nullCount,
+             validity, null, new ColumnView[]{indices, keys});
+         ColumnVector decoded = dict.dictionaryDecode();
+         ColumnView dictIndices = dict.getDictionaryIndices();
+         ColumnVector dictIndicesCopy = dictIndices.copyToColumnVector();
+         ColumnVector copy = dict.copyToColumnVector();
+         ColumnVector copyDecoded = copy.dictionaryDecode();
+         HostColumnVector host = dict.copyToHost();
+         ColumnVector fromHost = host.copyToDevice();
+         ColumnVector fromHostDecoded = fromHost.dictionaryDecode()) {
+      assertColumnsAreEqual(expected, decoded);
+      assertColumnsAreEqual(expectedIndices, dictIndicesCopy);
+      assertColumnsAreEqual(expected, copyDecoded);
+      assertColumnsAreEqual(expected, fromHostDecoded);
     }
   }
 

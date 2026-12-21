@@ -101,19 +101,16 @@ bool has_no_data_buffer(cudf::type_id id)
          id == cudf::type_id::DICTIONARY32;
 }
 
-// libcudf does not slice a dictionary's indices child with its parent: the parent's offset
-// applies to the indices. Java expects every child except a LIST's to have the parent's row
-// count, so expose the indices for exactly the parent's rows. The parent's null mask stays on
-// the parent.
+// libcudf does not slice a dictionary's indices child with its parent: it reads the indices from
+// the child's head with only the parent's offset, and ignores the child's own offset (see
+// dictionary_column_view::get_indices_annotated). Java expects every child except a LIST's to
+// have the parent's row count, so expose the indices for exactly the parent's rows, read the same
+// way. The parent's null mask stays on the parent.
 cudf::column_view dictionary_indices_for_parent(cudf::column_view const& dictionary)
 {
   auto const indices = dictionary.child(cudf::dictionary_column_view::indices_column_index);
-  return cudf::column_view{indices.type(),
-                           dictionary.size(),
-                           indices.head(),
-                           nullptr,
-                           0,
-                           indices.offset() + dictionary.offset()};
+  return cudf::column_view{
+    indices.type(), dictionary.size(), indices.head(), nullptr, 0, dictionary.offset()};
 }
 
 std::size_t calc_device_memory_size(cudf::column_view const& view, bool const pad_for_cpu)
@@ -2450,13 +2447,19 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_makeCudfColumnView(JNIEnv
                     "Only DICTIONARY32 columns with STRING keys are supported",
                     0);
       JNI_ARG_CHECK(env, !keys.has_nulls(), "DICTIONARY32 keys must not have nulls", 0);
+      // libcudf ignores the offset of a dictionary's indices child, so start the stored indices
+      // at their first row. The indices have no nulls, so they need no null mask.
+      auto const first_index =
+        static_cast<char const*>(indices.head()) +
+        static_cast<std::size_t>(indices.offset()) * cudf::size_of(indices.type());
+      cudf::column_view const unsliced_indices{indices.type(), size, first_index, nullptr, 0};
       return ptr_as_jlong(new cudf::column_view(cudf::data_type{cudf::type_id::DICTIONARY32},
                                                 size,
                                                 nullptr,
                                                 valid,
                                                 j_null_count,
                                                 0,
-                                                {indices, keys}));
+                                                {unsliced_indices, keys}));
     } else {
       return ptr_as_jlong(new cudf::column_view(n_data_type, size, data, valid, j_null_count));
     }

@@ -888,9 +888,9 @@ def test_groupby_idxminmax_all_na_group_raises(op):
 
 @pytest.mark.parametrize("op", ["idxmin", "idxmax"])
 def test_groupby_idxminmax_ties_deterministic(op):
-    # Regression test for #17479: idxmin/idxmax must deterministically break
-    # ties by first row occurrence (matching pandas), verified with a shuffled
-    # index so first-occurrence cannot be satisfied by picking the smallest label.
+    # idxmin/idxmax must deterministically break ties by first row occurrence
+    # (matching pandas), verified with a shuffled index so first-occurrence
+    # cannot be satisfied by picking the smallest label.
     rng = np.random.default_rng(42)
     n = 10_000
     c = rng.integers(0, 3, size=n).astype("float64")

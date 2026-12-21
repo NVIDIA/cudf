@@ -66,7 +66,7 @@ std::unique_ptr<cudf::column> finalize_segmented_mean(std::unique_ptr<cudf::colu
                       cuda::counting_iterator<size_type>{num_segments},
                       result->mutable_view().begin<OutputType>(),
                       divide_by_count_fn<SumType, OutputType>{d_sums, counts, offsets});
-    if (null_count > 0) {
+    if (sums->nullable()) {
       result->set_null_mask(cudf::detail::copy_bitmask(sums->view(), stream, mr), null_count);
     }
     return result;

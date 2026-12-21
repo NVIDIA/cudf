@@ -764,6 +764,15 @@ TEST_F(SegmentedReductionTestUntyped, Mean)
   auto const agg         = cudf::make_mean_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::FLOAT32};
 
+  // Non-empty all-valid integer input with floating output must still return a nullable column.
+  auto const all_valid_offsets   = std::vector<cudf::size_type>{0, 9};
+  auto const d_all_valid_offsets = cudf::detail::make_device_buffer_async(
+    all_valid_offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  auto const all_valid_result = cudf::segmented_reduce(
+    input, d_all_valid_offsets, *agg, output_type, cudf::null_policy::EXCLUDE);
+  EXPECT_TRUE(all_valid_result->nullable());
+  EXPECT_EQ(all_valid_result->null_count(), 0);
+
   auto const expected =
     cudf::test::fixed_width_column_wrapper<float>{{10, 0, 30, 70}, {true, false, true, true}};
   auto result =

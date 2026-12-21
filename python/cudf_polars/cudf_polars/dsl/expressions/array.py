@@ -129,27 +129,72 @@ class ArrayFunction(Expr):
             row_id_col, values = plc.lists.explode_outer(
                 plc.Table([row_ids, column.obj]), 1, stream=stream
             ).columns()
+            # Polars ignores NaN in min and max unless a row holds nothing
+            # else, in which case the result is NaN. Sum propagates NaN.
+            skip_nan = self.name is not ArrayFunction.Name.Sum and (
+                plc.traits.is_floating_point(values.type())
+            )
+            requests = [
+                plc.groupby.GroupByRequest(
+                    plc.transform.column_nans_to_nulls(values, stream=stream)
+                    if skip_nan
+                    else values,
+                    [agg],
+                )
+            ]
+            if skip_nan:
+                requests.append(
+                    plc.groupby.GroupByRequest(
+                        values,
+                        [plc.aggregation.count(plc.types.NullPolicy.EXCLUDE)],
+                    )
+                )
             grouper = plc.groupby.GroupBy(
                 plc.Table([row_id_col]),
                 keys_are_sorted=plc.types.Sorted.YES,
                 column_order=[plc.types.Order.ASCENDING],
                 null_precedence=[plc.types.NullOrder.BEFORE],
             )
-            _, results = grouper.aggregate(
-                [plc.groupby.GroupByRequest(values, [agg])], stream=stream
-            )
-            result = plc.unary.cast(
-                results[0].columns()[0], self.dtype.plc_type, stream=stream
-            )
+            _, results = grouper.aggregate(requests, stream=stream)
+            result = results[0].columns()[0]
+            if skip_nan:
+                # Rows whose values are all NaN (or NaN and null) have a null
+                # result above but hold values, so they become NaN.
+                n_values = results[1].columns()[0]
+                has_values = plc.binaryop.binary_operation(
+                    n_values,
+                    plc.Scalar.from_py(0, n_values.type(), stream=stream),
+                    plc.binaryop.BinaryOperator.GREATER,
+                    plc.DataType(plc.TypeId.BOOL8),
+                    stream=stream,
+                )
+                is_null = plc.unary.unary_operation(
+                    plc.unary.is_valid(result, stream=stream),
+                    plc.unary.UnaryOperator.NOT,
+                    stream=stream,
+                )
+                result = plc.copying.copy_if_else(
+                    plc.Scalar.from_py(float("nan"), result.type(), stream=stream),
+                    result,
+                    plc.binaryop.binary_operation(
+                        is_null,
+                        has_values,
+                        plc.binaryop.BinaryOperator.LOGICAL_AND,
+                        plc.DataType(plc.TypeId.BOOL8),
+                        stream=stream,
+                    ),
+                    stream=stream,
+                )
             if self.name is ArrayFunction.Name.Sum:
                 result = plc.replace.replace_nulls(
                     result,
-                    plc.Scalar.from_py(0, self.dtype.plc_type, stream=stream),
+                    plc.Scalar.from_py(0, result.type(), stream=stream),
                     stream=stream,
                 )
+            result = Column(result, dtype=self.dtype).astype(self.dtype, stream=stream)
             return Column(
                 plc.copying.copy_if_else(
-                    result,
+                    result.obj,
                     plc.Scalar.from_py(None, self.dtype.plc_type, stream=stream),
                     plc.unary.is_valid(column.obj, stream=stream),
                     stream=stream,

@@ -98,3 +98,18 @@ def test_array_reduction_unsupported_inner(
     lf = pl.LazyFrame({"a": pl.Series([["x", "y"]], dtype=pl.Array(pl.String, 2))})
     q = lf.select(getattr(pl.col("a").arr, op)())
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+@pytest.mark.parametrize("op", ["sum", "min", "max"])
+def test_array_reduction_nan(engine: pl.GPUEngine, op: str) -> None:
+    nan = float("nan")
+    lf = pl.LazyFrame(
+        {
+            "a": pl.Series(
+                [[1.0, nan], [nan, nan], [nan, 2.0], [None, nan], [3.0, None], None],
+                dtype=pl.Array(pl.Float64, 2),
+            )
+        }
+    )
+    q = lf.select(getattr(pl.col("a").arr, op)())
+    assert_gpu_result_equal(q, engine=engine)

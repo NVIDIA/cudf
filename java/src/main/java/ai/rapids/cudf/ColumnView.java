@@ -1224,8 +1224,10 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * are null.
    * <p>
    * A STRING output is a {@code cudf::string_view} pointer.  The string_view must point to
-   * device memory that stays valid until this method returns, such as the characters of a STRING
-   * input; the characters are copied into the result column.
+   * device memory, such as the characters of a STRING input.  The characters are copied into the
+   * result column on the default stream, so that memory can be freed once this method returns if
+   * it is freed on the default stream; memory freed on another stream must stay valid until the
+   * default stream completes the work queued by this method.
    * <p>
    * The UDF returns a {@code cudf::errc}; any value other than {@code cudf::errc::SUCCESS} makes
    * this method throw a {@link CudfException}.

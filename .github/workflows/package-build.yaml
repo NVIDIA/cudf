@@ -175,7 +175,7 @@ jobs:
             fi
           fi
           if [[ "${INPUTS_PURE_PACKAGE}" == false && "${INPUTS_INCLUDE_QUENT}" == true && ("${INPUTS_PACKAGE_FORMAT}" == conda || "${INPUTS_BUILD_TYPE}" != pull-request || "${MATRIX_ARCH}" == amd64) ]]; then
-            # Quent is CUDA-independent; run it on the newest CUDA entry per arch where build slack is largest.
+            # Quent is CUDA-independent; run it on the newest CUDA entry.
             selected_quent=$(python -c 'import json, os; ver = lambda s: tuple(map(int, s.split("."))); m = json.loads(os.environ["BUILD_MATRIX"])["include"]; arch = os.environ["MATRIX_ARCH"]; best = max((e for e in m if e["ARCH"] == arch), key=lambda e: (ver(e["CUDA_VER"]), tuple(-x for x in ver(e["PY_VER"])))); print(best["CUDA_VER"], best["PY_VER"])')
             if [[ "${MATRIX_CUDA_VER} ${MATRIX_PY_VER}" == "${selected_quent}" ]]; then
               export INCLUDE_QUENT=true

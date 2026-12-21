@@ -1004,48 +1004,8 @@ TEST_F(ParquetReaderTest, NzMapListRowSpansPages)
         first += n;
       }
 
-      int const chunk_offset = 4;
-      pq::FileMetaData file_metadata;
-      file_metadata.version  = 1;
-      file_metadata.num_rows = num_rows;
-      // The metadata structs are built in place, as in `wrap_single_page_list_parquet`.
-      file_metadata.schema.reserve(4);
-      auto& root                 = file_metadata.schema.emplace_back();
-      root.name                  = "schema";
-      root.num_children          = 1;
-      root.repetition_type       = pq::FieldRepetitionType::UNSPECIFIED;
-      auto& list_col             = file_metadata.schema.emplace_back();
-      list_col.repetition_type   = pq::FieldRepetitionType::OPTIONAL;
-      list_col.name              = "col";
-      list_col.num_children      = 1;
-      list_col.converted_type    = pq::ConvertedType::LIST;
-      list_col.logical_type      = pq::LogicalType{pq::LogicalType::LIST};
-      auto& list_group           = file_metadata.schema.emplace_back();
-      list_group.repetition_type = pq::FieldRepetitionType::REPEATED;
-      list_group.name            = "list";
-      list_group.num_children    = 1;
-      auto& element              = file_metadata.schema.emplace_back();
-      element.type               = leaf_type;
-      element.repetition_type    = pq::FieldRepetitionType::OPTIONAL;
-      element.name               = "element";
-      if (utf8) { element.converted_type = pq::ConvertedType::UTF8; }
-
-      auto& row_group              = file_metadata.row_groups.emplace_back();
-      row_group.total_byte_size    = static_cast<int64_t>(chunk.size());
-      row_group.num_rows           = num_rows;
-      auto& column                 = row_group.columns.emplace_back();
-      column.file_offset           = chunk_offset;
-      auto& meta                   = column.meta_data;
-      meta.type                    = leaf_type;
-      meta.encodings               = {pq::Encoding::RLE, encoding};
-      meta.path_in_schema          = {"col", "list", "element"};
-      meta.codec                   = pq::Compression::UNCOMPRESSED;
-      meta.num_values              = static_cast<int64_t>(rep.size());
-      meta.total_uncompressed_size = static_cast<int64_t>(chunk.size());
-      meta.total_compressed_size   = static_cast<int64_t>(chunk.size());
-      meta.data_page_offset        = chunk_offset;
-
-      auto const file = assemble_single_page_file({&chunk}, file_metadata);
+      auto const file = wrap_list_chunk_parquet(
+        chunk, num_rows, static_cast<int>(rep.size()), leaf_type, encoding, utf8);
       return std::vector<char>(file.begin(), file.end());
     };
   auto const leaf_strings = [](auto const& source, std::vector<int> const& leaves) {

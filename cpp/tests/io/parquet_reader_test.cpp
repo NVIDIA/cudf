@@ -936,15 +936,11 @@ TEST_F(ParquetReaderTest, NzMapListMatchesLevelDecoder)
         reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()});
       cudf::io::parquet::FileMetaData fmd;
       read_footer(footer_source, &fmd);
-      auto const& chunks = fmd.row_groups[0].columns;
-      for (auto const& [leaf, encoding] :
-           {std::pair{0, cudf::io::parquet::Encoding::DELTA_BINARY_PACKED},
-            std::pair{1, cudf::io::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY},
-            std::pair{2, cudf::io::parquet::Encoding::DELTA_BYTE_ARRAY}}) {
-        auto const& encodings = chunks[leaf].meta_data.encodings;
-        EXPECT_NE(std::ranges::find(encodings, encoding), encodings.end());
-      }
-      auto const pages = read_offset_index(footer_source, chunks[0]).page_locations;
+      expect_column_encoding(fmd, 0, cudf::io::parquet::Encoding::DELTA_BINARY_PACKED);
+      expect_column_encoding(fmd, 1, cudf::io::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY);
+      expect_column_encoding(fmd, 2, cudf::io::parquet::Encoding::DELTA_BYTE_ARRAY);
+      auto const pages =
+        read_offset_index(footer_source, fmd.row_groups[0].columns[0]).page_locations;
       ASSERT_GE(pages.size(), 3);
       EXPECT_EQ(pages[1].first_row_index, 1000);
       EXPECT_EQ(pages[2].first_row_index, 2000);
@@ -972,16 +968,13 @@ TEST_F(ParquetReaderTest, NzMapListMatchesLevelDecoder)
       expect_equal(cudf::slice(expected, {num_rows - 2345, num_rows})[0],
                    read_rows(num_rows - 2345, std::nullopt).tbl->view());
 
-      auto const expect_chunked_equal = [&](table_view const& lhs, table_view const& rhs) {
-        if (std::string_view{nz_map} == "1") {
-          CUDF_TEST_EXPECT_TABLES_EQUIVALENT(lhs, rhs);
-          EXPECT_TRUE(cudf::tables_equal(lhs, rhs));
-        } else {
-          CUDF_TEST_EXPECT_TABLES_EQUIVALENT(lhs.select(level_decoder_chunked_cols),
-                                             rhs.select(level_decoder_chunked_cols));
-          EXPECT_TRUE(cudf::tables_equal(lhs.select(level_decoder_chunked_cols),
-                                         rhs.select(level_decoder_chunked_cols)));
+      auto const expect_chunked_equal = [&](table_view lhs, table_view rhs) {
+        if (std::string_view{nz_map} == "0") {
+          lhs = lhs.select(level_decoder_chunked_cols);
+          rhs = rhs.select(level_decoder_chunked_cols);
         }
+        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(lhs, rhs);
+        EXPECT_TRUE(cudf::tables_equal(lhs, rhs));
       };
       expect_chunked_equal(
         expected,
@@ -1048,10 +1041,10 @@ TEST_F(ParquetReaderTest, NzMapListRowSpansPages)
   auto const prefixed = cudf::detail::make_counting_transform_iterator(
     0, [](auto k) { return "prefix_" + std::to_string(k / 3) + std::string(1 + k % 4, 'x'); });
 
-  // Builds a file of one list column "col" in V1 pages of `page_levels` levels. `encode` takes the
-  // leaf indices of a page's valid values and returns the page's encoded values.
+  // Builds a file of one list column "col" in V1 pages of `page_levels` levels. Each page holds its
+  // valid values from `source`, encoded by `encode`. The expected columns read the same `source`.
   auto const build_file =
-    [&](pq::Type leaf_type, pq::Encoding encoding, bool utf8, auto const& encode) {
+    [&](pq::Type leaf_type, pq::Encoding encoding, bool utf8, auto source, auto encode) {
       std::vector<uint8_t> chunk;
       int first = 0;
       for (auto const n : page_levels) {
@@ -1068,11 +1061,11 @@ TEST_F(ParquetReaderTest, NzMapListRowSpansPages)
         };
         append_levels(rep, 1);
         append_levels(def, 2);
-        std::vector<int> valid_leaves;
+        std::vector<std::iter_value_t<decltype(source)>> valid_values;
         for (int i = first; i < first + n; ++i) {
-          if (def[i] == 3) { valid_leaves.push_back(leaf[i]); }
+          if (def[i] == 3) { valid_values.push_back(source[leaf[i]]); }
         }
-        auto const values = encode(valid_leaves);
+        auto const values = encode(valid_values, 128, 4);
         body.insert(body.end(), values.begin(), values.end());
         auto const header =
           parquet_delta_test::serialize_data_page_header(n, encoding, body.size());
@@ -1085,30 +1078,16 @@ TEST_F(ParquetReaderTest, NzMapListRowSpansPages)
         chunk, num_rows, static_cast<int>(rep.size()), leaf_type, encoding, utf8);
       return std::vector<char>(file.begin(), file.end());
     };
-  auto const leaf_strings = [](auto const& source, std::vector<int> const& leaves) {
-    std::vector<std::string> out;
-    for (auto const k : leaves) {
-      out.push_back(source[k]);
-    }
-    return out;
-  };
 
-  auto const int_file =
-    build_file(pq::Type::INT64, pq::Encoding::DELTA_BINARY_PACKED, false, [&](auto const& leaves) {
-      std::vector<int64_t> values;
-      for (auto const k : leaves) {
-        values.push_back(ints[k]);
-      }
-      return encode_delta_binary_packed(values, 128, 4);
-    });
-  auto const dlba_file = build_file(
-    pq::Type::BYTE_ARRAY, pq::Encoding::DELTA_LENGTH_BYTE_ARRAY, true, [&](auto const& leaves) {
-      return encode_delta_length_byte_array(leaf_strings(strs, leaves), 128, 4);
-    });
-  auto const dba_file =
-    build_file(pq::Type::BYTE_ARRAY, pq::Encoding::DELTA_BYTE_ARRAY, true, [&](auto const& leaves) {
-      return encode_delta_byte_array(leaf_strings(prefixed, leaves), 128, 4);
-    });
+  auto const int_file = build_file(
+    pq::Type::INT64, pq::Encoding::DELTA_BINARY_PACKED, false, ints, encode_delta_binary_packed);
+  auto const dlba_file = build_file(pq::Type::BYTE_ARRAY,
+                                    pq::Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                                    true,
+                                    strs,
+                                    encode_delta_length_byte_array);
+  auto const dba_file  = build_file(
+    pq::Type::BYTE_ARRAY, pq::Encoding::DELTA_BYTE_ARRAY, true, prefixed, encode_delta_byte_array);
 
   auto const make_list = [&](std::unique_ptr<cudf::column> child) {
     auto const row_valid = cudf::detail::make_counting_transform_iterator(

@@ -356,7 +356,6 @@
     "src/reductions/count.cpp",
     "src/reductions/distinct_count.cu",
     "src/reductions/histogram.cu",
-    "src/reductions/max.cu",
     "src/reductions/mean.cu",
     "src/reductions/min.cu",
     "src/reductions/minmax.cu",

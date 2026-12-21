@@ -106,6 +106,14 @@ namespace {
     CUDF_FAIL("Unsupported compression type: " + compression_type_name(compression)); \
   } while (0)
 
+template <typename Opts>
+[[nodiscard]] Opts with_backend(Opts opts, std::optional<bool> use_hw_decompression)
+{
+  opts.backend = use_hw_decompression.value_or(true) ? NVCOMP_DECOMPRESS_BACKEND_DEFAULT
+                                                     : NVCOMP_DECOMPRESS_BACKEND_CUDA;
+  return opts;
+}
+
 // Dispatcher for nvcompBatched<format>DecompressGetTempSize
 auto batched_decompress_get_temp_size(compression_type compression,
                                       size_t num_chunks,
@@ -148,23 +156,17 @@ auto batched_decompress_get_temp_size(compression_type compression,
                                           temp_bytes,
                                           max_total_uncompressed_bytes);
     case compression_type::GZIP:
-      return NVCOMP_BATCHED_GET_TEMP_SIZE(nvcompBatchedGzipDecompressGetTempSize,
-                                          stream.get(),
-                                          num_chunks,
-                                          max_uncompressed_chunk_bytes,
-                                          nvcompBatchedGzipDecompressDefaultOpts,
-                                          temp_bytes,
-                                          max_total_uncompressed_bytes);
+      return NVCOMP_BATCHED_GET_TEMP_SIZE(
+        nvcompBatchedGzipDecompressGetTempSize,
+        stream.get(),
+        num_chunks,
+        max_uncompressed_chunk_bytes,
+        // Hardware decompression fails for multi-member GZIP chunks, so always use the CUDA backend
+        with_backend(nvcompBatchedGzipDecompressDefaultOpts, false),
+        temp_bytes,
+        max_total_uncompressed_bytes);
     default: UNSUPPORTED_COMPRESSION(compression);
   }
-}
-
-template <typename Opts>
-[[nodiscard]] Opts with_backend(Opts opts, std::optional<bool> use_hw_decompression)
-{
-  opts.backend = use_hw_decompression.value_or(true) ? NVCOMP_DECOMPRESS_BACKEND_DEFAULT
-                                                     : NVCOMP_DECOMPRESS_BACKEND_CUDA;
-  return opts;
 }
 
 // Dispatcher for nvcompBatched<format>DecompressAsync
@@ -244,7 +246,8 @@ auto batched_decompress_async(compression_type compression,
         device_temp_ptr,
         temp_bytes,
         device_uncompressed_chunk_ptrs,
-        with_backend(nvcompBatchedGzipDecompressDefaultOpts, use_hw_decompression),
+        // Hardware decompression fails for multi-member GZIP chunks, so always use the CUDA backend
+        with_backend(nvcompBatchedGzipDecompressDefaultOpts, false),
         device_statuses,
         stream.get());
     default: UNSUPPORTED_COMPRESSION(compression);
@@ -501,15 +504,17 @@ auto batched_decompress_get_temp_size_sync(compression_type compression,
         device_statuses,
         stream);
     case compression_type::GZIP:
-      return nvcompBatchedGzipDecompressGetTempSizeSync(device_compressed_chunk_ptrs,
-                                                        device_compressed_chunk_bytes,
-                                                        num_chunks,
-                                                        max_uncompressed_chunk_bytes,
-                                                        temp_bytes,
-                                                        max_total_uncompressed_bytes,
-                                                        nvcompBatchedGzipDecompressDefaultOpts,
-                                                        device_statuses,
-                                                        stream);
+      return nvcompBatchedGzipDecompressGetTempSizeSync(
+        device_compressed_chunk_ptrs,
+        device_compressed_chunk_bytes,
+        num_chunks,
+        max_uncompressed_chunk_bytes,
+        temp_bytes,
+        max_total_uncompressed_bytes,
+        // Hardware decompression fails for multi-member GZIP chunks, so always use the CUDA backend
+        with_backend(nvcompBatchedGzipDecompressDefaultOpts, false),
+        device_statuses,
+        stream);
     default: UNSUPPORTED_COMPRESSION(compression);
   }
 }
@@ -952,11 +957,11 @@ void load_nvcomp_library()
 
 namespace {
 
-nvcompBatchedCascadedCompressOpts_t cascaded_compress_options(type_id value_type)
+[[nodiscard]] nvcompCascadedCommonOpts_t cascaded_common_options(cascaded_format format)
 {
-  auto options    = nvcompBatchedCascadedCompressDefaultOpts;
-  auto& data_type = options.common_opts.data_type;
-  switch (value_type) {
+  auto options    = nvcompBatchedCascadedCompressDefaultOpts.common_opts;
+  auto& data_type = options.data_type;
+  switch (format.value_type) {
     case type_id::INT8: data_type = NVCOMP_TYPE_CHAR; break;
     case type_id::UINT8: data_type = NVCOMP_TYPE_UCHAR; break;
     case type_id::INT16: data_type = NVCOMP_TYPE_SHORT; break;
@@ -967,10 +972,38 @@ nvcompBatchedCascadedCompressOpts_t cascaded_compress_options(type_id value_type
     case type_id::UINT64: data_type = NVCOMP_TYPE_ULONGLONG; break;
     default: CUDF_FAIL("Cascaded compression supports only integral value types");
   }
+  if (format.mode == cascaded_mode::SYMMETRIC) {
+    CUDF_EXPECTS(is_cascaded_symmetric_supported(format.value_type),
+                 "Symmetric Cascaded supports only 32- and 64-bit integral value types");
+    options.mode = NVCOMP_CASCADED_MODE_SYMMETRIC;
+  } else {
+    options.mode = NVCOMP_CASCADED_MODE_ASYMMETRIC;
+  }
+  return options;
+}
+
+[[nodiscard]] nvcompBatchedCascadedCompressOpts_t cascaded_compress_options(cascaded_format format)
+{
+  auto options        = nvcompBatchedCascadedCompressDefaultOpts;
+  options.common_opts = cascaded_common_options(format);
+  return options;
+}
+
+[[nodiscard]] nvcompBatchedCascadedDecompressOpts_t cascaded_decompress_options(
+  cascaded_format format)
+{
+  auto options        = nvcompBatchedCascadedDecompressDefaultOpts;
+  options.common_opts = cascaded_common_options(format);
   return options;
 }
 
 }  // namespace
+
+bool is_cascaded_symmetric_supported(type_id value_type)
+{
+  return value_type == type_id::INT32 || value_type == type_id::UINT32 ||
+         value_type == type_id::INT64 || value_type == type_id::UINT64;
+}
 
 std::optional<std::string> is_cascaded_disabled(feature_status_parameters params)
 {
@@ -1005,16 +1038,16 @@ size_t cascaded_compress_max_allowed_chunk_size()
 
 size_t cascaded_compress_required_alignment() { return nvcompCascadedRequiredCompressionAlignment; }
 
-size_t cascaded_compress_max_output_chunk_size(type_id value_type, size_t max_uncomp_chunk_size)
+size_t cascaded_compress_max_output_chunk_size(cascaded_format format, size_t max_uncomp_chunk_size)
 {
   size_t max_comp_chunk_size = 0;
   auto const status          = nvcompBatchedCascadedCompressGetMaxOutputChunkSize(
-    max_uncomp_chunk_size, cascaded_compress_options(value_type), &max_comp_chunk_size);
+    max_uncomp_chunk_size, cascaded_compress_options(format), &max_comp_chunk_size);
   CHECK_NVCOMP_STATUS(status);
   return max_comp_chunk_size;
 }
 
-void batched_cascaded_compress(type_id value_type,
+void batched_cascaded_compress(cascaded_format format,
                                device_span<device_span<uint8_t const> const> inputs,
                                device_span<device_span<uint8_t> const> outputs,
                                device_span<codec_exec_result> results,
@@ -1034,7 +1067,7 @@ void batched_cascaded_compress(type_id value_type,
                                                          0,
                                                          args.output_data_ptrs.data(),
                                                          args.output_data_sizes.data(),
-                                                         cascaded_compress_options(value_type),
+                                                         cascaded_compress_options(format),
                                                          statuses.data(),
                                                          stream.get());
   CHECK_NVCOMP_STATUS(status);
@@ -1045,6 +1078,7 @@ void batched_cascaded_decompress(device_span<device_span<uint8_t const> const> i
                                  device_span<device_span<uint8_t> const> outputs,
                                  device_span<codec_exec_result> results,
                                  std::span<size_t const> group_offsets,
+                                 std::span<cascaded_format const> group_formats,
                                  cuda::stream_ref stream,
                                  cudf::memory_resources mr)
 {
@@ -1053,6 +1087,8 @@ void batched_cascaded_decompress(device_span<device_span<uint8_t const> const> i
   CUDF_EXPECTS(
     !group_offsets.empty() && group_offsets.front() == 0 && group_offsets.back() == inputs.size(),
     "group offsets must cover all chunks");
+  CUDF_EXPECTS(group_formats.size() + 1 == group_offsets.size(),
+               "every chunk group must have a format");
   if (inputs.empty()) { return; }
   if (auto const reason = is_cascaded_disabled()) { CUDF_FAIL("Decompression error: " + *reason); }
 
@@ -1076,7 +1112,7 @@ void batched_cascaded_decompress(device_span<device_span<uint8_t const> const> i
                                                   nullptr,
                                                   0,
                                                   args.output_data_ptrs.data() + begin,
-                                                  nvcompBatchedCascadedDecompressDefaultOpts,
+                                                  cascaded_decompress_options(group_formats[i]),
                                                   statuses.data() + begin,
                                                   streams[i].get());
   }

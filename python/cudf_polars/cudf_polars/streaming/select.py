@@ -28,7 +28,6 @@ from cudf_polars.streaming.over import _fuse_over_nodes
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.utils import (
     _contains_unsupported_fill_strategy,
-    _dynamic_planning_on,
     _lower_ir_fallback,
 )
 
@@ -198,7 +197,8 @@ def decompose_select(
             *aligned_selections,
         )
         partition_info[new_ir] = PartitionInfo(
-            count=max(partition_info[c].count for c in aligned_selections)
+            count=max(partition_info[c].count for c in aligned_selections),
+            compact=all(partition_info[c].compact for c in aligned_selections),
         )
     else:
         new_ir = selections[0]
@@ -275,9 +275,7 @@ def _fuse_simple_reductions(
 
         if (
             isinstance((select_b := select_c.children[0]), Select)
-            and pi[select_b].count == 1
             and isinstance(repartition := select_b.children[0], Repartition)
-            and pi[repartition].count == 1
             and isinstance(select_a := repartition.children[0], Select)
         ):
             # We have a simple reduction that may be
@@ -347,16 +345,18 @@ def _fuse_simple_reductions(
                 True,  # noqa: FBT003
                 root_ir,
             )
-            pi[fused_select_a] = PartitionInfo(count=pi[root_ir].count)
+            pi[fused_select_a] = PartitionInfo(
+                count=pi[root_ir].count, compact=pi[root_ir].compact
+            )
             fused_repartition = Repartition(fused_select_a_schema, fused_select_a)
-            pi[fused_repartition] = PartitionInfo(count=1)
+            pi[fused_repartition] = PartitionInfo(count=1, compact=True)
             fused_select_b = Select(
                 fused_select_b_schema,
                 fused_select_b_exprs,
                 True,  # noqa: FBT003
                 fused_repartition,
             )
-            pi[fused_select_b] = PartitionInfo(count=1)
+            pi[fused_select_b] = PartitionInfo(count=1, compact=True)
             new_decomposed_select_irs.append(fused_select_b)
         else:
             # Nothing to fuse for this group, but we still need to add the
@@ -388,7 +388,9 @@ def _fuse_simple_reductions(
             *aligned_irs,
         )
         count = max(pi[c].count for c in aligned_irs)
-        pi[new_hconcat] = PartitionInfo(count=count)
+        pi[new_hconcat] = PartitionInfo(
+            count=count, compact=all(pi[c].compact for c in aligned_irs)
+        )
 
         final_exprs = [
             expr.NamedExpr(ne.name, Col(already_projected[ne.name], ne.name))
@@ -402,7 +404,7 @@ def _fuse_simple_reductions(
             True,  # noqa: FBT003
             new_hconcat,
         )
-        pi[fused_select_c] = PartitionInfo(count=count)
+        pi[fused_select_c] = pi[new_hconcat]
         return [fused_select_c], pi
 
     return list(decomposed_select_irs), pi
@@ -430,19 +432,6 @@ def _(
     pi = partition_info[child]
 
     config_options = rec.state["config_options"]
-    single_partition = pi.count == 1 and not _dynamic_planning_on(config_options)
-
-    if not single_partition and _contains_unsupported_fill_strategy(
-        [e.value for e in ir.exprs]
-    ):
-        return _lower_ir_fallback(
-            ir,
-            rec,
-            msg=(
-                "fill_null with strategy other than 'zero' or 'one' is not supported "
-                "for multiple partitions; falling back to in-memory evaluation."
-            ),
-        )
 
     # Fast count optimization - reads parquet metadata only, works regardless of partitioning
     scan_child: Scan | None = None
@@ -500,7 +489,9 @@ def _(
             should_broadcast=True,
             df=input_ir,
         )
-        partition_info[input_ir] = partition_info[new_node] = PartitionInfo(count=1)
+        partition_info[input_ir] = partition_info[new_node] = PartitionInfo(
+            count=1, compact=True
+        )
         return new_node, partition_info
 
     if not any(
@@ -509,7 +500,9 @@ def _(
     ):
         # Special Case: Selection does not depend on any columns.
         new_node = ir.reconstruct([input_ir := Empty({})])
-        partition_info[input_ir] = partition_info[new_node] = PartitionInfo(count=1)
+        partition_info[input_ir] = partition_info[new_node] = PartitionInfo(
+            count=1, compact=True
+        )
         return new_node, partition_info
 
     # Check for non-pointwise expressions (e.g., aggregations)
@@ -518,7 +511,7 @@ def _(
     )
 
     # Decompose non-pointwise expressions
-    if has_non_pointwise and not single_partition:
+    if has_non_pointwise:
         # Special Case: Non-pointwise expressions requiring global aggregation.
         try:
             # Try decomposing the underlying expressions.
@@ -530,6 +523,15 @@ def _(
                 config_options,
             )
         except NotImplementedError:
+            if _contains_unsupported_fill_strategy([e.value for e in ir.exprs]):
+                return _lower_ir_fallback(
+                    ir,
+                    rec,
+                    msg=(
+                        "fill_null with strategy other than 'zero' or 'one' is not supported "
+                        "for multiple partitions; falling back to in-memory evaluation."
+                    ),
+                )
             return _lower_ir_fallback(
                 ir, rec, msg="This selection is not supported for multiple partitions."
             )

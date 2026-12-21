@@ -93,7 +93,7 @@ class hybrid_scan_reader_impl : public parquet::detail::reader_impl {
   /**
    * @copydoc cudf::io::parquet::experimental::hybrid_scan_multifile::parquet_metadatas
    */
-  [[nodiscard]] std::vector<FileMetaData> parquet_metadatas() const;
+  [[nodiscard]] std::vector<std::shared_ptr<FileMetaData const>> parquet_metadatas() const;
 
   /**
    * @copydoc cudf::io::parquet::experimental::hybrid_scan_multifile::page_index_byte_ranges
@@ -396,6 +396,17 @@ class hybrid_scan_reader_impl : public parquet::detail::reader_impl {
    * @param options Reader options
    */
   void select_columns(read_columns_mode columns_mode, parquet_reader_options const& options);
+
+  /**
+   * @brief Sets which output buffers of the read mode should be output as DICTIONARY32 columns.
+   */
+  void initialize_output_dict_column_indices(read_columns_mode columns_mode,
+                                             parquet_reader_options const& options);
+
+  /**
+   * @brief Returns the names of the top-level columns in the file schema.
+   */
+  [[nodiscard]] std::vector<std::string> top_level_column_names() const;
 
   /**
    * @brief Get the byte ranges for the input column chunks

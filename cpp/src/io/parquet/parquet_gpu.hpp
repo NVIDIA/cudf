@@ -5,17 +5,18 @@
 
 #pragma once
 
-#include "error.hpp"
 #include "io/comp/compression.hpp"
 #include "io/parquet/parquet_common.hpp"
 #include "io/statistics/statistics.cuh"
 #include "io/utilities/column_buffer.hpp"
+#include "io/utilities/kernel_error.hpp"
 
 #include <cudf/detail/device_scalar.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/detail/codec.hpp>
 #include <cudf/io/parquet_schema.hpp>
+#include <cudf/io/types.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
@@ -141,6 +142,8 @@ enum class decode_error : kernel_error::value_type {
   INVALID_PAGE_HEADER            = 0x400,
   INVALID_BYTE_STREAM_SPLIT_SIZE = 0x800,
   STRING_DATA_OVERRUN            = 0x1000,
+  PAGE_STRING_SIZE_OVERFLOW      = 0x2000,
+  TIMESTAMP_OVERFLOW             = 0x4000,
 };
 
 /**
@@ -151,6 +154,7 @@ enum class decode_error : kernel_error::value_type {
 enum class encode_error : kernel_error::value_type {
   PAGE_SIZE_OVERFLOW         = 0x1,
   COLUMN_CHUNK_SIZE_OVERFLOW = 0x2,
+  PAGE_DATA_OVERRUN          = 0x4,
 };
 
 /**
@@ -348,8 +352,9 @@ struct PageNestingInfo {
  * uint8_t to minimize the overhead in PageInfo
  */
 enum class nz_map_kind : uint8_t {
-  NONE       = 0,
-  DELTA_FLAT = 1,
+  NONE         = 0,
+  DELTA_FLAT   = 1,
+  DELTA_STRUCT = 2,  // leaf of non-repeated structs: one value per row, like DELTA_FLAT
 };
 
 /**
@@ -367,6 +372,9 @@ struct page_nz_map {
   // Valid-rank map: `nz_idx[rank]` is the input position of the rank-th valid value. Null for a
   // required page, whose map is the identity and is synthesized by the consumer.
   uint32_t* nz_idx{};
+  // Each nesting depth's null count over the rows this page contributes, read only for the depths
+  // whose null mask this page's leaf writes. Null for a flat or required page.
+  int32_t* level_null_counts{};
   // Negative until the producer runs; the page's valid count afterwards.
   int32_t nz_count{not_yet_produced};
 };
@@ -407,10 +415,13 @@ struct PageInfo {
   int32_t chunk_row;  // starting row of this page relative to the start of the chunk
   int32_t num_rows;   // number of rows in this page
   // the next four are calculated in compute_page_string_sizes_kernel
-  int32_t num_nulls;       // number of null values (V2 header), but recalculated for string cols
-  int32_t num_valids;      // number of non-null values, taking into account skip_rows/num_rows
-  int32_t start_val;       // index of first value of the string data stream to use
-  int32_t end_val;         // index of last value in string data stream
+  int32_t num_nulls;   // number of null values (V2 header), but recalculated for string cols
+  int32_t num_valids;  // number of non-null values, taking into account skip_rows/num_rows
+  int32_t start_val;   // index of first value of the string data stream to use
+  int32_t end_val;     // index of last value in string data stream
+  // number of non-null values in the entire page, ignoring skip_rows/num_rows. used to validate
+  // fixed-width FLBA payloads, which must hold exactly one record per non-null value.
+  int32_t num_valids_all{};
   int32_t chunk_idx;       // column chunk this page belongs to
   int32_t src_col_schema;  // schema index of this column
   // for nested types, we run a preprocess step in order to determine output
@@ -465,6 +476,16 @@ struct PageInfo {
   {
     return nz_map != nullptr && map_kind == kind;
   }
+
+  /**
+   * @brief True when this page carries an nz map that the delta decode kernels read.
+   *
+   * @return True if the page carries a `DELTA_FLAT` or `DELTA_STRUCT` nz map
+   */
+  [[nodiscard]] CUDF_HOST_DEVICE constexpr bool has_delta_nz_map() const
+  {
+    return has_nz_map(nz_map_kind::DELTA_FLAT) || has_nz_map(nz_map_kind::DELTA_STRUCT);
+  }
 };
 
 // forward declaration
@@ -510,7 +531,8 @@ struct ColumnChunkDesc {
                            column_chunk_info const* chunk_info_,
                            float list_bytes_per_row_est_,
                            bool strings_to_categorical_,
-                           int32_t src_file_idx_)
+                           int32_t src_file_idx_,
+                           cudf::io::overflow_policy ts_overflow_policy_)
     : compressed_data(compressed_data_),
       compressed_size(compressed_size_),
       num_values(num_values_),
@@ -525,6 +547,7 @@ struct ColumnChunkDesc {
       codec(codec_),
       logical_type(logical_type_),
       ts_clock_rate(ts_clock_rate_),
+      ts_overflow_policy(ts_overflow_policy_),
       src_col_index(src_col_index_),
       src_col_schema(src_col_schema_),
       h_chunk_info(chunk_info_),
@@ -557,6 +580,7 @@ struct ColumnChunkDesc {
   Compression codec{};                    // compressed codec enum
   cuda::std::optional<LogicalType> logical_type{};  // logical type
   int32_t ts_clock_rate{};  // output timestamp clock frequency (0=default, 1000=ms, 1000000000=ns)
+  cudf::io::overflow_policy ts_overflow_policy{};  // policy for overflowing timestamps
 
   int32_t src_col_index{};   // my input column index
   int32_t src_col_schema{};  // my schema index in the file
@@ -643,17 +667,13 @@ CUDF_HOST_DEVICE constexpr inline size_t max_RLE_page_size(uint8_t value_bit_wid
 {
   if (value_bit_width == 0) { return 0; }
 
-  // Run length = 4, max(rle/bitpack header) = 5. bitpacking worst case is one byte every 8 values
-  // (because bitpacked runs are a multiple of 8). Don't need to round up the last term since that
-  // overhead is accounted for in the '5'.
-  // TODO: this formula does not take into account the data for RLE runs. The worst realistic case
-  // is repeated runs of 8 bitpacked, 2 RLE values. In this case, the formula would be
-  //   0.8 * (num_values * bw / 8 + num_values / 8) + 0.2 * (num_values / 2 * (1 + (bw+7)/8))
-  // for bw < 8 the above value will be larger than below, but in testing it seems like for low
-  // bitwidths it's hard to get the pathological 8:2 split.
-  // If the encoder starts printing the data corruption warning, then this will need to be
-  // revisited.
-  return 4 + 5 + cuda::ceil_div<size_t, size_t>(num_values * value_bit_width, 8) + (num_values / 8);
+  // Run length = 4, max(rle/bitpack header) = 5. Bitpacking costs one byte every 8 values (because
+  // bitpacked runs are a multiple of 8) plus the data itself. The final bitpacked run is padded
+  // with up to 7 values, which the `num_values + 7` term covers. The minimum repeat-run lengths in
+  // `rle_run_mask` keep RLE runs from costing more than bitpacking the same values, so they do not
+  // raise the bound.
+  return 4 + 5 + cuda::ceil_div<size_t, size_t>((num_values + 7) * value_bit_width, 8) +
+         (num_values / 8);
 }
 
 // Bytes needed for the RLE length field
@@ -849,6 +869,20 @@ CUDF_HOST_DEVICE constexpr bool is_string_col(ColumnChunkDesc const& chunk)
 }
 
 /**
+ * @brief Test if the page stores FIXED_LEN_BYTE_ARRAY values as fixed-width records
+ *
+ * PLAIN and BYTE_STREAM_SPLIT non-decimal FLBA pages encode exactly one
+ * `type_length`-byte record per non-null value, so the value payload must hold
+ * (whole-page non-null count) * type_length bytes.
+ */
+CUDF_HOST_DEVICE constexpr bool is_flba_fixed_width_page(PageInfo const& page,
+                                                         ColumnChunkDesc const& chunk)
+{
+  return (page.encoding == Encoding::PLAIN or page.encoding == Encoding::BYTE_STREAM_SPLIT) and
+         chunk.physical_type == Type::FIXED_LEN_BYTE_ARRAY and is_string_col(chunk);
+}
+
+/**
  * @brief Return true if the run with header run_header is a literal RLE run
  */
 __device__ inline bool is_literal_run(int const run_header) { return (run_header & 1) == 1; }
@@ -934,10 +968,12 @@ void build_string_dictionary_index(ColumnChunkDesc* chunks,
  *
  * @param[in] pages List of pages to aggregate
  * @param[in] stream CUDA stream to use
+ * @param[in] mr Memory resources used to allocate temporary device memory
  * @return Bitwise OR of all page `kernel_mask` values
  */
 uint32_t get_aggregated_decode_kernel_mask(cudf::detail::hostdevice_span<PageInfo const> pages,
-                                           cuda::stream_ref stream);
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr);
 
 /**
  * @brief Compute page output size information.
@@ -988,6 +1024,8 @@ void compute_page_sizes(cudf::detail::hostdevice_span<PageInfo> pages,
  * @param[in] kernel_mask Mask of kernels to run
  * @param[in] all_rows If true, all rows will be read, regardless of `min_row` and `num_rows`
  * @param[in] level_type_size Size in bytes of the type for level decoding
+ * @param[out] error_code Error code set to `PAGE_STRING_SIZE_OVERFLOW` if a page's string data
+ * size does not fit in `PageInfo::str_bytes`
  * @param[in] stream CUDA stream to use
  */
 void compute_page_string_sizes_pass1(cudf::detail::hostdevice_span<PageInfo> pages,
@@ -999,6 +1037,7 @@ void compute_page_string_sizes_pass1(cudf::detail::hostdevice_span<PageInfo> pag
                                      uint32_t kernel_mask,
                                      bool all_rows,
                                      int level_type_size,
+                                     kernel_error::pointer error_code,
                                      cuda::stream_ref stream);
 
 /**
@@ -1012,11 +1051,13 @@ void compute_page_string_sizes_pass1(cudf::detail::hostdevice_span<PageInfo> pag
  * @param[in] chunks All chunks to be decoded
  * @param[out] temp_string_buf Temporary space needed for decoding DELTA_BYTE_ARRAY strings
  * @param[in] stream CUDA stream to use
+ * @param[in] mr Memory resources used to allocate temporary device memory
  */
 void compute_page_string_sizes_pass2(cudf::detail::hostdevice_span<PageInfo> pages,
                                      cudf::detail::hostdevice_span<ColumnChunkDesc const> chunks,
                                      cuda::device_buffer<uint8_t>& temp_string_buf,
-                                     cuda::stream_ref stream);
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr);
 
 /**
  * @brief Launches kernel for reading the column data stored in the pages
@@ -1073,10 +1114,12 @@ void decode_split_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
  * @param offsets Host span of final offsets
  * @param buff_addrs Host span of corresponding output col buffer end addresses
  * @param stream CUDA stream to use
+ * @param mr Memory resources used to allocate temporary device memory
  */
 void write_final_offsets(host_span<size_type const> offsets,
                          host_span<size_type* const> buff_addrs,
-                         cuda::stream_ref stream);
+                         cuda::stream_ref stream,
+                         cudf::memory_resources mr);
 
 /**
  * @brief Launches kernel for reading the DELTA_BINARY_PACKED column data stored in the pages
@@ -1090,8 +1133,8 @@ void write_final_offsets(host_span<size_type const> offsets,
  * @param[in] min_row Minimum number of rows to read
  * @param[in] level_type_size Size in bytes of the type for level decoding
  * @param[in] page_mask Boolean vector indicating which pages need to be decoded
- * @param[in] has_flat_nz_map Whether any DELTA_BINARY page of this subpass carries a flat nz map
- * @param[in] needs_level_decoder Whether any DELTA_BINARY page of this subpass lacks a flat nz map
+ * @param[in] has_mapped_pages Whether any DELTA_BINARY page of this subpass carries an nz map
+ * @param[in] needs_level_decoder Whether any DELTA_BINARY page of this subpass lacks an nz map
  * @param[out] error_code Error code for kernel failures
  * @param[in] stream CUDA stream for the level-decoding kernel
  * @param[in] consumer_stream Stream for the nz map consumer, ordered after the producer
@@ -1102,7 +1145,7 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
                          size_t min_row,
                          int level_type_size,
                          cudf::device_span<bool const> page_mask,
-                         bool has_flat_nz_map,
+                         bool has_mapped_pages,
                          bool needs_level_decoder,
                          kernel_error::pointer error_code,
                          cuda::stream_ref stream,
@@ -1120,9 +1163,12 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
  * @param[in] min_row Minimum number of rows to read
  * @param[in] level_type_size Size in bytes of the type for level decoding
  * @param[in] page_mask Boolean vector indicating which pages need to be decoded
+ * @param[in] has_mapped_pages Whether any DELTA_BYTE_ARRAY page of this subpass carries an nz map
+ * @param[in] needs_level_decoder Whether any DELTA_BYTE_ARRAY page of this subpass lacks an nz map
  * @param[out] initial_str_offsets Vector to store the initial offsets for large nested string cols
  * @param[out] error_code Error code for kernel failures
- * @param[in] stream CUDA stream to use
+ * @param[in] stream CUDA stream for the level-decoding kernel
+ * @param[in] consumer_stream Stream for the nz map consumer, ordered after the producer
  */
 void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
                              cudf::detail::hostdevice_span<ColumnChunkDesc const> chunks,
@@ -1130,9 +1176,12 @@ void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
                              size_t min_row,
                              int level_type_size,
                              cudf::device_span<bool const> page_mask,
+                             bool has_mapped_pages,
+                             bool needs_level_decoder,
                              cudf::device_span<size_t> initial_str_offsets,
                              kernel_error::pointer error_code,
-                             cuda::stream_ref stream);
+                             cuda::stream_ref stream,
+                             cuda::stream_ref consumer_stream);
 
 /**
  * @brief Launches kernel for reading the DELTA_LENGTH_BYTE_ARRAY column data stored in the pages
@@ -1146,10 +1195,10 @@ void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
  * @param[in] min_row Minimum number of rows to read
  * @param[in] level_type_size Size in bytes of the type for level decoding
  * @param[in] page_mask Boolean vector indicating which pages need to be decoded
- * @param[in] has_flat_nz_map Whether any DELTA_LENGTH_BYTE_ARRAY page of this subpass carries a
- * flat nz map
- * @param[in] needs_level_decoder Whether any DELTA_LENGTH_BYTE_ARRAY page of this subpass lacks a
- * flat nz map
+ * @param[in] has_mapped_pages Whether any DELTA_LENGTH_BYTE_ARRAY page of this subpass carries
+ * an nz map
+ * @param[in] needs_level_decoder Whether any DELTA_LENGTH_BYTE_ARRAY page of this subpass lacks
+ * an nz map
  * @param[out] initial_str_offsets Vector to store the initial offsets for large nested string cols
  * @param[out] error_code Error code for kernel failures
  * @param[in] stream CUDA stream for the level-decoding kernel
@@ -1161,7 +1210,7 @@ void decode_delta_length_byte_array(cudf::detail::hostdevice_span<PageInfo> page
                                     size_t min_row,
                                     int level_type_size,
                                     cudf::device_span<bool const> page_mask,
-                                    bool has_flat_nz_map,
+                                    bool has_mapped_pages,
                                     bool needs_level_decoder,
                                     cudf::device_span<size_t> initial_str_offsets,
                                     kernel_error::pointer error_code,
@@ -1216,7 +1265,7 @@ void preprocess_levels(cudf::detail::hostdevice_span<PageInfo> pages,
                        cuda::stream_ref stream);
 
 /**
- * @brief Launches the kernel that computes the flat nz map
+ * @brief Launches the kernels that compute the flat and struct nz maps
  *
  * Runs once per output chunk, before the decode kernels, over the pages `classify_nz_map_kind`
  * selected a consumer for. Writes `page_nz_map::nz_idx` / `nz_count` and the leaf column's null
@@ -1225,21 +1274,27 @@ void preprocess_levels(cudf::detail::hostdevice_span<PageInfo> pages,
  * the map covers one chunk's range at a time — unlike the allocation, which is sized once per
  * subpass over the pass's row range.
  *
+ * A struct page also gets every nesting depth's null mask and `level_null_counts`.
+ *
  * @param[in,out] pages All pages to be processed
  * @param[in] chunks All chunks to be processed
  * @param[in] page_mask Boolean vector indicating which pages need to be processed
  * @param[in] min_row Minimum row index to read
  * @param[in] num_rows Number of rows to read starting from min_row
  * @param[in] level_type_size Size in bytes of the type for level decoding (1 or 2)
+ * @param[in] has_flat_map Whether any page has a `DELTA_FLAT` map
+ * @param[in] has_struct_map Whether any page has a `DELTA_STRUCT` map
  * @param[in] stream CUDA stream to use
  */
-void precompute_flat_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
-                            cudf::detail::hostdevice_span<ColumnChunkDesc const> chunks,
-                            cudf::device_span<bool const> page_mask,
-                            size_t min_row,
-                            size_t num_rows,
-                            int level_type_size,
-                            cuda::stream_ref stream);
+void precompute_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
+                       cudf::detail::hostdevice_span<ColumnChunkDesc const> chunks,
+                       cudf::device_span<bool const> page_mask,
+                       size_t min_row,
+                       size_t num_rows,
+                       int level_type_size,
+                       bool has_flat_map,
+                       bool has_struct_map,
+                       cuda::stream_ref stream);
 
 /**
  * @brief Fills output offset entries for pruned string and list pages
@@ -1353,6 +1408,8 @@ void InitFragmentStatistics(device_span<statistics_group> groups,
  * @param[in] write_v2_headers True if V2 page headers should be written
  * @param[in] write_page_stats True if statistics are to be written to the data page headers. When
  * false, no space is reserved for them in the page headers
+ * @param[in] stats_len_limit Max length of the string/binary min/max values encoded in any
+ * statistics, used to bound the space reserved for them. 0 if unbounded
  * @param[in] page_grstats Setup for page-level stats
  * @param[in] chunk_grstats Setup for chunk-level stats
  * @param[out] error_code Error code for kernel failures
@@ -1369,6 +1426,7 @@ void InitEncoderPages(cudf::detail::device_2dspan<EncColumnChunk> chunks,
                       uint32_t page_align,
                       bool write_v2_headers,
                       bool write_page_stats,
+                      int32_t stats_len_limit,
                       statistics_merge_group* page_grstats,
                       statistics_merge_group* chunk_grstats,
                       kernel_error::pointer error_code,
@@ -1385,14 +1443,19 @@ void InitEncoderPages(cudf::detail::device_2dspan<EncColumnChunk> chunks,
  * @param[out] comp_in Compressor input buffers
  * @param[out] comp_out Compressor output buffers
  * @param[out] comp_res Compressor results
+ * @param[out] error_code Error code set to `PAGE_DATA_OVERRUN` if a page's encoded data exceeds
+ * its buffer
  * @param[in] stream CUDA stream to use
+ * @param[in] mr Memory resources used for temporary allocations
  */
 void EncodePages(device_span<EncPage> pages,
                  bool write_v2_headers,
                  device_span<device_span<uint8_t const>> comp_in,
                  device_span<device_span<uint8_t>> comp_out,
                  device_span<cudf::io::detail::codec_exec_result> comp_res,
-                 cuda::stream_ref stream);
+                 kernel_error::pointer error_code,
+                 cuda::stream_ref stream,
+                 cudf::memory_resources mr);
 
 /**
  * @brief Launches kernel to make the compressed vs uncompressed chunk-level decision
@@ -1414,12 +1477,14 @@ void decide_compression(device_span<EncColumnChunk> chunks,
  * @param[in] comp_res Compressor status
  * @param[in] page_stats Optional page-level statistics to be included in page header
  * @param[in] chunk_stats Optional chunk-level statistics to be encoded
+ * @param[in] statistics_truncate_length Max length of min/max values in chunk and page statistics
  * @param[in] stream CUDA stream to use
  */
 void EncodePageHeaders(device_span<EncPage> pages,
                        device_span<cudf::io::detail::codec_exec_result const> comp_res,
                        device_span<statistics_chunk const> page_stats,
                        statistics_chunk const* chunk_stats,
+                       int32_t statistics_truncate_length,
                        cuda::stream_ref stream);
 
 /**
@@ -1436,11 +1501,17 @@ void GatherPages(device_span<EncColumnChunk> chunks, cuda::stream_ref stream);
  * @param[in,out] chunks Column chunks
  * @param[in] column_stats Page-level statistics to be encoded
  * @param[in] column_index_truncate_length Max length of min/max values
+ * @param[in] statistics_truncate_length Max length of min/max values in chunk and page statistics,
+ * used to omit the column index of fixed-length values too wide for the chunk statistics
+ * @param[in] stats_len_limit Max length of the min/max values reserved for in any statistics, used
+ * to write a max in full if it cannot be truncated to a valid upper bound
  * @param[in] stream CUDA stream to use
  */
 void EncodeColumnIndexes(device_span<EncColumnChunk> chunks,
                          device_span<statistics_chunk const> column_stats,
                          int32_t column_index_truncate_length,
+                         int32_t statistics_truncate_length,
+                         int32_t stats_len_limit,
                          cuda::stream_ref stream);
 
 }  // namespace cudf::io::parquet::detail

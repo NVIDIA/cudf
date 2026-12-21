@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime
 import json
 import re
+from contextlib import contextmanager
+from functools import cache, partial
 from typing import TYPE_CHECKING
 
 import pytest
@@ -17,7 +19,7 @@ from cudf_polars.testing.asserts import (
     assert_ir_translation_raises,
 )
 from cudf_polars.testing.engine_utils import is_streaming_engine
-from cudf_polars.utils.versions import POLARS_VERSION_LT_21
+from cudf_polars.utils.versions import POLARS_VERSION_LT_21, POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -51,8 +53,8 @@ from pyiceberg.types import (  # noqa: E402
 )
 
 
-@pytest.fixture
-def iceberg_catalog(tmp_path: Path) -> Iterator[SqlCatalog]:
+@contextmanager
+def _iceberg_catalog(tmp_path: Path) -> Iterator[SqlCatalog]:
     with SqlCatalog(
         "default",
         uri=f"sqlite:///{tmp_path}/catalog.db",
@@ -63,9 +65,24 @@ def iceberg_catalog(tmp_path: Path) -> Iterator[SqlCatalog]:
 
 
 @pytest.fixture
-def flat_iceberg(iceberg_catalog: SqlCatalog) -> str:
+def iceberg_catalog(tmp_path: Path) -> Iterator[SqlCatalog]:
+    with _iceberg_catalog(tmp_path) as catalog:
+        yield catalog
+
+
+@pytest.fixture(scope="module")
+def scan_iceberg_catalog(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[SqlCatalog]:
+    # Queried tables can be shared across scan variants once built.
+    with _iceberg_catalog(tmp_path_factory.mktemp("iceberg_scans")) as catalog:
+        yield catalog
+
+
+@pytest.fixture(scope="module")
+def flat_iceberg(scan_iceberg_catalog: SqlCatalog) -> str:
     first = pl.LazyFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
-    tbl = iceberg_catalog.create_table(
+    tbl = scan_iceberg_catalog.create_table(
         "ns.flat",
         schema=pyiceberg.schema.Schema(
             NestedField(1, "a", LongType(), required=False),
@@ -77,12 +94,12 @@ def flat_iceberg(iceberg_catalog: SqlCatalog) -> str:
     return tbl.metadata_location
 
 
-@pytest.fixture
-def evolved_iceberg(iceberg_catalog: SqlCatalog) -> str:
+@pytest.fixture(scope="module")
+def evolved_iceberg(scan_iceberg_catalog: SqlCatalog) -> str:
     first = pl.LazyFrame(
         {"a": pl.Series([1, 2, 3], dtype=pl.Int32), "b": ["x", "y", "z"]}
     )
-    tbl = iceberg_catalog.create_table(
+    tbl = scan_iceberg_catalog.create_table(
         "ns.evolved",
         schema=pyiceberg.schema.Schema(
             NestedField(1, "a", IntegerType(), required=False),
@@ -105,10 +122,10 @@ def evolved_iceberg(iceberg_catalog: SqlCatalog) -> str:
     return tbl.metadata_location
 
 
-@pytest.fixture
-def renamed_iceberg(iceberg_catalog: SqlCatalog) -> str:
+@pytest.fixture(scope="module")
+def renamed_iceberg(scan_iceberg_catalog: SqlCatalog) -> str:
     first = pl.LazyFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
-    tbl = iceberg_catalog.create_table(
+    tbl = scan_iceberg_catalog.create_table(
         "ns.renamed",
         schema=pyiceberg.schema.Schema(
             NestedField(1, "a", LongType(), required=False),
@@ -127,8 +144,8 @@ def renamed_iceberg(iceberg_catalog: SqlCatalog) -> str:
     return tbl.metadata_location
 
 
-@pytest.fixture
-def promoted_iceberg(iceberg_catalog: SqlCatalog) -> str:
+@pytest.fixture(scope="module")
+def promoted_iceberg(scan_iceberg_catalog: SqlCatalog) -> str:
     first = pl.LazyFrame(
         {
             "a": pl.Series([1, 2, 3], dtype=pl.Int32),
@@ -136,7 +153,7 @@ def promoted_iceberg(iceberg_catalog: SqlCatalog) -> str:
             "c": pl.Series([0.5, 1.5, 2.5], dtype=pl.Float32),
         }
     )
-    tbl = iceberg_catalog.create_table(
+    tbl = scan_iceberg_catalog.create_table(
         "ns.promoted",
         schema=pyiceberg.schema.Schema(
             NestedField(1, "a", IntegerType(), required=False),
@@ -161,8 +178,8 @@ def promoted_iceberg(iceberg_catalog: SqlCatalog) -> str:
     return tbl.metadata_location
 
 
-@pytest.fixture
-def partitioned_iceberg(iceberg_catalog: SqlCatalog) -> str:
+@pytest.fixture(scope="module")
+def partitioned_iceberg(scan_iceberg_catalog: SqlCatalog) -> str:
     schema = pyiceberg.schema.Schema(
         NestedField(1, "a", LongType(), required=False),
         NestedField(2, "part", StringType(), required=False),
@@ -172,7 +189,7 @@ def partitioned_iceberg(iceberg_catalog: SqlCatalog) -> str:
             source_id=2, field_id=1000, transform=IdentityTransform(), name="part"
         )
     )
-    tbl = iceberg_catalog.create_table(
+    tbl = scan_iceberg_catalog.create_table(
         "ns.partitioned", schema=schema, partition_spec=spec
     )
     pl.LazyFrame({"a": [1, 2, 3, 4], "part": ["u", "u", "v", "v"]}).sink_iceberg(
@@ -181,9 +198,9 @@ def partitioned_iceberg(iceberg_catalog: SqlCatalog) -> str:
     return tbl.metadata_location
 
 
-@pytest.fixture
-def flat_delta(tmp_path: Path) -> str:
-    path = tmp_path / "delta_flat"
+@pytest.fixture(scope="module")
+def flat_delta(tmp_path_factory: pytest.TempPathFactory) -> str:
+    path = tmp_path_factory.mktemp("delta_scans") / "delta_flat"
     pl.LazyFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]}).sink_delta(
         str(path), mode="overwrite"
     )
@@ -191,9 +208,9 @@ def flat_delta(tmp_path: Path) -> str:
     return str(path)
 
 
-@pytest.fixture
-def copy_on_write_delta(tmp_path: Path) -> str:
-    path = tmp_path / "delta_copy_on_write"
+@pytest.fixture(scope="module")
+def copy_on_write_delta(tmp_path_factory: pytest.TempPathFactory) -> str:
+    path = tmp_path_factory.mktemp("delta_scans") / "delta_copy_on_write"
     pl.LazyFrame({"a": list(range(10)), "b": [f"s{i}" for i in range(10)]}).sink_delta(
         str(path),
         mode="overwrite",
@@ -203,9 +220,9 @@ def copy_on_write_delta(tmp_path: Path) -> str:
     return str(path)
 
 
-@pytest.fixture
-def partitioned_delta(tmp_path: Path) -> str:
-    path = tmp_path / "delta_partitioned"
+@pytest.fixture(scope="module")
+def partitioned_delta(tmp_path_factory: pytest.TempPathFactory) -> str:
+    path = tmp_path_factory.mktemp("delta_scans") / "delta_partitioned"
     pl.LazyFrame(
         {"a": [1, 2, 3, 4, 5, 6], "part": ["u", "u", "v", "v", "w", "w"]}
     ).sink_delta(
@@ -214,6 +231,29 @@ def partitioned_delta(tmp_path: Path) -> str:
         delta_write_options={"partition_by": ["part"]},
     )
     return str(path)
+
+
+@pytest.fixture
+def hybrid_lake_engine(
+    streaming_engine_factory: Callable[[StreamingOptions], StreamingEngine],
+) -> StreamingEngine:
+    # A partition target of one byte puts each data file in its own task,
+    # which hybrid scan requires.
+    return streaming_engine_factory(
+        StreamingOptions(
+            target_partition_size=1,
+            parquet_options={"use_hybrid_scan": True},
+        )
+    )
+
+
+@pytest.fixture(params=["default", "hybrid"])
+def lake_engine(request: pytest.FixtureRequest, engine: pl.GPUEngine) -> pl.GPUEngine:
+    if request.param == "default":
+        return engine
+    if not is_streaming_engine(engine):
+        pytest.skip("Hybrid scan requires a streaming engine")
+    return request.getfixturevalue("hybrid_lake_engine")
 
 
 @pytest.mark.parametrize(
@@ -266,43 +306,49 @@ PARTITIONED_PREDICATES = [
 ]
 
 
-@pytest.mark.parametrize(
-    "table, predicate",
-    [
-        *(
-            (table, p)
-            for table in ("flat_iceberg", "flat_delta")
-            for p in FLAT_PREDICATES
-        ),
-        *(("evolved_iceberg", p) for p in EVOLVED_PREDICATES),
-        ("renamed_iceberg", pl.col("b_renamed") != "y"),
-        *(("promoted_iceberg", p) for p in PROMOTED_PREDICATES),
-        *(
-            (table, p)
-            for table in ("partitioned_iceberg", "partitioned_delta")
-            for p in PARTITIONED_PREDICATES
-        ),
-        ("copy_on_write_delta", pl.col("a") > 4),
-    ],
-)
-def test_scan_lake_predicate(
-    request: pytest.FixtureRequest,
-    engine: pl.GPUEngine,
-    table: str,
-    predicate: pl.Expr,
-) -> None:
+_LAKE_PREDICATE_CASES = [
+    *((table, p) for table in ("flat_iceberg", "flat_delta") for p in FLAT_PREDICATES),
+    *(("evolved_iceberg", p) for p in EVOLVED_PREDICATES),
+    ("renamed_iceberg", pl.col("b_renamed") != "y"),
+    *(("promoted_iceberg", p) for p in PROMOTED_PREDICATES),
+    *(
+        (table, p)
+        for table in ("partitioned_iceberg", "partitioned_delta")
+        for p in PARTITIONED_PREDICATES
+    ),
+    ("copy_on_write_delta", pl.col("a") > 4),
+]
+
+
+@pytest.fixture(params=_LAKE_PREDICATE_CASES, ids=lambda case: case[0])
+def lake_predicate_query(request: pytest.FixtureRequest) -> pl.LazyFrame:
+    table, predicate = request.param
     scan = pl.scan_iceberg if table.endswith("iceberg") else pl.scan_delta
-    q = scan(request.getfixturevalue(table))
-    assert_gpu_result_equal(q.filter(predicate).sort("a"), engine=engine)
+    return scan(request.getfixturevalue(table)).filter(predicate).sort("a")
 
 
-@pytest.fixture
-def column_mapped_iceberg(iceberg_catalog: SqlCatalog) -> str:
+def test_scan_lake_predicate(
+    lake_predicate_query: pl.LazyFrame, engine: pl.GPUEngine
+) -> None:
+    assert_gpu_result_equal(lake_predicate_query, engine=engine)
+
+
+# Hybrid scans of these small files have the same file-per-partition plan
+# in both SPMD modes.
+@pytest.mark.engine_params(["spmd", "dask", "ray"])
+def test_scan_lake_hybrid_predicate(
+    lake_predicate_query: pl.LazyFrame, hybrid_lake_engine: StreamingEngine
+) -> None:
+    assert_gpu_result_equal(lake_predicate_query, engine=hybrid_lake_engine)
+
+
+@pytest.fixture(scope="module")
+def column_mapped_iceberg(scan_iceberg_catalog: SqlCatalog) -> str:
     # Mirrors the upstream polars test
     # test_scan_iceberg_parquet_prefilter_with_column_mapping: the files are
     # written under the original schema, then the columns are promoted, dropped,
     # renamed and reordered so the field IDs no longer match the file names.
-    tbl = iceberg_catalog.create_table(
+    tbl = scan_iceberg_catalog.create_table(
         "ns.column_mapped",
         schema=pyiceberg.schema.Schema(
             NestedField(1, "column_1", StringType(), required=False),
@@ -457,13 +503,13 @@ def test_scan_lake_hive_partition_predicate_on_column_missing_from_files(
 
 @pytest.mark.parametrize("table", ["partitioned_iceberg", "partitioned_delta"])
 def test_scan_lake_partition_predicate_without_file_columns(
-    request: pytest.FixtureRequest, engine: pl.GPUEngine, table: str
+    request: pytest.FixtureRequest, lake_engine: pl.GPUEngine, table: str
 ) -> None:
     # No column is read from the files, but the filter still has to know which
     # file each row comes from to pick its partition value.
     scan = pl.scan_iceberg if table.endswith("iceberg") else pl.scan_delta
     q = scan(request.getfixturevalue(table)).filter(pl.col("part") != "w")
-    assert_gpu_result_equal(q.select("part"), engine=engine, check_row_order=False)
+    assert_gpu_result_equal(q.select("part"), engine=lake_engine, check_row_order=False)
 
 
 @pytest.mark.parametrize(
@@ -479,7 +525,7 @@ def test_scan_lake_partition_predicate_without_file_columns(
     ids=["data", "added", "added_only", "partition_only", "mixed", "partitions"],
 )
 def test_scan_delta_evolved_partitions_predicate(
-    engine: pl.GPUEngine, tmp_path: Path, query: Any
+    lake_engine: pl.GPUEngine, tmp_path: Path, query: Any
 ) -> None:
     path = str(tmp_path / "delta")
     pl.LazyFrame({"a": [1, 2, 3, 4], "part": ["u", "u", "v", "v"]}).sink_delta(
@@ -489,7 +535,7 @@ def test_scan_delta_evolved_partitions_predicate(
         path, mode="append", delta_write_options={"schema_mode": "merge"}
     )
     assert_gpu_result_equal(
-        query(pl.scan_delta(path)), engine=engine, check_row_order=False
+        query(pl.scan_delta(path)), engine=lake_engine, check_row_order=False
     )
 
 
@@ -699,7 +745,7 @@ def test_scan_iceberg_nested_by_field_id(
 
 
 def test_scan_iceberg_nested_by_field_id_filter(
-    engine: pl.GPUEngine, iceberg_catalog: SqlCatalog
+    lake_engine: pl.GPUEngine, iceberg_catalog: SqlCatalog
 ) -> None:
     tbl = iceberg_catalog.create_table(
         "ns.nested",
@@ -722,7 +768,7 @@ def test_scan_iceberg_nested_by_field_id_filter(
         update.rename_column("s.y", "z")
     pl.DataFrame([{"s": {"x": 3, "z": 4}}]).write_iceberg(tbl, mode="append")
     q = pl.scan_iceberg(tbl.metadata_location).filter(pl.col("s").struct.field("z") > 1)
-    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+    assert_gpu_result_equal(q, engine=lake_engine, check_row_order=False)
 
 
 @pytest.mark.parametrize(
@@ -956,12 +1002,13 @@ def _scan_iceberg_files(tbl: Table, paths: list[str], **kwargs: Any) -> pl.LazyF
     [
         lambda q: q,
         lambda q: q.filter(pl.col("d") > 5),
+        lambda q: q.filter(pl.col("a") > 2),
         lambda q: q.select("d"),
     ],
-    ids=["all", "filter", "select"],
+    ids=["all", "filter", "filter_pruned", "select"],
 )
 def test_scan_iceberg_initial_defaults(
-    engine: pl.GPUEngine, iceberg_catalog: SqlCatalog, query: Any
+    lake_engine: pl.GPUEngine, iceberg_catalog: SqlCatalog, query: Any
 ) -> None:
     tbl = iceberg_catalog.create_table(
         "ns.defaults",
@@ -976,7 +1023,7 @@ def test_scan_iceberg_initial_defaults(
         [task.file.file_path for task in tbl.scan().plan_files()],
         _default_values=("iceberg", ({}, {2: pl.Series([7], dtype=pl.Int64)})),
     )
-    assert_gpu_result_equal(query(q), engine=engine, check_row_order=False)
+    assert_gpu_result_equal(query(q), engine=lake_engine, check_row_order=False)
 
 
 @pytest.mark.skipif(
@@ -1106,28 +1153,50 @@ def _puffin(deleted: dict[str, list[int]]) -> bytes:
     )
 
 
-@pytest.fixture(params=["within_files", "past_file_ends"])
-def deleted_positions(request: pytest.FixtureRequest) -> dict[int, list[int]]:
-    if request.param == "within_files":
-        return {0: [0, 3], 2: [1]}
-    return {0: [0, 100], 1: [4], 2: [1]}
+@pytest.fixture(scope="module", params=["within_files", "past_file_ends"])
+def deleted_positions(request: pytest.FixtureRequest) -> str:
+    return request.param
+
+
+@pytest.fixture(scope="module")
+def deletion_scan(
+    tmp_path_factory: pytest.TempPathFactory, scan_iceberg_catalog: SqlCatalog
+) -> Callable[[str, str], pl.LazyFrame]:
+    # Pytest retains only the active parameter of a fixture. Backend groups
+    # revisit these read-only inputs after that parameter has changed.
+    return cache(partial(_build_deletion_scan, tmp_path_factory, scan_iceberg_catalog))
 
 
 @pytest.fixture(
-    params=["position_deletes", "deletion_vectors", "delta", "delta_partitioned"]
+    scope="module",
+    params=["position_deletes", "deletion_vectors", "delta", "delta_partitioned"],
 )
 def deleted_rows_scan(
     request: pytest.FixtureRequest,
-    tmp_path: Path,
-    iceberg_catalog: SqlCatalog,
-    deleted_positions: dict[int, list[int]],
+    deletion_scan: Callable[[str, str], pl.LazyFrame],
+    deleted_positions: str,
 ) -> pl.LazyFrame:
+    return deletion_scan(request.param, deleted_positions)
+
+
+def _build_deletion_scan(
+    tmp_path_factory: pytest.TempPathFactory,
+    scan_iceberg_catalog: SqlCatalog,
+    delete_format: str,
+    positions_case: str,
+) -> pl.LazyFrame:
+    deleted_positions = (
+        {0: [0, 3], 2: [1]}
+        if positions_case == "within_files"
+        else {0: [0, 100], 1: [4], 2: [1]}
+    )
+    tmp_path = tmp_path_factory.mktemp("deleted_rows_scan")
     frames = [
         pl.DataFrame({"a": [4 * index + i for i in range(4)]}) for index in range(3)
     ]
-    if request.param in ("position_deletes", "deletion_vectors"):
-        tbl = iceberg_catalog.create_table(
-            "ns.deleted",
+    if delete_format in ("position_deletes", "deletion_vectors"):
+        tbl = scan_iceberg_catalog.create_table(
+            f"ns.{tmp_path.name}",
             schema=pyiceberg.schema.Schema(
                 NestedField(1, "a", LongType(), required=False)
             ),
@@ -1135,7 +1204,7 @@ def deleted_rows_scan(
         for frame in frames:
             frame.write_iceberg(tbl, mode="append")
         paths = [task.file.file_path for task in tbl.scan().plan_files()]
-        if request.param == "position_deletes":
+        if delete_format == "position_deletes":
             position_deletes = {}
             for index, positions in deleted_positions.items():
                 path = tmp_path / "deletes" / f"{index}.parquet"
@@ -1181,7 +1250,7 @@ def deleted_rows_scan(
             schema={"selection_vector": pl.List(pl.Boolean)},
         )
 
-    partitioned = request.param == "delta_partitioned"
+    partitioned = delete_format == "delta_partitioned"
     # deltalake cannot write deletion vectors, so build the scan that
     # pl.scan_delta builds for such a table.
     return pl.scan_parquet(
@@ -1195,9 +1264,8 @@ def deleted_rows_scan(
     )
 
 
-@pytest.mark.parametrize(
-    "query",
-    [
+@pytest.fixture(
+    params=[
         lambda q: q.sort("a"),
         lambda q: q.with_row_index("idx"),
         lambda q: q.select(pl.len()),
@@ -1206,10 +1274,29 @@ def deleted_rows_scan(
     ],
     ids=["all", "row_index", "count", "filter", "filter_then_head"],
 )
+def deletion_query(
+    request: pytest.FixtureRequest,
+) -> Callable[[pl.LazyFrame], pl.LazyFrame]:
+    return request.param
+
+
 def test_scan_lake_deletions(
-    engine: pl.GPUEngine, deleted_rows_scan: pl.LazyFrame, query: Any
+    engine: pl.GPUEngine,
+    deleted_rows_scan: pl.LazyFrame,
+    deletion_query: Callable[[pl.LazyFrame], pl.LazyFrame],
 ) -> None:
-    assert_gpu_result_equal(query(deleted_rows_scan), engine=engine)
+    assert_gpu_result_equal(deletion_query(deleted_rows_scan), engine=engine)
+
+
+@pytest.mark.engine_params(["spmd", "dask", "ray"])
+def test_scan_lake_hybrid_deletions(
+    hybrid_lake_engine: StreamingEngine,
+    deleted_rows_scan: pl.LazyFrame,
+    deletion_query: Callable[[pl.LazyFrame], pl.LazyFrame],
+) -> None:
+    assert_gpu_result_equal(
+        deletion_query(deleted_rows_scan), engine=hybrid_lake_engine
+    )
 
 
 @pytest.mark.parametrize(
@@ -1227,7 +1314,10 @@ def test_scan_lake_deletions_sliced(
     deleted_rows_scan: pl.LazyFrame,
     query: Any,
 ) -> None:
-    if request.node.callspec.params["deleted_positions"] == "past_file_ends":
+    if (
+        POLARS_VERSION_LT_22
+        and request.node.callspec.params["deleted_positions"] == "past_file_ends"
+    ):
         request.applymarker(
             pytest.mark.xfail(
                 reason="https://github.com/pola-rs/polars/issues/30407",

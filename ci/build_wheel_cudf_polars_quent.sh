@@ -45,7 +45,7 @@ fi
 ./ci/validate_wheel.sh \
   python/cudf_polars/quent/bridge \
   "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}" \
-  10M
+  5M
 
 export RAPIDS_PACKAGE_NAME
 RAPIDS_PACKAGE_NAME="$(rapids-artifact-name wheel_python cudf-polars-quent cudf --stable)"

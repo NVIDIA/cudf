@@ -3,23 +3,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "io/parquet/hybrid_scan/hybrid_scan_helpers.hpp"
 #include "io/parquet/hybrid_scan/hybrid_scan_impl.hpp"
 
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/io/experimental/hybrid_scan_multifile.hpp>
-#include <cudf/utilities/error.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <iterator>
+#include <memory>
 #include <numeric>
+#include <ranges>
+#include <span>
+#include <utility>
+#include <vector>
 
 namespace cudf::io::parquet::experimental {
 
-hybrid_scan_multifile::hybrid_scan_multifile(
-  cudf::host_span<cudf::host_span<uint8_t const> const> footer_bytes,
-  parquet_reader_options const& options)
-  : _impl{std::make_unique<hybrid_scan::detail::hybrid_scan_reader_impl>(
-      std::vector<std::span<uint8_t const>>(footer_bytes.begin(), footer_bytes.end()), options)}
+hybrid_scan_multifile::hybrid_scan_multifile(std::span<std::span<uint8_t const> const> footer_bytes,
+                                             parquet_reader_options const& options)
+  : _impl{std::make_unique<hybrid_scan::detail::hybrid_scan_reader_impl>(footer_bytes, options)}
 {
 }
 
@@ -36,9 +40,19 @@ hybrid_scan_multifile::hybrid_scan_multifile(std::vector<FileMetaData>&& parquet
 {
 }
 
+hybrid_scan_multifile::hybrid_scan_multifile(hybrid_scan_metadata metadata,
+                                             parquet_reader_options const& options)
+  : _impl{std::make_unique<hybrid_scan::detail::hybrid_scan_reader_impl>(
+      std::make_shared<hybrid_scan::detail::aggregate_reader_metadata>(
+        std::move(metadata._sources),
+        options.is_enabled_use_arrow_schema(),
+        options.is_enabled_allow_mismatched_pq_schemas()))}
+{
+}
+
 hybrid_scan_multifile::~hybrid_scan_multifile() = default;
 
-std::vector<FileMetaData> hybrid_scan_multifile::parquet_metadatas() const
+std::vector<std::shared_ptr<FileMetaData const>> hybrid_scan_multifile::parquet_metadatas() const
 {
   return _impl->parquet_metadatas();
 }
@@ -49,11 +63,10 @@ std::vector<text::byte_range_info> hybrid_scan_multifile::page_index_byte_ranges
 }
 
 void hybrid_scan_multifile::setup_page_indexes(
-  cudf::host_span<cudf::host_span<uint8_t const> const> page_index_bytes) const
+  std::span<std::span<uint8_t const> const> page_index_bytes) const
 {
   CUDF_FUNC_RANGE();
-  _impl->setup_page_indexes(
-    std::vector<std::span<uint8_t const>>(page_index_bytes.begin(), page_index_bytes.end()));
+  _impl->setup_page_indexes(page_index_bytes);
 }
 
 std::vector<std::vector<size_type>> hybrid_scan_multifile::all_row_groups(

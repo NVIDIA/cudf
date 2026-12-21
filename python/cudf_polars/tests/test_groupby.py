@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 import random
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
@@ -21,7 +21,7 @@ from cudf_polars.testing.asserts import (
     assert_ir_translation_raises,
 )
 from cudf_polars.testing.engine_utils import is_streaming_engine
-from cudf_polars.utils.versions import POLARS_VERSION_LT_21
+from cudf_polars.utils.versions import POLARS_VERSION_LT_21, POLARS_VERSION_LT_22
 
 
 @pytest.fixture
@@ -210,6 +210,41 @@ def test_groupby_corr_float32_overflow(in_memory_engine: pl.GPUEngine) -> None:
     q = df.group_by("key").agg(pl.corr("left", "right"))
 
     assert_gpu_result_equal(q, engine=in_memory_engine, check_exact=False)
+
+
+@pytest.mark.parametrize("ddof", [0, 1, 2])
+@pytest.mark.parametrize(
+    "left_dtype,right_dtype",
+    [
+        (pl.Int32, pl.Int32),
+        (pl.Float32, pl.Float32),
+        (pl.Float64, pl.Float64),
+        (pl.Int32, pl.Float32),
+    ],
+)
+def test_groupby_cov(
+    engine: pl.GPUEngine,
+    left_dtype: pl.DataType,
+    right_dtype: pl.DataType,
+    ddof: int,
+) -> None:
+    df = pl.LazyFrame(
+        {
+            "key": [1, 1, 1, 1, 2, 2, 3, 4, 4],
+            "left": pl.Series([1, None, 3, 4, 1, 1, 1, None, 2], dtype=left_dtype),
+            "right": pl.Series([2, 4, 1, 5, 2, 2, 2, 1, None], dtype=right_dtype),
+        }
+    )
+    q = df.group_by("key").agg(pl.cov("left", "right", ddof=ddof)).sort("key")
+
+    assert_gpu_result_equal(
+        q,
+        engine=engine,
+        # Polars 2.0 in-memory returns 0.0 for a singleton even when ddof > 0.
+        # https://github.com/pola-rs/polars/pull/29754
+        polars_engine="streaming",
+        check_exact=False,
+    )
 
 
 def test_corr_unsupported(in_memory_engine: pl.GPUEngine) -> None:
@@ -508,6 +543,26 @@ def test_groupby_sort_by_multiple_order_keys_in_memory(
         .alias("first_by_seq"),
     )
     assert_gpu_result_equal(q, engine=in_memory_engine, check_row_order=True)
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_22, reason="Polars 2.2 exposes row_encode")
+def test_groupby_sort_by_multiple_order_keys_falls_back(
+    in_memory_engine: pl.GPUEngine,
+) -> None:
+    df = pl.LazyFrame(
+        {
+            "g": [1, 1, 1, 2],
+            "x": [None, 4, 9, 3],
+            "a": [9, None, None, 7],
+            "b": [9, 8, 7, 7],
+        }
+    )
+    q = df.group_by("g", maintain_order=True).agg(pl.col("x").sort_by("a", "b").first())
+
+    with pytest.raises(
+        pl.exceptions.ComputeError, match="NotImplementedError: row_encode"
+    ):
+        q.collect(engine=in_memory_engine)
 
 
 def test_groupby_sort_by_first_pointwise_in_memory(
@@ -856,6 +911,24 @@ def test_groupby_mean_type_promotion(engine: pl.GPUEngine, df: pl.LazyFrame) -> 
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
+def test_groupby_mean_duration(engine: pl.GPUEngine, df: pl.LazyFrame, time_unit):
+    q = df.group_by("key1").agg(
+        pl.col("uint16_with_null").cast(pl.Duration(time_unit)).mean()
+    )
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+
+
+@pytest.mark.parametrize(
+    "dtype", [pl.Date(), pl.Datetime("ms"), pl.Datetime("us"), pl.Datetime("ns")]
+)
+def test_groupby_temporal_mean_unsupported(
+    in_memory_engine: pl.GPUEngine, df: pl.LazyFrame, dtype: pl.DataType
+) -> None:
+    q = df.group_by("key1").agg(pl.col("datetime").cast(dtype).mean())
+
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
 def test_groupby_drop_nans_aggs(engine: pl.GPUEngine) -> None:
     df = pl.LazyFrame(
         {
@@ -912,6 +985,55 @@ def test_groupby_drop_nans_include_null_count_unsupported(
     assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("value").is_null().first(),
+        (pl.col("value") + 1).last(),
+        pl.col("text").cast(pl.Int64, strict=True).first(),
+        pl.col("text").cast(pl.Int64, strict=True).last(),
+    ],
+)
+def test_groupby_first_last_element_wise(engine: pl.GPUEngine, expr: pl.Expr) -> None:
+    q = (
+        pl.LazyFrame(
+            {
+                "key": [1, 1, 1, 2, 2, 2, 3, 3, 3],
+                "value": [None, 1, 2, 3, 4, None, 5, 6, 7],
+                "text": ["1", "bad", "10", "2", "bad", None, None, "bad", "30"],
+            }
+        )
+        .group_by("key")
+        .agg(expr)
+    )
+
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("value").is_in(pl.col("other").slice(0, 1).implode()).first(),
+        pl.lit("ab").is_in(pl.col("other").slice(0, 1).implode()).first(),
+        pl.col("value").str.contains_any(pl.col("other").slice(0, 1).implode()).first(),
+        pl.col("value").filter(pl.col("value") == "zz").fill_null("x").first(),
+        pl.lit(pl.Series([None, "ab"])).is_null().first(),
+        pl.col("value").set_sorted().first(),
+        pl.col("value").set_sorted().last(),
+    ],
+)
+def test_groupby_first_last_unsupported(
+    in_memory_engine: pl.GPUEngine, expr: pl.Expr
+) -> None:
+    q = (
+        pl.LazyFrame({"key": [1, 1], "value": ["ab", "ab"], "other": ["zz", "ab"]})
+        .group_by("key")
+        .agg(expr)
+    )
+
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
 def test_groupby_sum_all_null_group_returns_null(engine: pl.GPUEngine):
     df = pl.LazyFrame(
         {
@@ -924,33 +1046,47 @@ def test_groupby_sum_all_null_group_returns_null(engine: pl.GPUEngine):
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
-@pytest.mark.parametrize(
-    "agg_expr",
-    [
-        pl.all().sum(),
-        pl.all().mean(),
-        pl.all().median(),
-        pl.all().quantile(0.5),
-    ],
-    ids=["sum", "mean", "median", "quantile-0.5"],
-)
+@pytest.mark.parametrize("name", ["sum", "mean", "median", "quantile"])
 def test_groupby_aggs_keep_unsupported_as_null(
-    engine: pl.GPUEngine, request, df: pl.LazyFrame, agg_expr
+    engine: pl.GPUEngine, request, df: pl.LazyFrame, name
 ) -> None:
+    agg = getattr(pl.all(), name)
+    agg_expr = agg(0.5) if name == "quantile" else agg()
+    lf = df.filter(pl.col("datetime") == date(2004, 12, 1))
+    q = lf.group_by("datetime").agg(agg_expr)
+    if not POLARS_VERSION_LT_22:
+        for selected_engine in ("in-memory", engine):
+            with pytest.raises(
+                pl.exceptions.InvalidOperationError,
+                match=f"`{name}` operation not supported",
+            ):
+                q.collect(engine=selected_engine)
+        return
     request.applymarker(
         pytest.mark.xfail(
             # Polars 2.0 only raises for sum; 2.1 also raises for mean and median.
-            condition="sum" in str(agg_expr)
-            or (
-                not POLARS_VERSION_LT_21
-                and any(name in str(agg_expr) for name in ("mean", "median"))
-            ),
+            condition=name == "sum"
+            or (not POLARS_VERSION_LT_21 and name in ("mean", "median")),
             reason="polars raises now",
         )
     )
-    lf = df.filter(pl.col("datetime") == date(2004, 12, 1))
-    q = lf.group_by("datetime").agg(agg_expr)
     assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.skipif(
+    POLARS_VERSION_LT_22, reason="Unsupported aggregations fall back on Polars 2.2"
+)
+def test_groupby_unsupported_duration_median_falls_back(
+    in_memory_engine: pl.GPUEngine,
+) -> None:
+    df = pl.LazyFrame({"key": [1, 1], "d": [timedelta(days=1), timedelta(days=2)]})
+    q = df.group_by("key").agg(pl.col("d").median())
+
+    with pytest.raises(
+        pl.exceptions.ComputeError,
+        match="Groupby aggregation 'median' does not support Duration",
+    ):
+        q.collect(engine=in_memory_engine)
 
 
 @pytest.mark.parametrize(
@@ -1051,3 +1187,13 @@ def test_groupby_scalar_literal_expression(engine: pl.GPUEngine):
     lit = pl.lit(-1.5).abs()
     q = df.group_by("g", maintain_order=True).agg(a=lit, b=lit, c=pl.col("j").sum())
     assert_gpu_result_equal(q, engine=engine)
+
+
+def test_groupby_decimal_literal_expression_with_aggregation(engine: pl.GPUEngine):
+    df = pl.LazyFrame(
+        {"g": [1, 1, 2], "v": pl.Series([2, 4, 10]).cast(pl.Decimal(15, 2))}
+    )
+    q = pl.SQLContext({"t": df}).execute(
+        "SELECT g, (50 / 100.0) * max(v) AS scaled_max FROM t GROUP BY g"
+    )
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)

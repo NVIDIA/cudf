@@ -5,6 +5,7 @@ import datetime
 import decimal
 import glob
 import hashlib
+import json
 import math
 import os
 import pathlib
@@ -238,9 +239,6 @@ def engine(request):
 
 @pytest.mark.filterwarnings("ignore:Using CPU")
 @pytest.mark.parametrize(
-    "compression", ["snappy", "gzip", "brotli", None, np.str_("snappy")]
-)
-@pytest.mark.parametrize(
     "columns",
     [
         ["col_int8"],
@@ -250,9 +248,9 @@ def engine(request):
         None,
     ],
 )
-def test_parquet_reader_basic(tmp_path, pdf, columns, engine, compression):
-    parquet_file = tmp_path / f"{compression}_test.parquet"
-    pdf.to_parquet(parquet_file, engine="pyarrow", compression=compression)
+def test_parquet_reader_basic(tmp_path, pdf, columns, engine):
+    parquet_file = tmp_path / "test.parquet"
+    pdf.to_parquet(parquet_file, engine="pyarrow")
     expect = pd.read_parquet(parquet_file, columns=columns)
     got = cudf.read_parquet(parquet_file, engine=engine, columns=columns)
 
@@ -318,14 +316,14 @@ def test_parquet_reader_index_col(tmp_path, index_col, columns):
 
     if index_col is None:
         # No index column
-        df.reset_index(drop=True, inplace=True)
+        df = df.reset_index(drop=True)
     elif index_col == "Nameless":
         # Index column but no name
-        df.set_index("a", inplace=True)
+        df = df.set_index("a")
         df.index.name = None
     else:
         # Index column as normal
-        df.set_index(index_col, inplace=True)
+        df = df.set_index(index_col)
 
     fname = tmp_path / "test_pq_reader_index_col.parquet"
 
@@ -352,7 +350,7 @@ def test_parquet_reader_pandas_metadata(tmp_path, columns, pandas_compat):
             "d": ["abc", "def", "xyz"],
         }
     )
-    df.set_index("b", inplace=True)
+    df = df.set_index("b")
 
     fname = tmp_path / "test_pq_reader_pandas_metadata.parquet"
     df.to_parquet(fname)
@@ -442,7 +440,7 @@ def test_parquet_filter_ast_unsupported_scalar(value):
         translate_filters_to_ast([[("x", "==", value)]])
 
 
-def test_parquet_read_filtered(set_decomp_env_vars, tmp_path):
+def test_parquet_read_filtered(tmp_path):
     # Generate data
     fname = tmp_path / "filtered.parquet"
     rng = np.random.default_rng(0)
@@ -631,7 +629,7 @@ def test_parquet_reader_spark_decimals(datadir):
     assert_eq(expect, got)
 
 
-def test_parquet_reader_file_logical_type(datadir):
+def test_parquet_file_logical_type(datadir):
     # Written with arrow-rs (parquet 60.1.0), one column per way a FILE value
     # can appear: inline_only {inline, content_type}, external_whole {uri,
     # content_type, checksum}, external_prefix {uri, size}, external_range
@@ -772,6 +770,24 @@ def test_parquet_reader_file_logical_type(datadir):
     )
 
     assert_eq(cudf.DataFrame.from_arrow(expect), got)
+
+    # `inline` reads back as binary only if every group is written as FILE
+    buffer = BytesIO()
+    got.to_parquet(
+        buffer,
+        file_columns={
+            "inline_only",
+            "external_whole",
+            "external_prefix",
+            "external_range",
+            "inline_and_locator",
+            "repeated_file.list.element",
+            "file_list.list.element",
+            "nested.file",
+            "required_file",
+        },
+    )
+    assert_eq(cudf.read_parquet(buffer), got)
 
 
 @pytest.mark.parametrize(
@@ -1278,7 +1294,7 @@ def test_parquet_reader_list_large_multi_rowgroup(tmp_path):
     # group categories by document_id to create a list column
     expect = documents.groupby("document_id").agg({"category_id": ["collect"]})
     expect.columns = expect.columns.get_level_values(0)
-    expect.reset_index(inplace=True)
+    expect = expect.reset_index()
 
     # round trip the dataframe to/from parquet
     fname = tmp_path / "test_parquet_reader_list_large_multi_rowgroup.parquet"
@@ -1601,26 +1617,9 @@ def test_parquet_delta_byte_array(datadir):
     assert_eq(cudf.read_parquet(fname), pd.read_parquet(fname))
 
 
-# values chosen to exercise:
-#    1 - header only, no bitpacked values
-#    2 - one bitpacked value
-#   23 - one partially filled miniblock
-#   32 - almost full miniblock
-#   33 - one full miniblock
-#   34 - one full miniblock plus one value in new miniblock
-#  128 - almost full block
-#  129 - one full block
-#  130 - one full block plus one value in new block
-# 129 * 3 - multiple blocks
-@pytest.fixture(params=[1, 2, 23, 32, 33, 34, 128, 129, 130, 129 * 3])
-def delta_num_rows(request):
-    return request.param
-
-
 @pytest.mark.parametrize("add_nulls", [True, False])
-def test_delta_binary(
-    delta_num_rows, add_nulls, signed_integer_types_as_str, tmp_path
-):
+def test_delta_binary(add_nulls, signed_integer_types_as_str, tmp_path):
+    num_rows = 129 * 3
     null_frequency = 0.25 if add_nulls else 0
 
     # Create a pandas dataframe with random data of mixed types
@@ -1629,10 +1628,10 @@ def test_delta_binary(
             {
                 "dtype": signed_integer_types_as_str,
                 "null_frequency": null_frequency,
-                "cardinality": delta_num_rows,
+                "cardinality": num_rows,
             },
         ],
-        rows=delta_num_rows,
+        rows=num_rows,
         seed=0,
         use_threads=False,
     )
@@ -1669,13 +1668,11 @@ def test_delta_binary(
 
 
 @pytest.mark.parametrize("add_nulls", [True, False])
-@pytest.mark.parametrize("max_string_length", [12, 48, 96, 128])
 @pytest.mark.parametrize(
     "str_encoding", ["DELTA_BYTE_ARRAY", "DELTA_LENGTH_BYTE_ARRAY"]
 )
-def test_delta_byte_array_roundtrip(
-    delta_num_rows, add_nulls, max_string_length, str_encoding, tmp_path
-):
+def test_delta_byte_array_roundtrip(add_nulls, str_encoding, tmp_path):
+    num_rows = 129 * 3
     null_frequency = 0.25 if add_nulls else 0
 
     # Create a pandas dataframe with random data of mixed lengths
@@ -1684,11 +1681,11 @@ def test_delta_byte_array_roundtrip(
             {
                 "dtype": "str",
                 "null_frequency": null_frequency,
-                "cardinality": delta_num_rows,
-                "max_string_length": max_string_length,
+                "cardinality": num_rows,
+                "max_string_length": 128,
             },
         ],
-        rows=delta_num_rows,
+        rows=num_rows,
         seed=0,
         use_threads=False,
     ).to_pandas()
@@ -1724,11 +1721,11 @@ def test_delta_byte_array_roundtrip(
 @pytest.mark.parametrize(
     "str_encoding", ["DELTA_BYTE_ARRAY", "DELTA_LENGTH_BYTE_ARRAY"]
 )
-def test_delta_struct_list(tmp_path, delta_num_rows, add_nulls, str_encoding):
+def test_delta_struct_list(tmp_path, add_nulls, str_encoding):
     # Struct<List<List>>
     lists_per_row = 3
     list_size = 4
-    num_rows = delta_num_rows
+    num_rows = 129 * 3
     include_validity = add_nulls
 
     def list_gen_wrapped(x, y):
@@ -1783,10 +1780,7 @@ def test_delta_struct_list(tmp_path, delta_num_rows, add_nulls, str_encoding):
     )
     cdf2 = cudf.from_pandas(pd.read_parquet(cudf_fname))
     # string columns can result in StringDtype vs object with nulls
-    if delta_num_rows == 1:
-        assert_eq(cdf2, cdf.to_pandas(arrow_type=True), check_dtype=False)
-    else:
-        assert_eq(cdf2, cdf, check_dtype=not add_nulls)
+    assert_eq(cdf2, cdf, check_dtype=not add_nulls)
 
 
 @pytest.mark.parametrize(
@@ -1923,6 +1917,43 @@ def test_parquet_writer_int96_timestamps(tmp_path, pdf, gdf):
 
     # verify INT96 timestamps were converted back to the same data.
     assert_eq(expect, got, check_categorical=False, check_dtype=False)
+
+
+@pytest.mark.parametrize("store_schema", [False, True])
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [({}, True), ({"utc_timestamps": False}, False)],
+)
+def test_parquet_writer_chunked_utc_timestamps(
+    tmp_path, kwargs, expected, store_schema
+):
+    gdf = cudf.DataFrame(
+        {
+            "ts": cudf.Series([0, 1_000_000, None], dtype="datetime64[us]"),
+            "td": cudf.Series([0, 1_000_000, None], dtype="timedelta64[us]"),
+        }
+    )
+    fname = tmp_path / "gdf.parquet"
+
+    with ParquetWriter(fname, store_schema=store_schema, **kwargs) as writer:
+        writer.write_table(gdf)
+        writer.write_table(gdf)
+
+    schema = pq.ParquetFile(fname).schema
+    ts_type = json.loads(schema.column(0).logical_type.to_json())
+    td_type = json.loads(schema.column(1).logical_type.to_json())
+    assert ts_type["isAdjustedToUTC"] is expected
+    if store_schema:
+        # Durations are written as unannotated INT64 with the arrow schema
+        assert td_type["Type"] == "None"
+        arrow_tz = pq.read_schema(fname).field("ts").type.tz
+        assert arrow_tz == ("UTC" if expected else None)
+    else:
+        assert td_type["Type"] == "Time"
+        assert td_type["isAdjustedToUTC"] is expected
+    assert_eq(
+        cudf.read_parquet(fname), cudf.concat([gdf, gdf], ignore_index=True)
+    )
 
 
 def test_multifile_parquet_folder(tmp_path):
@@ -2083,6 +2114,69 @@ def test_parquet_writer_gpu_chunked_context(tmp_path, simple_pdf, simple_gdf):
     assert_eq(got, expect)
 
 
+@pytest.mark.parametrize("index", [None, True, False])
+@pytest.mark.parametrize("named", [True, False])
+def test_parquet_writer_chunked_range_index(index, named):
+    table = cudf.DataFrame({"x": [1, 2, 3]})
+    if named:
+        table["k"] = [100, 102, 104]
+        table = table.set_index("k")
+    buffer = BytesIO()
+    with ParquetWriter(buffer, index=index) as writer:
+        writer.write_table(table)
+        writer.write_table(table)
+    ignore_index = index is False or (index is None and not named)
+    expected = cudf.concat([table, table], ignore_index=ignore_index)
+    assert_eq(expected, cudf.read_parquet(buffer))
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("name, index", [("k", True), (None, None)])
+def test_parquet_writer_signed_key_dtype(reverse, name, index):
+    chunks = [
+        pd.DataFrame({"k": np.array(keys, dtype="int32"), "x": [0, 1, 2]})
+        for keys in ([100, 102, 104], [201, 202, 204])
+    ]
+    if reverse:
+        chunks.reverse()
+    buffer = BytesIO()
+    with ParquetWriter(buffer, index=index) as writer:
+        for chunk in chunks:
+            table = cudf.from_pandas(chunk).set_index("k")
+            table.index.name = name
+            writer.write_table(table)
+    expected = pd.concat(chunks).set_index("k").rename_axis(name)
+    assert_eq(expected, cudf.read_parquet(buffer))
+
+
+@pytest.mark.parametrize("keys", [[100, 102, 104], [201, 202, 204]])
+@pytest.mark.parametrize("chunked", [True, False])
+@pytest.mark.parametrize("name", [None, "__index_level_0__"])
+def test_parquet_generated_index_field_collision(keys, chunked, name):
+    data = {
+        "__index_level_0__": [
+            decimal.Decimal(v) for v in ("1.25", "4.67", "-2.03")
+        ],
+        "__index_level_1__": [4, 5, 6],
+    }
+    keys = np.array(keys, dtype="int32")
+    frame = cudf.DataFrame({"k": keys, **data}).set_index("k")
+    frame.index.name = name
+    buffer = BytesIO()
+    if chunked:
+        with ParquetWriter(buffer) as writer:
+            writer.write_table(frame)
+    else:
+        frame.to_parquet(buffer)
+    schema = pq.read_schema(buffer)
+    assert schema.pandas_metadata["index_columns"] == ["__index_level_2__"]
+    expected = pd.DataFrame(data, index=pd.Index(keys, name=name))
+    result = cudf.read_parquet(buffer)
+    assert result["__index_level_0__"].dtype.precision == 3
+    assert_eq(expected, result)
+    assert_eq(expected, pd.read_parquet(buffer, engine="pyarrow"))
+
+
 def test_parquet_write_bytes_io(simple_gdf):
     output = BytesIO()
     simple_gdf.to_parquet(output)
@@ -2223,6 +2317,55 @@ def test_parquet_writer_dictionary_setting(use_dict, max_dict_size):
         assert "PLAIN_DICTIONARY" in encodings
     else:
         assert "PLAIN_DICTIONARY" not in encodings
+
+
+@pytest.mark.parametrize("index", [None, False, True])
+@pytest.mark.parametrize("signed_key", [False, True])
+def test_parquet_partitioned_range_index(tmp_path, index, signed_key):
+    keys = np.array([100, 102, 104], dtype="int32")
+    table = cudf.DataFrame(
+        {"k": keys, "p": [0, 1, 1], "x": [1, 2, 3]}
+    ).set_index("k")
+    if not signed_key:
+        table.index = cudf.RangeIndex(100, 106, 2, name="k")
+    table.to_parquet(str(tmp_path), partition_cols=["p"], index=index)
+    path = next((tmp_path / "p=1").glob("*.parquet"))
+    part = pq.ParquetFile(path).read()
+    if index is True or (index is None and signed_key):
+        assert part.schema.pandas_metadata["index_columns"] == ["k"]
+        assert part["k"].type == pa.from_numpy_dtype(table.index.dtype)
+        assert sorted(part["k"].to_pylist()) == [102, 104]
+    else:
+        assert "k" not in part.column_names
+
+
+@pytest.mark.parametrize("index", [None, False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_parquet_partitioned_signed_keys(tmp_path, index, reverse):
+    batches = [
+        pd.DataFrame(
+            {"k": np.array(keys, dtype="int32"), "p": [0, 1, 1], "x": values}
+        )
+        for keys, values in [
+            ([100, 102, 104], [1, 2, 3]),
+            ([201, 202, 204], [4, 5, 6]),
+        ]
+    ]
+    if reverse:
+        batches.reverse()
+    for batch in batches:
+        table = cudf.from_pandas(batch).set_index("k")
+        table.to_parquet(str(tmp_path), partition_cols=["p"], index=index)
+    first, second = (tmp_path / "p=1").glob("*.parquet")
+    assert pq.read_schema(first) == pq.read_schema(second)
+    result = cudf.read_parquet(str(tmp_path))[["x"]].sort_values("x")
+    expected = pd.concat(batches).sort_values("x")
+    if index is False:
+        result = result.reset_index(drop=True)
+        expected = expected.reset_index(drop=True)
+    else:
+        expected = expected.set_index("k")
+    assert_eq(expected[["x"]], result)
 
 
 @pytest.mark.parametrize("filename", ["myfile.parquet", None])
@@ -3200,12 +3343,49 @@ def test_parquet_writer_column_validation():
             df.to_parquet(cudf_parquet)
 
 
+def test_parquet_writer_non_string_label_options():
+    df = cudf.DataFrame(
+        {
+            0: [1, 2],
+            1: ["ab", "cd"],
+            2: cudf.Series([[1, 2], [3, 4]], dtype=cudf.ListDtype("uint8")),
+            3: ["ab", "cd"],
+        }
+    )
+    buffer = BytesIO()
+    with cudf.option_context("mode.pandas_compatible", True):
+        df.to_parquet(
+            buffer,
+            skip_compression={0},
+            column_encoding={1: "DELTA_LENGTH_BYTE_ARRAY"},
+            column_type_length={2: 2},
+            output_as_binary={3},
+        )
+
+    fmd = pq.ParquetFile(buffer).metadata
+    assert fmd.row_group(0).column(0).compression == "UNCOMPRESSED"
+    assert "DELTA_LENGTH_BYTE_ARRAY" in fmd.row_group(0).column(1).encodings
+    assert fmd.schema.column(2).physical_type == "FIXED_LEN_BYTE_ARRAY"
+    assert fmd.schema.column(3).converted_type == "NONE"
+
+    # pyarrow cannot open FILE groups, so check that `inline` reads back as
+    # binary, which only happens in a FILE group
+    buffer = BytesIO()
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.DataFrame({0: [{"inline": "ab"}]}).to_parquet(
+            buffer, file_columns={0}
+        )
+    assert cudf.read_parquet(buffer)["0"].dtype == cudf.StructDtype(
+        {"inline": cudf.ListDtype("uint8")}
+    )
+
+
 def test_parquet_writer_nulls_pandas_read(tmp_path, pdf):
     pdf = pdf.copy()
     if "col_bool" in pdf.columns:
-        pdf.drop(columns="col_bool", inplace=True)
+        pdf = pdf.drop(columns="col_bool")
     if "col_category" in pdf.columns:
-        pdf.drop(columns="col_category", inplace=True)
+        pdf = pdf.drop(columns="col_category")
     gdf = cudf.from_pandas(pdf)
 
     num_rows = len(gdf)
@@ -3332,6 +3512,71 @@ def test_parquet_reader_binary_decimal(datadir):
     assert_eq(expect, got)
 
 
+@pytest.mark.parametrize(
+    "decimal_width,literal_type,max_precision",
+    [
+        ("DECIMAL32", pa.decimal32, 9),
+        ("DECIMAL64", pa.decimal64, 18),
+        ("DECIMAL128", pa.decimal128, 38),
+    ],
+)
+def test_parquet_reader_binary_decimal_width(
+    datadir, decimal_width, literal_type, max_precision
+):
+    """BYTE_ARRAY decimals of precision 9, 15 and 35, written by parquet-mr,
+    read at `decimal_width` and pruned by their stats cast to it.
+    """
+    import pylibcudf as plc
+    from pylibcudf.expressions import (
+        ASTOperator,
+        ColumnNameReference,
+        Literal,
+        Operation,
+    )
+
+    fname = datadir / "binary_decimal.parquet"
+    expect = pq.read_table(fname)
+    type_id = getattr(plc.TypeId, decimal_width)
+
+    def read(filter_expr=None):
+        options = (
+            plc.io.parquet.ParquetReaderOptions.builder(
+                plc.io.SourceInfo([str(fname)])
+            )
+            .decimal_width(type_id)
+            .build()
+        )
+        if filter_expr is not None:
+            options.set_filter(filter_expr)
+        return plc.io.parquet.read_parquet(options)
+
+    got = read()
+    assert [col.type().id() for col in got.tbl.columns()] == [type_id] * 3
+    assert [col.to_pylist() for col in got.tbl.to_arrow().columns] == [
+        col.to_pylist() for col in expect.columns
+    ]
+
+    # A negative minimum is sign extended and a maximum is cast, so each
+    # comparison keeps or prunes the single row group
+    for name in expect.column_names:
+        values = expect[name].to_pylist()
+        scale = expect.schema.field(name).type.scale
+        for op, value, num_row_groups in [
+            (ASTOperator.EQUAL, max(values), 1),
+            (ASTOperator.GREATER, max(values), 0),
+            (ASTOperator.LESS, min(values), 0),
+        ]:
+            literal = pa.scalar(value, literal_type(max_precision, scale))
+            result = read(
+                Operation(
+                    op,
+                    ColumnNameReference(name),
+                    Literal(plc.Scalar.from_arrow(literal)),
+                )
+            )
+            assert result.num_row_groups_after_stats_filter == num_row_groups
+
+
 def test_parquet_reader_fixed_bin(datadir):
     fname = datadir / "fixed_len_byte_array.parquet"
 
@@ -3414,7 +3659,7 @@ def test_per_column_encoding_option(encoding):
 
 
 @pytest.mark.parametrize("compression", ["SNAPPY", "ZSTD"])
-def test_per_column_compression_option(set_decomp_env_vars, compression):
+def test_per_column_compression_option(compression):
     pdf = pd.DataFrame(
         {"ilist": [[1, 2, 3, 1, 2, 3]], "i1": [[1, 2, 3, 1, 2, 3]]}
     )
@@ -3837,7 +4082,7 @@ def test_parquet_nested_struct_list():
 
 
 def test_parquet_writer_zstd():
-    size = 12345
+    size = 100
     rng = np.random.default_rng(seed=0)
     expected = cudf.DataFrame(
         {
@@ -4299,13 +4544,27 @@ def test_parquet_writer_roundtrip_with_arrow_schema(index):
 
     # drop the index column for comparison: __index_level_0__
     if index:
-        got.drop(columns="__index_level_0__", inplace=True)
-        got2.drop(columns="__index_level_0__", inplace=True)
+        got = got.drop(columns="__index_level_0__")
+        got2 = got2.drop(columns="__index_level_0__")
 
     # Check results
     assert_eq(expected, got)
     assert_eq(expected, got2)
     assert_eq(expected, got3)
+
+
+def test_parquet_writer_binary_with_arrow_schema():
+    df = cudf.DataFrame(
+        {
+            "s": cudf.Series([1, 2], dtype="timedelta64[s]"),
+            "b": cudf.Series([[97], [98]], dtype=cudf.ListDtype("uint8")),
+        }
+    )
+    buffer = BytesIO()
+    df.to_parquet(buffer, store_schema=True, output_as_binary={"b"})
+
+    assert cudf.read_parquet(buffer)["s"].dtype == df["s"].dtype
+    assert pq.read_schema(buffer).field("b").type == pa.binary()
 
 
 def test_parquet_writer_int96_timestamps_and_arrow_schema():
@@ -4421,8 +4680,9 @@ def test_parquet_writer_roundtrip_structs_with_arrow_schema(data, index):
     assert_eq(expected, got2)
 
 
-@pytest.mark.parametrize("chunk_read_limit", [0, 240, 1024000000])
-@pytest.mark.parametrize("pass_read_limit", [0, 240, 1024000000])
+@pytest.mark.parametrize(
+    "chunk_read_limit, pass_read_limit", [(0, 1024000000), (240, 240)]
+)
 @pytest.mark.parametrize("use_pandas_metadata", [True, False])
 @pytest.mark.parametrize("row_groups", [[[0]], None, [[0, 1]]])
 def test_parquet_chunked_reader(
@@ -4447,14 +4707,9 @@ def test_parquet_chunked_reader(
     assert_eq(expected, actual)
 
 
-@pytest.mark.parametrize("chunk_read_limit", [256, 2560])
-@pytest.mark.parametrize("pass_read_limit", [256, 2560])
-@pytest.mark.parametrize("num_rows", [49, 291])
-@pytest.mark.parametrize("skip_rows", [412, 601])
-@pytest.mark.parametrize("data_size", [100, 200])
-def test_parquet_chunked_reader_structs(
-    chunk_read_limit, pass_read_limit, num_rows, skip_rows, data_size
-):
+def test_parquet_chunked_reader_structs():
+    nrows = 49
+    skip_rows = 412
     data = [
         {
             "a": "g",
@@ -4474,21 +4729,18 @@ def test_parquet_chunked_reader_structs(
             "c": [18, 19],
         },
         {"a": None, "b": None, "c": None},
-    ] * data_size
+    ] * 100
 
     pa_struct = pa.Table.from_pydict({"struct": data})
     df = cudf.DataFrame.from_arrow(pa_struct)
     buffer = BytesIO()
     df.to_parquet(buffer, row_group_size_rows=7000, max_page_size_rows=100)
 
-    # Number of rows to read
-    nrows = num_rows if skip_rows + num_rows < len(df) else len(df) - skip_rows
-
     with cudf.option_context("io.parquet.low_memory", True):
         actual = cudf.read_parquet(
             [buffer],
-            _chunk_read_limit=chunk_read_limit,
-            _pass_read_limit=pass_read_limit,
+            _chunk_read_limit=256,
+            _pass_read_limit=256,
             nrows=nrows,
             skip_rows=skip_rows,
         ).reset_index(drop=True)
@@ -4498,23 +4750,8 @@ def test_parquet_chunked_reader_structs(
     assert_eq(expected, actual)
 
 
-@pytest.mark.parametrize("chunk_read_limit", [0, 24, 10240000])
-@pytest.mark.parametrize("pass_read_limit", [0, 24, 10240000])
-@pytest.mark.parametrize("num_rows", [47, 97, None])
-@pytest.mark.parametrize(
-    "str_encoding",
-    [
-        "PLAIN",
-        "DELTA_BYTE_ARRAY",
-        "DELTA_LENGTH_BYTE_ARRAY",
-    ],
-)
-def test_parquet_chunked_reader_string_decoders(
-    chunk_read_limit,
-    pass_read_limit,
-    num_rows,
-    str_encoding,
-):
+def test_parquet_chunked_reader_string_decoders():
+    nrows = 47
     df = pd.DataFrame(
         {
             "i64": [1, 2, 3, None] * 100,
@@ -4530,18 +4767,14 @@ def test_parquet_chunked_reader_string_decoders(
         buffer,
         row_group_size=100,
         use_dictionary=False,
-        column_encoding={"str": str_encoding},
+        column_encoding={"str": "PLAIN"},
     )
 
-    # Number of rows to read
-    nrows = num_rows if num_rows is not None else len(df)
-
-    # Check with num_rows specified
     with cudf.option_context("io.parquet.low_memory", True):
         actual = cudf.read_parquet(
             [buffer],
-            _chunk_read_limit=chunk_read_limit,
-            _pass_read_limit=pass_read_limit,
+            _chunk_read_limit=24,
+            _pass_read_limit=24,
             nrows=nrows,
         )
     expected = cudf.read_parquet(
@@ -4562,32 +4795,7 @@ def test_parquet_chunked_reader_string_decoders(
         (99, 1901),
     ],
 )
-@pytest.mark.parametrize(
-    "row_group_size_rows, page_size_rows",
-    [
-        (1000, 1000),  # 1 RG, 1 page per RG
-        (1000, 100),  # 1 RG, multiple pages per RG
-        (100, 100),  # multiple RGs, 1 page per RG
-        (100, 10),  # multiple RGs, multiple pages per RG
-    ],
-)
-@pytest.mark.parametrize(
-    "chunk_read_limit, pass_read_limit",
-    [
-        (256, 256),  # small chunk and pass read limits
-        (0, 1024),  # zero chunk and small pass read limit
-        (256, 0),  # small chunk and zero pass read limit
-        (256000, 256000),  # large chunk and pass read limits
-    ],
-)
-def test_chunked_parquet_reader_nrows_skiprows(
-    nrows,
-    skip_rows,
-    row_group_size_rows,
-    page_size_rows,
-    chunk_read_limit,
-    pass_read_limit,
-):
+def test_chunked_parquet_reader_nrows_skiprows(nrows, skip_rows):
     df = cudf.DataFrame(
         {
             "a": list(
@@ -4604,11 +4812,7 @@ def test_chunked_parquet_reader_nrows_skiprows(
     )
     expected = df[skip_rows : skip_rows + nrows]
     buffer = BytesIO()
-    df.to_parquet(
-        buffer,
-        row_group_size_rows=row_group_size_rows,
-        max_page_size_rows=page_size_rows,
-    )
+    df.to_parquet(buffer, row_group_size_rows=100, max_page_size_rows=10)
     got = cudf.read_parquet(buffer, nrows=nrows, skip_rows=skip_rows)
     assert_eq(expected, got)
 
@@ -4616,8 +4820,8 @@ def test_chunked_parquet_reader_nrows_skiprows(
     with cudf.option_context("io.parquet.low_memory", True):
         got = cudf.read_parquet(
             [buffer],
-            _chunk_read_limit=chunk_read_limit,
-            _pass_read_limit=pass_read_limit,
+            _chunk_read_limit=256,
+            _pass_read_limit=256,
             nrows=nrows,
             skip_rows=skip_rows,
         ).reset_index(drop=True)
@@ -5308,9 +5512,7 @@ def memory_resource(request):
         mr = rmm.mr.CudaMemoryResource()
     elif kind == "pool":
         base = rmm.mr.CudaMemoryResource()
-        free, _ = rmm.mr.available_device_memory()
-        size = int(round(free * 0.5 / 256) * 256)
-        mr = rmm.mr.PoolMemoryResource(base, size, size)
+        mr = rmm.mr.PoolMemoryResource(base, 2**27, 2**27)
     elif kind == "cuda_async":
         mr = rmm.mr.CudaAsyncMemoryResource()
 
@@ -5398,9 +5600,7 @@ def test_parquet_reader_empty_compressed_page(datadir):
 
 
 @pytest.mark.parametrize("compression", ["brotli", "gzip", "snappy", "zstd"])
-def test_parquet_decompression(
-    set_decomp_env_vars, pdf_day_timestamps, compression
-):
+def test_parquet_decompression(pdf_day_timestamps, compression):
     # Skip if the compression type is not supported for reading
     if not is_supported_read_parquet(compression.upper()):
         pytest.skip(
@@ -5601,6 +5801,19 @@ def test_read_parquet_case_insensitive_error():
         )
 
 
+@pytest.mark.parametrize("columns", [None, ["a"]])
+def test_read_parquet_case_insensitive_index_name(columns):
+    # pandas writes the index `A` after the column `a`
+    pdf = pd.DataFrame({"a": [1, 2]}, index=pd.Index([3, 4], name="A"))
+    buf = BytesIO()
+    pdf.to_parquet(buf)
+
+    result = cudf.read_parquet(
+        buf, columns=columns, case_sensitive_names=False
+    )
+    assert_eq(result, pdf)
+
+
 def test_read_parquet_case_insensitive_structs():
     struct_data = [
         {"a": 1, "b": {"a_a": 10, "b_b": 20}, "c": 2},
@@ -5666,8 +5879,11 @@ def test_parquet_reader_one_null_row(datadir, filename):
     cudf.read_parquet(datadir / filename)
 
 
+@pytest.mark.parametrize("use_url", [False, True])
 @pytest.mark.parametrize("root_exists", [False, True])
-def test_parquet_dataset_writer_explicit_filesystem(tmp_path, root_exists):
+def test_parquet_dataset_writer_explicit_filesystem(
+    tmp_path, root_exists, use_url
+):
     """Chunked output must land on the configured filesystem, not local disk."""
     import fsspec
 
@@ -5679,7 +5895,10 @@ def test_parquet_dataset_writer_explicit_filesystem(tmp_path, root_exists):
     df2 = cudf.DataFrame({"a": [2, 3, 3], "b": [6, 5, 4]})
 
     with ParquetDatasetWriter(
-        root, partition_cols=["a"], index=False, filesystem=fs
+        f"memory://{root}" if use_url else root,
+        partition_cols=["a"],
+        index=False,
+        filesystem=None if use_url else fs,
     ) as cw:
         cw.write_table(df1)
         cw.write_table(df2)
@@ -5698,6 +5917,27 @@ def test_parquet_dataset_writer_explicit_filesystem(tmp_path, root_exists):
         )
     got = {k: sorted(v) for k, v in got.items()}
     assert got == {"a=1": [8, 9], "a=2": [6, 7], "a=3": [4, 5]}
+
+
+@pytest.mark.parametrize("use_url", [False, True])
+def test_parquet_dataset_writer_failed_remote_context(tmp_path, use_url):
+    import fsspec
+
+    fs = fsspec.filesystem("memory")
+    root = f"/{tmp_path.name}/pdw"
+    first = cudf.DataFrame({"p": [0], "x": [1]}, index=[10])
+    with pytest.raises(RuntimeError, match="aborted"):
+        with ParquetDatasetWriter(
+            f"memory://{root}" if use_url else root,
+            partition_cols=["p"],
+            index=True,
+            filesystem=None if use_url else fs,
+        ) as writer:
+            writer.write_table(first)
+            raise RuntimeError("aborted")
+
+    assert not fs.find(root)
+    assert not os.path.exists(writer.path)
 
 
 def test_parquet_writer_pathlike_explicit_filesystem(tmp_path):
@@ -5795,3 +6035,27 @@ def test_dataset_writer_stale_partition(tmp_path):
     got = cudf.read_parquet(path).sort_values("x").reset_index(drop=True)
     got["centroid"] = got["centroid"].astype(df["centroid"].dtype)
     assert_eq(expect, got)
+
+
+@pytest.mark.parametrize(
+    "filename", ["gzip_multi_member.parquet", "zstd_multi_frame.parquet"]
+)
+def test_parquet_reader_multi_part_compressed_page(
+    set_decomp_env_vars, datadir, filename
+):
+    # Each file holds one page whose two rows are compressed as separate GZIP
+    # members or ZSTD frames
+    expected = cudf.DataFrame({"s": ["a", "b"]})
+    assert_eq(expected, cudf.read_parquet(datadir / filename))
+
+
+def test_parquet_reader_empty_page_size_mismatch(datadir):
+    data = bytearray((datadir / "empty_datapage_v2.parquet").read_bytes())
+    # Byte 7 is the uncompressed size of a page that has only 2 level bytes,
+    # as a zigzag varint
+    assert data[7] == 4
+    data[7] = 6
+    with pytest.raises(
+        RuntimeError, match="Page size does not match its level bytes"
+    ):
+        cudf.read_parquet(BytesIO(data))

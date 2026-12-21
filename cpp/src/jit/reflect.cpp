@@ -3,198 +3,82 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cudf/column/column.hpp>
 #include <cudf/column/column_child_offsets.hpp>
+#include <cudf/detail/utilities/strings.hpp>
+#include <cudf/detail/utilities/visitor_overload.hpp>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/udf_input.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <jit/helpers.hpp>
 #include <jit/reflect.hpp>
 #include <jit/util.hpp>
 #include <rtcx/rtcx.hpp>
 
 #include <format>
 #include <iterator>
-#include <numeric>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace cudf::jit {
 
 namespace {
 
-struct reflect_input_element_fn {
-  template <typename T>
-  std::string operator()(transform_input_spec const& spec, bool use_physical_type) const
-    requires(cudf::concepts::fixed_width<T> || cudf::concepts::string_view<T>)
-  {
-    auto type = data_type{spec.type};
-    return type_to_name(use_physical_type ? jit::physical_type_of(type) : type);
-  }
-
-  template <cudf::concepts::dictionary T>
-  std::string operator()(transform_input_spec const& spec, bool use_physical_type) const
-  {
-    return std::format(
-      "cudf::dictionary_element<{}, {}>",
-      reflect_input_element(spec.children.at(dictionary_indices_column_index), use_physical_type),
-      reflect_input_element(spec.children.at(dictionary_keys_column_index), use_physical_type));
-  }
-
-  template <typename T>
-  std::string operator()(transform_input_spec const& spec, bool) const
-  {
-    CUDF_FAIL(std::format("Unsupported input element type for JIT input: {}",
-                          type_to_name(data_type{spec.type})),
-              std::invalid_argument);
-  }
-};
-
-std::string reflect_output_element(transform_output_spec const& spec, bool use_physical_type);
-
-struct reflect_output_element_fn {
-  template <cudf::concepts::fixed_width T>
-  std::string operator()(transform_output_spec const& spec, bool use_physical_type) const
-  {
-    auto type = data_type{spec.type};
-    return type_to_name(use_physical_type ? jit::physical_type_of(type) : type);
-  }
-
-  /**
-   * @brief Returns the element storage type for a string output accessor.
-   *
-   * @tparam T String-view type selected by output type dispatch
-   * @param spec Output specification indicating whether string offsets are preallocated
-   * @param use_physical_type Unused because string element storage has no physical-type variant
-   * @return `cudf::mutable_string_view` for preallocated offsets, otherwise
-   * `cudf::repr_element<cudf::string_view>` for assigning a string view
-   */
-  template <cudf::concepts::string_view T>
-  std::string operator()(transform_output_spec const& spec,
-                         [[maybe_unused]] bool use_physical_type) const
-  {
-    return spec.has_string_offsets ? "cudf::mutable_string_view"
-                                   : "cudf::repr_element<cudf::string_view>";
-  }
-
-  template <typename T>
-  std::string operator()(transform_output_spec const& spec, bool) const
-  {
-    CUDF_FAIL(std::format("Unsupported output element type for JIT output: {}",
-                          type_to_name(data_type{spec.type})),
-              std::invalid_argument);
-  }
-};
-
-struct reflect_input_value_fn {
-  template <typename T>
-  std::string operator()(transform_input_spec const& spec, bool use_physical_type) const
-    requires(cudf::concepts::fixed_width<T> || cudf::concepts::string_view<T>)
-  {
-    auto type = data_type{spec.type};
-    return type_to_name(use_physical_type ? jit::physical_type_of(type) : type);
-  }
-
-  template <cudf::concepts::dictionary T>
-  std::string operator()(transform_input_spec const& spec, bool use_physical_type) const
-  {
-    return reflect_input_element(spec.children.at(dictionary_keys_column_index), use_physical_type);
-  }
-
-  template <typename T>
-  std::string operator()(transform_input_spec const& spec, bool) const
-  {
-    CUDF_FAIL(std::format("Unsupported input value type for JIT input: {}",
-                          type_to_name(data_type{spec.type})),
-              std::invalid_argument);
-  }
-};
-
-struct reflect_output_value_fn {
-  template <cudf::concepts::fixed_width T>
-  std::string operator()(transform_output_spec const& spec, bool use_physical_type) const
-  {
-    auto type = data_type{spec.type};
-    return type_to_name(use_physical_type ? jit::physical_type_of(type) : type);
-  }
-
-  /**
-   * @brief Returns the string value type exposed to a transform UDF for an output.
-   *
-   * @tparam T String-view type selected by output type dispatch
-   * @param spec Output specification indicating whether string offsets are preallocated
-   * @param use_physical_type Unused because string values have no physical-type variant
-   * @return `cudf::mutable_string_view` for writing into preallocated storage, otherwise
-   * `cudf::string_view` for returning a view of existing string data
-   */
-  template <cudf::concepts::string_view T>
-  std::string operator()(transform_output_spec const& spec,
-                         [[maybe_unused]] bool use_physical_type) const
-  {
-    return spec.has_string_offsets ? "cudf::mutable_string_view" : "cudf::string_view";
-  }
-
-  template <typename T>
-  std::string operator()(transform_output_spec const& spec, bool) const
-  {
-    CUDF_FAIL(std::format("Unsupported output value type for JIT output: {}",
-                          type_to_name(data_type{spec.type})),
-              std::invalid_argument);
-  }
-};
-
-std::string reflect_output_element(transform_output_spec const& spec, bool use_physical_type)
+template <typename Spec>
+std::vector<Spec> physical_specs(std::vector<Spec> specs)
 {
-  return type_dispatcher(
-    data_type{spec.type}, reflect_output_element_fn{}, spec, use_physical_type);
+  for (auto& spec : specs) {
+    if (spec.type == type_id::DICTIONARY32) {
+      spec.children = physical_specs(std::move(spec.children));
+    } else {
+      spec.type = physical_type_of(data_type{spec.type}).id();
+    }
+  }
+  return specs;
 }
 
-std::string reflect_output_value_type(transform_output_spec const& spec, bool use_physical_type)
-{
-  return type_dispatcher(data_type{spec.type}, reflect_output_value_fn{}, spec, use_physical_type);
-}
+// Dictionary storage tags and string output wrappers differ from the values passed to a UDF.
+struct value_reflection {
+  std::string element;  // `column_device_view::element<T>` T type
+  std::string value;    // the value type passed to UDFs
+};
 
-transform_input_spec make_input_spec(transform_input const& input)
+value_reflection reflect_type(
+  std::variant<transform_input_spec const*, transform_output_spec const*> spec)
 {
   return std::visit(
-    [](auto& value) {
-      return cudf::jit::make_input_spec(
-        as_column_view(value), std::is_same_v<std::decay_t<decltype(value)>, scalar_column_view>);
+    [](auto const* spec) -> value_reflection {
+      using T = std::remove_cvref_t<decltype(*spec)>;
+      if constexpr (std::is_same_v<T, transform_input_spec>) {
+        if (spec->index.has_value()) {
+          return {"cudf::row_index", type_to_name(data_type{spec->type})};
+        }
+        if (spec->is_user_data) { return {"cudf::user_data", "cudf::voidptr_t"}; }
+        if (spec->type == type_id::DICTIONARY32) {
+          auto indices = reflect_type(&spec->children.at(dictionary_indices_column_index));
+          auto keys    = reflect_type(&spec->children.at(dictionary_keys_column_index));
+          return {std::format("cudf::dictionary_element<{}, {}>", indices.element, keys.element),
+                  std::move(keys.value)};
+        }
+      } else if (spec->type == type_id::STRING) {
+        if (spec->has_string_offsets) {
+          return {"cudf::mutable_string_view", "cudf::mutable_string_view"};
+        }
+        return {"cudf::repr_element<cudf::string_view>", "cudf::string_view"};
+      }
+      auto const type = data_type{spec->type};
+      CUDF_EXPECTS(is_fixed_width(type) || type.id() == type_id::STRING,
+                   std::format("Unsupported value type for JIT UDF: {}", type_to_name(type)),
+                   std::invalid_argument);
+      auto name = type_to_name(type);
+      return {name, name};
     },
-    input);
-}
-
-transform_output_spec make_output_spec(fixed_width_column const& output)
-{
-  return {.type = output._col->type().id()};
-}
-
-transform_output_spec make_output_spec(string_views_column const&)
-{
-  return {.type = type_id::STRING};
-}
-
-transform_output_spec make_output_spec(mutable_strings_column const& output)
-{
-  auto offsets = output._col->view().child(strings_column_view::offsets_column_index);
-  return {.type               = type_id::STRING,
-          .has_string_offsets = true,
-          .children           = {{.type = offsets.type().id()}}};
-}
-
-}  // namespace
-
-std::string reflect_input_element(transform_input_spec const& spec, bool use_physical_type)
-{
-  return type_dispatcher(data_type{spec.type}, reflect_input_element_fn{}, spec, use_physical_type);
-}
-
-std::string reflect_input_value_type(transform_input_spec const& spec, bool use_physical_type)
-{
-  return type_dispatcher(data_type{spec.type}, reflect_input_value_fn{}, spec, use_physical_type);
+    spec);
 }
 
 transform_input_spec make_input_spec(column_view const& column, bool is_scalar)
@@ -217,177 +101,154 @@ transform_input_spec make_input_spec(column_view const& column, bool is_scalar)
   return result;
 }
 
-transform_reflection reflect(std::variant<udf_source_type, lto_binary_type> source_type,
-                             std::span<transform_input_spec const> inputs,
-                             std::span<transform_output_spec const> outputs,
-                             std::span<int32_t const> input_table_sources,
-                             std::span<int32_t const> input_table_indices,
-                             std::span<int32_t const> output_table_sources,
-                             std::span<int32_t const> output_table_indices)
+void validate_mapping(size_t count,
+                      std::span<int32_t const> table_sources,
+                      std::span<int32_t const> table_indices,
+                      bool input)
 {
-  CUDF_EXPECTS(input_table_sources.empty() || input_table_sources.size() == inputs.size(),
-               "Input table sources size must match the number of inputs or be empty",
+  auto kind = input ? "Input" : "Output";
+  CUDF_EXPECTS(table_sources.empty() || table_sources.size() == count,
+               std::format("{} table sources size must match or be empty", kind),
                std::runtime_error);
-  CUDF_EXPECTS(input_table_sources.size() == input_table_indices.size(),
-               "Input table sources and indices size must match",
+  CUDF_EXPECTS(table_indices.empty() || table_indices.size() == count,
+               std::format("{} table indices size must match or be empty", kind),
                std::runtime_error);
-  CUDF_EXPECTS(output_table_sources.empty() || output_table_sources.size() == outputs.size(),
-               "Output table sources size must match the number of outputs or be empty",
-               std::runtime_error);
-  CUDF_EXPECTS(output_table_sources.size() == output_table_indices.size(),
-               "Output table sources and indices size must match",
-               std::runtime_error);
-
-  std::vector<std::string> in_types;
-  bool use_physical_types = std::holds_alternative<lto_binary_type>(source_type) ||
-                            std::get<udf_source_type>(source_type) == udf_source_type::PTX;
-  for (int32_t i = 0; i < std::ssize(inputs); i++) {
-    auto& in       = inputs[i];
-    auto element   = reflect_input_element(in, use_physical_types);
-    bool as_scalar = in.is_scalar;
-    auto accessor  = rtcx::reflect_template(
-      "cudf::jit::column_accessor",
-      input_table_sources.empty() ? rtcx::reflect(i) : rtcx::reflect(input_table_indices[i]),
-      element,
-      rtcx::reflect(as_scalar),
-      input_table_sources.empty() ? rtcx::reflect(0) : rtcx::reflect(input_table_sources[i]));
-    in_types.push_back(accessor);
-  }
-
-  std::vector<std::string> out_types;
-  for (int32_t i = 0; i < std::ssize(outputs); i++) {
-    auto& out      = outputs[i];
-    auto element   = reflect_output_element(out, use_physical_types);
-    bool as_scalar = false;  // never scalar
-    auto accessor  = rtcx::reflect_template(
-      "cudf::jit::column_accessor",
-      output_table_sources.empty() ? rtcx::reflect(i) : rtcx::reflect(output_table_indices[i]),
-      element,
-      rtcx::reflect(as_scalar),
-      output_table_sources.empty() ? rtcx::reflect(0) : rtcx::reflect(output_table_sources[i]));
-
-    out_types.push_back(accessor);
-  }
-
-  auto ins  = rtcx::reflect_template("cudf::jit::type_list", in_types);
-  auto outs = rtcx::reflect_template("cudf::jit::type_list", out_types);
-
-  return {ins, outs};
 }
 
-std::vector<transform_input_spec> make_input_specs(std::span<transform_input const> inputs)
+// Append the UDF parameter types while building the corresponding accessor list.
+template <typename Spec>
+std::string reflect_columns(std::span<Spec const> specs,
+                            std::span<int32_t const> table_sources,
+                            std::span<int32_t const> table_indices,
+                            null_aware is_null_aware,
+                            std::vector<std::string>& parameters)
 {
-  std::vector<transform_input_spec> result;
-  for (auto& input : inputs) {
-    result.push_back(make_input_spec(input));
+  std::vector<std::string> types;
+  for (int32_t i = 0; i < std::ssize(specs); ++i) {
+    auto const& spec                   = specs[i];
+    auto [element, non_optional_value] = reflect_type(&spec);
+    constexpr bool is_output           = std::is_same_v<Spec, transform_output_spec>;
+    constexpr bool is_input            = std::is_same_v<Spec, transform_input_spec>;
+
+    bool is_scalar    = false;
+    bool is_user_data = false;
+    bool is_index     = false;
+    auto table        = table_sources.empty() ? 0 : table_sources[i];
+
+    if constexpr (is_input) {
+      is_scalar    = spec.is_scalar;
+      is_user_data = spec.is_user_data;
+      is_index     = spec.index.has_value();
+      if (is_index) {
+        table = std::visit(detail::visitor_overload{[](left_row_index) { return 0; },
+                                                    [](right_row_index) { return 1; },
+                                                    [](row_index) { return 2; }},
+                           spec.index.value());
+      }
+    }
+
+    // User data pointers and generated row indices are always non-nullable, even for null-aware
+    // UDFs.
+    auto parameter = is_null_aware == null_aware::YES && !is_user_data && !is_index
+                       ? std::format("cuda::std::optional<{}>", non_optional_value)
+                       : non_optional_value;
+    if constexpr (is_output) { parameter = std::format("{} *", parameter); }
+
+    parameters.push_back(parameter);
+    types.push_back(
+      rtcx::reflect_template("cudf::jit::column_accessor",
+                             rtcx::reflect(table_indices.empty() ? i : table_indices[i]),
+                             element,
+                             rtcx::reflect(is_scalar),
+                             rtcx::reflect(table)));
   }
-  return result;
+  return rtcx::reflect_template("cudf::jit::type_list", types);
 }
 
-std::vector<transform_output_spec> make_output_specs(std::span<output_column const> outputs)
+}  // namespace
+
+kernel_reflection kernel_reflection::make(null_aware is_null_aware,
+                                          std::vector<transform_input_spec> inputs,
+                                          std::vector<transform_output_spec> outputs,
+                                          std::span<int32_t const> input_table_sources,
+                                          std::span<int32_t const> input_table_indices,
+                                          std::span<int32_t const> output_table_sources,
+                                          std::span<int32_t const> output_table_indices)
 {
-  std::vector<transform_output_spec> result;
-  for (auto& output : outputs) {
-    result.push_back(std::visit([](auto& value) { return make_output_spec(value); }, output));
+  validate_mapping(inputs.size(), input_table_sources, input_table_indices, true);
+  validate_mapping(outputs.size(), output_table_sources, output_table_indices, false);
+  kernel_reflection res{.logical = {.inputs = std::move(inputs), .outputs = std::move(outputs)},
+                        .is_null_aware = is_null_aware};
+  res.physical.inputs  = physical_specs(res.logical.inputs);
+  res.physical.outputs = physical_specs(res.logical.outputs);
+
+  for (auto* spec : {&res.logical, &res.physical}) {
+    spec->output_accessors = reflect_columns(std::span<transform_output_spec const>{spec->outputs},
+                                             output_table_sources,
+                                             output_table_indices,
+                                             is_null_aware,
+                                             spec->parameters);
+    spec->input_accessors  = reflect_columns(std::span<transform_input_spec const>{spec->inputs},
+                                            input_table_sources,
+                                            input_table_indices,
+                                            is_null_aware,
+                                            spec->parameters);
+    spec->udf_signature =
+      std::format("cudf::errc({})", detail::string_join(spec->parameters, {}, ", "));
   }
-  return result;
+  return res;
 }
 
-std::vector<transform_output_spec> make_output_specs(
-  std::span<transform_output const> outputs,
-  std::span<std::unique_ptr<column> const> string_offsets)
+kernel_reflection kernel_reflection::make(null_aware is_null_aware,
+                                          std::span<udf_input const> inputs,
+                                          std::span<transform_output const> outputs,
+                                          std::span<std::unique_ptr<column> const> string_offsets,
+                                          std::span<int32_t const> input_table_sources,
+                                          std::span<int32_t const> input_table_indices,
+                                          std::span<int32_t const> output_table_sources,
+                                          std::span<int32_t const> output_table_indices)
 {
+  std::vector<transform_input_spec> input_specs;
+  for (auto const& in : inputs) {
+    input_specs.push_back(std::visit(
+      [](auto const& v) -> transform_input_spec {
+        using T = std::decay_t<decltype(v)>;
+        if constexpr (concepts::index_input<T>) {
+          return {.type = type_to_id<cudf::size_type>(), .index = v};
+        } else if constexpr (concepts::user_data<T>) {
+          return {.is_user_data = true};
+        } else if constexpr (std::is_same_v<T, scalar_column_view>) {
+          return make_input_spec(v.as_column_view(), true);
+        } else {
+          return make_input_spec(v, false);
+        }
+      },
+      in));
+  }
   CUDF_EXPECTS(string_offsets.empty() || string_offsets.size() == outputs.size(),
                "Number of string offsets must be empty or match the number of outputs",
                std::invalid_argument);
-
-  std::vector<transform_output_spec> result;
+  std::vector<transform_output_spec> output_specs;
   for (size_t i = 0; i < outputs.size(); ++i) {
     CUDF_EXPECTS(outputs[i].type.id() == type_id::STRING || is_fixed_width(outputs[i].type),
                  "Output type must be either STRING or fixed-width",
                  std::invalid_argument);
-
-    auto has_string_offsets = !string_offsets.empty() && string_offsets[i] != nullptr;
-    transform_output_spec spec{.type               = outputs[i].type.id(),
-                               .nullability        = outputs[i].nullability,
-                               .has_string_offsets = has_string_offsets};
+    transform_output_spec spec{
+      .type               = outputs[i].type.id(),
+      .nullability        = outputs[i].nullability,
+      .has_string_offsets = !string_offsets.empty() && string_offsets[i] != nullptr};
     if (spec.type == type_id::STRING && spec.has_string_offsets) {
       spec.children.push_back({.type = string_offsets[i]->type().id()});
     }
-    result.push_back(std::move(spec));
+    output_specs.push_back(std::move(spec));
   }
-  return result;
-}
-
-transform_reflection reflect(std::variant<udf_source_type, lto_binary_type> source_type,
-                             std::span<transform_input const> inputs,
-                             std::span<output_column const> outputs,
-                             std::span<int32_t const> input_table_sources,
-                             std::span<int32_t const> input_table_indices,
-                             std::span<int32_t const> output_table_sources,
-                             std::span<int32_t const> output_table_indices)
-{
-  auto input_specs  = make_input_specs(inputs);
-  auto output_specs = make_output_specs(outputs);
-  return reflect(source_type,
-                 input_specs,
-                 output_specs,
-                 input_table_sources,
-                 input_table_indices,
-                 output_table_sources,
-                 output_table_indices);
-}
-
-std::string reflect_udf_signature(bool is_null_aware,
-                                  bool has_user_data,
-                                  std::span<transform_input_spec const> inputs,
-                                  std::span<transform_output_spec const> outputs,
-                                  bool use_physical_types)
-{
-  std::vector<std::string> in_types;
-
-  for (auto const& input : inputs) {
-    auto element = reflect_input_value_type(input, use_physical_types);
-    in_types.push_back(is_null_aware ? std::format("cuda::std::optional<{}>", element) : element);
-  }
-
-  std::vector<std::string> out_types;
-
-  for (auto const& output : outputs) {
-    auto element = reflect_output_value_type(output, use_physical_types);
-    out_types.push_back(is_null_aware ? std::format("cuda::std::optional<{}> *", element)
-                                      : std::format("{} *", element));
-  }
-
-  std::vector<std::string> params;
-  if (has_user_data) {
-    params.emplace_back("void*");
-    params.emplace_back("cudf::size_type");
-  }
-  params.insert(params.end(), out_types.begin(), out_types.end());
-  params.insert(params.end(), in_types.begin(), in_types.end());
-
-  auto joined =
-    params.empty()
-      ? ""
-      : std::accumulate(
-          std::next(params.begin()), params.end(), params[0], [](auto const& a, auto const& b) {
-            return std::format("{}, {}", a, b);
-          });
-
-  return std::format("int({})", joined);
-}
-
-std::string reflect_udf_signature(bool is_null_aware,
-                                  bool has_user_data,
-                                  std::span<transform_input const> inputs,
-                                  std::span<output_column const> outputs,
-                                  bool use_physical_types)
-{
-  auto input_specs  = make_input_specs(inputs);
-  auto output_specs = make_output_specs(outputs);
-  return reflect_udf_signature(
-    is_null_aware, has_user_data, input_specs, output_specs, use_physical_types);
+  return make(is_null_aware,
+              std::move(input_specs),
+              std::move(output_specs),
+              input_table_sources,
+              input_table_indices,
+              output_table_sources,
+              output_table_indices);
 }
 
 }  // namespace cudf::jit

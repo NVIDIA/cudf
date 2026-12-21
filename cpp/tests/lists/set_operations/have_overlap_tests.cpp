@@ -355,6 +355,28 @@ TYPED_TEST(ListOverlapTypedTest, InputHaveNullsTests)
     auto const results = cudf::lists::have_overlap(lists_cv{lhs}, lists_cv{rhs}, NULL_UNEQUAL);
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *results);
   }
+
+  // Sliced input with nullable child and nulls are unequal.
+  {
+    auto const lhs_original = lists_col{{{null}, null_at(0)}, {{1, null, 3}, null_at(1)}};
+    auto const rhs_original = lists_col{{{null}, null_at(0)}, {{3, null}, null_at(1)}};
+    auto const lhs          = cudf::slice(lhs_original, {1, 2})[0];
+    auto const rhs          = cudf::slice(rhs_original, {1, 2})[0];
+    auto const expected     = bools_col{1};
+
+    auto const results = cudf::lists::have_overlap(lists_cv{lhs}, lists_cv{rhs}, NULL_UNEQUAL);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *results);
+  }
+
+  // Nulls only inside nested lists and nulls are unequal.
+  {
+    auto const lhs      = lists_col{{{{1, null}, null_at(1)}, {3, 4}}};
+    auto const rhs      = lists_col{{{{1, null}, null_at(1)}, {7}}};
+    auto const expected = bools_col{0};
+
+    auto const results = cudf::lists::have_overlap(lists_cv{lhs}, lists_cv{rhs}, NULL_UNEQUAL);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *results);
+  }
 }
 
 TEST_F(ListOverlapTest, InputListsOfNestedStructsHaveNull)
@@ -479,6 +501,28 @@ TEST_F(ListOverlapTest, InputListsOfNestedStructsHaveNull)
     auto const expected = bools_col{0, 0, 0};
 
     auto const results = cudf::lists::have_overlap(lists_cv{*lhs}, lists_cv{*rhs}, NULL_UNEQUAL);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *results);
+  }
+
+  // Sliced input without elements and nulls are unequal.
+  {
+    auto const lhs_original =
+      cudf::make_lists_column(4,
+                              int32s_col{0, 8, 16, 24, 24}.release(),
+                              get_structs_lhs().release(),
+                              0,
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+    auto const rhs_original =
+      cudf::make_lists_column(4,
+                              int32s_col{0, 8, 16, 24, 24}.release(),
+                              get_structs_rhs().release(),
+                              0,
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+    auto const lhs      = cudf::slice(*lhs_original, {3, 4})[0];
+    auto const rhs      = cudf::slice(*rhs_original, {3, 4})[0];
+    auto const expected = bools_col{0};
+
+    auto const results = cudf::lists::have_overlap(lists_cv{lhs}, lists_cv{rhs}, NULL_UNEQUAL);
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *results);
   }
 }

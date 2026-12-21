@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -131,14 +132,21 @@ aggregate_reader_metadata::aggregate_reader_metadata(std::vector<FileMetaData>&&
 {
 }
 
+aggregate_reader_metadata::aggregate_reader_metadata(
+  std::vector<std::shared_ptr<metadata_base>>&& parquet_metadatas,
+  bool use_arrow_schema,
+  bool has_cols_from_mismatched_srcs)
+  : aggregate_reader_metadata_base(
+      std::move(parquet_metadatas), use_arrow_schema, has_cols_from_mismatched_srcs)
+{
+}
+
 std::vector<text::byte_range_info> aggregate_reader_metadata::page_index_byte_ranges() const
 {
   std::vector<text::byte_range_info> page_index_byte_ranges;
   std::ranges::transform(per_file_metadata,
                          std::back_inserter(page_index_byte_ranges),
-                         [](auto const& file_metadata) -> text::byte_range_info {
-                           return file_metadata.page_index_byte_range();
-                         });
+                         &parquet::detail::metadata::page_index_byte_range);
 
   return page_index_byte_ranges;
 }
@@ -153,7 +161,7 @@ std::pair<bool, bool> aggregate_reader_metadata::page_index_presence(
   auto has_offset = true;
 
   for (size_type src_idx = 0; std::cmp_less(src_idx, row_group_indices.size()); ++src_idx) {
-    auto const& file_metadata = per_file_metadata[src_idx];
+    auto const& file_metadata = *per_file_metadata[src_idx];
     for (auto const schema_idx : schema_indices) {
       auto const mapped_schema_idx = map_schema_index(schema_idx, src_idx);
       std::optional<size_type> colchunk_offset;
@@ -181,31 +189,27 @@ std::pair<bool, bool> aggregate_reader_metadata::page_index_presence(
   return {has_column, has_offset};
 }
 
-std::vector<FileMetaData> aggregate_reader_metadata::parquet_metadatas() const
-{
-  return {per_file_metadata.begin(), per_file_metadata.end()};
-}
-
 FileMetaData const& aggregate_reader_metadata::parquet_metadata(std::size_t source_index) const
 {
   CUDF_EXPECTS(source_index < per_file_metadata.size(), "Invalid source index", std::out_of_range);
-  return per_file_metadata[source_index];
+  return *per_file_metadata[source_index];
 }
 
-void aggregate_reader_metadata::setup_page_indexes(
-  std::span<std::span<uint8_t const> const> page_index_bytes)
+void setup_page_indexes(std::span<std::shared_ptr<metadata_base> const> per_file_metadata,
+                        std::span<std::span<uint8_t const> const> page_index_bytes)
 {
   CUDF_EXPECTS(page_index_bytes.size() == per_file_metadata.size(),
-               "Page index byte span count must equal the number of sources");
+               "Page index byte span count must equal the number of sources",
+               std::invalid_argument);
 
   auto iter = cuda::zip_iterator(page_index_bytes.begin(), per_file_metadata.begin());
   std::for_each(iter, iter + page_index_bytes.size(), [&](auto const& pair) {
     // Get the page index bytes and file metadata
     auto const& [pgidx_bytes, file_metadata] = pair;
-    auto const& row_groups                   = file_metadata.row_groups;
+    auto const& row_groups                   = file_metadata->row_groups;
 
-    // Return early if empty page index buffer span
-    if (pgidx_bytes.empty()) { return; }
+    // Return early if empty page index buffer span or if the page index is already set up
+    if (pgidx_bytes.empty() or file_metadata->is_page_index_setup()) { return; }
 
     // Check for empty parquet file
     CUDF_EXPECTS(not row_groups.empty() and not row_groups.front().columns.empty(),
@@ -214,7 +218,7 @@ void aggregate_reader_metadata::setup_page_indexes(
     // Treat an exception as an invalid byte range
     auto const expected_byte_range = [&]() -> text::byte_range_info {
       try {
-        return file_metadata.page_index_byte_range();
+        return file_metadata->page_index_byte_range();
       } catch (std::overflow_error const&) {
         return {};
       }
@@ -225,8 +229,14 @@ void aggregate_reader_metadata::setup_page_indexes(
                  "Encountered an invalid page index buffer",
                  std::invalid_argument);
 
-    file_metadata.setup_page_index(pgidx_bytes, expected_byte_range.offset());
+    file_metadata->setup_page_index(pgidx_bytes, expected_byte_range.offset());
   });
+}
+
+void aggregate_reader_metadata::setup_page_indexes(
+  std::span<std::span<uint8_t const> const> page_index_bytes)
+{
+  hybrid_scan::detail::setup_page_indexes(per_file_metadata, page_index_bytes);
 }
 
 std::vector<std::vector<size_type>> aggregate_reader_metadata::all_row_groups(
@@ -239,7 +249,7 @@ std::vector<std::vector<size_type>> aggregate_reader_metadata::all_row_groups(
     auto iter = cuda::zip_iterator(opts_row_groups.begin(), per_file_metadata.begin());
     std::for_each(iter, iter + opts_row_groups.size(), [&](auto const& pair) {
       auto const& [file_row_groups, file_metadata] = pair;
-      auto const& row_groups                       = file_metadata.row_groups;
+      auto const& row_groups                       = file_metadata->row_groups;
       for (auto const rg_idx : file_row_groups) {
         CUDF_EXPECTS(rg_idx >= 0 and std::cmp_less(rg_idx, row_groups.size()),
                      "Encountered out-of-bounds row group index for data source",
@@ -252,7 +262,7 @@ std::vector<std::vector<size_type>> aggregate_reader_metadata::all_row_groups(
   std::vector<std::vector<size_type>> row_groups;
   row_groups.reserve(per_file_metadata.size());
   std::ranges::transform(per_file_metadata, std::back_inserter(row_groups), [](auto const& pfm) {
-    std::vector<size_type> indices(pfm.row_groups.size());
+    std::vector<size_type> indices(pfm->row_groups.size());
     std::iota(indices.begin(), indices.end(), size_type{0});
     return indices;
   });
@@ -271,7 +281,7 @@ std::size_t aggregate_reader_metadata::total_rows_in_row_groups(
     cuda::counting_iterator{row_group_indices.size()},
     std::size_t{0},
     [&](auto sum, auto const src_idx) {
-      auto const& file_metadata = per_file_metadata[src_idx];
+      auto const& file_metadata = *per_file_metadata[src_idx];
       return std::accumulate(
         row_group_indices[src_idx].begin(),
         row_group_indices[src_idx].end(),
@@ -300,8 +310,8 @@ std::unique_ptr<cudf::column> aggregate_reader_metadata::build_all_true_row_mask
                "Total rows in row groups exceed the cudf's column size limit. Retry with a smaller "
                "set of row groups",
                std::invalid_argument);
-  auto true_scalar = cudf::numeric_scalar<bool>(true, true, stream, mr.get_temporary_mr());
-  return cudf::make_column_from_scalar(true_scalar, num_rows, stream, mr.get_output_mr());
+  auto true_scalar = cudf::numeric_scalar<bool>(true, true, stream, mr.as_temporary());
+  return cudf::make_column_from_scalar(true_scalar, num_rows, stream, mr);
 }
 
 std::tuple<std::vector<input_column_info>,
@@ -318,13 +328,20 @@ aggregate_reader_metadata::select_payload_columns(
     return select_columns({}, {}, selection_options);
   }
 
+  // Pandas index columns are read with the filter columns
+  auto filter_names = filter_column_names;
+  auto options      = selection_options;
+  if (filter_names.has_value() and options.include_index) {
+    std::ranges::move(get_pandas_index_names(), std::back_inserter(*filter_names));
+    options.include_index = false;
+  }
+
   std::vector<std::string> valid_payload_columns;
 
-  // Helper lambda to construct a set of normalized column names for O(1) lookup
-  auto construct_filter_columns_set = [](auto const& names, bool case_sensitive_names) {
-    auto filter_columns_set = cudf::io::parquet::detail::make_column_path_set(case_sensitive_names);
-    filter_columns_set.insert(names.begin(), names.end());
-    return filter_columns_set;
+  // Helper lambda to construct a set of column names for O(1) lookup. Column names are the names
+  // in the schema, so they are matched case-sensitively.
+  auto construct_filter_columns_set = [](auto const& names) {
+    return std::unordered_set<std::string>(names.begin(), names.end());
   };
 
   // If payload columns are specified, only select payload columns that do not appear in the
@@ -332,22 +349,20 @@ aggregate_reader_metadata::select_payload_columns(
   if (payload_column_names.has_value()) {
     valid_payload_columns = *payload_column_names;
     // Remove filter columns from the provided payload column names
-    if (filter_column_names.has_value() and not filter_column_names->empty()) {
-      auto const filter_columns_set =
-        construct_filter_columns_set(*filter_column_names, selection_options.case_sensitive_names);
+    if (filter_names.has_value() and not filter_names->empty()) {
+      auto const filter_columns_set = construct_filter_columns_set(*filter_names);
       // Remove a payload column name if it is also present in the hash set
       auto const filtered = std::ranges::remove_if(
         valid_payload_columns, [&](auto const& col) { return filter_columns_set.count(col) > 0; });
       valid_payload_columns.erase(filtered.begin(), filtered.end());
     }
     // Call the base `select_columns()` method with valid payload columns
-    return select_columns(valid_payload_columns, {}, selection_options);
+    return select_columns(valid_payload_columns, {}, options);
   }
 
   // Else if only filter columns are specified, select all columns that do not appear in the
   // filter expression
-  auto const filter_columns_set =
-    construct_filter_columns_set(*filter_column_names, selection_options.case_sensitive_names);
+  auto const filter_columns_set = construct_filter_columns_set(*filter_names);
 
   std::function<void(std::string, int)> add_column_path = [&](std::string path_till_now,
                                                               int schema_idx) {
@@ -357,14 +372,14 @@ aggregate_reader_metadata::select_payload_columns(
     if (filter_columns_set.count(curr_path) == 0) { valid_payload_columns.push_back(curr_path); }
   };
 
-  if (not filter_column_names->empty()) {
+  if (not filter_names->empty()) {
     auto const& root = get_schema(0);
     for (auto const& child_idx : root.children_idx) {
       add_column_path("", child_idx);
     }
   }
 
-  return select_columns(valid_payload_columns, {}, selection_options);
+  return select_columns(valid_payload_columns, {}, options);
 }
 
 std::vector<std::vector<cudf::size_type>>
@@ -443,30 +458,26 @@ aggregate_reader_metadata::bloom_filters_byte_ranges(
   auto have_bloom_filters = false;
 
   // For all sources
-  std::for_each(
-    cuda::counting_iterator<std::size_t>{0},
-    cuda::counting_iterator{row_group_indices.size()},
-    [&](auto const src_index) {
-      // Get all row group indices in the data source
-      auto const& rg_indices = row_group_indices[src_index];
-      // For all row groups
-      std::for_each(rg_indices.cbegin(), rg_indices.cend(), [&](auto const rg_index) {
-        // For all column chunks
-        std::for_each(
-          bloom_filter_col_schemas.begin(),
-          bloom_filter_col_schemas.end(),
-          [&](auto const schema_idx) {
-            auto& col_meta = get_column_metadata(rg_index, src_index, schema_idx);
-            // Get bloom filter offsets and sizes
-            bloom_filter_bytes.emplace_back(col_meta.bloom_filter_offset.value_or(0),
-                                            col_meta.bloom_filter_length.value_or(0));
-            bloom_filter_source_map.emplace_back(static_cast<cudf::size_type>(src_index));
+  std::for_each(cuda::counting_iterator<std::size_t>{0},
+                cuda::counting_iterator{row_group_indices.size()},
+                [&](auto const src_index) {
+                  // Get all row group indices in the data source
+                  auto const& rg_indices = row_group_indices[src_index];
+                  // For all row groups
+                  std::ranges::for_each(rg_indices, [&](auto const rg_index) {
+                    // For all column chunks
+                    std::ranges::for_each(bloom_filter_col_schemas, [&](auto const schema_idx) {
+                      auto& col_meta = get_column_metadata(rg_index, src_index, schema_idx);
+                      // Get bloom filter offsets and sizes
+                      bloom_filter_bytes.emplace_back(col_meta.bloom_filter_offset.value_or(0),
+                                                      col_meta.bloom_filter_length.value_or(0));
+                      bloom_filter_source_map.emplace_back(static_cast<cudf::size_type>(src_index));
 
-            // Set `have_bloom_filters` if `bloom_filter_offset` is valid
-            if (col_meta.bloom_filter_offset.has_value()) { have_bloom_filters = true; }
-          });
-      });
-    });
+                      // Set `have_bloom_filters` if `bloom_filter_offset` is valid
+                      if (col_meta.bloom_filter_offset.has_value()) { have_bloom_filters = true; }
+                    });
+                  });
+                });
 
   if (not have_bloom_filters) { return {}; }
 
@@ -526,8 +537,8 @@ aggregate_reader_metadata::dictionary_pages_byte_ranges(
       // Get all row group indices in the data source
       auto const& rg_indices = row_group_indices[src_index];
       // For all row groups
-      std::for_each(rg_indices.cbegin(), rg_indices.cend(), [&](auto const rg_index) {
-        auto const& row_group = per_file_metadata[src_index].row_groups[rg_index];
+      std::ranges::for_each(rg_indices, [&](auto const rg_index) {
+        auto const& row_group = per_file_metadata[src_index]->row_groups[rg_index];
         // For all dictionary column chunks
         std::for_each(
           cuda::counting_iterator<std::size_t>{0},
@@ -672,6 +683,20 @@ aggregate_reader_metadata::filter_row_groups_with_bloom_filters(
                "columns with bloom filters and an equality predicate",
                std::invalid_argument);
 
+  // Bitsets must be header-stripped and 32-byte aligned (see `fetch_bloom_filters_to_device`)
+  using parquet::detail::bloom_filter_block_bytes;
+  CUDF_EXPECTS(
+    std::ranges::all_of(
+      bloom_filter_data,
+      [](auto const& data) {
+        return data.empty() or
+               (reinterpret_cast<std::uintptr_t>(data.data()) % bloom_filter_block_bytes == 0 and
+                data.size() % bloom_filter_block_bytes == 0);
+      }),
+    "Bloom filter data must be header-stripped bitsets that are 32-byte aligned and a "
+    "multiple of 32 bytes long, as returned by `fetch_bloom_filters_to_device`",
+    std::invalid_argument);
+
   // Transform bloom filter data to cuda::std::byte type for apply_bloom_filters
   std::vector<cudf::device_span<cuda::std::byte const>> transformed_bloom_filter_data;
   transformed_bloom_filter_data.reserve(bloom_filter_data.size());
@@ -704,19 +729,17 @@ parquet_filter_normalizer::parquet_filter_normalizer(
   table_metadata const& metadata,
   std::vector<SchemaElement> const& schema_tree,
   cudf::io::parquet_reader_options const& options,
-  bool case_sensitive_names)
+  parquet::detail::column_path_resolver const& resolver)
 {
   if (!expr.has_value()) { return; }
 
-  _column_indices_to_names = cudf::io::parquet::detail::map_column_indices_to_names(
-    options, schema_tree, case_sensitive_names);
-
-  // Map column names to their indices
-  _column_name_to_index =
-    cudf::io::parquet::detail::make_column_path_map<cudf::size_type>(case_sensitive_names);
+  _column_indices_to_names =
+    cudf::io::parquet::detail::map_column_indices_to_names(options, schema_tree, resolver);
+  // Selected column names are the names in the schema
   for (cudf::size_type index = 0; auto const& sch : metadata.schema_info) {
-    _column_name_to_index.insert({sch.name, index++});
+    _column_name_to_index.try_emplace(sch.name, index++);
   }
+  _resolver = &resolver;
 
   expr.value().get().accept(*this);
 }

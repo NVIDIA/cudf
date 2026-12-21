@@ -40,7 +40,9 @@
 #include <cuda/cmath>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/memory_resource>
 #include <cuda/std/algorithm.max.h>
+#include <cuda/std/execution>
 #include <cuda/std/functional>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -71,9 +73,7 @@
 namespace cudf {
 namespace {
 
-// Align all column size allocations to this boundary so that all output column buffers
-// start at that alignment.
-static constexpr std::size_t split_align = 64;
+using detail::split_align;
 
 // The size that contiguous split uses internally as the GPU unit of work.
 // The number of `desired_batch_size` batches equals the number of CUDA blocks
@@ -1077,7 +1077,7 @@ dst_buf_info* collect_valid_counts(InputIter begin,
 void resolve_valid_counts(cudf::table_view const& input,
                           std::span<dst_buf_info> buf_info,
                           cuda::stream_ref stream,
-                          rmm::device_async_resource_ref temp_mr)
+                          cuda::mr::device_resource_ref temp_mr)
 {
   recount_batches batches;
   collect_valid_counts(input.begin(), input.end(), buf_info.data(), batches);
@@ -1209,7 +1209,7 @@ struct packed_split_indices_and_src_buf_info {
                                         std::size_t num_partitions,
                                         cudf::size_type num_src_bufs,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref temp_mr)
+                                        cuda::mr::device_resource_ref temp_mr)
     : indices_size(
         cudf::detail::round_up_safe((num_partitions + 1) * sizeof(int64_t), split_align)),
       src_buf_info_size(
@@ -1272,7 +1272,7 @@ struct packed_partition_buf_size_and_dst_buf_info {
   packed_partition_buf_size_and_dst_buf_info(std::size_t num_partitions,
                                              std::size_t num_bufs,
                                              cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref temp_mr)
+                                             cuda::mr::device_resource_ref temp_mr)
     : stream(stream),
       buf_sizes_size{
         cudf::detail::round_up_safe(num_partitions * sizeof(std::size_t), split_align)},
@@ -1323,7 +1323,7 @@ struct packed_src_and_dst_pointers {
                               std::size_t num_partitions,
                               cudf::size_type num_src_bufs,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref temp_mr)
+                              cuda::mr::device_resource_ref temp_mr)
     : stream(stream),
       src_bufs_size{cudf::detail::round_up_safe(num_src_bufs * sizeof(uint8_t*), split_align)},
       dst_bufs_size{cudf::detail::round_up_safe(num_partitions * sizeof(uint8_t*), split_align)},
@@ -1385,7 +1385,7 @@ std::unique_ptr<packed_src_and_dst_pointers> setup_src_and_dst_pointers(
   cudf::size_type num_src_bufs,
   std::vector<rmm::device_buffer>& out_buffers,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref temp_mr)
+  cuda::mr::device_resource_ref temp_mr)
 {
   auto src_and_dst_pointers = std::make_unique<packed_src_and_dst_pointers>(
     input, num_partitions, num_src_bufs, stream, temp_mr);
@@ -1422,7 +1422,7 @@ std::unique_ptr<packed_partition_buf_size_and_dst_buf_info> compute_splits(
   cudf::size_type num_src_bufs,
   std::size_t num_bufs,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref temp_mr)
+  cuda::mr::device_resource_ref temp_mr)
 {
   auto partition_buf_size_and_dst_buf_info =
     std::make_unique<packed_partition_buf_size_and_dst_buf_info>(
@@ -1583,7 +1583,7 @@ std::tuple<size_type, std::size_t, std::unique_ptr<packed_partition_buf_size_and
 compute_num_bufs_and_splits(cudf::table_view const& input,
                             std::span<size_type const> splits,
                             cuda::stream_ref stream,
-                            rmm::device_async_resource_ref temp_mr)
+                            cuda::mr::device_resource_ref temp_mr)
 {
   std::size_t const num_partitions = splits.size() + 1;
   auto num_src_bufs                = count_src_bufs(input.begin(), input.end());
@@ -1634,7 +1634,7 @@ struct chunk_iteration_state {
     std::size_t num_partitions,
     std::size_t user_buffer_size,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref temp_mr);
+    cuda::mr::device_resource_ref temp_mr);
 
   /**
    * @brief As of the time of the call, return the starting 1MB batch index, and the
@@ -1694,7 +1694,7 @@ std::unique_ptr<chunk_iteration_state> chunk_iteration_state::create(
   std::size_t num_partitions,
   std::size_t user_buffer_size,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref temp_mr)
+  cuda::mr::device_resource_ref temp_mr)
 {
   cuda::device_buffer<size_type> d_batch_offsets(stream, temp_mr, num_bufs + 1, cuda::no_init);
 
@@ -1903,7 +1903,7 @@ std::unique_ptr<chunk_iteration_state> compute_batches(int num_bufs,
                                                        std::size_t num_partitions,
                                                        std::size_t user_buffer_size,
                                                        cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref temp_mr)
+                                                       cuda::mr::device_resource_ref temp_mr)
 {
   // Since we parallelize at one block per copy, performance is vulnerable to situations where we
   // have small numbers of copies to do (a combination of small numbers of splits and/or columns),
@@ -2029,8 +2029,8 @@ struct contiguous_split_state {
   contiguous_split_state(cudf::table_view const& input,
                          std::size_t user_buffer_size,
                          cuda::stream_ref stream,
-                         std::optional<rmm::device_async_resource_ref> mr,
-                         rmm::device_async_resource_ref temp_mr)
+                         std::optional<cuda::mr::device_resource_ref> mr,
+                         cuda::mr::device_resource_ref temp_mr)
     : contiguous_split_state(input, {}, user_buffer_size, stream, mr, temp_mr)
   {
   }
@@ -2038,8 +2038,8 @@ struct contiguous_split_state {
   contiguous_split_state(cudf::table_view const& input,
                          std::span<size_type const> splits,
                          cuda::stream_ref stream,
-                         std::optional<rmm::device_async_resource_ref> mr,
-                         rmm::device_async_resource_ref temp_mr)
+                         std::optional<cuda::mr::device_resource_ref> mr,
+                         cuda::mr::device_resource_ref temp_mr)
     : contiguous_split_state(input, splits, 0, stream, mr, temp_mr)
   {
   }
@@ -2285,8 +2285,8 @@ struct contiguous_split_state {
                          std::span<size_type const> splits,
                          std::size_t user_buffer_size,
                          cuda::stream_ref stream,
-                         std::optional<rmm::device_async_resource_ref> mr,
-                         rmm::device_async_resource_ref temp_mr)
+                         std::optional<cuda::mr::device_resource_ref> mr,
+                         cuda::mr::device_resource_ref temp_mr)
     : input(input),
       user_buffer_size(user_buffer_size),
       stream(stream),
@@ -2430,11 +2430,11 @@ struct contiguous_split_state {
   cudf::table_view const input;        ///< The input table_view to operate on
   std::size_t const user_buffer_size;  ///< The size of the user buffer for the chunked_pack case
   cuda::stream_ref const stream;
-  std::optional<rmm::device_async_resource_ref> mr;  ///< The resource for any data returned
+  std::optional<cuda::mr::device_resource_ref> mr;  ///< The resource for any data returned
 
-  // this resource defaults to `mr` for the contiguous_split case, but it can be useful for the
-  // `chunked_pack` case to allocate scratch/temp memory in a pool
-  rmm::device_async_resource_ref const temp_mr;  ///< The memory resource for scratch/temp space
+  // this resource is the temporary resource of `mr` for the contiguous_split case, but it can be
+  // useful for the `chunked_pack` case to allocate scratch/temp memory in a pool
+  cuda::mr::device_resource_ref const temp_mr;  ///< The memory resource for scratch/temp space
 
   // whether the table was empty to begin with (0 rows or 0 columns) and should be metadata-only
   bool const is_empty;  ///< True if the source table has 0 rows or 0 columns
@@ -2483,10 +2483,8 @@ std::vector<packed_table> contiguous_split(cudf::table_view const& input,
                                            cuda::stream_ref stream,
                                            cudf::memory_resources mr)
 {
-  // contiguous_split allocates its temporaries from the output resource, as it did before
-  // `cudf::memory_resources`; using `mr.get_temporary_mr()` is left to a follow-up.
-  auto temp_mr = mr.get_output_mr();
-  auto state   = contiguous_split_state(input, splits, stream, mr.get_output_mr(), temp_mr);
+  auto state =
+    contiguous_split_state(input, splits, stream, mr.get_output_mr(), mr.get_temporary_mr());
   return state.contiguous_split();
 }
 
@@ -2519,14 +2517,22 @@ std::vector<packed_table> contiguous_split(cudf::table_view const& input,
 chunked_pack::chunked_pack(cudf::table_view const& input,
                            std::size_t user_buffer_size,
                            cuda::stream_ref stream,
-                           rmm::device_async_resource_ref temp_mr)
+                           cudf::memory_resources mr)
 {
   CUDF_EXPECTS(user_buffer_size >= desired_batch_size,
                "The output buffer size must be at least 1MB in size");
   // We pass `std::nullopt` for the first `mr` in `contiguous_split_state` to indicate
   // that it does not allocate any user-bound data for the `chunked_pack` case.
   state = std::make_unique<detail::contiguous_split_state>(
-    input, user_buffer_size, stream, std::nullopt, temp_mr);
+    input, user_buffer_size, stream, std::nullopt, mr.get_temporary_mr());
+}
+
+chunked_pack::chunked_pack(cudf::table_view const& input,
+                           std::size_t user_buffer_size,
+                           cuda::stream_ref stream,
+                           cuda::mr::device_resource_ref temp_mr)
+  : chunked_pack(input, user_buffer_size, stream, cudf::memory_resources{temp_mr, temp_mr})
+{
 }
 
 // required for the unique_ptr to work with a incomplete type (contiguous_split_state)
@@ -2552,23 +2558,38 @@ std::unique_ptr<std::vector<uint8_t>> chunked_pack::build_metadata() const
 std::unique_ptr<chunked_pack> chunked_pack::create(cudf::table_view const& input,
                                                    std::size_t user_buffer_size,
                                                    cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref temp_mr)
+                                                   cudf::memory_resources mr)
 {
-  return std::make_unique<chunked_pack>(input, user_buffer_size, stream, temp_mr);
+  return std::make_unique<chunked_pack>(input, user_buffer_size, stream, mr);
+}
+
+std::unique_ptr<chunked_pack> chunked_pack::create(cudf::table_view const& input,
+                                                   std::size_t user_buffer_size,
+                                                   cuda::stream_ref stream,
+                                                   cuda::mr::device_resource_ref temp_mr)
+{
+  return create(input, user_buffer_size, stream, cudf::memory_resources{temp_mr, temp_mr});
 }
 
 std::size_t packed_size(cudf::table_view const& input,
                         cuda::stream_ref stream,
-                        rmm::device_async_resource_ref temp_mr)
+                        cudf::memory_resources mr)
 {
   // Handle empty table cases
   if (input.num_columns() == 0 || input.num_rows() == 0) { return 0; }
 
-  auto result = compute_num_bufs_and_splits(input, {}, stream, temp_mr);
+  auto result = compute_num_bufs_and_splits(input, {}, stream, mr.get_temporary_mr());
   auto const& partition_buf_size_and_dst_buf_info = std::get<2>(result);
 
   // Return the total size for the single partition
   return partition_buf_size_and_dst_buf_info->h_buf_sizes[0];
+}
+
+std::size_t packed_size(cudf::table_view const& input,
+                        cuda::stream_ref stream,
+                        cuda::mr::device_resource_ref temp_mr)
+{
+  return packed_size(input, stream, cudf::memory_resources{temp_mr, temp_mr});
 }
 
 namespace experimental {
@@ -2581,7 +2602,21 @@ using io::detail::codec_status;
 [[nodiscard]] bool is_concrete_codec(pack_compression compression)
 {
   return compression == pack_compression::none || compression == pack_compression::cascaded ||
-         compression == pack_compression::zstd || compression == pack_compression::snappy;
+         compression == pack_compression::zstd || compression == pack_compression::snappy ||
+         compression == pack_compression::cascaded_symmetric;
+}
+
+[[nodiscard]] bool is_cascaded(pack_compression compression)
+{
+  return compression == pack_compression::cascaded ||
+         compression == pack_compression::cascaded_symmetric;
+}
+
+[[nodiscard]] io::detail::nvcomp::cascaded_mode cascaded_mode_of(pack_compression compression)
+{
+  using io::detail::nvcomp::cascaded_mode;
+  return compression == pack_compression::cascaded_symmetric ? cascaded_mode::SYMMETRIC
+                                                             : cascaded_mode::ASYMMETRIC;
 }
 
 [[nodiscard]] io::compression_type to_io_compression(pack_compression compression)
@@ -2663,27 +2698,23 @@ struct block_batch {
 
 [[nodiscard]] std::size_t max_allowed_block_bytes(pack_compression codec)
 {
-  if (codec == pack_compression::cascaded) {
-    return io::detail::nvcomp::cascaded_compress_max_allowed_chunk_size();
-  }
+  if (is_cascaded(codec)) { return io::detail::nvcomp::cascaded_compress_max_allowed_chunk_size(); }
   return io::detail::compress_max_allowed_chunk_size(to_io_compression(codec))
     .value_or(std::numeric_limits<std::size_t>::max());
 }
 
 [[nodiscard]] std::size_t block_alignment(pack_compression codec)
 {
-  if (codec == pack_compression::cascaded) {
-    return io::detail::nvcomp::cascaded_compress_required_alignment();
-  }
+  if (is_cascaded(codec)) { return io::detail::nvcomp::cascaded_compress_required_alignment(); }
   return std::max(sizeof(uint64_t),
                   io::detail::compress_required_chunk_alignment(to_io_compression(codec)));
 }
 
 [[nodiscard]] std::size_t max_compressed_block_bytes(block_batch const& batch)
 {
-  if (batch.codec == pack_compression::cascaded) {
-    return io::detail::nvcomp::cascaded_compress_max_output_chunk_size(batch.cascaded_type,
-                                                                       batch.max_block_bytes);
+  if (is_cascaded(batch.codec)) {
+    return io::detail::nvcomp::cascaded_compress_max_output_chunk_size(
+      {batch.cascaded_type, cascaded_mode_of(batch.codec)}, batch.max_block_bytes);
   }
   return io::detail::max_compressed_size(to_io_compression(batch.codec), batch.max_block_bytes);
 }
@@ -2758,9 +2789,15 @@ void compress_batch(block_batch const& batch,
                     cuda::stream_ref stream,
                     cudf::memory_resources mr)
 {
-  if (batch.codec == pack_compression::cascaded) {
+  if (is_cascaded(batch.codec)) {
     return io::detail::nvcomp::batched_cascaded_compress(
-      batch.cascaded_type, inputs, outputs, results, batch.max_block_bytes, stream, mr);
+      {batch.cascaded_type, cascaded_mode_of(batch.codec)},
+      inputs,
+      outputs,
+      results,
+      batch.max_block_bytes,
+      stream,
+      mr);
   }
   io::detail::compress(to_io_compression(batch.codec), inputs, outputs, results, stream, mr);
 }
@@ -3016,14 +3053,21 @@ std::unique_ptr<column> allocate_materialized_column(
   auto const has_chars = metadata.type().id() != type_id::STRING ||
                          (metadata.num_children() > 0 &&
                           data_offset != packed_metadata_access::data_offset(metadata.child(0)));
-  rmm::device_buffer data;
+  cuda::device_buffer<std::byte> data{stream, mr.get_output_mr()};
   if (data_offset != -1 && has_chars) {
     auto const required_bytes = is_fixed_width(metadata.type())
                                   ? metadata.num_rows() * size_of(metadata.type())
                                   : std::size_t{0};
     auto const bytes          = source.size(data_offset, required_bytes, false);
-    data                      = rmm::device_buffer(bytes, stream, mr.get_output_mr());
-    source.fill(data_offset, {static_cast<uint8_t*>(data.data()), bytes});
+    data                      = cuda::device_buffer<std::byte>(
+      stream,
+      mr.get_output_mr(),
+      bytes,
+      cuda::no_init,
+      cuda::std::execution::prop{
+        cuda::allocation_alignment,
+        is_fixed_width(metadata.type()) ? align_of(metadata.type()) : std::size_t{1}});
+    source.fill(data_offset, {reinterpret_cast<uint8_t*>(data.data()), bytes});
   }
 
   std::vector<std::unique_ptr<column>> children;
@@ -3303,12 +3347,15 @@ std::unique_ptr<table> materialize_uncompressed(packed_data_view input,
 
 [[nodiscard]] pack_compression select_automatic_compression(compression_region_layout const& layout)
 {
-  if (layout.uncompressed_bytes < automatic_min_region_bytes ||
-      layout.kind == pack_region_kind::string_characters ||
+  // Values that symmetric Cascaded cannot encode would need asymmetric mode, which packs them
+  // several times slower.
+  auto const is_symmetric = io::detail::nvcomp::is_cascaded_symmetric_supported(
+    cascaded_type(layout.type, layout.kind == pack_region_kind::validity));
+  if (layout.uncompressed_bytes < automatic_min_region_bytes || !is_symmetric ||
       io::detail::nvcomp::is_cascaded_disabled().has_value()) {
     return pack_compression::none;
   }
-  return pack_compression::cascaded;
+  return pack_compression::cascaded_symmetric;
 }
 
 std::unique_ptr<detail::contiguous_split_state> make_split_state(cudf::table_view const& input,
@@ -3384,7 +3431,7 @@ void set_block_spans(device_span<block_descriptor const> blocks,
                      device_span<device_span<uint8_t>> outputs,
                      device_span<codec_exec_result> results,
                      cuda::stream_ref stream,
-                     rmm::device_async_resource_ref temp_mr)
+                     cuda::mr::device_resource_ref temp_mr)
 {
   thrust::for_each_n(rmm::exec_policy_nosync(stream, temp_mr),
                      cuda::counting_iterator<std::size_t>{0},
@@ -3683,10 +3730,16 @@ class pack_plan::impl {
         CUDF_EXPECTS(is_concrete_codec(requested),
                      "Unsupported pack compression codec",
                      std::invalid_argument);
-        if (requested == pack_compression::cascaded) {
+        if (is_cascaded(requested)) {
           if (auto const reason = io::detail::nvcomp::is_cascaded_disabled()) {
             CUDF_FAIL("Cascaded compression is unavailable: " + *reason);
           }
+        }
+        auto const& layout = layouts[index];
+        if (requested == pack_compression::cascaded_symmetric &&
+            !io::detail::nvcomp::is_cascaded_symmetric_supported(
+              cascaded_type(layout.type, layout.kind == pack_region_kind::validity))) {
+          return pack_compression::none;
         }
         return requested;
       });
@@ -3764,8 +3817,8 @@ class pack_plan::impl {
     std::vector<std::size_t> region_batch;
     for (auto const& region : regions) {
       auto const batch = std::ranges::find_if(batches, [&](auto const& item) {
-        return item.codec == region.compression && (item.codec != pack_compression::cascaded ||
-                                                    item.cascaded_type == region.cascaded_type);
+        return item.codec == region.compression &&
+               (!is_cascaded(item.codec) || item.cascaded_type == region.cascaded_type);
       });
       region_batch.push_back(batch - batches.begin());
       if (batch == batches.end()) {
@@ -3885,7 +3938,7 @@ class pack_plan::impl {
                                 std::plus{},
                                 [](auto const& block) { return block.input_bytes; });
         auto const codec_scratch =
-          batch.codec == pack_compression::cascaded
+          is_cascaded(batch.codec)
             ? 0
             : io::detail::get_compression_scratch_size(to_io_compression(batch.codec),
                                                        num_blocks,
@@ -4086,6 +4139,10 @@ namespace {
     uncompressed_end += entry.uncompressed_bytes;
     auto const compression = static_cast<pack_compression>(entry.compression);
     CUDF_EXPECTS(is_concrete_codec(compression), "Compressed region declares an unsupported codec");
+    CUDF_EXPECTS(compression != pack_compression::cascaded_symmetric ||
+                   io::detail::nvcomp::is_cascaded_symmetric_supported(
+                     cascaded_type(static_cast<type_id>(entry.type), entry.is_validity != 0)),
+                 "Compressed region declares symmetric Cascaded for values it cannot hold");
     // Whole blocks of values keep every decoder output aligned.
     auto const max_block_bytes = compression == pack_compression::none
                                    ? max_raw_block_bytes
@@ -4151,11 +4208,10 @@ std::unique_ptr<table> materialize_selection(packed_data_view input,
   };
   auto submit_decompression = [&](compression_metadata_entry const& entry, void* destination) {
     auto const compression = static_cast<pack_compression>(entry.compression);
-    auto const cascaded =
-      compression == pack_compression::cascaded
-        ? cascaded_type(static_cast<type_id>(entry.type), entry.is_validity != 0)
-        : type_id::UINT8;
-    auto* const output   = static_cast<uint8_t*>(destination);
+    auto const cascaded = is_cascaded(compression) ? cascaded_type(static_cast<type_id>(entry.type),
+                                                                   entry.is_validity != 0)
+                                                   : type_id::UINT8;
+    auto* const output  = static_cast<uint8_t*>(destination);
     auto const block_end = entry.block_begin + entry.num_blocks;
     for (auto block_idx = entry.block_begin; block_idx < block_end; ++block_idx) {
       auto const offset   = (block_idx - entry.block_begin) * entry.block_bytes;
@@ -4208,7 +4264,7 @@ std::unique_ptr<table> materialize_selection(packed_data_view input,
   // Cascaded tasks go first so that their value-type groups form one contiguous range of blocks.
   auto const num_cascaded = static_cast<std::size_t>(
     std::ranges::distance(tasks.begin(), std::ranges::stable_partition(tasks, [](auto const& item) {
-                                           return item.codec == pack_compression::cascaded;
+                                           return is_cascaded(item.codec);
                                          }).begin()));
 
   // Descriptors for all codecs go up in one copy and their results come back in one copy.
@@ -4246,8 +4302,12 @@ std::unique_ptr<table> materialize_selection(packed_data_view input,
     };
     if (num_cascaded > 0) {
       auto const [d_in, d_out, d_results] = spans(0, task_offsets[num_cascaded]);
+      std::vector<io::detail::nvcomp::cascaded_format> formats;
+      for (auto const& task : std::span{tasks}.first(num_cascaded)) {
+        formats.push_back({task.cascaded_type, cascaded_mode_of(task.codec)});
+      }
       io::detail::nvcomp::batched_cascaded_decompress(
-        d_in, d_out, d_results, {task_offsets.data(), num_cascaded + 1}, stream, mr);
+        d_in, d_out, d_results, {task_offsets.data(), num_cascaded + 1}, formats, stream, mr);
     }
     for (auto i = num_cascaded; i < tasks.size(); ++i) {
       auto const [d_in, d_out, d_results] = spans(task_offsets[i], task_offsets[i + 1]);
@@ -4352,7 +4412,7 @@ std::size_t materialize_scratch(packed_data_view input,
   for (auto const& [codec, blocks] : codecs) {
     if (codec == pack_compression::none) { continue; }
     auto const codec_scratch =
-      codec == pack_compression::cascaded
+      is_cascaded(codec)
         ? 0
         : io::detail::get_decompression_scratch_size(
             {to_io_compression(codec), blocks.count, blocks.max_bytes, blocks.total_bytes}, stream);

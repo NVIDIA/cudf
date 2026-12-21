@@ -36,12 +36,13 @@ requirements:
   run:
     # 'nvidia-ml-py' provides the 'pynvml' module
     - nvidia-ml-py>=12
+    - nvtx >=0.2.1
     - python
     - pylibcudf =${{ version }}
     - rapidsmpf =${{ minor_version }}
     - kvikio =${{ minor_version }}
     - cudf-streaming =${{ version }}
-    - polars>=2.0,<2.2
+    - polars>=2.0,<2.3
     - packaging
     - ${{ pin_compatible("cuda-version", upper_bound="x", lower_bound="x") }}
     - if: cuda_major == "12"

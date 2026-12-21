@@ -71,8 +71,14 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       nullCount = ColumnView.getNativeNullCount(viewHandle);
       AssertEmptyNulls.assertNullsAreEmpty(this);
     } catch (Throwable t) {
-      // cleanup offHeap
-      offHeap.clean(false);
+      // cleanup offHeap, without letting a cleanup failure hide the original one
+      try {
+        offHeap.clean(false);
+      } catch (Throwable s) {
+        if (s != t) {
+          t.addSuppressed(s);
+        }
+      }
       viewHandle = 0;
       throw t;
     }
@@ -1115,38 +1121,86 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   /////////////////////////////////////////////////////////////////////////////
 
   /**
-   * Transform a vector using a custom function.  Be careful this is not
-   * simple to do.  You need to be positive you know what type of data you are
-   * processing and how the data is laid out.  This also only works on fixed
-   * length types.
-   * @param udf This function will be applied to every element in the vector
-   * @param isPtx is the code of the function ptx? true or C/C++ false.
-   */
-  public final ColumnVector transform(String udf, boolean isPtx) {
-    return transform(udf, isPtx, DType.INT32);
-  }
-
-  /**
-   * Transform a vector using a custom function, producing a column of the given type.  Be careful
-   * this is not simple to do.  You need to be positive you know what type of data you are
-   * processing and how the data is laid out.  Only fixed-width output types are supported.
-   * The type is not checked against the UDF; with PTX, the store must be exactly the width of
-   * outputType.  For DECIMAL outputs the CUDA output parameter is a
-   * {@code numeric::decimal32/64/128} pointer; only its unscaled value is stored, so the UDF must
-   * produce it at outputType's scale.
-   * @param udf This function will be applied to every element in the vector
-   * @param isPtx is the code of the function ptx? true or C/C++ false.
+   * Transform a vector using a custom function, optionally passing user data to the UDF,
+   * and optionally writing STRING output into preallocated offsets.
+   * Only fixed-width and STRING output types are supported. The output type and scale
+   * must match the UDF's output parameter; DECIMAL outputs store its unscaled value.
+   * <p>
+   * For STRING output without {@code stringOffsets}, the output parameter is a
+   * {@code cudf::string_view} pointer.  The string_view must point to device memory that stays
+   * valid until this method returns, such as the characters of a STRING input or the user data;
+   * the characters are copied into the result column.
+   * <p>
+   * With {@code userData}, a {@code void*} input precedes the column input and follows the
+   * output pointer. If {@link TransformUDF#isIndexed()} is true, a logical row index follows
+   * the output pointer, before any user data and the column input. The buffer
+   * is passed as is; its size is not passed, and the UDF must stay within it.  A UDF producing
+   * STRING output can use it as scratch space: write the characters of each row into that row's
+   * slot of the buffer, for example at {@code row * maxBytesPerRow}, and set the
+   * {@code cudf::string_view} output to point at them.  The characters are copied into a
+   * compacted result column on the default stream, so the buffer can be closed once this method
+   * returns if it is freed on the default stream; a buffer on another stream must stay valid
+   * until the default stream completes the work queued by this method.  The user data can also
+   * hold read-only inputs of the UDF, such as lookup tables or parameters, also together
+   * with {@code stringOffsets}.
+   * <p>
+   * With {@code stringOffsets}, the UDF writes the characters of each row directly into the
+   * result column.  The output parameter is a {@code cudf::mutable_string_view} pointer, set to
+   * the row's slot in the result's characters, sized according to the offsets.  The characters
+   * are uninitialized; the UDF must write all of them.  The offsets are typically computed by a
+   * preceding transform producing the output size of each row.  The offsets must start at 0 and
+   * be non-decreasing; this is not checked, and invalid offsets make the UDF write out of bounds.
+   * Null output rows must have zero-length slots. A non-null-aware UDF is not called for
+   * input-null rows, so any characters in their slots stay uninitialized.
+   * @param udf the function applied to every element; see {@link TransformUDF} for its contract
    * @param outputType the type of the output column. The type of the UDF's output parameter
    *                   must match it.
-   * @throws IllegalArgumentException if outputType is not a fixed-width type
+   * @param userData device memory passed to the UDF, or null to pass none
+   * @param stringOffsets the offsets of the STRING output: INT32, without nulls, with one more
+   *                      row than this column.  Copied, not retained.  Null to let the UDF
+   *                      produce cudf::string_view values instead.
+   * @throws IllegalArgumentException if outputType is neither a fixed-width type nor STRING, or
+   *                                  if stringOffsets is given for a non-STRING output, or has
+   *                                  the wrong type, nulls, or the wrong number of rows
    */
-  public final ColumnVector transform(String udf, boolean isPtx, DType outputType) {
-    if (outputType.getSizeInBytes() == 0) {
+  public final ColumnVector transform(TransformUDF udf, DType outputType,
+      BaseDeviceMemoryBuffer userData, ColumnView stringOffsets) {
+    Objects.requireNonNull(udf, "udf");
+    Objects.requireNonNull(outputType, "outputType");
+    if (outputType.getSizeInBytes() == 0 && !outputType.equals(DType.STRING)) {
       throw new IllegalArgumentException(
-          "transform only supports fixed-width output types, got " + outputType);
+          "transform only supports fixed-width and STRING output types, got " + outputType);
     }
-    return new ColumnVector(transform(getNativeView(), udf, isPtx,
-        outputType.getTypeId().getNativeId(), outputType.getScale()));
+    if (stringOffsets != null) {
+      if (!outputType.equals(DType.STRING)) {
+        throw new IllegalArgumentException(
+            "string offsets are only supported for STRING output, got " + outputType);
+      }
+      // TODO accept INT64 offsets once the Java layer supports them; it reads string offsets as
+      // INT32, e.g. when copying to host.
+      if (!stringOffsets.getType().equals(DType.INT32)) {
+        throw new IllegalArgumentException(
+            "string offsets must be INT32, got " + stringOffsets.getType());
+      }
+      if (stringOffsets.getRowCount() != getRowCount() + 1) {
+        throw new IllegalArgumentException("string offsets must have " + (getRowCount() + 1)
+            + " rows, got " + stringOffsets.getRowCount());
+      }
+      if (stringOffsets.getNullCount() != 0) {
+        throw new IllegalArgumentException("string offsets must not have nulls");
+      }
+    }
+    LtoFragment[] fragments = udf.getFragments();
+    byte[][] modules = new byte[fragments.length][];
+    int[] binaryTypes = new int[fragments.length];
+    for (int i = 0; i < fragments.length; ++i) {
+      modules[i] = fragments[i].getData();
+      binaryTypes[i] = fragments[i].getBinaryType().getNativeId();
+    }
+    return new ColumnVector(transform(getNativeView(), udf.getSymbol(), modules, binaryTypes,
+        udf.isNullAware(), udf.isIndexed(), outputType.getTypeId().getNativeId(),
+        outputType.getScale(), userData != null, userData == null ? 0 : userData.getAddress(),
+        stringOffsets == null ? 0 : stringOffsets.getNativeView()));
   }
 
   /**
@@ -3046,7 +3100,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     assert type.equals(DType.STRING) : "column type must be a String";
     assert regexProg != null : "regex program is null";
     assert limit != 0 && limit != 1 : "split limit == 0 and limit == 1 are not supported";
-    return new Table(stringSplitRe(this.getNativeView(), regexProg.pattern(), regexProg.combinedFlags(),
+    return Table.fromRowCountAndColumns(stringSplitRe(this.getNativeView(), regexProg.pattern(), regexProg.combinedFlags(),
                                    regexProg.capture().nativeId, limit));
   }
 
@@ -3082,7 +3136,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     assert type.equals(DType.STRING) : "column type must be a String";
     assert delimiter != null : "delimiter is null";
     assert limit != 0 && limit != 1 : "split limit == 0 and limit == 1 are not supported";
-    return new Table(stringSplit(this.getNativeView(), delimiter, limit));
+    return Table.fromRowCountAndColumns(stringSplit(this.getNativeView(), delimiter, limit));
   }
 
   /**
@@ -4012,7 +4066,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   public final Table extractRe(RegexProgram regexProg) throws CudfException {
     assert type.equals(DType.STRING) : "column type must be a String";
     assert regexProg != null : "regex program may not be null";
-    return new Table(extractRe(this.getNativeView(), regexProg.pattern(),
+    return Table.fromRowCountAndColumns(extractRe(this.getNativeView(), regexProg.pattern(),
                                regexProg.combinedFlags(), regexProg.capture().nativeId));
   }
 
@@ -5201,8 +5255,10 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   private static native long containsVector(long valuesHandle, long searchSpaceHandle) throws CudfException;
 
-  private static native long transform(long viewHandle, String udf, boolean isPtx,
-      int outputTypeId, int outputScale);
+  private static native long transform(long viewHandle, String symbol, byte[][] modules,
+                                       int[] binaryTypes, boolean nullAware, boolean indexed,
+                                       int outputTypeId, int outputScale, boolean hasUserData,
+                                       long userDataAddress, long stringOffsetsViewHandle);
 
   private static native long clamper(long nativeView, long loScalarHandle, long loScalarReplaceHandle,
                                      long hiScalarHandle, long hiScalarReplaceHandle);
@@ -5261,7 +5317,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   private static native long getNativeOffsetsAddress(long viewHandle) throws CudfException;
   private static native long getNativeOffsetsLength(long viewHandle) throws CudfException;
 
-  private static native long getNativeValidityAddress(long viewHandle) throws CudfException;
+  static native long getNativeValidityAddress(long viewHandle) throws CudfException;
   private static native long getNativeValidityLength(long viewHandle) throws CudfException;
 
   static native long makeCudfColumnView(int type, int scale, long data, long dataSize, long offsets,
@@ -5490,10 +5546,137 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   /////////////////////////////////////////////////////////////////////////////
 
   /**
+   * Holds device buffer handles, pre-allocated host buffers, and child nodes for
+   * a two-phase {@link #copyToHostAsync(Cuda.Stream, HostMemoryAllocator)}
+   * operation so all host buffers for a column tree are allocated before any
+   * asynchronous copies are queued.
+   */
+  private static final class PendingHostCopy {
+    final DType type;
+    final long rows;
+    final long nullCount;
+    BaseDeviceMemoryBuffer devData;
+    BaseDeviceMemoryBuffer devValid;
+    BaseDeviceMemoryBuffer devOffsets;
+    HostMemoryBuffer hostData;
+    HostMemoryBuffer hostValid;
+    HostMemoryBuffer hostOffsets;
+    List<PendingHostCopy> children;
+    HostColumnVectorCore built;
+
+    PendingHostCopy(DType type, long rows, long nullCount) {
+      this.type = type;
+      this.rows = rows;
+      this.nullCount = nullCount;
+    }
+
+    void transferToVector() {
+      hostData = null;
+      hostValid = null;
+      hostOffsets = null;
+      // Don't allocate an iterator while transferring ownership to the new vector.
+      for (int i = 0; i < children.size(); i++) {
+        PendingHostCopy child = children.get(i);
+        if (child != null) {
+          child.built = null;
+        }
+      }
+    }
+  }
+
+  /**
+   * Close all host-side resources still owned by {@code node} and its subtree
+   * (either unattached {@link HostMemoryBuffer}s or already-constructed
+   * {@link HostColumnVectorCore}s), attaching any close failure as suppressed
+   * on {@code primary}. Safe to call only when no DMA writes into these host
+   * buffers are still in flight (either before any copies are queued or after
+   * {@code stream.sync()} succeeds).
+   */
+  private static void closeHostResources(PendingHostCopy node, Throwable primary) {
+    if (node == null) {
+      return;
+    }
+    if (node.built != null) {
+      HostColumnVectorCore built = node.built;
+      node.built = null;
+      CleanupHelpers.closeAndSuppress(built, primary);
+      return;
+    }
+    if (node.children != null) {
+      for (PendingHostCopy child : node.children) {
+        closeHostResources(child, primary);
+      }
+    }
+    HostMemoryBuffer data = node.hostData;
+    node.hostData = null;
+    HostMemoryBuffer offsets = node.hostOffsets;
+    node.hostOffsets = null;
+    HostMemoryBuffer valid = node.hostValid;
+    node.hostValid = null;
+    CleanupHelpers.closeAndSuppress(data, primary);
+    CleanupHelpers.closeAndSuppress(offsets, primary);
+    CleanupHelpers.closeAndSuppress(valid, primary);
+  }
+
+  /**
+   * Close all device buffer handles in {@code node} and its subtree. These are
+   * refcount/view handles to the parent {@link ColumnView}'s device memory;
+   * closing them does not deallocate device memory, so they are safe to close
+   * regardless of stream state and do not need the sync-then-suppress treatment
+   * applied to host buffers.
+   */
+  private static void closeDeviceBuffers(PendingHostCopy node, Throwable primary) {
+    Throwable failure = closeDeviceBuffersCollect(node, primary);
+    if (primary == null && failure != null) {
+      if (failure instanceof Error) {
+        throw (Error) failure;
+      }
+      throw (RuntimeException) failure;
+    }
+  }
+
+  private static Throwable closeDeviceBuffersCollect(PendingHostCopy node, Throwable primary) {
+    if (node == null) {
+      return primary;
+    }
+    if (node.children != null) {
+      for (PendingHostCopy child : node.children) {
+        primary = closeDeviceBuffersCollect(child, primary);
+      }
+    }
+    BaseDeviceMemoryBuffer data = node.devData;
+    node.devData = null;
+    primary = closeBuffer(data, primary);
+    BaseDeviceMemoryBuffer offsets = node.devOffsets;
+    node.devOffsets = null;
+    primary = closeBuffer(offsets, primary);
+    BaseDeviceMemoryBuffer valid = node.devValid;
+    node.devValid = null;
+    primary = closeBuffer(valid, primary);
+    return primary;
+  }
+
+  private static Throwable closeBuffer(BaseDeviceMemoryBuffer buffer, Throwable primary) {
+    if (buffer == null) {
+      return primary;
+    }
+    if (primary != null) {
+      CleanupHelpers.closeAndSuppress(buffer, primary);
+      return primary;
+    }
+    try {
+      buffer.close();
+      return null;
+    } catch (Throwable t) {
+      return t;
+    }
+  }
+
+  /**
    * Drain {@code stream} and clean up host-side resources after a failure in
-   * {@link #copyToHostAsync} or {@link #copyToHostAsyncNestedHelper}. Sync
-   * failures and close failures are recorded as suppressed on {@code primary}
-   * so the original cause is preserved.
+   * {@link #copyToHostAsync(Cuda.Stream, HostMemoryAllocator)}. Sync failures
+   * and close failures are recorded as suppressed on {@code primary} so the
+   * original cause is preserved.
    *
    * <p>If the recovery sync itself fails, the CUDA stream is in an error state
    * and pending DMA writes into the host buffers may not have completed.
@@ -5502,9 +5685,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * is already in a broken state (sticky CUDA error usually requires a
    * restart), and a leak beats silent corruption.
    */
-  private static void syncAndCleanup(Cuda.Stream stream, Throwable primary,
-      List<HostColumnVectorCore> children,
-      HostMemoryBuffer hostData, HostMemoryBuffer hostOffsets, HostMemoryBuffer hostValid) {
+  private static void syncAndCleanup(Cuda.Stream stream, Throwable primary, PendingHostCopy root) {
     try {
       stream.sync();
     } catch (Throwable syncFailure) {
@@ -5514,75 +5695,155 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       primary.addSuppressed(syncFailure);
       return;
     }
-    if (children != null) {
-      for (HostColumnVectorCore child : children) {
-        CleanupHelpers.closeAndSuppress(child, primary);
-      }
-    }
-    CleanupHelpers.closeAndSuppress(hostData, primary);
-    CleanupHelpers.closeAndSuppress(hostOffsets, primary);
-    CleanupHelpers.closeAndSuppress(hostValid, primary);
+    closeHostResources(root, primary);
   }
 
-  private static HostColumnVectorCore copyToHostAsyncNestedHelper(
-      Cuda.Stream stream, ColumnView deviceCvPointer, HostMemoryAllocator hostMemoryAllocator) {
-    if (deviceCvPointer == null) {
+  /**
+   * Phase 1 of {@link #copyToHostAsync(Cuda.Stream, HostMemoryAllocator)}:
+   * recursively acquire device buffer handles and pre-allocate all host buffers
+   * for {@code cv} and its descendants before any asynchronous copies are
+   * queued.
+   */
+  private static PendingHostCopy allocateHostCopyTree(
+      ColumnView cv, HostMemoryAllocator hostMemoryAllocator, boolean isRoot) {
+    if (cv == null) {
       return null;
     }
-    HostMemoryBuffer hostOffsets = null;
-    HostMemoryBuffer hostValid = null;
-    HostMemoryBuffer hostData = null;
-    List<HostColumnVectorCore> children = new ArrayList<>();
-    BaseDeviceMemoryBuffer currData = null;
-    BaseDeviceMemoryBuffer currOffsets = null;
-    BaseDeviceMemoryBuffer currValidity = null;
-    long currNullCount = 0l;
+    DType type = cv.getType();
+    long rows = cv.getRowCount();
+    // We don't have a good way to tell if it is cached on the device or recalculate it on
+    // the host for now, so take the hit here before queueing asynchronous copies.
+    long nc = cv.getNullCount();
+    PendingHostCopy node = new PendingHostCopy(type, rows, nc);
     try {
-      long currRows = deviceCvPointer.getRowCount();
-      DType currType = deviceCvPointer.getType();
-      currData = deviceCvPointer.getData();
-      currOffsets = deviceCvPointer.getOffsets();
-      currValidity = deviceCvPointer.getValid();
-      if (currData != null) {
-        hostData = hostMemoryAllocator.allocate(currData.length);
-        hostData.copyFromDeviceBufferAsync(currData, stream);
+      node.devValid = cv.getValid();
+      node.devOffsets = cv.getOffsets();
+      if (!isRoot || !type.isNestedType()) {
+        node.devData = cv.getData();
       }
-      if (currValidity != null) {
-        hostValid = hostMemoryAllocator.allocate(currValidity.length);
-        hostValid.copyFromDeviceBufferAsync(currValidity, stream);
-      }
-      if (currOffsets != null) {
-        hostOffsets = hostMemoryAllocator.allocate(currOffsets.length);
-        hostOffsets.copyFromDeviceBufferAsync(currOffsets, stream);
-      }
-      int numChildren = deviceCvPointer.getNumChildren();
-      for (int i = 0; i < numChildren; i++) {
-        try(ColumnView childDevPtr = deviceCvPointer.getChildColumnView(i)) {
-          children.add(copyToHostAsyncNestedHelper(stream, childDevPtr, hostMemoryAllocator));
+      if (isRoot && !type.isNestedType()) {
+        if (node.devValid != null) {
+          node.hostValid = hostMemoryAllocator.allocate(node.devValid.getLength());
+        }
+        if (node.devOffsets != null) {
+          node.hostOffsets = hostMemoryAllocator.allocate(node.devOffsets.getLength());
+        }
+        // If a strings column is all null values there is no data buffer allocated
+        if (node.devData != null) {
+          node.hostData = hostMemoryAllocator.allocate(node.devData.getLength());
+        }
+      } else {
+        if (node.devData != null) {
+          node.hostData = hostMemoryAllocator.allocate(node.devData.getLength());
+        }
+        if (node.devValid != null) {
+          node.hostValid = hostMemoryAllocator.allocate(node.devValid.getLength());
+        }
+        if (node.devOffsets != null) {
+          node.hostOffsets = hostMemoryAllocator.allocate(node.devOffsets.getLength());
+        }
+        int numChildren = cv.getNumChildren();
+        node.children = new ArrayList<>(numChildren);
+        for (int i = 0; i < numChildren; i++) {
+          try (ColumnView childDevPtr = cv.getChildColumnView(i)) {
+            node.children.add(allocateHostCopyTree(childDevPtr, hostMemoryAllocator, false));
+          }
         }
       }
-      currNullCount = deviceCvPointer.getNullCount();
-      Optional<Long> nullCount = Optional.of(currNullCount);
-      return new HostColumnVectorCore(currType, currRows, nullCount, hostData,
-          hostValid, hostOffsets, children);
+      return node;
     } catch (Throwable t) {
-      syncAndCleanup(stream, t, children, hostData, hostOffsets, hostValid);
+      // No DMA copies have been queued yet, so host buffers can be closed
+      // directly without synchronizing the CUDA stream.
+      closeHostResources(node, t);
+      closeDeviceBuffers(node, t);
       throw t;
-    } finally {
-      // These are refcount handles to the parent ColumnView's device memory;
-      // closing them only decrements a refcount and does not deallocate, so
-      // they're safe to close regardless of stream state and do not need the
-      // sync-then-suppress treatment applied to host buffers above.
-      if (currData != null) {
-        currData.close();
+    }
+  }
+
+  /**
+   * Phase 2 of {@link #copyToHostAsync(Cuda.Stream, HostMemoryAllocator)}:
+   * queue asynchronous device-to-host copies for all pre-allocated buffers in
+   * {@code node} and its subtree.
+   */
+  private static void queueCopies(PendingHostCopy node, Cuda.Stream stream, boolean isRoot) {
+    if (node == null) {
+      return;
+    }
+    if (isRoot && !node.type.isNestedType()) {
+      if (node.devValid != null) {
+        node.hostValid.copyFromDeviceBufferAsync(node.devValid, stream);
       }
-      if (currOffsets != null) {
-        currOffsets.close();
+      if (node.devOffsets != null) {
+        node.hostOffsets.copyFromDeviceBufferAsync(node.devOffsets, stream);
       }
-      if (currValidity != null) {
-        currValidity.close();
+      if (node.devData != null) {
+        node.hostData.copyFromDeviceBufferAsync(node.devData, stream);
+      }
+    } else {
+      if (node.devData != null) {
+        node.hostData.copyFromDeviceBufferAsync(node.devData, stream);
+      }
+      if (node.devValid != null) {
+        node.hostValid.copyFromDeviceBufferAsync(node.devValid, stream);
+      }
+      if (node.devOffsets != null) {
+        node.hostOffsets.copyFromDeviceBufferAsync(node.devOffsets, stream);
+      }
+      if (node.children != null) {
+        for (PendingHostCopy child : node.children) {
+          queueCopies(child, stream, false);
+        }
       }
     }
+  }
+
+  /**
+   * Phase 3 (recursive child builder) of
+   * {@link #copyToHostAsync(Cuda.Stream, HostMemoryAllocator)}: construct a
+   * {@link HostColumnVectorCore} subtree bottom-up, transferring host buffer
+   * and child ownership cleanly so exception cleanup neither leaks nor
+   * double-closes.
+   */
+  private static HostColumnVectorCore buildHostColumnVectorCore(PendingHostCopy node) {
+    if (node == null) {
+      return null;
+    }
+    List<HostColumnVectorCore> builtChildren = new ArrayList<>(node.children.size());
+    for (PendingHostCopy child : node.children) {
+      builtChildren.add(buildHostColumnVectorCore(child));
+    }
+    HostColumnVectorCore core = new HostColumnVectorCore(
+        node.type, node.rows, Optional.of(node.nullCount),
+        node.hostData, node.hostValid, node.hostOffsets, builtChildren);
+    node.transferToVector();
+    node.built = core;
+    return core;
+  }
+
+  /**
+   * Phase 3 (root builder) of
+   * {@link #copyToHostAsync(Cuda.Stream, HostMemoryAllocator)}: construct the
+   * root {@link HostColumnVector} after all copies have been queued.
+   */
+  private static HostColumnVector buildHostColumnVector(PendingHostCopy root) {
+    if (!root.type.isNestedType()) {
+      HostColumnVector result = new HostColumnVector(
+          root.type, root.rows, Optional.of(root.nullCount),
+          root.hostData, root.hostValid, root.hostOffsets);
+      root.hostData = null;
+      root.hostValid = null;
+      root.hostOffsets = null;
+      return result;
+    }
+    List<HostColumnVectorCore> builtChildren = new ArrayList<>(root.children.size());
+    for (PendingHostCopy child : root.children) {
+      builtChildren.add(buildHostColumnVectorCore(child));
+    }
+    HostColumnVector result = new HostColumnVector(
+        root.type, root.rows, Optional.of(root.nullCount),
+        root.hostData, root.hostValid, root.hostOffsets, builtChildren);
+    root.transferToVector();
+    return result;
   }
 
   /** Copy the data to the host synchronously. */
@@ -5599,78 +5860,17 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   public HostColumnVector copyToHostAsync(Cuda.Stream stream,
                                           HostMemoryAllocator hostMemoryAllocator) {
     try (NvtxRange toHost = new NvtxRange("toHostAsync", NvtxColor.BLUE)) {
-      HostMemoryBuffer hostDataBuffer = null;
-      HostMemoryBuffer hostValidityBuffer = null;
-      HostMemoryBuffer hostOffsetsBuffer = null;
-      List<HostColumnVectorCore> children = null;
-      BaseDeviceMemoryBuffer valid = getValid();
-      BaseDeviceMemoryBuffer offsets = getOffsets();
-      BaseDeviceMemoryBuffer data = null;
-      DType type = this.type;
-      long rows = this.rows;
-      if (!type.isNestedType()) {
-        data = getData();
-      }
+      PendingHostCopy root = allocateHostCopyTree(this, hostMemoryAllocator, true);
+      Throwable primary = null;
       try {
-        // We don't have a good way to tell if it is cached on the device or recalculate it on
-        // the host for now, so take the hit here.
-        getNullCount();
-        if (!type.isNestedType()) {
-          if (valid != null) {
-            hostValidityBuffer = hostMemoryAllocator.allocate(valid.getLength());
-            hostValidityBuffer.copyFromDeviceBufferAsync(valid, stream);
-          }
-          if (offsets != null) {
-            hostOffsetsBuffer = hostMemoryAllocator.allocate(offsets.length);
-            hostOffsetsBuffer.copyFromDeviceBufferAsync(offsets, stream);
-          }
-          // If a strings column is all null values there is no data buffer allocated
-          if (data != null) {
-            hostDataBuffer = hostMemoryAllocator.allocate(data.length);
-            hostDataBuffer.copyFromDeviceBufferAsync(data, stream);
-          }
-          return new HostColumnVector(type, rows, Optional.of(nullCount),
-              hostDataBuffer, hostValidityBuffer, hostOffsetsBuffer);
-        } else {
-          if (data != null) {
-            hostDataBuffer = hostMemoryAllocator.allocate(data.length);
-            hostDataBuffer.copyFromDeviceBufferAsync(data, stream);
-          }
-
-          if (valid != null) {
-            hostValidityBuffer = hostMemoryAllocator.allocate(valid.getLength());
-            hostValidityBuffer.copyFromDeviceBufferAsync(valid, stream);
-          }
-          if (offsets != null) {
-            hostOffsetsBuffer = hostMemoryAllocator.allocate(offsets.getLength());
-            hostOffsetsBuffer.copyFromDeviceBufferAsync(offsets, stream);
-          }
-          children = new ArrayList<>();
-          for (int i = 0; i < getNumChildren(); i++) {
-            try (ColumnView childDevPtr = getChildColumnView(i)) {
-              children.add(copyToHostAsyncNestedHelper(stream, childDevPtr, hostMemoryAllocator));
-            }
-          }
-          return new HostColumnVector(type, rows, Optional.of(nullCount),
-              hostDataBuffer, hostValidityBuffer, hostOffsetsBuffer, children);
-        }
+        queueCopies(root, stream, true);
+        return buildHostColumnVector(root);
       } catch (Throwable t) {
-        syncAndCleanup(stream, t, children, hostDataBuffer, hostOffsetsBuffer, hostValidityBuffer);
+        primary = t;
+        syncAndCleanup(stream, t, root);
         throw t;
       } finally {
-        // These are refcount handles to this ColumnView's device memory;
-        // closing them only decrements a refcount and does not deallocate, so
-        // they're safe to close regardless of stream state and do not need the
-        // sync-then-suppress treatment applied to host buffers above.
-        if (data != null) {
-          data.close();
-        }
-        if (offsets != null) {
-          offsets.close();
-        }
-        if (valid != null) {
-          valid.close();
-        }
+        closeDeviceBuffers(root, primary);
       }
     }
   }

@@ -69,10 +69,6 @@ using UnsupportedChronoTypes =
 using SupportedTestTypesAST =
   cudf::test::RemoveIf<cudf::test::ContainedIn<UnsupportedChronoTypes>, ComparableAndFixedTypes>;
 
-// JIT does not yet support fixed point types
-using SupportedTestTypesJIT =
-  cudf::test::RemoveIf<cudf::test::ContainedIn<cudf::test::FixedPointTypes>, SupportedTestTypesAST>;
-
 // removing duration_D, duration_s, and timestamp_s as they don't appear to be supported properly.
 // see definition of UnsupportedChronoTypes above.
 using DeltaDecimalTypes = cudf::test::Types<numeric::decimal32, numeric::decimal64>;
@@ -126,6 +122,13 @@ std::unique_ptr<cudf::table> create_compressible_fixed_table(cudf::size_type num
 template <typename T>
 std::unique_ptr<cudf::column> make_parquet_list_list_col(
   int skip_rows, int num_rows, int lists_per_row, int list_size, bool include_validity);
+
+/**
+ * @brief Create a list column with `num_rows` rows of `list_length` values each.
+ */
+template <cudf::concepts::integral_not_bool T>
+std::unique_ptr<cudf::column> make_wide_list_column(cudf::size_type num_rows,
+                                                    cudf::size_type list_length);
 
 /**
  * @brief Reads the footer of a Parquet file into `file_meta_data`
@@ -267,7 +270,7 @@ cudf::table_view get_row_group_slice(ordered_rg_source const& src, cudf::size_ty
  * inner vector contributes nothing). `sources[i]` pairs with `rg_selection[i]`; pointers must be
  * non-null.
  */
-std::unique_ptr<cudf::table> build_expected_ordered_table(
+std::unique_ptr<cudf::table> create_expected_ordered_table(
   cudf::host_span<ordered_rg_source const* const> sources,
   cudf::host_span<std::vector<cudf::size_type> const> rg_selection);
 

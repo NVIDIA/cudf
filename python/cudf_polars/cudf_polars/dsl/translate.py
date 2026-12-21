@@ -25,6 +25,7 @@ from cudf_polars.containers import DataType
 from cudf_polars.containers.datatype import _contains_dtype
 from cudf_polars.dsl import expr, ir
 from cudf_polars.dsl.expressions.base import ExecutionContext
+from cudf_polars.dsl.expressions.rolling import grouped_cumulative_expr
 from cudf_polars.dsl.to_ast import insert_colrefs, split_join_predicate
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.dsl.utils.aggregations import decompose_single_agg
@@ -38,6 +39,7 @@ from cudf_polars.dsl.utils.rolling import rewrite_rolling
 from cudf_polars.typing import Schema
 from cudf_polars.utils import config, sorting
 from cudf_polars.utils.uri import strip_file_uri
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
@@ -99,8 +101,16 @@ def _align_decimal_float_for_comparison(
 
 def _contains_array_input(expression: expr.Expr) -> bool:
     """Return whether an expression consumes an Array-typed input."""
+    # Array columns that are direct inputs of an ArrayFunction are consumed by it.
+    allowed = {
+        id(child)
+        for node in traversal([expression])
+        if isinstance(node, expr.ArrayFunction)
+        for child in node.children
+        if isinstance(child, expr.Col)
+    }
     return any(
-        _contains_dtype(node.dtype.polars_type, (pl.Array,))
+        _contains_dtype(node.dtype.polars_type, (pl.Array,)) and id(node) not in allowed
         for node in traversal([expression])
     )
 
@@ -156,12 +166,7 @@ def _read_file_bytes(path: Path, num_bytes: int = 4) -> bytes:
 
 
 def _unsupported_fill_over_window(value: expr.Expr) -> bool:
-    """
-    Check if a fill_null_with_strategy over a window function is unsupported.
-
-    The only supported pattern is fill_null_with_strategy(cum_sum(...)) where
-    cum_sum is the direct and only windowed child.
-    """
+    """Check if a fill_null_with_strategy over a window function is unsupported."""
     if not (
         isinstance(value, expr.UnaryFunction)
         and value.name == "fill_null_with_strategy"
@@ -171,16 +176,30 @@ def _unsupported_fill_over_window(value: expr.Expr) -> bool:
         node
         for node in traversal([value])
         if isinstance(node, expr.UnaryFunction)
-        and node.name in {"rank", "cum_sum", "shift", "shift_and_fill"}
+        and node.name in {"rank", "cum_sum", "cum_max", "shift", "shift_and_fill"}
     ]
     if not windowed:
         return False
-    child = value.children[0]
-    return not (
-        len(windowed) == 1
-        and windowed[0] is child
-        and isinstance(child, expr.UnaryFunction)
-        and child.name == "cum_sum"
+    cumulative = grouped_cumulative_expr(value)
+    if len(windowed) != 1 or windowed[0] is not cumulative:
+        return True
+    assert cumulative is not None
+    return cumulative.name == "cum_max" and (
+        # A series literal can carry values sized for an individual group.
+        any(
+            not node.is_pointwise
+            or isinstance(node, expr.LiteralColumn)
+            # A fill reads other rows, so it cannot run on each group's rows.
+            or (
+                isinstance(node, expr.UnaryFunction)
+                and node.name == "fill_null_with_strategy"
+            )
+            for node in traversal(cumulative.children)
+        )
+        or not (
+            plc.traits.is_fixed_width(cumulative.dtype.plc_type)
+            or cumulative.dtype.id() == plc.TypeId.STRING
+        )
     )
 
 
@@ -220,6 +239,7 @@ class Translator:
 
     def __init__(self, visitor: NodeTraverser, engine: GPUEngine):
         self.visitor = visitor
+        self._root_node = visitor.get_node()
         self.config_options = config.ConfigOptions.from_polars_engine(engine)
         self.errors: list[Exception] = []
         self._cache_nodes: dict[int, ir.Cache] = {}
@@ -262,7 +282,7 @@ class Translator:
         # IR is versioned with major.minor, minor is bumped for backwards
         # compatible changes (e.g. adding new nodes), major is bumped for
         # incompatible changes (e.g. renaming nodes).
-        if (version := self.visitor.version()) >= (16, 1):
+        if (version := self.visitor.version()) >= (16, 3):
             e = NotImplementedError(
                 f"No support for polars IR {version=}"
             )  # pragma: no cover; no such version for now.
@@ -368,6 +388,14 @@ class Translator:
         to determine if the query is supported.
         """
         node = self.visitor.view_expression(n)
+        if (
+            not POLARS_VERSION_LT_22
+            and isinstance(node, plrs._expr_nodes.Function)
+            and node.function_data[0] in ("row_encode_ordered", "row_encode_unordered")
+        ):
+            # The Polars 2.2 visitor panics converting the BinaryOffset dtype to
+            # Python. Polars 2.1 already raises NotImplementedError("row_encode").
+            raise NotImplementedError("row_encode")
         polars_dtype = self.visitor.get_dtype(n)
         if isinstance(polars_dtype, pl.UInt128) and _is_len_sum_uint128_node(
             self.visitor, node
@@ -608,6 +636,27 @@ def _(node: plrs._ir_nodes.PythonScan, translator: Translator, schema: Schema) -
     return ir.PythonScan(schema, options, predicate)
 
 
+def _scan_may_need_struct_field_projection(
+    translator: Translator, schema: Schema
+) -> bool:
+    struct_names = {
+        name
+        for name, dtype in schema.items()
+        if _contains_dtype(dtype.polars_type, (pl.Struct,))
+    }
+    scan_index = translator.visitor.get_node()
+    if not struct_names or scan_index == translator._root_node:
+        return False
+    with set_node(translator.visitor, translator._root_node):
+        root = translator.visitor.view_current_node()
+    # A root HStack directly above the scan keeps every struct it does not replace.
+    return not (
+        isinstance(root, plrs._ir_nodes.HStack)
+        and root.input == scan_index
+        and struct_names.isdisjoint(e.output_name for e in root.exprs)
+    )
+
+
 @_translate_ir.register
 def _(node: plrs._ir_nodes.Scan, translator: Translator, schema: Schema) -> ir.IR:
     typ, *options = node.scan_type
@@ -623,6 +672,16 @@ def _(node: plrs._ir_nodes.Scan, translator: Translator, schema: Schema) -> ir.I
     # replacing the Scan with an Empty IR node.
     if not paths:  # pragma: no cover
         return ir.Empty(schema)
+    if (
+        not POLARS_VERSION_LT_22
+        and typ in ("parquet", "ndjson")
+        and _scan_may_need_struct_field_projection(translator, schema)
+    ):
+        # The visitor exposes only top-level columns.
+        # https://github.com/pola-rs/polars/pull/30598
+        raise NotImplementedError(
+            f"{typ.upper()} scan of struct columns below a projection or other plan node"
+        )
     if typ == "ndjson":
         (reader_options,) = map(json.loads, options)
         cloud_options = None
@@ -1433,6 +1492,62 @@ def _translate_function(
     name, *options = node.function_data
     options = tuple(options)
     if isinstance(name, plrs._expr_nodes.StringFunction):
+        if name is plrs._expr_nodes.StringFunction.Format:
+            format_string, offsets = options
+            num_unwrapped_implodes = translator._num_unwrapped_implodes
+            input_exprs = [
+                translator.translate_expr(n=n, schema=schema) for n in node.input
+            ]
+            if translator._num_unwrapped_implodes != num_unwrapped_implodes:
+                raise NotImplementedError(
+                    "Formatting an implode in group_by or rolling is not supported"
+                )
+            string_dtype = DataType(pl.String())
+            segments: list[expr.Expr] = []
+            text = format_string.encode("utf-8")
+            previous_offset = 0
+            for offset, child in zip(offsets, input_exprs, strict=True):
+                literal = text[previous_offset:offset].decode("utf-8")
+                if literal:
+                    segments.append(expr.Literal(string_dtype, literal))
+                if any(
+                    plc.traits.is_floating_point(operand.dtype.plc_type)
+                    for operand in traversal([child])
+                ):
+                    raise NotImplementedError(
+                        "Formatting floating-point values is not supported"
+                    )
+                formatted_child: expr.Expr
+                if child.dtype != string_dtype:
+                    formatted_child = expr.Cast(string_dtype, strict=False, value=child)
+                else:
+                    formatted_child = child
+                segments.append(formatted_child)
+                previous_offset = offset
+            literal = text[previous_offset:].decode("utf-8")
+            if literal:
+                segments.append(expr.Literal(string_dtype, literal))
+            formatted_expr = expr.StringFunction(
+                dtype,
+                expr.StringFunction.Name.ConcatHorizontal,
+                ("", False, True),
+                *segments,
+            )
+            if isinstance(
+                translator.config_options.executor, config.StreamingExecutor
+            ) and any(
+                isinstance(operand, expr.LiteralColumn)
+                or (
+                    isinstance(operand, expr.UnaryFunction)
+                    and operand.name in {"drop_nulls", "unique"}
+                )
+                for operand in traversal(segments)
+            ):
+                raise NotImplementedError(
+                    "Formatting Series literals or length-changing expressions "
+                    "is not supported by the streaming executor"
+                )
+            return formatted_expr
         if name in {
             plrs._expr_nodes.StringFunction.StripChars,
             plrs._expr_nodes.StringFunction.StripCharsStart,
@@ -1540,7 +1655,14 @@ def _translate_function(
             return expr.Cast(dtype, True, result_expr)  # noqa: FBT003
         return result_expr
     elif isinstance(name, plrs._expr_nodes.StructFunction):
-        if name == plrs._expr_nodes.StructFunction.RenameFields:
+        if name in {
+            getattr(plrs._expr_nodes.StructFunction, "DropFields", None),
+            getattr(plrs._expr_nodes.StructFunction, "Drop", None),
+        }:
+            # The output dtype describes the retained fields; the original
+            # options may contain a list and are not hashable IR metadata.
+            options = ()
+        elif name == plrs._expr_nodes.StructFunction.RenameFields:
             (new_field_names,) = options
             options = (tuple(new_field_names),)
         elif name == plrs._expr_nodes.StructFunction.MapFieldNames:
@@ -1550,6 +1672,16 @@ def _translate_function(
             expr.StructFunction.Name.from_polars(name),
             options,
             *(translator.translate_expr(n=n, schema=schema) for n in node.input),
+        )
+    elif isinstance(name, plrs._expr_nodes.ArrayFunction):
+        return expr.ArrayFunction(
+            dtype,
+            expr.ArrayFunction.Name.from_polars(name),
+            options,
+            *(
+                translator.translate_expr(n=n, schema=schema, allow_passthrough=True)
+                for n in node.input
+            ),
         )
     elif isinstance(name, plrs._expr_nodes.ListFunction):
         # Unwrapping an implode in group_by or rolling turns its list input
@@ -1676,18 +1808,26 @@ def _translate_function(
         elif name == "product":
             return expr.Agg(dtype, "product", None, translator._expr_context, *children)
         elif name == "corr":
-            if options != ("pearson",):
-                raise NotImplementedError("Only Pearson correlation is supported")
+            if options == ("pearson",):
+                agg_name, agg_options = "corr", None
+            elif len(options) == 2 and options[0] == "covariance":
+                agg_name, agg_options = "cov", options[1]
+            else:
+                raise NotImplementedError(
+                    "Only Pearson correlation and covariance are supported"
+                )
             if translator._expr_context != ExecutionContext.GROUPBY:
                 raise NotImplementedError(
-                    "Correlation is currently only supported in groupby context"
+                    "Correlation and covariance are currently only supported "
+                    "in groupby context"
                 )
             intermediate_dtype = DataType(pl.Float64())
+            operands = tuple(children)
             left, right = (
                 expr.Cast(intermediate_dtype, True, child)  # noqa: FBT003
                 if child.dtype.polars_type == pl.Float32()
                 else child
-                for child in children
+                for child in operands
             )
             pair_dtype = DataType(
                 pl.Struct(
@@ -1697,22 +1837,53 @@ def _translate_function(
                     ]
                 )
             )
-            correlation = expr.Agg(
+            aggregation = expr.Agg(
                 intermediate_dtype,
-                "corr",
-                None,
+                agg_name,
+                agg_options,
                 translator._expr_context,
                 expr.UnaryFunction(pair_dtype, "as_struct", (), left, right),
             )
-            # Polars returns NaN for undefined correlations, such as groups
-            # with fewer than two valid pairs, while libcudf returns null.
-            result: expr.Expr = expr.UnaryFunction(
-                intermediate_dtype,
-                "fill_null",
-                (),
-                correlation,
-                expr.Literal(intermediate_dtype, float("nan")),
-            )
+            result: expr.Expr = aggregation
+            if agg_name == "corr":
+                undefined: expr.Expr = expr.Literal(intermediate_dtype, float("nan"))
+                if not POLARS_VERSION_LT_22:
+                    # libcudf returns null for fewer than two valid pairs. Polars
+                    # 2.2 returns NaN for one valid pair and null for no pairs.
+                    bool_dtype = DataType(pl.Boolean())
+                    valid_pair = expr.BinOp(
+                        bool_dtype,
+                        plc.binaryop.BinaryOperator.LOGICAL_AND,
+                        *(
+                            expr.BooleanFunction(
+                                bool_dtype,
+                                expr.BooleanFunction.Name.IsNotNull,
+                                (),
+                                child,
+                            )
+                            for child in operands
+                        ),
+                    )
+                    has_pair = expr.Agg(
+                        bool_dtype,
+                        "max",
+                        False,  # noqa: FBT003
+                        translator._expr_context,
+                        valid_pair,
+                    )
+                    undefined = expr.Ternary(
+                        intermediate_dtype,
+                        has_pair,
+                        undefined,
+                        expr.Literal(intermediate_dtype, None),
+                    )
+                result = expr.UnaryFunction(
+                    intermediate_dtype,
+                    "fill_null",
+                    (),
+                    aggregation,
+                    undefined,
+                )
             return (
                 result
                 if dtype == intermediate_dtype
@@ -1830,6 +2001,10 @@ def _(
             is_top=True,
             context=ExecutionContext.WINDOW,
         )
+        if not POLARS_VERSION_LT_22 and not aggs:
+            # A scalar post-expression produces one value, while Polars
+            # broadcasts it to every input row in the window.
+            raise NotImplementedError("Scalar-only window expressions")
 
         mapping = node.options.kind
         has_order_by = node.order_by is not None
@@ -1857,8 +2032,8 @@ def _(
                 )
             if _unsupported_fill_over_window(named_agg.value):
                 raise NotImplementedError(
-                    "fill_null with strategy over a window is only supported when "
-                    "applied directly to cum_sum()"
+                    "fill_null with strategy over a window requires a supported "
+                    "cumulative expression as its direct input"
                 )
 
         by_exprs = [
@@ -1868,13 +2043,8 @@ def _(
         child_deps: list[expr.Expr] = []
         for ne in named_aggs:
             v = ne.value
-            if (
-                isinstance(v, expr.UnaryFunction)
-                and v.name == "fill_null_with_strategy"
-                and isinstance(v.children[0], expr.UnaryFunction)
-                and v.children[0].name == "cum_sum"
-            ):
-                child_deps.append(v.children[0].children[0])
+            if cumulative := grouped_cumulative_expr(v):
+                child_deps.append(cumulative.children[0])
             elif isinstance(v, expr.RollingWindow):
                 child_deps.append(v.children[0])
                 child_deps.append(expr.Col(schema[v.orderby], v.orderby))
@@ -1884,7 +2054,6 @@ def _(
                 in {
                     "rank",
                     "fill_null_with_strategy",
-                    "cum_sum",
                     "diff",
                     "shift",
                     "shift_and_fill",
@@ -1968,7 +2137,10 @@ def _(
         if translator._list_literals_as_elements and not _contains_nested_lists(
             node.value
         ):
-            return expr.LiteralColumn(dtype, pl.Series(node.value))
+            return expr.LiteralColumn(
+                dtype,
+                pl.Series(node.value, dtype=cast("pl.List", dtype.polars_type).inner),
+            )
         if isinstance(cast("pl.List", dtype.polars_type).inner, pl.Null):
             raise NotImplementedError("List literals of null values are not supported")
         return expr.LiteralColumn(
@@ -2016,6 +2188,10 @@ def _(
     length = translator.translate_expr(n=node.length, schema=schema)
     assert isinstance(offset, expr.Literal)
     assert isinstance(length, expr.Literal)
+    if isinstance(length.value, int) and length.value < 0:
+        raise pl.exceptions.ComputeError(
+            "unable to extract length from a negative value"
+        )
     return expr.Slice(
         dtype,
         offset.value,
@@ -2284,7 +2460,7 @@ def _(
             ),
         )
 
-    return expr.BinOp(
+    return expr.BinOp.from_polars(
         dtype,
         expr.BinOp._MAPPING[node.op],
         left,

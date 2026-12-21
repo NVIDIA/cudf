@@ -7,6 +7,7 @@
 #include <cudf/ast/expressions.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/types.hpp>
+#include <cudf/udf.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/wrappers/timestamps.hpp>
 
@@ -35,6 +36,14 @@
 #include <vector>
 
 namespace rapidsmpf::ndsh {
+
+/**
+ * @brief Returns a named UDF from the shared embedded NDSH module.
+ *
+ * The fragment has static storage.
+ */
+cudf::transform_udf get_transform_udf(std::string_view symbol);
+
 namespace detail {
 
 /**
@@ -267,7 +276,7 @@ ProgramOptions parse_arguments(int argc, char** argv);
  * @return Pair of shared pointer to new streaming context and communicator.
  */
 std::pair<std::shared_ptr<streaming::Context>, std::shared_ptr<Communicator>> create_context(
-  ProgramOptions& arguments, cuda::mr::any_resource<cuda::mr::device_accessible> mr);
+  ProgramOptions& arguments, cuda::mr::any_device_resource mr);
 
 /**
  * @brief Finalize MPI when going out of scope.

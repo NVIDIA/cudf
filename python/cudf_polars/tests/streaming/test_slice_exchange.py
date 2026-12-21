@@ -22,12 +22,17 @@ def test_sparse_exchange_close_survives_cancellation(
         started = asyncio.Event()
         release = asyncio.Event()
         finished = asyncio.Event()
+        closed = asyncio.Event()
 
         class DelayedExchange:
-            async def insert_finished(self, _context) -> None:
+            async def insert_finished(self) -> None:
                 started.set()
                 await release.wait()
                 finished.set()
+
+            async def aclose(self) -> None:
+                assert finished.is_set()
+                closed.set()
 
         monkeypatch.setattr(
             slice_exchange,
@@ -35,7 +40,12 @@ def test_sparse_exchange_close_survives_cancellation(
             lambda *_args, **_kwargs: DelayedExchange(),
         )
         exchange = SparseExchange(
-            Mock(), Mock(rank=0, nranks=2), 0, sources=(1,), destinations=()
+            Mock(),
+            Mock(rank=0, nranks=2),
+            0,
+            sources=(1,),
+            destinations=(),
+            reservation_context=None,
         )
 
         if start_early:
@@ -52,6 +62,7 @@ def test_sparse_exchange_close_survives_cancellation(
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert finished.is_set()
+            assert closed.is_set()
             await exchange.aclose()
         finally:
             release.set()

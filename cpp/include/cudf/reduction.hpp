@@ -8,23 +8,18 @@
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
-#include <cudf/column/scalar_column_view.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/types.hpp>
 #include <cudf/udf.hpp>
-#include <cudf/user_data.hpp>
+#include <cudf/udf_input.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <cudf/utilities/span.hpp>
 
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
-#include <utility>
-#include <variant>
 #include <vector>
 
 /**
@@ -228,6 +223,10 @@ std::unique_ptr<column> segmented_reduce(
  * The null values are skipped for the operation, and if an input element
  * at `i` is null, then the output element at `i` will also be null.
  *
+ * The COUNT_ALL and COUNT_VALID aggregations support any input type and produce a
+ * `size_type` column. For an inclusive scan, the output element at `i` is the number of
+ * (valid) rows in `[0, i]`; for an exclusive scan it is the number of (valid) rows in `[0, i)`.
+ *
  * @throws cudf::logic_error if column datatype is not numeric type.
  *
  * @param[in] input The input column view for the scan
@@ -250,6 +249,9 @@ std::unique_ptr<column> scan(column_view const& input,
 /**
  * @brief Determines the minimum and maximum values of a column.
  *
+ * Floating-point values follow the IEEE 754-2019 `minimum` and `maximum` operations: both results
+ * are NaN if any value is NaN, and -0.0 is less than +0.0. The sign and payload of a NaN result
+ * are not specified and may differ from those of the input NaNs.
  *
  * @param col column to compute minmax
  * @param stream CUDA stream used for device memory operations and kernel launches
@@ -276,81 +278,83 @@ namespace reduction {
 bool is_valid_aggregation(data_type source, aggregation::Kind kind);
 }  // namespace reduction
 
-/**
- * @brief Non-owning columns, broadcast scalars and opaque device pointers.
- *
- * Keep referenced device storage alive until stream work completes.
- */
-using reduce_input = std::variant<column_view, scalar_column_view, user_data>;
+/// @brief Inputs accepted by user-defined reductions.
+using reduce_input = udf_input;
 
 /**
- * @brief Compiled callbacks defining a reduction; each returns @c cudf::errc.
+ * @brief Device callbacks that define a user-defined reduction.
  *
- * Parameters are ordered as follows; each ellipsis expands fields in specification order.
+ * Each callback returns a `cudf::errc` and takes the parameters below. An ellipsis stands for one
+ * parameter per field, in the order the fields are given.
  *
- * | Callback | Non-indexed parameters | Indexed segmented prefix |
- * |----------|------------------------|--------------------------|
- * | init | state pointers... | segment |
- * | filter | bool* selected, filter input values... | segment, row |
- * | update | state pointers..., input values... | segment, row |
- * | merge | destination state pointers..., source state values... | segment |
- * | finalize | output pointers..., state values... | segment |
+ * | Callback | Parameters |
+ * |----------|------------|
+ * | init | state pointers... |
+ * | filter | bool* selected, filter input values... |
+ * | update | state pointers..., input values... |
+ * | merge | destination state pointers..., source state values... |
+ * | finalize | output pointers..., state values... |
  *
- * Initialize every independent state to its identity. Merge must be associative and preserve
- * that identity; update/merge order is unspecified. An empty filter symbol makes all rows pass and
- * requires an empty filter-input list. A false selection skips update.
+ * The `init` callback must set every state field to the identity of the reduction, even when it
+ * returns an error. The `update` and `merge` callbacks must be associative and commutative, because
+ * rows and partial states are combined in an unspecified order.
  *
- * Each callback's `indexed_*` flag controls whether it receives indices. Non-indexed callbacks
- * receive no indices. In scalar reductions, indexed filter/update callbacks receive a leading
- * row index; init/merge/finalize receive no indices and ignore their indexing flags. In segmented
- * reductions, indexed callbacks receive a leading zero-based segment ID, and indexed filter/update
- * callbacks additionally receive the input row index. All indices use `cudf::size_type`; row
- * indices refer to the input views. Empty segments still invoke initialization and finalization.
- * Initialization and merging can each run multiple times for the same segment.
+ * The `filter` callback selects the rows passed to `update`. When it is empty, every row is
+ * selected and no filter inputs may be given. A row is skipped when the filter returns an error or
+ * does not select it.
  *
- * Inputs follow transform's decoded types, including dictionary keys and @c cudf::string_view.
- * State and outputs support fixed-width types and strings.
- * Update receives only `inputs`; filter receives only `filter_inputs`. Column lengths must match
- * across both input lists. Scalars and user data are broadcast to every row.
+ * An error does not stop later callbacks, so callbacks must always leave the state valid. The error
+ * is thrown after the reduction completes, with the row index for filter and update errors.
  *
- * With @c null_aware::YES, inputs, state and outputs use @c cuda::std::optional<T>, with mutable
- * parameters passed as pointers to optionals. Empty optionals represent nulls. Callbacks define
- * null-state identities and output validity.
- * User-data pointers, indices and the filter's `bool* selected` are never optional.
- * With @c null_aware::NO, use plain values; rows with any null column/scalar input are skipped
- * before filtering.
+ * Dictionary inputs pass their key values, and string inputs pass `cudf::string_view`. Scalars and
+ * user data are passed to every row. A `row_index` pseudo-input supplies its logical row as a
+ * non-nullable `size_type` argument in the input order. The row count comes from the first column
+ * in `inputs`, or else from the first column in `filter_inputs`. With no column inputs, there are
+ * no rows and the result is the identity state.
+ *
+ * State and output types must be fixed-width or strings. String state and outputs are views of
+ * device memory that the caller or the callbacks own, and that memory must stay alive until the
+ * work on `stream` completes.
+ *
+ * With `null_aware::YES`, inputs, state and outputs are passed as `cuda::std::optional<T>`, and an
+ * empty optional is a null. Row indices, user data and `selected` are never optional. With
+ * `null_aware::NO`, values are passed as plain types, rows with a null input are skipped, and the
+ * outputs have no null mask.
+ *
+ * Callbacks are linked by symbol name only, so a callback whose signature does not match the
+ * parameters above causes undefined behavior.
  */
 struct reduce_udf {
-  lto_fragments fragments{};    ///< Device-code fragments
-  std::string_view init{};      ///< Initializes independent state
-  std::string_view update{};    ///< Incorporates a selected row
-  std::string_view merge{};     ///< Combines partial states
-  std::string_view finalize{};  ///< Writes output values
-  std::string_view filter{};    ///< Row predicate; required when filter inputs are supplied
-  null_aware is_null_aware = null_aware::NO;  ///< Whether values use optional wrappers
-  bool indexed_update      = false;           ///< Whether update receives logical indices
-  bool indexed_filter      = false;           ///< Whether filter receives logical indices
-  bool indexed_init        = false;           ///< Whether segmented init receives the segment ID
-  bool indexed_merge       = false;           ///< Whether segmented merge receives the segment ID
-  bool indexed_finalize    = false;  ///< Whether segmented finalize receives the segment ID
+  lto_fragments fragments{};                  ///< Fragments that define the callbacks
+  std::string_view init{};                    ///< Symbol that initializes the state
+  std::string_view update{};                  ///< Symbol that adds a row to the state
+  std::string_view merge{};                   ///< Symbol that merges two states
+  std::string_view finalize{};                ///< Symbol that writes the outputs from the state
+  std::string_view filter{};                  ///< Optional symbol that selects rows
+  null_aware is_null_aware = null_aware::NO;  ///< Whether values are passed as optionals
+
+  // Used only by segmented_reduce; scalar reductions use row_index pseudo-inputs.
+  bool indexed_update   = false;  ///< Prefix segmented update with segment and row indices
+  bool indexed_filter   = false;  ///< Prefix segmented filter with segment and row indices
+  bool indexed_init     = false;  ///< Prefix segmented init with the segment index
+  bool indexed_merge    = false;  ///< Prefix segmented merge with the segment index
+  bool indexed_finalize = false;  ///< Prefix segmented finalize with the segment index
 };
 
 /**
- * @brief Reduces rows into one single-row column per requested output.
+ * @brief Reduces the input rows to one single-row column per output type.
  *
- * @throws std::invalid_argument for mismatched input lengths, unsupported state/output types, or
- * filter inputs supplied without a filter symbol
- * @throws cudf::evaluation_error for callback failures when `is_fallible` is `fallible::YES`
- * @param udf Compiled fragments and callback symbols
- * @param inputs Inputs in callback order
- * @param state_types State fields in callback order
- * @param outputs Returned types in finalization order
- * @param filter_inputs Inputs for the filter callback; empty by default. Supplying inputs requires
- * a nonempty `udf.filter`.
- * @param is_fallible Whether to check and propagate callback errors.
- * @param stream Execution stream
- * @param mr Output and temporary memory resources
- * @return One single-row column per output
+ * @throws std::invalid_argument if input lengths differ, a type is unsupported, or filter inputs
+ * are given without a filter
+ * @throws cudf::evaluation_error if a callback returns an error
+ * @param udf Callbacks that define the reduction
+ * @param inputs Inputs passed to `update`
+ * @param state_types Types of the state fields
+ * @param outputs Types of the output columns
+ * @param filter_inputs Inputs passed to `filter`
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resources used to allocate the returned columns and temporary memory
+ * @return One single-row column per output type
  */
 std::vector<std::unique_ptr<column>> reduce(
   reduce_udf const& udf,
@@ -358,7 +362,6 @@ std::vector<std::unique_ptr<column>> reduce(
   std::span<data_type const> state_types,
   std::span<data_type const> outputs,
   std::span<reduce_input const> filter_inputs = {},
-  fallible is_fallible                        = fallible::YES,
   cuda::stream_ref stream                     = cudf::get_default_stream(),
   cudf::memory_resources mr                   = cudf::get_current_device_resource_ref());
 
@@ -371,7 +374,12 @@ std::vector<std::unique_ptr<column>> reduce(
  *
  * Results use result[segment * outputs.size() + output]. Zero segments return an empty vector;
  * empty or fully filtered segments finalize the identity. Other contracts follow @ref reduce,
- * with indices supplied only to callbacks whose indexing flags are enabled.
+ * with indices supplied only to callbacks whose indexing flags are enabled. Indexed init,
+ * merge, and finalize callbacks receive a leading segment index; indexed filter and update
+ * callbacks receive leading segment and input-row indices. Indices use `cudf::size_type` and
+ * are never optional. A `row_index` pseudo-input supplies the input row in the ordinary input
+ * order, just as it does for scalar reductions. Callback failures include the input row for
+ * filter and update errors.
  * With no column inputs, offsets define row bounds.
  *
  * @throws std::invalid_argument for mismatched lengths, unsupported state/output types,
@@ -384,7 +392,6 @@ std::vector<std::unique_ptr<column>> reduce(
  * @param outputs Returned types in finalization order
  * @param max_segment_size Upper bound on every segment length, or std::nullopt when unknown
  * @param filter_inputs Inputs for the filter callback; empty by default
- * @param is_fallible Whether to check and propagate callback errors
  * @param stream Execution stream
  * @param mr Output and temporary memory resources
  * @return One single-row column per segment/output pair
@@ -397,7 +404,6 @@ std::vector<std::unique_ptr<column>> segmented_reduce(
   std::span<data_type const> outputs,
   std::optional<size_type> max_segment_size,
   std::span<reduce_input const> filter_inputs = {},
-  fallible is_fallible                        = fallible::YES,
   cuda::stream_ref stream                     = cudf::get_default_stream(),
   cudf::memory_resources mr                   = cudf::get_current_device_resource_ref());
 

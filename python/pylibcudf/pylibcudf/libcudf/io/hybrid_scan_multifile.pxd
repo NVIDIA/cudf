@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from libcpp cimport bool
-from libcpp.memory cimport unique_ptr
+from libcpp.memory cimport shared_ptr, unique_ptr
 from libcpp.pair cimport pair
 from libcpp.span cimport span as std_span
 from libcpp.vector cimport vector
@@ -11,7 +11,9 @@ from pylibcudf.libcudf.column.column cimport column
 from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.io.hybrid_scan cimport (
     const_device_span_const_uint8_t,
+    const_std_span_const_uint8_t,
     const_uint8_t,
+    hybrid_scan_metadata,
     read_columns_mode,
 )
 from pylibcudf.libcudf.io.parquet cimport parquet_reader_options
@@ -22,11 +24,9 @@ from pylibcudf.libcudf.io.types cimport table_with_metadata
 from pylibcudf.libcudf.types cimport size_type
 from pylibcudf.libcudf.utilities.span cimport host_span
 from cuda.bindings.cyruntime cimport cudaStream_t
-from rmm.librmm.memory_resource cimport device_async_resource_ref
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 ctypedef const vector[size_type] const_vector_size_type
-ctypedef host_span[const_uint8_t] host_span_const_uint8_t
-ctypedef const host_span_const_uint8_t const_host_span_const_uint8_t
 
 cdef extern from "cudf/io/experimental/hybrid_scan_multifile.hpp" \
         namespace "cudf::io::parquet::experimental" nogil:
@@ -37,13 +37,19 @@ cdef extern from "cudf/io/experimental/hybrid_scan_multifile.hpp" \
             const parquet_reader_options& options
         ) except +libcudf_exception_handler
 
-        vector[FileMetaData] parquet_metadatas() except +libcudf_exception_handler
+        hybrid_scan_multifile(
+            hybrid_scan_metadata metadata,
+            const parquet_reader_options& options
+        ) except +libcudf_exception_handler
+
+        vector[shared_ptr[const_FileMetaData]] parquet_metadatas() \
+            except +libcudf_exception_handler
 
         vector[byte_range_info] page_index_byte_ranges() \
             except +libcudf_exception_handler
 
         void setup_page_indexes(
-            host_span[const_host_span_const_uint8_t] page_index_bytes
+            std_span[const_std_span_const_uint8_t] page_index_bytes
         ) except +libcudf_exception_handler
 
         vector[vector[size_type]] all_row_groups(
@@ -84,14 +90,14 @@ cdef extern from "cudf/io/experimental/hybrid_scan_multifile.hpp" \
         unique_ptr[column] build_all_true_row_mask(
             host_span[const_vector_size_type] row_group_indices,
             cudaStream_t stream,
-            device_async_resource_ref mr
+            device_resource_ref mr
         ) except +libcudf_exception_handler
 
         unique_ptr[column] build_row_mask_with_page_index_stats(
             host_span[const_vector_size_type] row_group_indices,
             const parquet_reader_options& options,
             cudaStream_t stream,
-            device_async_resource_ref mr
+            device_resource_ref mr
         ) except +libcudf_exception_handler
 
         pair[
@@ -106,7 +112,7 @@ cdef extern from "cudf/io/experimental/hybrid_scan_multifile.hpp" \
             host_span[const_device_span_const_uint8_t] column_chunk_data,
             const parquet_reader_options& options,
             cudaStream_t stream,
-            device_async_resource_ref mr
+            device_resource_ref mr
         ) except +libcudf_exception_handler
 
         pair[vector[byte_range_info], vector[size_type]] payload_pages_byte_ranges(
@@ -124,7 +130,7 @@ cdef extern from "cudf/io/experimental/hybrid_scan_multifile.hpp" \
             host_span[const_device_span_const_uint8_t] page_data,
             const parquet_reader_options& options,
             cudaStream_t stream,
-            device_async_resource_ref mr
+            device_resource_ref mr
         ) except +libcudf_exception_handler
 
         table_with_metadata materialize_payload_columns_chunk(

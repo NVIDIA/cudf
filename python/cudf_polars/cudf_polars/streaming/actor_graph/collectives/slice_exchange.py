@@ -23,13 +23,15 @@ from cudf_polars.streaming.actor_graph.utils import ChunkStore
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.context import Context
 
 
 @dataclass(frozen=True)
 class SliceRoute:
-    """A half-open row slice sent to one remote rank."""
+    """A half-open row slice sent to one rank."""
 
     destination: int
     start: int
@@ -38,10 +40,12 @@ class SliceRoute:
 
 class SparseExchange:
     """
-    Send remote row slices and whole chunks through a sparse all-to-all.
+    Send row slices and whole chunks through a sparse all-to-all.
 
     Each destination must list the sender as a source. Callers must derive
-    both peer sets from the same collective plan.
+    both peer sets from the same collective plan. Peer lists must be unique.
+    The current rank may appear in both peer sets, or neither. Chunks from
+    each source are extracted in insertion order after finishing the exchange.
     """
 
     def __init__(
@@ -52,10 +56,12 @@ class SparseExchange:
         *,
         sources: Sequence[int],
         destinations: Sequence[int],
+        reservation_context: ReservationContext | None,
     ) -> None:
         sources = tuple(sources)
         destinations = tuple(destinations)
         self.context = context
+        self.reservation_context = reservation_context
         self.destinations = frozenset(destinations)
         self._pending_sources = set(sources)
         self._exchange = (
@@ -65,6 +71,7 @@ class SparseExchange:
                 collective_id,
                 srcs=sources,
                 dsts=destinations,
+                reservation_context=reservation_context,
             )
             if sources or destinations
             else None
@@ -92,15 +99,15 @@ class SparseExchange:
 
     async def insert_slices(
         self,
-        chunk: TableChunk,
+        chunk: AvailableTableChunk,
         routes: Sequence[SliceRoute],
     ) -> None:
-        """Insert remote row slices without consuming an available chunk."""
+        """Insert row slices without consuming an available chunk."""
         if self._finish_task is not None or self._finished or self._closed:
             raise RuntimeError("Cannot insert after finishing a sparse exchange")
         if not routes:
             return
-        if not chunk.is_available():
+        if not TableChunk.is_available(chunk):
             raise ValueError("insert_slices requires an available TableChunk")
 
         nrows = chunk.shape[0]
@@ -135,7 +142,7 @@ class SparseExchange:
             )
 
     async def insert_chunk(self, destination: int, chunk: TableChunk) -> None:
-        """Consume and send one whole chunk to a remote rank."""
+        """Consume and send one whole chunk to a rank, which may be local."""
         if self._finish_task is not None or self._finished or self._closed:
             raise RuntimeError("Cannot insert after finishing a sparse exchange")
         if destination not in self.destinations:
@@ -152,9 +159,15 @@ class SparseExchange:
                 chunk,
                 reserve_extra=pack_cost,
                 net_memory_delta=0,
+                reservation_context=self.reservation_context,
             )
         else:
-            reservation = await reserve_memory(self.context, size=0, net_memory_delta=0)
+            reservation = await reserve_memory(
+                self.context,
+                size=0,
+                net_memory_delta=0,
+                reservation_context=self.reservation_context,
+            )
         self._exchange.insert(destination, chunk.into_packed_data(reservation))
 
     def start_finish(self) -> None:
@@ -162,9 +175,7 @@ class SparseExchange:
         if self._closed:
             raise RuntimeError("Sparse exchange is closed")
         if self._finish_task is None and self._exchange is not None:
-            self._finish_task = asyncio.create_task(
-                self._exchange.insert_finished(self.context)
-            )
+            self._finish_task = asyncio.create_task(self._exchange.insert_finished())
 
     async def finish(self) -> None:
         """Finish insertion before extraction, even under cancellation."""
@@ -174,8 +185,6 @@ class SparseExchange:
         cancelled = False
         if self._exchange is not None:
             assert self._finish_task is not None
-            # The detached C++ task borrows the exchange pointer. Keep it alive
-            # through cancellation until the task has actually completed.
             while not self._finish_task.done():
                 try:
                     await asyncio.shield(self._finish_task)
@@ -211,12 +220,21 @@ class SparseExchange:
         return result
 
     async def aclose(self) -> None:
-        """Finish insertion and release all unconsumed remote payloads."""
+        """Finish insertion and release all unconsumed payloads."""
         if self._closed:
             return
         try:
             await self.finish()
+        except BaseException:
+            exchange, self._exchange = self._exchange, None
+            if exchange is not None:
+                with suppress(BaseException):
+                    await exchange.aclose()
+            raise
+        else:
+            exchange, self._exchange = self._exchange, None
+            if exchange is not None:
+                await exchange.aclose()
         finally:
             self._closed = True
-            self._exchange = None
             self._pending_sources.clear()

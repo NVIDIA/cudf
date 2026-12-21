@@ -114,7 +114,8 @@ int64_t find_next_split(int64_t cur_pos,
 std::pair<cuda::device_buffer<cumulative_page_info>, cuda::device_buffer<int32_t>>
 adjust_cumulative_sizes(device_span<cumulative_page_info const> c_info,
                         device_span<PageInfo const> pages,
-                        cuda::stream_ref stream);
+                        cuda::stream_ref stream,
+                        cudf::memory_resources mr);
 
 /**
  * @brief Computes the next subpass within the current pass
@@ -136,6 +137,7 @@ adjust_cumulative_sizes(device_span<cumulative_page_info const> c_info,
  * @param is_first_subpass Boolean indicating if this is the first subpass
  * @param has_offset_index Boolean indicating if offset indexes are available
  * @param stream The stream to execute cuda operations on
+ * @param mr Memory resources used to allocate the returned buffer and temporary device memory
  * @returns A tuple containing a vector of page_span structs indicating the page indices to include
  * for each column to be processed, the total number of pages over all columns, and the total
  * expected memory usage (including scratch space)
@@ -151,7 +153,8 @@ std::tuple<cuda::device_buffer<page_span>, size_t, size_t> compute_next_subpass(
   size_t num_columns,
   bool is_first_subpass,
   bool has_offset_index,
-  cuda::stream_ref stream);
+  cuda::stream_ref stream,
+  cudf::memory_resources mr);
 
 /**
  * @brief Computes the page splits for a given set of pages based on row count and size limit
@@ -166,6 +169,7 @@ std::tuple<cuda::device_buffer<page_span>, size_t, size_t> compute_next_subpass(
  * @param num_rows The total number of rows to consider for splitting
  * @param size_limit The size limit in bytes for each split
  * @param stream The stream to execute cuda operations on
+ * @param mr Memory resources used to allocate temporary device memory
  * @returns A vector of row_range structs indicating the start and end rows for each split
  */
 std::vector<row_range> compute_page_splits_by_row(device_span<cumulative_page_info const> c_info,
@@ -173,7 +177,8 @@ std::vector<row_range> compute_page_splits_by_row(device_span<cumulative_page_in
                                                   size_t skip_rows,
                                                   size_t num_rows,
                                                   size_t size_limit,
-                                                  cuda::stream_ref stream);
+                                                  cuda::stream_ref stream,
+                                                  cudf::memory_resources mr);
 
 /**
  * @brief Decompresses a mix of dictionary and non-dictionary pages from a set of column chunks
@@ -215,11 +220,13 @@ decompress_page_data(host_span<ColumnChunkDesc const> chunks,
  * @param chunks Chunk data
  * @param expected_row_count Expected row count, if applicable
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used to allocate temporary device memory
  */
 void detect_malformed_pages(device_span<PageInfo const> pages,
                             device_span<ColumnChunkDesc const> chunks,
                             std::optional<size_t> expected_row_count,
-                            cuda::stream_ref stream);
+                            cuda::stream_ref stream,
+                            cudf::memory_resources mr);
 
 /**
  * @brief Computes the per-page scratch space required for decompression.
@@ -227,7 +234,8 @@ void detect_malformed_pages(device_span<PageInfo const> pages,
 cuda::device_buffer<size_t> compute_decompression_scratch_sizes(
   device_span<ColumnChunkDesc const> chunks,
   device_span<PageInfo const> pages,
-  cuda::stream_ref stream);
+  cuda::stream_ref stream,
+  cudf::memory_resources mr);
 
 /**
  * @brief Computes the buffer sizes required for string offsets, summed per column.
@@ -325,7 +333,8 @@ CUDF_HOST_DEVICE inline void compute_page_level_decode_sizes(PageType const& pag
  */
 void include_scratch_size(device_span<size_t const> pages,
                           device_span<cumulative_page_info> c_info,
-                          cuda::stream_ref stream);
+                          cuda::stream_ref stream,
+                          cudf::memory_resources mr);
 
 /**
  * @brief Struct to store split information
@@ -831,6 +840,10 @@ CUDF_HOST_DEVICE [[nodiscard]] inline size_t precompute_page_num_values_in_range
   // if we are totally outside the range of the input, do nothing
   if ((page_start_row >= pass_end_row) || (page_end_row <= skip_rows)) { return 0; }
 
+  // Fixed-width FLBA pages are validated against their whole-page non-null count during
+  // decode, which requires every definition level, including values past the read range.
+  if (is_flba_fixed_width_page(page, chunk)) { return page.num_input_values; }
+
   // For non-list pages: only process values within the pass range
   // If skipping rows, still need to process the first rows to (e.g.) count skipped nulls.
   size_t const pass_rows_from_page = pass_end_row - page_start_row;
@@ -883,25 +896,44 @@ CUDF_HOST_DEVICE inline void compute_page_level_decode_sizes(PageInfo const& pag
                                                                        ColumnChunkDesc const& chunk)
 {
   // The encodings with an nz map consumer.
-  bool const has_consumer =
-    BitAnd(page.kernel_mask,
-           BitOr(decode_kernel_mask::DELTA_BINARY, decode_kernel_mask::DELTA_LENGTH_BA)) != 0;
+  bool const has_consumer = BitAnd(page.kernel_mask,
+                                   BitOr(decode_kernel_mask::DELTA_BINARY,
+                                         decode_kernel_mask::DELTA_LENGTH_BA,
+                                         decode_kernel_mask::DELTA_BYTE_ARRAY)) != 0;
   if (!has_consumer) { return nz_map_kind::NONE; }
 
-  // Only flat (depth-1, non-repeated) columns have a consumer today. Lists and structs of delta
-  // leaves keep decoding their own levels.
-  bool const is_flat = chunk.max_level[level_type::REPETITION] == 0 && chunk.max_nesting_depth <= 1;
-  return is_flat ? nz_map_kind::DELTA_FLAT : nz_map_kind::NONE;
+  // A non-repeated column, flat or a leaf of structs, has one value per row, so a value's position
+  // in the page is its output row. Lists, and structs inside them, keep decoding their own levels.
+  if (chunk.max_level[level_type::REPETITION] != 0) { return nz_map_kind::NONE; }
+  return chunk.max_nesting_depth <= 1 ? nz_map_kind::DELTA_FLAT : nz_map_kind::DELTA_STRUCT;
 }
 
 /**
- * @brief Computes the size of the valid-rank map for a page with a flat nz map.
+ * @brief Computes the size of the per-depth null counts of a page with a struct nz map.
+ *
+ * One `int32_t` per nesting depth. A required column has no nulls at any depth and gets none.
+ *
+ * @param kind The page's nz map kind, from `classify_nz_map_kind`
+ * @param chunk Column chunk the page belongs to
+ * @return Size of the page's per-depth null counts in bytes
+ */
+[[nodiscard]] CUDF_HOST_DEVICE inline size_t compute_page_level_null_counts_size(
+  nz_map_kind kind, ColumnChunkDesc const& chunk)
+{
+  if (kind != nz_map_kind::DELTA_STRUCT || chunk.max_level[level_type::DEFINITION] == 0) {
+    return 0;
+  }
+  return static_cast<size_t>(chunk.max_nesting_depth) * sizeof(int32_t);
+}
+
+/**
+ * @brief Computes the size of the valid-rank map for a page with an nz map.
  *
  * One `uint32_t` per value the producer can index: the page's values in the pass's row range, the
  * same count its definition levels are decoded for. A required page gets none, since its map is
  * the identity and the consumer computes it from the rank.
  *
- * @param page Page with a flat nz map
+ * @param page Page with an nz map
  * @param chunk Column chunk the page belongs to
  * @param skip_rows Starting row for the pass
  * @param num_rows Number of rows to read in the pass

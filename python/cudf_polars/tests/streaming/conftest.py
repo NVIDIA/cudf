@@ -4,10 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import os
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from cudf_streaming.table_chunk import TableChunk
+
+from cudf_polars.containers import DataFrame
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.engine.spmd import SPMDEngine
 from cudf_polars.streaming.benchmarks.pdsds import PDSDSPolarsQueries
@@ -17,10 +21,31 @@ from cudf_polars.streaming.benchmarks.utils import (
     RunOptions,
     ValidationMethod,
     _add_dataset_args,
+    duckdb_query_connection,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+    from duckdb import DuckDBPyConnection
+
+    from cudf_polars.streaming.benchmarks.utils import RunConfig
+
+
+@pytest.fixture
+def make_table_chunk(spmd_engine):
+    context = spmd_engine.context
+
+    def make(frame):
+        stream = context.br().stream_pool.get_stream()
+        df = DataFrame.from_polars(frame, stream)
+        chunk = TableChunk.from_pylibcudf_table(
+            df.table, stream, exclusive_view=True, br=context.br()
+        )
+        del df
+        return chunk
+
+    return make
 
 
 class PytestGroupAdapter:
@@ -77,6 +102,16 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     )
 
 
+@pytest.fixture
+def clean_rapidsmpf_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    """Remove ``RAPIDSMPF_*`` variables and the unknown-variable policy."""
+    for key in list(os.environ):
+        if key.startswith("RAPIDSMPF_"):
+            monkeypatch.delenv(key)
+    monkeypatch.delenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", raising=False)
+    return monkeypatch
+
+
 @pytest.fixture(scope="session")
 def tpc_streaming_options(request: pytest.FixtureRequest) -> StreamingOptions:
     ref = argparse.ArgumentParser()
@@ -111,6 +146,20 @@ def tpc_validation_method(tpc_run_options: RunOptions) -> ValidationMethod:
         },
         expected_location=None,
     )
+
+
+@pytest.fixture(scope="module")
+def tpc_duckdb_connection(
+    tpc_run_config: RunConfig,
+) -> Generator[DuckDBPyConnection, None, None]:
+    # Each benchmark module reads the same dataset across queries.
+    with duckdb_query_connection(
+        tpc_run_config.dataset_path,
+        suffix=tpc_run_config.suffix,
+        query_set=tpc_run_config.query_set,
+        run_config=tpc_run_config,
+    ) as connection:
+        yield connection
 
 
 @pytest.fixture(scope="session")

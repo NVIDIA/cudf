@@ -11,6 +11,7 @@
 #include <cudf/ast/expressions.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_schema.hpp>
+#include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/span.hpp>
 
@@ -20,6 +21,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -131,12 +133,11 @@ template <operator_transform mode>
  */
 class names_from_expression : public ast::detail::expression_transformer {
  public:
-  names_from_expression() = default;
-
   names_from_expression(std::optional<std::reference_wrapper<ast::expression const>> expr,
                         std::vector<std::string> const& skip_names,
                         cudf::io::parquet_reader_options const& options,
-                        std::vector<SchemaElement> const& schema_tree);
+                        std::vector<SchemaElement> const& schema_tree,
+                        column_path_resolver const& resolver);
 
   /**
    * @copydoc ast::detail::expression_transformer::visit(ast::literal const& )
@@ -169,7 +170,8 @@ class names_from_expression : public ast::detail::expression_transformer {
  private:
   std::unordered_map<cudf::size_type, std::string> _column_indices_to_names;
   std::unordered_set<std::string> _column_names;
-  column_path_set _skip_names;
+  std::unordered_set<std::string> _skip_names;
+  column_path_resolver const& _resolver;
 };
 
 /**
@@ -182,7 +184,7 @@ class parquet_filter_normalizer : public ast::detail::expression_transformer {
 
   parquet_filter_normalizer(std::optional<std::reference_wrapper<ast::expression const>> expr,
                             table_metadata const& metadata,
-                            bool case_sensitive_names);
+                            column_path_resolver const& resolver);
 
   /**
    * @copydoc ast::detail::expression_transformer::visit(ast::literal const& )
@@ -243,7 +245,9 @@ class parquet_filter_normalizer : public ast::detail::expression_transformer {
   [[nodiscard]] std::reference_wrapper<ast::expression const> negate(
     ast::expression const& operand);
 
-  column_path_map<size_type> _column_name_to_index;
+  std::unordered_map<std::string, size_type> _column_name_to_index;
+  // Resolves the column names in the expression while it is being converted
+  column_path_resolver const* _resolver = nullptr;
   std::optional<std::reference_wrapper<ast::expression const>> _converted_expr;
   // Using std::list or std::deque to avoid reference invalidation
   std::list<ast::column_reference> _col_ref;
@@ -251,13 +255,25 @@ class parquet_filter_normalizer : public ast::detail::expression_transformer {
 };
 
 /**
- * @brief Offsets every column referencein an expression by the specified value
+ * @brief Converts a normalized Parquet filter expression into one evaluated on the decoded rows
  *
+ * Offsets every column reference by `offset` to account for the prepended columns, and replaces
+ * `IS_NULL` on the `k`-th distinct nested column with a reference to column `num_columns + k`,
+ * where `num_columns` is the number of input columns. The caller must append `is_null` of each
+ * input column whose index `get_converted_expr()` returns, in order, to the input columns.
  */
-class offset_column_references : public ast::detail::expression_transformer {
+class row_filter_expression_converter : public ast::detail::expression_transformer {
  public:
-  offset_column_references(std::optional<std::reference_wrapper<ast::expression const>> expr,
-                           size_type offset);
+  /**
+   * @brief Constructs and converts the filter expression
+   *
+   * @param expr Normalized filter expression
+   * @param offset Number of prepended columns in the input table
+   * @param col_types Types of all input columns, including the prepended ones
+   */
+  row_filter_expression_converter(ast::expression const& expr,
+                                  size_type offset,
+                                  std::span<data_type const> col_types);
 
   /**
    * @copydoc ast::detail::expression_transformer::visit(ast::literal const& )
@@ -281,17 +297,21 @@ class offset_column_references : public ast::detail::expression_transformer {
     ast::column_name_reference const& expr) override;
 
   /**
-   * @brief Returns the converted AST expression
+   * @brief Moves out the converted expression along with the input columns that need a null check
    *
-   * @return Converted expression, if an input expression was provided
+   * @return Tuple of the AST tree owning the converted expression's nodes, the converted
+   * expression, and the indices of the input columns whose `is_null` must be appended, in order
    */
-  [[nodiscard]] std::optional<std::reference_wrapper<ast::expression const>> get_converted_expr()
-    const;
+  [[nodiscard]] std::
+    tuple<ast::tree, std::reference_wrapper<ast::expression const>, std::vector<size_type>>
+    get_converted_expr() &&;
 
  private:
+  size_type _offset;
+  std::span<data_type const> _col_types;
   ast::tree _tree;
-  std::optional<std::reference_wrapper<ast::expression const>> _converted_expr;
-  size_type _offset{0};
+  std::reference_wrapper<ast::expression const> _converted_expr;
+  std::vector<size_type> _null_check_cols;
 };
 
 /**
@@ -484,17 +504,18 @@ class equality_literals_collector : public parquet_expression_simplifier {
 };
 
 /**
- * @brief Maps indices of (all or selected) columns to their names
+ * @brief Maps indices of (all or selected) columns to their names in the schema
  *
  * @param options Parquet reader options
  * @param schema_tree Parquet schema tree
+ * @param resolver Resolves the selected column names to the column paths in the schema
  *
  * @return Map of column indices to their names
  */
 [[nodiscard]] std::unordered_map<cudf::size_type, std::string> map_column_indices_to_names(
   cudf::io::parquet_reader_options const& options,
   std::span<SchemaElement const> schema_tree,
-  bool case_sensitive_names);
+  column_path_resolver const& resolver);
 
 /**
  * @brief Get the column names in expression object
@@ -503,13 +524,15 @@ class equality_literals_collector : public parquet_expression_simplifier {
  * @param skip_names The names of column names to skip in returned column names
  * @param options Reader options
  * @param schema_tree The schema tree describing the file structure
+ * @param resolver Resolves the column names to the column paths in the schema
  * @return The column names present in expression object except the skip_names
  */
 [[nodiscard]] std::vector<std::string> get_column_names_in_expression(
   std::optional<std::reference_wrapper<ast::expression const>> expr,
   std::vector<std::string> const& skip_names,
   cudf::io::parquet_reader_options const& options,
-  std::vector<SchemaElement> const& schema_tree);
+  std::vector<SchemaElement> const& schema_tree,
+  column_path_resolver const& resolver);
 
 /**
  * @brief Filter table using the provided (StatsAST or BloomfilterAST) expression and

@@ -14,11 +14,13 @@
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/managed_memory_resource.hpp>
+#include <rmm/mr/per_device_resource.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 
 #include <cuda/memory_resource>
 
+#include <set>
 #include <string>
 
 namespace cudf {
@@ -53,8 +55,7 @@ struct nvbench_base_fixture {
     return rmm::mr::pool_memory_resource{make_managed(), rmm::percent_of_free_device_memory(50)};
   }
 
-  inline cuda::mr::any_resource<cuda::mr::device_accessible> create_memory_resource(
-    std::string const& mode)
+  inline cuda::mr::any_device_resource create_memory_resource(std::string const& mode)
   {
     if (mode == "cuda") return make_cuda();
     if (mode == "pool") return make_pool();
@@ -66,14 +67,14 @@ struct nvbench_base_fixture {
               "\nExpecting: cuda, pool, async, arena, managed, or managed_pool");
   }
 
-  inline rmm::host_device_async_resource_ref make_cuio_host_pinned()
+  inline cuda::mr::host_device_resource_ref make_cuio_host_pinned()
   {
     static std::shared_ptr<rmm::mr::pinned_host_memory_resource> mr =
       std::make_shared<rmm::mr::pinned_host_memory_resource>();
     return *mr;
   }
 
-  inline rmm::host_device_async_resource_ref create_cuio_host_memory_resource(
+  inline cuda::mr::host_device_resource_ref create_cuio_host_memory_resource(
     std::string const& mode)
   {
     if (mode == "pinned") return make_cuio_host_pinned();
@@ -96,22 +97,38 @@ struct nvbench_base_fixture {
       }
     }
 
-    mr = create_memory_resource(rmm_mode);
-    cudf::set_current_device_resource(mr);
     std::cout << "RMM memory resource = " << rmm_mode << "\n";
 
     cudf::set_pinned_memory_resource(create_cuio_host_memory_resource(cuio_host_mode));
     std::cout << "CUIO host memory resource = " << cuio_host_mode << "\n";
   }
 
+  /**
+   * @brief Install the memory resource on each device the benchmarks will run on (`-d`)
+   *
+   * @param devices Device ids the benchmarks will run on
+   */
+  void set_device_resources(std::set<int> const& devices)
+  {
+    for (auto device : devices) {
+      rmm::cuda_set_device_raii dev{rmm::cuda_device_id{device}};
+      rmm::mr::set_per_device_resource(rmm::cuda_device_id{device},
+                                       create_memory_resource(rmm_mode));
+    }
+    device_ids = devices;
+  }
+
   ~nvbench_base_fixture()
   {
-    // Ensure the the pool is freed before the CUDA context is destroyed
-    rmm::mr::reset_current_device_resource();
+    // Ensure the pools are freed before the CUDA contexts are destroyed
+    for (auto device : device_ids) {
+      rmm::cuda_set_device_raii dev{rmm::cuda_device_id{device}};
+      rmm::mr::reset_per_device_resource(rmm::cuda_device_id{device});
+    }
     cudf::set_pinned_memory_resource(this->make_cuio_host_pinned());
   }
 
-  cuda::mr::any_resource<cuda::mr::device_accessible> mr;
+  std::set<int> device_ids;
   std::string rmm_mode{"async"};
 
   std::string cuio_host_mode{"pinned_pool"};

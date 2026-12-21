@@ -31,6 +31,7 @@
 #include <cuda/stream>
 
 #include <memory>
+#include <stdexcept>
 #include <utility>
 
 namespace cudf {
@@ -129,7 +130,7 @@ struct empty_column_constructor {
         dynamic_cast<cudf::detail::host_udf_aggregation const&>(agg).udf_ptr;
       auto const udf_ptr = dynamic_cast<groupby_host_udf const*>(udf_base_ptr.get());
       CUDF_EXPECTS(udf_ptr != nullptr, "Invalid HOST_UDF instance for groupby aggregation.");
-      return udf_ptr->get_empty_output(stream, mr.get_output_mr());
+      return udf_ptr->get_empty_output(stream, mr);
     }
 
     return make_empty_column(target_type(values.type(), k));
@@ -194,6 +195,9 @@ void verify_valid_requests(std::span<RequestType const> requests)
           "SUM_OVERFLOW aggregation only supports signed integer types and decimal types. "
           "Unsigned integers, bool, dictionary columns, and other types are not supported.");
       }
+      CUDF_EXPECTS(cudf::detail::get_nan_semantics(*agg) != nan_semantics::TOTALLY_ORDERED,
+                   "Groupby does not yet support nan_semantics::TOTALLY_ORDERED.",
+                   std::invalid_argument);
     }
   }
 }
@@ -213,9 +217,7 @@ std::pair<std::unique_ptr<table>, std::vector<aggregation_result>> groupby::aggr
 
   verify_valid_requests(requests);
 
-  if (_keys.num_rows() == 0) {
-    return {empty_like(_keys), empty_results(requests, stream, mr.get_output_mr())};
-  }
+  if (_keys.num_rows() == 0) { return {empty_like(_keys), empty_results(requests, stream, mr)}; }
 
   return detail::hash::groupby(requests, helper(), stream, mr);
 }
@@ -234,7 +236,7 @@ std::pair<std::unique_ptr<table>, std::vector<aggregation_result>> groupby::scan
   verify_valid_requests(requests);
 
   if (_keys.num_rows() == 0) {
-    return std::pair(empty_like(_keys), empty_results(requests, stream, mr.get_output_mr()));
+    return std::pair(empty_like(_keys), empty_results(requests, stream, mr));
   }
 
   return scan_grouped(requests, stream, mr);
@@ -343,7 +345,7 @@ std::pair<std::unique_ptr<table>, std::unique_ptr<table>> groupby::shift(
                      offsets[i],
                      fill_values[i].get(),
                      stream,
-                     mr.get_output_mr());
+                     mr);
                  });
 
   return std::pair(helper().grouped_keys(stream, mr),

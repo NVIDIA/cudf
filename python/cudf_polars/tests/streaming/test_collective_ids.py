@@ -6,26 +6,35 @@ from __future__ import annotations
 import threading
 import uuid
 from contextlib import ExitStack
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-import polars as pl
+import pylibcudf as plc
 
 import cudf_polars.engine.core
-from cudf_polars.dsl.ir import Union
-from cudf_polars.dsl.translate import Translator
-from cudf_polars.dsl.traversal import traversal
+from cudf_polars.dsl.ir import (
+    IR,
+    Distinct,
+    Empty,
+    GroupBy,
+    Join,
+    Projection,
+    Sort,
+    Union,
+)
 from cudf_polars.streaming.actor_graph.collectives import (
     ReserveOpIDs,
     collective_id_scope,
     reserve_op_id,
 )
+from cudf_polars.streaming.actor_graph.dispatch import generate_ir_sub_network
+from cudf_polars.streaming.over import Over
 
 
 def _sort_ir():
-    q = pl.LazyFrame({"a": [3, 1, 2]}).sort("a")
-    return Translator(q._ldf.visit(), pl.GPUEngine()).translate_ir()
+    return Sort({}, (), (), (), stable=False, zlice=None, df=Empty({}))
 
 
 def _reserved_ids(ir) -> list[int]:
@@ -113,17 +122,69 @@ def test_evaluate_on_rank_uses_fresh_scope(monkeypatch) -> None:
         cudf_polars.engine.core, "_evaluate_on_rank", fake_evaluate_on_rank
     )
     unused: Any = None
+    config_options: Any = SimpleNamespace(executor=SimpleNamespace(quent_context=None))
     with reserve_op_id():
         cudf_polars.engine.core.evaluate_on_rank(
-            unused, unused, unused, unused, unused, query_id=uuid.uuid4()
+            unused, unused, unused, unused, config_options, query_id=uuid.uuid4()
         )
     assert seen == [expected]
 
 
 @pytest.mark.parametrize("nchildren", [2, 3])
 def test_union_reserves_one_id_per_child(nchildren) -> None:
-    q = pl.concat([pl.LazyFrame({"a": [i]}) for i in range(nchildren)])
-    ir = Translator(q._ldf.visit(), pl.GPUEngine()).translate_ir()
-    (union,) = (node for node in traversal([ir]) if isinstance(node, Union))
+    ir = union = Union({}, None, True, *(Empty({}) for _ in range(nchildren)))  # noqa: FBT003
     with collective_id_scope(), ReserveOpIDs(ir) as collective_id_map:
         assert len(collective_id_map[union]) == nchildren
+
+
+@pytest.mark.parametrize(
+    "kind,expected",
+    [
+        ("default", 0),
+        ("join", 3),
+        ("sort", 3),
+        ("groupby", 2),
+        ("distinct", 2),
+        ("scalar-over", 1),
+        ("non-scalar-over", 2),
+    ],
+)
+def test_required_collective_id_slots(kind, expected) -> None:
+    # Reservation only needs the IR structure; no device or execution config.
+    child = Empty({})
+    ir: IR
+    if kind == "default":
+        # Bounded fanout assumes default unary actors have no cross-rank
+        # dependencies. Revisit that assumption if they need collective IDs.
+        ir = Projection({}, child)
+        default_handler = generate_ir_sub_network.dispatch(IR)
+        assert generate_ir_sub_network.dispatch(type(ir)) is default_handler
+    elif kind == "join":
+        ir = Join(
+            {},
+            (),
+            (),
+            ("Inner", False, None, "_right", False, "none"),
+            None,
+            child,
+            child,
+        )
+    elif kind == "sort":
+        ir = Sort({}, (), (), (), stable=False, zlice=None, df=child)
+    elif kind == "groupby":
+        ir = GroupBy({}, (), (), maintain_order=False, zlice=None, df=child)
+    elif kind == "distinct":
+        ir = Distinct(
+            {},
+            plc.stream_compaction.DuplicateKeepOption.KEEP_ANY,
+            None,
+            None,
+            stable=False,
+            df=child,
+        )
+    else:
+        ir = Over({}, (0,), kind == "scalar-over", (), child)
+    with collective_id_scope(), ReserveOpIDs(ir) as collective_id_map:
+        assert len(collective_id_map.get(ir, ())) == expected
+        ids = [i for slots in collective_id_map.values() for i in slots]
+        assert len(ids) == len(set(ids))

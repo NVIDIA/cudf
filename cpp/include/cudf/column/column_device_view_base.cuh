@@ -429,6 +429,16 @@ class alignas(16) column_device_view_core : public detail::column_device_view_ba
   column_device_view_core& operator=(column_device_view_core&&) = default;
 
   /**
+   * @brief Stores an opaque user data pointer.
+   *
+   * @param data Opaque user data pointer
+   */
+  CUDF_HOST_DEVICE explicit column_device_view_core(user_data data) noexcept
+    : column_device_view_base(data_type{}, 0, data.data, 0, nullptr, 0, nullptr, 0)
+  {
+  }
+
+  /**
    * @brief Creates an instance of this class using the specified host memory
    * pointer (h_ptr) to store child objects and the device memory pointer
    * (d_ptr) as a base for any child object pointers.
@@ -560,6 +570,7 @@ class alignas(16) column_device_view_core : public detail::column_device_view_ba
    */
   template <cudf::concepts::dictionary_element T>
   [[nodiscard]] __device__ auto element(size_type element_index) const noexcept
+    -> cuda::std::decay_t<typename T::key_type>
   {
     auto const& indices = child(dictionary_indices_column_index);
     auto const& keys    = child(dictionary_keys_column_index);
@@ -578,8 +589,23 @@ class alignas(16) column_device_view_core : public detail::column_device_view_ba
    */
   template <cudf::concepts::repr_element T>
   [[nodiscard]] __device__ auto element(size_type element_index) const noexcept
+    -> cuda::std::decay_t<typename T::value_type const>
   {
     return static_cast<typename T::value_type const*>(_data)[_offset + element_index];
+  }
+
+  /**
+   * @brief Returns the raw user-data pointer, independently of the row.
+   *
+   * @tparam T User-data type tag
+   * @param element_index Unused row index
+   * @return Raw user-data pointer
+   */
+  template <cudf::concepts::user_data T>
+  [[nodiscard]] __device__ voidptr_t
+  element([[maybe_unused]] size_type element_index) const noexcept
+  {
+    return const_cast<void*>(_data);
   }
 
   /**
@@ -592,10 +618,25 @@ class alignas(16) column_device_view_core : public detail::column_device_view_ba
    */
   template <typename T>
   [[nodiscard]] __device__ auto nullable_element(size_type element_index) const noexcept
+    -> cuda::std::optional<cuda::std::remove_cvref_t<decltype(element<T>(element_index))>>
   {
     using value_type = cuda::std::remove_cvref_t<decltype(element<T>(element_index))>;
     if (is_null(element_index)) { return cuda::std::optional<value_type>{}; }
     return cuda::std::optional<value_type>{element<T>(element_index)};
+  }
+
+  /**
+   * @brief Returns the raw user-data pointer, independently of the row.
+   *
+   * @tparam T User-data type tag
+   * @param element_index Unused row index
+   * @return Raw user-data pointer
+   */
+  template <cudf::concepts::user_data T>
+  [[nodiscard]] __device__ voidptr_t
+  nullable_element([[maybe_unused]] size_type element_index) const noexcept
+  {
+    return element<T>(element_index);
   }
 
   /**
@@ -817,6 +858,7 @@ class alignas(16) mutable_column_device_view_core : public detail::column_device
    */
   template <cudf::concepts::repr_element T>
   [[nodiscard]] __device__ auto element(size_type element_index) const noexcept
+    -> cuda::std::decay_t<typename T::value_type>
   {
     return static_cast<typename T::value_type*>(const_cast<void*>(_data))[_offset + element_index];
   }
@@ -831,6 +873,7 @@ class alignas(16) mutable_column_device_view_core : public detail::column_device
    */
   template <typename T>
   [[nodiscard]] __device__ auto nullable_element(size_type element_index) const noexcept
+    -> cuda::std::optional<cuda::std::remove_cvref_t<decltype(element<T>(element_index))>>
   {
     using value_type = cuda::std::remove_cvref_t<decltype(element<T>(element_index))>;
     if (is_null(element_index)) { return cuda::std::optional<value_type>{}; }

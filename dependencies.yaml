@@ -45,12 +45,11 @@ files:
       - run_common
       - run_cudf
       - run_cudf_polars
-      - run_pylibcudf
       - run_dask_cudf
-      - run_custreamz
       - test_cpp
       - test_python_common
       - test_python_cudf
+      - test_python_cudf_benchmarks
       - depends_on_pytorch
       - test_python_cudf_common
       - test_python_pylibcudf
@@ -73,6 +72,11 @@ files:
       - depends_on_libcudf
       - test_cpp
       - test_cpp_cudf
+  test_cpp_benchmarks:
+    output: none
+    includes:
+      - cuda_version
+      - test_cpp_benchmarks
   test_python_cudf_pandas:
     output: none
     includes:
@@ -81,7 +85,6 @@ files:
       - test_python_common
       - test_python_cudf_common
       - test_python_cudf
-      - depends_on_pytorch
       - test_python_cudf_pandas
   test_python_cudf:
     output: none
@@ -91,6 +94,7 @@ files:
       - test_python_common
       - test_python_cudf_common
       - test_python_cudf
+      - test_python_cudf_benchmarks
       - depends_on_pytorch
       - test_python_s3
       - numpy_run
@@ -123,7 +127,6 @@ files:
       - py_version
       - test_python_common
       - test_python_cudf_common
-      - test_python_pylibcudf
       - test_python_cudf_polars
       - test_python_s3
       - depends_on_cudf
@@ -132,8 +135,6 @@ files:
       - depends_on_libcudf
       - depends_on_numba_cuda_mlir
       - depends_on_dask_cudf
-      - depends_on_cudf_kafka
-      - depends_on_custreamz
       - depends_on_cudf_polars
       - depends_on_ray
       - depends_on_cudf_streaming
@@ -205,7 +206,6 @@ files:
   docs:
     output: none
     includes:
-      - cuda
       - cuda_version
       - depends_on_cudf
       - depends_on_dask_cuda
@@ -263,7 +263,6 @@ files:
       - test_python_common
       - test_python_cudf_common
       - test_python_cudf
-      - depends_on_pytorch
       - test_python_s3
   py_build_libcudf:
     output: pyproject
@@ -345,7 +344,6 @@ files:
       - depends_on_cuda_bindings
       - depends_on_libcudf
       - depends_on_rmm
-      - run_pylibcudf
   py_run_pylibcudf_numpy:
     output: pyproject
     matrix:
@@ -409,6 +407,8 @@ files:
       table: project.optional-dependencies
       key: cudf-pandas-tests
     includes:
+      - depends_on_cuda_core
+      - test_python_common
       - test_python_cudf_pandas
   py_build_cudf_polars:
     output: pyproject
@@ -481,7 +481,6 @@ files:
       key: test
     includes:
       - cuda_version
-      - depends_on_dask_cuda
       - test_python_common
       - test_python_cudf_polars
   py_tpch_cudf_polars:
@@ -532,84 +531,6 @@ files:
       - test_python_cudf_common
       - test_python_dask_cudf
       - test_python_s3
-  py_build_cudf_kafka:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/cudf_kafka
-    extras:
-      table: build-system
-    includes:
-      - rapids_build_skbuild
-  py_rapids_build_cudf_kafka:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/cudf_kafka
-    extras:
-      table: tool.rapids-build-backend
-      key: requires
-    includes:
-      - build_base
-      - build_python_common
-  py_run_cudf_kafka:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/cudf_kafka
-    extras:
-      table: project
-    includes:
-      - depends_on_cudf
-  py_test_cudf_kafka:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/cudf_kafka
-    extras:
-      table: project.optional-dependencies
-      key: test
-    includes:
-      - test_python_common
-      - test_python_cudf_common
-  py_build_custreamz:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/custreamz
-    extras:
-      table: build-system
-    includes:
-      - rapids_build_setuptools
-  py_run_custreamz:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/custreamz
-    extras:
-      table: project
-    includes:
-      - run_custreamz
-      - depends_on_cudf
-      - depends_on_cudf_kafka
-  py_test_custreamz:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/custreamz
-    extras:
-      table: project.optional-dependencies
-      key: test
-    includes:
-      - test_python_common
-      - test_python_cudf_common
   py_build_libcudf_streaming:
     output: pyproject
     matrix:
@@ -712,8 +633,6 @@ files:
       - py_version
       - test_python_common
       - test_python_cudf_common
-      - test_python_cudf
-      - depends_on_pytorch
       - test_python_narwhals
       - depends_on_cudf
       - depends_on_cudf_polars
@@ -722,13 +641,14 @@ files:
     output: none
     matrix:
       cuda: ["12.9", "13.4"]
+      dependencies: ["oldest", "latest"]
       pandas_compat_version: ["3.0"]
     includes:
       - test_cudf_pandas_compat
   test_cudf_polars_compat:
     output: none
     matrix:
-      polars_compat_version: ["2.0", "2.1"]
+      polars_compat_version: ["2.0", "2.1", "2.2"]
     includes:
       - test_cudf_polars_compat
   test_cudf_polars_quent:
@@ -744,7 +664,7 @@ dependencies:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
         packages:
-          - &cmake_ver cmake>=4.0,<4.5
+          - &cmake_ver cmake>=4.3,<4.5
           - ninja
   build_all:
     common:
@@ -774,15 +694,11 @@ dependencies:
         packages:
           - croaring==4.4.2
           - flatbuffers==24.3.25
-          - librdkafka<2.15.0a0
   build_java:
     common:
       - output_types: conda
         packages:
           - boost
-          # cuda_profiler_api.h is used by the JNI layer (CudaJni.cpp) but is
-          # not pulled in by the base `cuda` dev packages.
-          - cuda-profiler-api
           - make
           - maven
           - openjdk=8.*
@@ -790,8 +706,8 @@ dependencies:
     common:
       - output_types: conda
         packages:
-          # Align nvcomp version with rapids-cmake
-          - libnvcomp-dev==6.0.0.12
+          # Align nvcomp version with get_nvcomp.cmake
+          - libnvcomp-dev==6.1.0.15
     specific:
       - output_types: [requirements, constraints, pyproject]
         matrices:
@@ -802,16 +718,16 @@ dependencies:
               cuda: "12.*"
               use_cuda_wheels: "true"
             packages:
-              - nvidia-libnvcomp-cu12==6.0.0.12
+              - nvidia-libnvcomp-cu12==6.1.0.15
           - matrix:
               cuda: "13.*"
               use_cuda_wheels: "true"
             packages:
-              - nvidia-libnvcomp-cu13==6.0.0.12
+              - nvidia-libnvcomp-cu13==6.1.0.15
           - matrix:
               use_cuda_wheels: "true"
             packages:
-              - nvidia-libnvcomp==6.0.0.12
+              - nvidia-libnvcomp==6.1.0.15
   rapids_build_skbuild:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
@@ -829,12 +745,10 @@ dependencies:
         packages:
           - *rapids_build_backend
           - setuptools>=77.0.0
-          - wheel
   build_python_common:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
         packages:
-
           - cython>=3.2.2,<3.3.0a0
   numpy_run:
     common:
@@ -962,7 +876,6 @@ dependencies:
       - output_types: [conda]
         packages:
           - cuda-cudart-dev
-          - cuda-cupti-dev
           - cuda-profiler-api
           - cuda-nvrtc-dev
           - cuda-nvtx-dev
@@ -1042,7 +955,9 @@ dependencies:
           - numpydoc
           - sphinx>=8.1.0
           - sphinx-copybutton
+          - sphinx-llm>=1.2.0
           - sphinx-remove-toctrees
+          - sphinxcontrib-mermaid
           - pip:
               - nvidia-sphinx-theme
   notebooks:
@@ -1081,11 +996,6 @@ dependencies:
       - output_types: [requirements, pyproject]
         packages:
           - cuda-pathfinder
-  run_pylibcudf:
-    common:
-      - output_types: [conda, requirements, constraints, pyproject]
-        packages:
-          - nvtx>=0.2.1
   depends_on_cuda_bindings:
     specific:
       - output_types: [conda, requirements, constraints, pyproject]
@@ -1144,8 +1054,9 @@ dependencies:
         packages:
           # 'nvidia-ml-py' provides the 'pynvml' module
           - &nvidia_ml_py nvidia-ml-py>=12
+          - nvtx>=0.2.1
           - packaging
-          - polars>=2.0,<2.2
+          - polars>=2.0,<2.3
   run_cudf_polars_dask:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
@@ -1157,17 +1068,6 @@ dependencies:
         packages:
           - *nvidia_ml_py
           - rapids-dask-dependency==27.2.*,>=0.0.0a0
-  run_custreamz:
-    common:
-      - output_types: conda
-        packages:
-          - python-confluent-kafka
-      - output_types: [conda, requirements, constraints, pyproject]
-        packages:
-          - streamz
-      - output_types: [requirements, constraints, pyproject]
-        packages:
-          - confluent-kafka
   test_cpp:
     common:
       - output_types: conda
@@ -1181,9 +1081,13 @@ dependencies:
       - output_types: conda
         packages:
           - libcudf-example==27.2.*,>=0.0.0a0
-          - libcudf_kafka==27.2.*,>=0.0.0a0
           - libcudf-tests==27.2.*,>=0.0.0a0
           - libcudf-streaming-tests==27.2.*,>=0.0.0a0
+  test_cpp_benchmarks:
+    common:
+      - output_types: conda
+        packages:
+          - libcudf-benchmarks==27.2.*,>=0.0.0a0
   test_python_common:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
@@ -1273,6 +1177,8 @@ dependencies:
           - *pandas
       - output_types: conda
         packages:
+          # binutils is needed because it provides 'nm'
+          - binutils
           - python-xxhash
       - output_types: [pyproject, requirements]
         packages:
@@ -1292,15 +1198,11 @@ dependencies:
         packages:
           - cramjam
           - *fastavro
-          - pytest-benchmark
-          - pytest-cases>=3.8.2
           - rapids-cli
           - scipy
           - zstandard
       - output_types: conda
         packages:
-          # binutils is needed because it provides 'nm'
-          - binutils
           - msgpack-python
       - output_types: [pyproject, requirements]
         packages:
@@ -1315,6 +1217,12 @@ dependencies:
               - pyarrow==19.*
           - matrix:
             packages:
+  test_python_cudf_benchmarks:
+    common:
+      - output_types: [conda, requirements]
+        packages:
+          - pytest-benchmark
+          - pytest-cases>=3.8.2
   test_python_cudf_polars:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
@@ -1351,7 +1259,7 @@ dependencies:
           - pyarrow>=19.0.0
           # added lower bound pinning to get pytest-subtests for free
           - pytest>=9
-          - tpchgen-cli>=3.0.0
+          - tpcgen-cli>=4.0.0
   test_cuml:
     common:
       - output_types: conda
@@ -1394,20 +1302,30 @@ dependencies:
     common:
       - output_types: [conda]
         packages:
-          - &numba_cuda_mlir numba-cuda-mlir>=0.3.0
+          - &numba_cuda_mlir numba-cuda-mlir>=0.6.1
     specific:
       - output_types: [requirements, constraints, pyproject]
         matrices:
+          # Keep the pip-installed compiler from shadowing the system toolkit in devcontainers.
+          - matrix:
+              use_cuda_wheels: "false"
+            packages:
+              - *numba_cuda_mlir
           - matrix:
               cuda: "12.*"
               cuda_suffixed: "true"
+              use_cuda_wheels: "true"
             packages:
-              - numba-cuda-mlir[cu12]>=0.3.0
+              - numba-cuda-mlir[cu12]>=0.6.1
           - matrix:
               cuda: "13.*"
               cuda_suffixed: "true"
+              use_cuda_wheels: "true"
             packages:
-              - numba-cuda-mlir[cu13]>=0.3.0
+              - numba-cuda-mlir[cu13]>=0.6.1
+              # The CUDA 13.5 nvcc launcher can shadow the system compiler in downstream builds.
+              # Cap the metapackage rather than nvidia-cuda-nvcc to avoid pip resolver backtracking.
+              - cuda-toolkit<13.5
           # fallback to numba-cuda-mlir with no extra CUDA packages if
           # 'cuda_suffixed' isn't true
           - matrix:
@@ -1477,11 +1395,6 @@ dependencies:
           - matrix:
               cuda_suffixed: "false"
             packages: [*cudf_unsuffixed]
-  depends_on_cudf_kafka:
-    common:
-      - output_types: [conda, pyproject]
-        packages:
-          - cudf_kafka==27.2.*,>=0.0.0a0
   depends_on_cupy:
     common:
       - output_types: conda
@@ -1843,6 +1756,7 @@ dependencies:
           - openpyxl
           # https://github.com/pytest-dev/pytest-rerunfailures/issues/302
           - pytest-rerunfailures!=16.0.0
+          - scipy
   depends_on_dask_cuda:
     common:
       - output_types: conda
@@ -1878,11 +1792,6 @@ dependencies:
       - output_types: conda
         packages:
           - cuml==27.2.*,>=0.0.0a0
-  depends_on_custreamz:
-    common:
-      - output_types: conda
-        packages:
-          - custreamz==27.2.*,>=0.0.0a0
   depends_on_cudf_polars:
     common:
       - output_types: conda
@@ -1900,6 +1809,15 @@ dependencies:
           - narwhals==2.28.0
   test_cudf_pandas_compat:
     specific:
+      # https://github.com/NVIDIA/cudf/pull/25779
+      # Keep the latest-deps resolver from falling back to Numba 0.63.0b1 with NumPy 2.5.
+      - output_types: [requirements, constraints]
+        matrices:
+          - matrix: {dependencies: "latest"}
+            packages:
+              - numba>=0.64.0
+          - matrix:
+            packages:
       - output_types: [requirements, constraints]
         matrices:
           - matrix:
@@ -1921,5 +1839,9 @@ dependencies:
               polars_compat_version: "2.1"
             packages:
               - polars==2.1.*
+          - matrix:
+              polars_compat_version: "2.2"
+            packages:
+              - polars==2.2.*
           - matrix:
             packages:

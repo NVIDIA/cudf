@@ -31,9 +31,7 @@ nvidia-smi
 rapids-print-env
 
 rapids-logger "pytest cudf-polars"
-# Fail fast (-x) rather than trying to continue because failed tests pollute the state.
 ./ci/run_cudf_polars_pytests.sh \
-  -x \
   --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-polars.xml" \
   --numprocesses=4 \
   --dist=worksteal \
@@ -42,4 +40,5 @@ rapids-logger "pytest cudf-polars"
   --cov-fail-under=100 \
   --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-polars-coverage.xml" \
   --cov-report=term-missing:skip-covered \
-  --durations=50 --durations-min=1
+  --durations=50 \
+  --durations-min=1

@@ -70,6 +70,15 @@ enum class io_type : int32_t {
 };
 
 /**
+ * @brief Policy for values that overflow the range of their output type during a read
+ */
+enum class overflow_policy : int32_t {
+  WRAP,      ///< Overflowing values wrap around (two's complement)
+  SATURATE,  ///< Overflowing values are clamped to the minimum or maximum output value
+  THROW      ///< Reading an overflowing value throws
+};
+
+/**
  * @brief Behavior when handling quotations in field data
  */
 enum class quote_style : int32_t {
@@ -358,13 +367,10 @@ struct source_info {
   {
     if constexpr (not std::is_same_v<std::remove_cv_t<T>, std::byte>) {
       _host_buffers.reserve(host_buffers.size());
-      std::transform(host_buffers.begin(),
-                     host_buffers.end(),
-                     std::back_inserter(_host_buffers),
-                     [](auto const s) {
-                       return cudf::host_span<std::byte const>{
-                         reinterpret_cast<std::byte const*>(s.data()), s.size()};
-                     });
+      std::ranges::transform(host_buffers, std::back_inserter(_host_buffers), [](auto const s) {
+        return cudf::host_span<std::byte const>{reinterpret_cast<std::byte const*>(s.data()),
+                                                s.size()};
+      });
     } else {
       _host_buffers.assign(host_buffers.begin(), host_buffers.end());
     }
@@ -608,10 +614,11 @@ class column_in_metadata {
   friend table_input_metadata;
   std::string _name = "";
   std::optional<bool> _nullable;
-  bool _list_column_is_map  = false;
-  bool _use_int96_timestamp = false;
-  bool _output_as_binary    = false;
-  bool _skip_compression    = false;
+  bool _list_column_is_map    = false;
+  bool _struct_column_is_file = false;
+  bool _use_int96_timestamp   = false;
+  bool _output_as_binary      = false;
+  bool _skip_compression      = false;
   std::optional<uint8_t> _decimal_precision;
   std::optional<int32_t> _parquet_field_id;
   std::optional<int32_t> _type_length;
@@ -672,6 +679,22 @@ class column_in_metadata {
   column_in_metadata& set_list_column_as_map() noexcept
   {
     _list_column_is_map = true;
+    return *this;
+  }
+
+  /**
+   * @brief Specify that this struct column should be encoded with the Parquet FILE logical type
+   *
+   * The struct children must be a subset of `uri` (string), `offset` (int64), `size` (int64),
+   * `content_type` (string), `checksum` (string) and `inline` (string or list<uint8>), in any
+   * order. All children are written as nullable and `inline` is written as binary. Writing throws
+   * if the column is not a struct or its children do not meet these requirements.
+   *
+   * @return this for chaining
+   */
+  column_in_metadata& set_struct_column_as_file() noexcept
+  {
+    _struct_column_is_file = true;
     return *this;
   }
 
@@ -820,6 +843,14 @@ class column_in_metadata {
    * @return Boolean indicating whether this column is to be encoded as a map
    */
   [[nodiscard]] bool is_map() const noexcept { return _list_column_is_map; }
+
+  /**
+   * @brief If this is the metadata of a struct column, returns whether it is to be encoded with
+   * the Parquet FILE logical type.
+   *
+   * @return Boolean indicating whether this column is to be encoded as a FILE
+   */
+  [[nodiscard]] bool is_file() const noexcept { return _struct_column_is_file; }
 
   /**
    * @brief Get whether to encode this timestamp column using deprecated int96 physical type

@@ -6,9 +6,9 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
-#include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/offsets_iterator_factory.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/strings/wrap.hpp>
@@ -17,7 +17,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
 #include <cuda/stream>
@@ -92,37 +91,25 @@ std::unique_ptr<column> wrap(strings_column_view const& strings,
   auto strings_count = strings.size();
   if (strings_count == 0) return make_empty_column(type_id::STRING);
 
-  auto strings_column  = column_device_view::create(strings.parent(), stream);
-  auto d_column        = *strings_column;
-  size_type null_count = strings.null_count();
+  auto strings_column = column_device_view::create(strings.parent(), stream, mr.as_temporary());
+  auto d_column       = *strings_column;
 
-  // copy null mask
-  cuda::device_buffer<cudf::bitmask_type> null_mask =
-    cudf::detail::copy_bitmask(strings.parent(), stream, mr);
-
-  // build offsets column
-  auto offsets_column = std::make_unique<column>(strings.offsets(), stream, mr);  // makes a copy
-  auto d_new_offsets =
-    cudf::detail::offsetalator_factory::make_input_iterator(offsets_column->view());
-
-  auto chars_buffer = rmm::device_buffer{strings.chars_begin(stream),
-                                         static_cast<std::size_t>(strings.chars_size(stream)),
-                                         stream,
-                                         mr.get_output_mr()};  // makes a copy
-  auto d_chars      = static_cast<char*>(chars_buffer.data());
+  // The output is a copy of the input with some characters replaced in place.
+  // Copying also normalizes the offsets, chars, and null mask of a sliced input
+  // so that output row idx corresponds to input row idx.
+  auto output        = std::make_unique<column>(strings.parent(), stream, mr);
+  auto d_new_offsets = cudf::detail::offsetalator_factory::make_input_iterator(
+    strings_column_view(output->view()).offsets());
+  auto d_chars = output->mutable_view().head<char>();
 
   device_execute_functor d_execute_fctr{d_column, d_new_offsets, d_chars, width};
 
-  thrust::for_each_n(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
                      cuda::counting_iterator<size_type>{0},
                      strings_count,
                      d_execute_fctr);
 
-  return make_strings_column(strings_count,
-                             std::move(offsets_column),
-                             std::move(chars_buffer),
-                             null_count,
-                             std::move(null_mask));
+  return output;
 }
 
 }  // namespace detail

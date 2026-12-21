@@ -29,10 +29,11 @@
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/bit>
 #include <cuda/std/cmath>
 #include <cuda/std/concepts>
 #include <cuda/std/iterator>
-#include <cuda/std/limits>
+#include <cuda/std/type_traits>
 #include <cuda/stream>
 #include <thrust/copy.h>
 #include <thrust/equal.h>
@@ -388,6 +389,24 @@ class corresponding_rows_unequal {
   DeviceComparator comp;
 };
 
+/**
+ * @brief Number of representable steps between two non-NaN floating-point values.
+ *
+ * Signed zeros are zero steps apart; infinity is one step beyond the largest finite value.
+ */
+template <typename T>
+__device__ auto float_distance(T x, T y)
+{
+  using uint_t = cuda::std::conditional_t<sizeof(T) == sizeof(float), uint32_t, uint64_t>;
+  constexpr uint_t sign_mask = uint_t{1} << (sizeof(T) * 8 - 1);
+  auto const ux              = cuda::std::bit_cast<uint_t>(x);
+  auto const uy              = cuda::std::bit_cast<uint_t>(y);
+
+  if ((ux & sign_mask) == (uy & sign_mask)) { return ux > uy ? ux - uy : uy - ux; }
+  // Clearing the sign bit gives the distance from zero in the IEEE representation.
+  return (ux & ~sign_mask) + (uy & ~sign_mask);
+}
+
 template <typename DeviceComparator>
 class corresponding_rows_not_equivalent {
   column_device_view lhs_row_indices;
@@ -425,17 +444,12 @@ class corresponding_rows_not_equivalent {
         T const x = lhs.element<T>(lhs_index);
         T const y = rhs.element<T>(rhs_index);
 
-        // Must handle inf and nan separately
-        if (cuda::std::isinf(x) || cuda::std::isinf(y)) {
-          return x != y;  // comparison of (inf==inf) returns true
-        } else if (cuda::std::isnan(x) || cuda::std::isnan(y)) {
+        // Must handle nan separately
+        if (cuda::std::isnan(x) || cuda::std::isnan(y)) {
           return cuda::std::isnan(x) !=
                  cuda::std::isnan(y);  // comparison of (nan==nan) returns false
         } else {
-          T const abs_x_minus_y = cuda::std::abs(x - y);
-          return abs_x_minus_y >= cuda::std::numeric_limits<T>::min() &&
-                 abs_x_minus_y >
-                   cuda::std::numeric_limits<T>::epsilon() * cuda::std::abs(x + y) * fp_ulps;
+          return float_distance(x, y) > cuda::std::make_unsigned_t<size_type>(fp_ulps);
         }
       } else {
         // if either is null, then the inequality was checked already
@@ -813,10 +827,13 @@ struct column_comparator {
   }
 };
 
-void check_non_empty_nulls(column_view const& lhs, column_view const& rhs, cuda::stream_ref stream)
+void check_non_empty_nulls(column_view const& lhs,
+                           column_view const& rhs,
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr)
 {
-  auto check_column_nulls = [stream](column_view const& col, char const* col_name) {
-    if (cudf::detail::has_nonempty_nulls(col, stream)) {
+  auto check_column_nulls = [stream, mr](column_view const& col, char const* col_name) {
+    if (cudf::detail::has_nonempty_nulls(col, stream, mr.as_temporary())) {
       throw std::invalid_argument(col_name + std::string(" column has non-empty nulls"));
     }
   };
@@ -837,7 +854,7 @@ bool expect_column_properties_equal(column_view const& lhs,
                                     cuda::stream_ref stream,
                                     cudf::memory_resources mr)
 {
-  check_non_empty_nulls(lhs, rhs, stream);
+  check_non_empty_nulls(lhs, rhs, stream, mr);
   auto lhs_indices = generate_all_row_indices(lhs.size(), stream, mr);
   auto rhs_indices = generate_all_row_indices(rhs.size(), stream, mr);
   return cudf::type_dispatcher(lhs.type(),
@@ -860,7 +877,7 @@ bool expect_column_properties_equivalent(column_view const& lhs,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr)
 {
-  check_non_empty_nulls(lhs, rhs, stream);
+  check_non_empty_nulls(lhs, rhs, stream, mr);
   auto lhs_indices = generate_all_row_indices(lhs.size(), stream, mr);
   auto rhs_indices = generate_all_row_indices(rhs.size(), stream, mr);
   return cudf::type_dispatcher(lhs.type(),
@@ -883,10 +900,7 @@ bool expect_columns_equal(cudf::column_view const& lhs,
                           cuda::stream_ref stream,
                           cudf::memory_resources mr)
 {
-  // TODO: check_non_empty_nulls (via has_nonempty_nulls) still allocates temporaries from the
-  // current device resource. Once it accepts a memory resource, callers can guard comparisons
-  // with fail_on_current_device_resource_use().
-  check_non_empty_nulls(lhs, rhs, stream);
+  check_non_empty_nulls(lhs, rhs, stream, mr);
   auto lhs_indices = generate_all_row_indices(lhs.size(), stream, mr);
   auto rhs_indices = generate_all_row_indices(rhs.size(), stream, mr);
   return cudf::type_dispatcher(lhs.type(),
@@ -903,6 +917,18 @@ bool expect_columns_equal(cudf::column_view const& lhs,
 }
 
 /**
+ * @copydoc cudf::test::detail::expect_columns_equal(cudf::column_view const&, cudf::column_view
+ * const&, cuda::stream_ref, cudf::memory_resources)
+ */
+bool expect_columns_equal(cudf::column_view const& lhs,
+                          cudf::column_view const& rhs,
+                          cuda::stream_ref stream,
+                          cudf::memory_resources mr)
+{
+  return expect_columns_equal(lhs, rhs, debug_output_level::FIRST_ERROR, stream, mr);
+}
+
+/**
  * @copydoc cudf::test::expect_columns_equivalent
  */
 bool expect_columns_equivalent(cudf::column_view const& lhs,
@@ -912,7 +938,7 @@ bool expect_columns_equivalent(cudf::column_view const& lhs,
                                cuda::stream_ref stream,
                                cudf::memory_resources mr)
 {
-  check_non_empty_nulls(lhs, rhs, stream);
+  check_non_empty_nulls(lhs, rhs, stream, mr);
   auto lhs_indices = generate_all_row_indices(lhs.size(), stream, mr);
   auto rhs_indices = generate_all_row_indices(rhs.size(), stream, mr);
   return cudf::type_dispatcher(lhs.type(),

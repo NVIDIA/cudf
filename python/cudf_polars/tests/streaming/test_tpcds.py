@@ -7,11 +7,11 @@ from __future__ import annotations
 
 import contextlib
 import os
+import subprocess
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import duckdb
 import pytest
 
 from cudf_polars.streaming.benchmarks.pdsds import PDSDSPolarsQueries
@@ -24,6 +24,7 @@ from cudf_polars.streaming.benchmarks.utils import (
 from cudf_polars.testing.engine_utils import warns_on_spmd
 
 if TYPE_CHECKING:
+    from duckdb import DuckDBPyConnection
     from pytest_subtests import SubTests
 
     from cudf_polars.engine.spmd import SPMDEngine
@@ -61,20 +62,28 @@ def tpcds_data_dir(
         return path
     scale = request.config.getoption("scale") or 1.0
     data_dir = tmp_path_factory.mktemp("tpcds")
-    with duckdb.connect() as conn:
-        conn.execute("INSTALL tpcds")
-        conn.execute("LOAD tpcds")
-        conn.execute("CALL dsdgen(sf=$1)", [scale])
-        for table in conn.execute("SHOW TABLES").df()["name"]:
-            conn.execute(
-                f"COPY {table} TO $1 (FORMAT PARQUET)",
-                [f"{data_dir}/{table}.parquet"],
-            )
+    try:
+        subprocess.run(
+            [
+                "tpcgen-cli",
+                "tpcds",
+                "parquet",
+                "-s",
+                str(scale),
+                f"--output-dir={data_dir}",
+            ],
+            check=True,
+            timeout=1800,
+        )
+    except FileNotFoundError as e:
+        raise RuntimeError(
+            "tpcgen-cli is not installed. Install it to generate TPC-DS test data."
+        ) from e
     return str(data_dir)
 
 
 @pytest.fixture(scope="session")
-def tpcds_run_config(
+def tpc_run_config(
     request: pytest.FixtureRequest,
     tpcds_data_dir: str,
     tpc_iterations: int,
@@ -98,14 +107,14 @@ def tpcds_run_config(
 
 
 @pytest.fixture(scope="session")
-def tpcds_numeric_type(tpcds_run_config: RunConfig) -> str:
-    numeric_type, _ = check_input_data_type(tpcds_run_config)
+def tpcds_numeric_type(tpc_run_config: RunConfig) -> str:
+    numeric_type, _ = check_input_data_type(tpc_run_config)
     return numeric_type
 
 
 @pytest.fixture(scope="session")
-def tpcds_date_type(tpcds_run_config: RunConfig) -> str:
-    _, date_type = check_input_data_type(tpcds_run_config)
+def tpcds_date_type(tpc_run_config: RunConfig) -> str:
+    _, date_type = check_input_data_type(tpc_run_config)
     return date_type
 
 
@@ -113,11 +122,12 @@ def test_tpcds_query(
     request: pytest.FixtureRequest,
     subtests: SubTests,
     q_id: int,
-    tpcds_run_config: RunConfig,
+    tpc_run_config: RunConfig,
     tpcds_numeric_type: str,
     tpcds_date_type: str,
     tpc_spmd_engine: SPMDEngine,
     tpc_run_options: RunOptions,
+    tpc_duckdb_connection: DuckDBPyConnection,
 ) -> None:
     reason = PDSDSPolarsQueries.EXPECTED_FAILURES_TPCDS.get(q_id)
     if reason is not None:
@@ -133,7 +143,7 @@ def test_tpcds_query(
     else:
         ctx = contextlib.nullcontext()
 
-    query_result = getattr(PDSDSPolarsQueries, f"q{q_id}")(tpcds_run_config)
+    query_result = getattr(PDSDSPolarsQueries, f"q{q_id}")(tpc_run_config)
 
     with ctx:
         if optional_warning is not None:
@@ -144,11 +154,12 @@ def test_tpcds_query(
             q_id=q_id,
             query_result=query_result,
             benchmark=PDSDSPolarsQueries,
-            run_config=tpcds_run_config,
+            run_config=tpc_run_config,
             run_options=tpc_run_options,
             engine=tpc_spmd_engine,
             numeric_type=tpcds_numeric_type,
             date_type=tpcds_date_type,
+            duckdb_connection=tpc_duckdb_connection,
         )
 
     if reason is not None:

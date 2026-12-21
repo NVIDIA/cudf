@@ -33,7 +33,7 @@ std::vector<cudf::io::table_with_metadata> split_byte_range_reading(
   cudf::io::json_reader_options const& creader_opts,
   IndexType chunk_size,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   auto total_source_size = [&sources]() {
     return std::accumulate(sources.begin(), sources.end(), 0ul, [=](size_t sum, auto& source) {
@@ -46,12 +46,14 @@ std::vector<cudf::io::table_with_metadata> split_byte_range_reading(
       cudf::io::json_reader_options const& reader_opts) -> IndexType {
     cuda::device_buffer<char> buffer(
       stream, cudf::get_current_device_resource_ref(), total_source_size, cuda::no_init);
-    auto readbufspan = cudf::io::json::detail::ingest_raw_input(buffer,
-                                                                sources,
-                                                                reader_opts.get_byte_range_offset(),
-                                                                reader_opts.get_byte_range_size(),
-                                                                reader_opts.get_delimiter(),
-                                                                stream);
+    auto readbufspan =
+      cudf::io::json::detail::ingest_raw_input(buffer,
+                                               sources,
+                                               reader_opts.get_byte_range_offset(),
+                                               reader_opts.get_byte_range_size(),
+                                               reader_opts.get_delimiter(),
+                                               stream,
+                                               cudf::get_current_device_resource_ref());
     // Note: we cannot reuse cudf::io::json::detail::find_first_delimiter since the
     // return type of that function is size_type. However, when the chunk_size is
     // larger than INT_MAX, the position of the delimiter can also be larger than
@@ -111,7 +113,7 @@ template std::vector<cudf::io::table_with_metadata> split_byte_range_reading<std
   cudf::io::json_reader_options const& creader_opts,
   std::int32_t chunk_size,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 template std::vector<cudf::io::table_with_metadata> split_byte_range_reading<std::int64_t>(
   cudf::host_span<std::unique_ptr<cudf::io::datasource>> sources,
@@ -120,7 +122,7 @@ template std::vector<cudf::io::table_with_metadata> split_byte_range_reading<std
   cudf::io::json_reader_options const& creader_opts,
   std::int64_t chunk_size,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 cuda::device_buffer<cudf::size_type> string_offset_to_length(
   cudf::strings_column_view const& column, cuda::stream_ref stream)

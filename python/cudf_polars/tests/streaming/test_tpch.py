@@ -22,6 +22,7 @@ from cudf_polars.streaming.benchmarks.utils import (
 from cudf_polars.testing.engine_utils import warns_on_spmd
 
 if TYPE_CHECKING:
+    from duckdb import DuckDBPyConnection
     from pytest_subtests import SubTests
 
     from cudf_polars.engine.spmd import SPMDEngine
@@ -46,7 +47,8 @@ def tpch_data_dir(
     try:
         subprocess.run(
             [
-                "tpchgen-cli",
+                "tpcgen-cli",
+                "tpch",
                 "parquet",
                 "-s",
                 str(request.config.getoption("scale") or 1.0),
@@ -58,13 +60,13 @@ def tpch_data_dir(
         )
     except FileNotFoundError as e:
         raise RuntimeError(
-            "tpchgen-cli is not installed. Install it to generate TPC-H test data."
+            "tpcgen-cli is not installed. Install it to generate TPC-H test data."
         ) from e
     return str(data_dir)
 
 
 @pytest.fixture(scope="session")
-def tpch_run_config(
+def tpc_run_config(
     request: pytest.FixtureRequest,
     tpch_data_dir: str,
     tpc_iterations: int,
@@ -87,14 +89,14 @@ def tpch_run_config(
 
 
 @pytest.fixture(scope="session")
-def tpch_numeric_type(tpch_run_config: RunConfig) -> str:
-    numeric_type, _ = check_input_data_type(tpch_run_config)
+def tpch_numeric_type(tpc_run_config: RunConfig) -> str:
+    numeric_type, _ = check_input_data_type(tpc_run_config)
     return numeric_type
 
 
 @pytest.fixture(scope="session")
-def tpch_date_type(tpch_run_config: RunConfig) -> str:
-    _, date_type = check_input_data_type(tpch_run_config)
+def tpch_date_type(tpc_run_config: RunConfig) -> str:
+    _, date_type = check_input_data_type(tpc_run_config)
     return date_type
 
 
@@ -102,11 +104,12 @@ def test_tpch_query(
     request: pytest.FixtureRequest,
     subtests: SubTests,
     q_id: int,
-    tpch_run_config: RunConfig,
+    tpc_run_config: RunConfig,
     tpch_numeric_type: str,
     tpch_date_type: str,
     tpc_spmd_engine: SPMDEngine,
     tpc_run_options: RunOptions,
+    tpc_duckdb_connection: DuckDBPyConnection,
 ) -> None:
     reason = PDSHQueries.EXPECTED_FAILURES_TPCH.get(q_id)
     if reason is not None:
@@ -119,18 +122,19 @@ def test_tpch_query(
         else contextlib.nullcontext()
     )
 
-    query_result = getattr(PDSHQueries, f"q{q_id}")(tpch_run_config)
+    query_result = getattr(PDSHQueries, f"q{q_id}")(tpc_run_config)
 
     with ctx:
         qr = run_polars_query(
             q_id=q_id,
             query_result=query_result,
             benchmark=PDSHQueries,
-            run_config=tpch_run_config,
+            run_config=tpc_run_config,
             run_options=tpc_run_options,
             engine=tpc_spmd_engine,
             numeric_type=tpch_numeric_type,
             date_type=tpch_date_type,
+            duckdb_connection=tpc_duckdb_connection,
         )
 
     if reason is not None:

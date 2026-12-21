@@ -71,8 +71,7 @@ public class HybridScanReaderTest extends CudfTestBase {
   void testReaderFromMetadataMatchesReaderFromFooter(@TempDir Path tmp) throws IOException {
     try (OpenReader open = OpenReader.standard(tmp)) {
       HybridScanReader fromMetadata;
-      try (HybridScanMetadata metadata =
-               new HybridScanMetadata(open.footer, optsForColumns(DEFAULT_COLS))) {
+      try (HybridScanMetadata metadata = new HybridScanMetadata(open.footer)) {
         fromMetadata = new HybridScanReader(metadata, optsForColumns(DEFAULT_COLS));
       }
       try (HybridScanReader reader = fromMetadata) {
@@ -87,8 +86,7 @@ public class HybridScanReaderTest extends CudfTestBase {
   @Test
   void testParquetMetadataAddress(@TempDir Path tmp) throws IOException {
     try (OpenReader open = OpenReader.standard(tmp);
-         HybridScanMetadata metadata =
-             new HybridScanMetadata(open.footer, optsForColumns(DEFAULT_COLS))) {
+         HybridScanMetadata metadata = new HybridScanMetadata(open.footer)) {
       assertTrue(metadata.getParquetMetadataAddress() != 0);
     }
   }
@@ -97,8 +95,7 @@ public class HybridScanReaderTest extends CudfTestBase {
   @Test
   void testClosedMetadataThrows(@TempDir Path tmp) throws IOException {
     try (OpenReader open = OpenReader.standard(tmp)) {
-      HybridScanMetadata metadata =
-          new HybridScanMetadata(open.footer, optsForColumns(DEFAULT_COLS));
+      HybridScanMetadata metadata = new HybridScanMetadata(open.footer);
       metadata.close();
       assertThrows(IllegalStateException.class, () -> metadata.getParquetMetadataAddress());
       assertThrows(IllegalStateException.class,
@@ -149,6 +146,36 @@ public class HybridScanReaderTest extends CudfTestBase {
       assertThrows(CudfException.class,
           () -> open.reader.filterRowGroupsWithStats(open.reader.allRowGroups()),
           "after setFilter(null), filter-based APIs must reject with 'Empty input filter expression'");
+    }
+  }
+
+  @Test
+  void testSetFilterJitUnsupported(@TempDir Path tmp) throws IOException {
+    AstExpression expr = new BinaryOperation(BinaryOperator.GREATER,
+        new ColumnNameReference("zip_code"), Literal.ofInt(150000));
+    try (OpenReader open = OpenReader.standard(tmp).withFilter("zip_code", BinaryOperator.GREATER, 150000);
+         CompiledExpression jitFilter = expr.compileJit()) {
+      CudfException e = assertThrows(CudfException.class,
+          () -> open.reader.setFilter(jitFilter));
+      assertEquals("JIT-compiled expressions cannot be used by a default AST consumer",
+          e.getMessage());
+      assertArrayEquals(new int[]{1, 2},
+          open.reader.filterRowGroupsWithStats(open.reader.allRowGroups()),
+          "a rejected filter must leave the installed filter in place");
+    }
+  }
+
+  @Test
+  void testSetFilterClosedRejected(@TempDir Path tmp) throws IOException {
+    AstExpression expr = new BinaryOperation(BinaryOperator.GREATER,
+        new ColumnNameReference("zip_code"), Literal.ofInt(250000));
+    try (OpenReader open = OpenReader.standard(tmp).withFilter("zip_code", BinaryOperator.GREATER, 150000)) {
+      CompiledExpression closedFilter = expr.compile();
+      closedFilter.close();
+      assertThrows(IllegalStateException.class, () -> open.reader.setFilter(closedFilter));
+      assertArrayEquals(new int[]{1, 2},
+          open.reader.filterRowGroupsWithStats(open.reader.allRowGroups()),
+          "a rejected filter must leave the installed filter in place");
     }
   }
 

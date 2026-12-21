@@ -23,6 +23,7 @@
 #include <cuda/iterator>
 
 #include <functional>
+#include <iterator>
 #include <sstream>
 
 namespace cudf::io::detail {
@@ -35,10 +36,10 @@ void gather_column_buffer::allocate_strings_data(bool memset_data, cuda::stream_
   // produce its outputs, _strings is actually a temporary. As a result, we
   // do not pass the provided mr to the call to
   // make_zeroed_device_buffer_async here and instead let it use the
-  // default rmm memory resource.
+  // temporary memory resource.
   _strings = std::make_unique<cuda::device_buffer<string_index_pair>>(
     cudf::detail::make_zeroed_device_buffer_async<string_index_pair>(
-      size, stream, cudf::get_current_device_resource_ref()));
+      size, stream, _mr.as_temporary()));
 }
 
 std::unique_ptr<column> gather_column_buffer::make_string_column_impl(cuda::stream_ref stream)
@@ -63,7 +64,7 @@ void cudf::io::detail::inline_column_buffer::create_string_data(size_t num_bytes
                                                                 cuda::stream_ref stream)
 {
   _is_large_strings_col = is_large_strings_col;
-  _string_data          = rmm::device_buffer(num_bytes, stream, _mr.get_output_mr());
+  _string_data = cuda::device_buffer<char>(stream, _mr.get_output_mr(), num_bytes, cuda::no_init);
 }
 
 namespace {
@@ -394,18 +395,14 @@ std::unique_ptr<column> empty_like(column_buffer_base<string_policy>& buffer,
     case type_id::STRUCT: {
       std::vector<std::unique_ptr<cudf::column>> output_children;
       output_children.reserve(buffer.children.size());
-      std::transform(buffer.children.begin(),
-                     buffer.children.end(),
-                     std::back_inserter(output_children),
-                     [&](auto& col) {
-                       column_name_info* child_info = nullptr;
-                       if (schema_info != nullptr) {
-                         schema_info->children.emplace_back("");
-                         child_info = &schema_info->children.back();
-                       }
-                       return cudf::io::detail::empty_like<string_policy>(
-                         col, child_info, stream, mr);
-                     });
+      std::ranges::transform(buffer.children, std::back_inserter(output_children), [&](auto& col) {
+        column_name_info* child_info = nullptr;
+        if (schema_info != nullptr) {
+          schema_info->children.emplace_back("");
+          child_info = &schema_info->children.back();
+        }
+        return cudf::io::detail::empty_like<string_policy>(col, child_info, stream, mr);
+      });
 
       return make_structs_column(
         0,

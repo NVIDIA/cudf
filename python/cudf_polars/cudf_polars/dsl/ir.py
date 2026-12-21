@@ -61,6 +61,7 @@ from cudf_polars.dsl.utils.windows import (
     offsets_to_windows,
     range_window_bounds,
 )
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.utils import dtypes, sorting
 from cudf_polars.utils.config import RankLocalCPUComputeMode
 from cudf_polars.utils.cuda_stream import (
@@ -82,6 +83,8 @@ if TYPE_CHECKING:
 
     from polars import _plr as polars
 
+    from rapidsmpf.memory.reservation_events import ReservationContext
+    from rapidsmpf.statistics import Statistics
     from rmm.pylibrmm.stream import Stream
 
     from cudf_polars.containers.dataframe import NamedColumn
@@ -153,6 +156,9 @@ class IRExecutionContext:
         The actor tracer. Used to propagate statistics.
     rank_local_cpu_compute
         When the streaming executor evaluates IR nodes on the CPU with Polars.
+    statistics
+        The RapidsMPF statistics of the rank, which record the IR nodes
+        evaluated on the CPU.
     """
 
     py_executor: concurrent.futures.ThreadPoolExecutor | None = field(default=None)
@@ -162,6 +168,7 @@ class IRExecutionContext:
     unbound_quent_ir_execution_state: UnboundQuentIRExecutionState | None = None
     tracer: ActorTracer | None = None
     rank_local_cpu_compute: RankLocalCPUComputeMode = RankLocalCPUComputeMode.NEVER
+    statistics: Statistics | None = None
 
     async def to_thread[**P, T](
         self, func: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
@@ -230,6 +237,20 @@ class IRExecutionContext:
         ) as result_stream:
             yield result_stream
 
+    def maybe_reservation_context(
+        self, site: ReservationSite
+    ) -> ReservationContext | None:
+        """Return the stable reservation context for the actor and site, if traced."""
+        if (actor_state := self.actor_bound_quent_ir_execution_state) is not None:
+            return actor_state.query_worker_state.create_reservation_context(
+                actor_state.actor_id, site
+            )
+        return None
+
+    def channel_reservation_context(self) -> ReservationContext | None:
+        """Return the channel-buffer token for the current actor, if traced."""
+        return self.maybe_reservation_context(ReservationSite.CHANNEL_BUFFER)
+
 
 @dataclass(frozen=True)
 class _SortedAggRequest:
@@ -288,6 +309,9 @@ class IR(Node["IR"]):
     _preserves_output_order: ClassVar[bool] = False
     schema: Schema
     """Mapping from column names to their data types."""
+
+    drains_input_first: ClassVar[bool] = False
+    """Whether input data is always drained before output data is emitted."""
 
     is_io_node: bool = False
     """Whether the node is an IO node."""
@@ -3430,15 +3454,50 @@ class AsofJoin(IR):
         if not has_payload:
             return left.slice(zlice)
 
-        right_by_cols = [right.column_map[name].obj for name in right_by]
-        # TODO: Carry RowOrdering through to recognize composite (by..., on)
-        # ordering and avoid sorting the right side again.
-        if sorted_nulls_first:
+        joiner, right_payload = cls._prepare_right(
+            right,
+            right_on_col,
+            right_by,
+            discarded,
+            already_sorted=sorted_nulls_first,
+        )
+        return cls._probe_prepared(
+            left,
+            right_payload,
+            joiner,
+            left_on_col,
+            left_by,
+            suffix,
+            zlice=zlice,
+            context=context,
+        )
+
+    @staticmethod
+    def _prepare_right(
+        right: DataFrame,
+        right_on_col: Column,
+        right_by: tuple[str, ...],
+        discarded: set[str],
+        *,
+        already_sorted: bool,
+    ) -> tuple[plc.join.AsofJoin, DataFrame]:
+        """
+        Prepare a right window for repeated as-of probes.
+
+        ``right_on_col`` must be valid on ``right.stream``. Releasing the
+        returned native joiner synchronizes its construction stream.
+        """
+        if already_sorted:
             joiner = plc.join.AsofJoin(
-                plc.Table([]), right_on_col.obj, stream=right.stream
+                plc.Table([right.column_map[name].obj for name in right_by]),
+                right_on_col.obj,
+                stream=right.stream,
             )
         else:
-            keys = plc.Table([*right_by_cols, right_on_col.obj])
+            # TODO: Recognize composite (by..., on) RowOrdering to skip this sort.
+            keys = plc.Table(
+                [right.column_map[name].obj for name in right_by] + [right_on_col.obj]
+            )
             columns = plc.sorting.stable_sort_by_key(
                 plc.Table([*right.table.columns(), *keys.columns()]),
                 keys,
@@ -3457,10 +3516,27 @@ class AsofJoin(IR):
                 columns[-1],
                 stream=right.stream,
             )
+        return joiner, right.discard_columns(discarded)
 
-        right_payload = right.discard_columns(discarded)
+    @staticmethod
+    def _probe_prepared(
+        left: DataFrame,
+        right_payload: DataFrame,
+        joiner: plc.join.AsofJoin,
+        left_on_col: Column,
+        left_by: tuple[str, ...],
+        suffix: str,
+        *,
+        zlice: Zlice | None = None,
+        context: IRExecutionContext,
+    ) -> DataFrame:
+        """
+        Probe a prepared right side and assemble the left-owned output.
 
-        with context.stream_ordered_after(left, right) as stream:
+        ``left_on_col`` must be valid on ``left.stream``. This helper orders
+        its input streams but does not explicitly synchronize with the host.
+        """
+        with context.stream_ordered_after(left, right_payload) as stream:
             gather_map = joiner.join(
                 plc.Table([left.column_map[name].obj for name in left_by]),
                 left_on_col.obj,
@@ -3820,7 +3896,7 @@ class Join(IR):
                             if name not in left.column_names_set
                             else f"{name}{suffix}"
                         ),
-                        left=False,
+                        left=swap,
                         stream=stream,
                     )
                     return DataFrame(
@@ -4014,13 +4090,7 @@ class HStack(IR):
         """Evaluate and return a dataframe."""
         columns = [c.evaluate(df) for c in exprs]
         if should_broadcast:
-            columns = broadcast(
-                *columns,
-                target_length=(
-                    df.num_rows if df.num_columns != 0 or df.num_rows != 0 else None
-                ),
-                stream=df.stream,
-            )
+            columns = broadcast(*columns, target_length=df.num_rows, stream=df.stream)
         else:  # pragma: no cover; streaming rewrites HStack(False)
             # Polars ensures this is true, but let's make sure nothing
             # went wrong. In this case, the parent node is
@@ -4402,12 +4472,9 @@ class MapFunction(IR):
         if self.name == "explode":
             if len(self.options) == 1:
                 (to_explode,) = self.options
+                empty_as_null = keep_nulls = True
             else:
-                (to_explode, _, keep_nulls) = self.options
-                if not keep_nulls:
-                    raise NotImplementedError(
-                        "Explode an empty or null list/array"
-                    )  # pragma: no cover
+                to_explode, empty_as_null, keep_nulls = self.options
             if len(to_explode) > 1:
                 # TODO: straightforward, but need to error check
                 # polars requires that all to-explode columns have the
@@ -4417,7 +4484,7 @@ class MapFunction(IR):
                 isinstance(df.schema[name].polars_type, pl.Array) for name in to_explode
             ):
                 raise NotImplementedError("Explode on Array is not supported")
-            self.options = (tuple(to_explode),)
+            self.options = (tuple(to_explode), empty_as_null, keep_nulls)
         elif self.name == "unpivot":
             indices, pivotees, variable_name, value_name = self.options
             value_name = "value" if value_name is None else value_name
@@ -4514,9 +4581,35 @@ class MapFunction(IR):
             # Don't think this appears in a plan tree from python
             return df  # pragma: no cover
         elif name == "explode":
-            ((to_explode,),) = options
+            (to_explode,), empty_as_null, keep_nulls = options
             index = df.column_names.index(to_explode)
             subset = df.column_names_set - {to_explode}
+            # libcudf's outer explode emits one row for every empty or null
+            # list, and its explode drops null lists but keeps empty ones.
+            # Neither can drop empty lists and keep null lists, as Polars does
+            # by default, so filter the parent lists Polars wants to drop first.
+            # https://github.com/NVIDIA/cudf/issues/26036 asks for options in
+            # libcudf that would avoid this copy.
+            if not empty_as_null or not keep_nulls:
+                lists = df.column_map[to_explode].obj
+                bool_dtype = DataType(pl.Boolean())
+                if empty_as_null:
+                    keep = plc.unary.is_valid(lists, stream=df.stream)
+                else:
+                    lengths = plc.lists.count_elements(lists, stream=df.stream)
+                    op = (
+                        plc.binaryop.BinaryOperator.NULL_NOT_EQUALS
+                        if keep_nulls
+                        else plc.binaryop.BinaryOperator.NOT_EQUAL
+                    )
+                    keep = plc.binaryop.binary_operation(
+                        lengths,
+                        plc.Scalar.from_py(0, lengths.type(), stream=df.stream),
+                        op,
+                        bool_dtype.plc_type,
+                        stream=df.stream,
+                    )
+                df = df.filter(Column(keep, dtype=bool_dtype))
             return DataFrame.from_table(
                 plc.lists.explode_outer(df.table, index, stream=df.stream),
                 df.column_names,
@@ -4727,9 +4820,10 @@ class HConcat(IR):
                 ordered = [by_name[name] for name in schema]
                 result = DataFrame(ordered, stream=stream)
             else:
-                max_rows = max(df.num_rows for df in dfs)
-                if strict and any(df.num_rows != max_rows for df in dfs):
-                    heights = [df.num_rows for df in dfs]
+                # A frame with neither rows nor columns is neutral in a horizontal concat.
+                heights = [df.num_rows for df in dfs if df.num_columns or df.num_rows]
+                max_rows = max(heights, default=0)
+                if strict and any(height != max_rows for height in heights):
                     msg = (
                         f"cannot concat DataFrames horizontally"
                         f" with strict=True: height mismatch {heights}"
@@ -4754,9 +4848,11 @@ class HConcat(IR):
                                 stream=stream,
                             )
                             for df in dfs
+                            if df.num_columns
                         )
                     ),
                     stream=stream,
+                    num_rows=max_rows,
                 )
 
         return result

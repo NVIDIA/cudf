@@ -103,15 +103,18 @@ def slack_token(*, allow_prompt=True):
     return token
 
 
-def recipient(config):
-    contact = config["primary_contact"].casefold()
+def recipient(config, *, observer=None):
+    contact = (
+        config["primary_contact"] if observer is None else observer
+    ).casefold()
     users = {
         login.casefold(): member
         for login, member in config["slack"]["users"].items()
     }
     member = users.get(contact)
     if not member:
-        raise ValueError("Primary contact requires a Slack user mapping")
+        role = "Primary contact" if observer is None else "Triage observer"
+        raise ValueError(f"{role} requires a Slack user mapping")
     if not re.fullmatch(r"U[A-Z0-9]+", member):
         raise ValueError("DM recipient must be a Slack user ID")
     return member

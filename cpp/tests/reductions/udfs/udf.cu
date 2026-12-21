@@ -5,8 +5,10 @@
 #include <cudf/errc.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/types.hpp>
+#include <cudf/wrappers/timestamps.hpp>
 
 #include <cuda/std/cstdint>
+#include <cuda/std/limits>
 #include <cuda/std/optional>
 
 extern "C" {
@@ -19,6 +21,7 @@ using cuda::std::uint64_t;
 using cudf::errc;
 using cudf::size_type;
 using cudf::string_view;
+using cudf::timestamp_ms;
 
 __device__ errc sum_update(optional<int64_t>* sum,
                            optional<int64_t>* count,
@@ -45,27 +48,22 @@ __device__ errc boolean_filter(bool* selected, optional<bool> keep)
   return errc::SUCCESS;
 }
 
-__device__ errc mask_filter(size_type row, bool* selected, void* user_data)
+__device__ errc mask_filter(bool* selected, size_type row, void* user_data)
 {
   auto* mask = static_cast<uint32_t const*>(user_data);
   *selected  = (mask[row / 32] & (uint32_t{1} << (row % 32))) != 0;
   return errc::SUCCESS;
 }
 
-__device__ errc raw_mask_filter(size_type row, bool* selected, void* user_data)
+__device__ errc raw_mask_filter(bool* selected, size_type row, void* user_data)
 {
-  return mask_filter(row, selected, user_data);
+  return mask_filter(selected, row, user_data);
 }
 
 __device__ errc error_filter(bool* selected)
 {
-  *selected = true;
+  *selected = false;
   return errc::ARITHMETIC_OVERFLOW;
-}
-
-__device__ errc error_update(optional<int64_t>*, optional<int64_t>*, optional<int32_t>)
-{
-  return errc::DIVISION_BY_ZERO;
 }
 
 __device__ errc error_init(optional<int64_t>* sum, optional<int64_t>* count)
@@ -102,9 +100,9 @@ __device__ errc discount_update(optional<int64_t>* sum,
   return errc::SUCCESS;
 }
 
-__device__ errc user_data_update(size_type row,
-                                 optional<int64_t>* sum,
+__device__ errc user_data_update(optional<int64_t>* sum,
                                  optional<int64_t>* count,
+                                 size_type row,
                                  optional<int32_t> value,
                                  void* user_data)
 {
@@ -268,57 +266,116 @@ __device__ errc empty_init() { return errc::SUCCESS; }
 
 __device__ errc empty_update(int32_t) { return errc::SUCCESS; }
 
+__device__ errc empty_update_no_input() { return errc::SUCCESS; }
+
 __device__ errc empty_merge() { return errc::SUCCESS; }
 
 __device__ errc empty_finalize() { return errc::SUCCESS; }
 
 __device__ errc empty_finalize_error() { return errc::DIVISION_BY_ZERO; }
 
-// Exercise optional state large enough to require scratch-backed block reduction.
-#define FIELDS(F)                                                                                \
-  F(0), F(1), F(2), F(3), F(4), F(5), F(6), F(7), F(8), F(9), F(10), F(11), F(12), F(13), F(14), \
-    F(15), F(16), F(17), F(18), F(19), F(20), F(21), F(22), F(23), F(24), F(25), F(26), F(27),   \
-    F(28), F(29), F(30), F(31)
+// Double state passed by value checks the physical uint64_t calling convention.
+__device__ errc double_sum_init(double* sum)
+{
+  *sum = 0;
+  return errc::SUCCESS;
+}
+
+__device__ errc double_sum_update(double* sum, double value)
+{
+  *sum += value;
+  return errc::SUCCESS;
+}
+
+__device__ errc double_sum_merge(double* sum, double other)
+{
+  return double_sum_update(sum, other);
+}
+
+__device__ errc double_sum_finalize(double* output, double sum)
+{
+  *output = sum;
+  return errc::SUCCESS;
+}
+
+__device__ errc timestamp_max_init(timestamp_ms* state)
+{
+  *state = timestamp_ms{cudf::duration_ms{cuda::std::numeric_limits<int64_t>::min()}};
+  return errc::SUCCESS;
+}
+
+__device__ errc timestamp_max_merge(timestamp_ms* state, timestamp_ms value)
+{
+  if (*state < value) { *state = value; }
+  return errc::SUCCESS;
+}
+
+__device__ errc timestamp_max_update(timestamp_ms* state, timestamp_ms value)
+{
+  return timestamp_max_merge(state, value);
+}
+
+__device__ errc timestamp_max_finalize(timestamp_ms* output, timestamp_ms state)
+{
+  *output = state;
+  return errc::SUCCESS;
+}
+
+// Optional int64 states of 8, 24 and 48 fields cover each block size and the scratch reduction.
+#define FIELDS8(F) F(0), F(1), F(2), F(3), F(4), F(5), F(6), F(7)
+#define FIELDS24(F)                                                                             \
+  FIELDS8(F), F(8), F(9), F(10), F(11), F(12), F(13), F(14), F(15), F(16), F(17), F(18), F(19), \
+    F(20), F(21), F(22), F(23)
+#define FIELDS48(F)                                                                                \
+  FIELDS24(F), F(24), F(25), F(26), F(27), F(28), F(29), F(30), F(31), F(32), F(33), F(34), F(35), \
+    F(36), F(37), F(38), F(39), F(40), F(41), F(42), F(43), F(44), F(45), F(46), F(47)
+
 #define POINTER(i) optional<int64_t>* state##i
 #define VALUE(i)   optional<int64_t> value##i
+#define INIT(i)    *state##i = 0
+#define UPDATE(i)  *state##i = state##i->value_or(0) + int64_t{i + 1} * value
+#define MERGE(i)   *state##i = state##i->value_or(0) + value##i.value_or(0)
+#define SUM(i)     result += value##i.value_or(0)
 
-__device__ errc wide_init(FIELDS(POINTER))
-{
-#define INIT(i) *state##i = 0
-  FIELDS(INIT);
-#undef INIT
-  return errc::SUCCESS;
-}
+#define WIDE_UDFS(N)                                                              \
+  __device__ errc wide##N##_init(FIELDS##N(POINTER))                              \
+  {                                                                               \
+    FIELDS##N(INIT);                                                              \
+    return errc::SUCCESS;                                                         \
+  }                                                                               \
+  __device__ errc wide##N##_update(FIELDS##N(POINTER), optional<int32_t> input)   \
+  {                                                                               \
+    auto value = input.value_or(0);                                               \
+    FIELDS##N(UPDATE);                                                            \
+    return errc::SUCCESS;                                                         \
+  }                                                                               \
+  __device__ errc wide##N##_merge(FIELDS##N(POINTER), FIELDS##N(VALUE))           \
+  {                                                                               \
+    FIELDS##N(MERGE);                                                             \
+    return errc::SUCCESS;                                                         \
+  }                                                                               \
+  __device__ errc wide##N##_finalize(optional<int64_t>* output, FIELDS##N(VALUE)) \
+  {                                                                               \
+    int64_t result = 0;                                                           \
+    FIELDS##N(SUM);                                                               \
+    *output = result;                                                             \
+    return errc::SUCCESS;                                                         \
+  }
 
-__device__ errc wide_update(FIELDS(POINTER), optional<int32_t> input)
-{
-  auto value = input.value_or(0);
-#define UPDATE(i) *state##i = state##i->value_or(0) + int64_t{i + 1} * value
-  FIELDS(UPDATE);
-#undef UPDATE
-  return errc::SUCCESS;
-}
+WIDE_UDFS(8)
+WIDE_UDFS(24)
+WIDE_UDFS(48)
 
-__device__ errc wide_merge(FIELDS(POINTER), FIELDS(VALUE))
-{
-#define MERGE(i) *state##i = state##i->value_or(0) + value##i.value_or(0)
-  FIELDS(MERGE);
-#undef MERGE
-  return errc::SUCCESS;
-}
-
-__device__ errc wide_finalize(optional<int64_t>* output, FIELDS(VALUE))
-{
-  int64_t result = 0;
-#define SUM(i) result += value##i.value_or(0)
-  FIELDS(SUM);
+#undef WIDE_UDFS
 #undef SUM
-  *output = result;
-  return errc::SUCCESS;
-}
+#undef MERGE
+#undef UPDATE
+#undef INIT
 #undef VALUE
 #undef POINTER
-#undef FIELDS
+#undef FIELDS48
+#undef FIELDS24
+#undef FIELDS8
 
 __device__ errc tpch_q6_sales_segment_init(size_type,
                                            optional<int64_t>* sum,
@@ -368,7 +425,7 @@ __device__ errc segment_mask_filter(size_type segment,
                                     bool* selected,
                                     void* user_data)
 {
-  auto const error = mask_filter(row, selected, user_data);
+  auto const error = mask_filter(selected, row, user_data);
   *selected        = *selected && segment != 1;
   return error;
 }

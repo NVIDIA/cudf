@@ -192,8 +192,8 @@ struct [[nodiscard]] opcode_info {
       {"CAST_TO_UINT64", PROPAGATE, false, false, {ARITHMETIC | BOOL8}, UINT64},
       {"CAST_TO_FLOAT32", PROPAGATE, false, false, {ARITHMETIC | BOOL8}, FLOAT32},
       {"CAST_TO_FLOAT64", PROPAGATE, false, false, {ARITHMETIC | BOOL8}, FLOAT64},
-      {"CAST_TO_DECIMAL32", PROPAGATE, false, false, {DECIMALS}, DECIMAL32},
-      {"CAST_TO_DECIMAL64", PROPAGATE, false, false, {DECIMALS}, DECIMAL64},
+      {"CAST_TO_DECIMAL32", PROPAGATE, false, false, {ARITHMETIC | BOOL8}, DECIMAL32},
+      {"CAST_TO_DECIMAL64", PROPAGATE, false, false, {ARITHMETIC | BOOL8}, DECIMAL64},
       {"CAST_TO_DECIMAL128", PROPAGATE, false, false, {DECIMALS}, DECIMAL128},
       {"RESCALE", PROPAGATE, false, false, {DECIMALS, INT32}, ARG0},
       {"EQUAL", PROPAGATE, false, false, {ALL, ARG0}, BOOL8},
@@ -246,6 +246,96 @@ struct [[nodiscard]] opcode_info {
   }
 
   return info;
+}
+
+std::string_view to_string(opcode op) { return get_op_info(op, error_policy::PROPAGATE).name; }
+
+std::optional<ast::jit::op> get_ast_operator(opcode op)
+{
+  using ast_op = ast::jit::op;
+  using enum opcode;
+  switch (op) {
+    case IDENTITY: return ast_op::IDENTITY;
+    case IS_NULL: return ast_op::IS_NULL;
+    case COALESCE: return ast_op::COALESCE;
+    case PREDICATE: return ast_op::PREDICATE;
+    case ADD: return ast_op::ADD;
+    case SUB: return ast_op::SUB;
+    case MUL: return ast_op::MUL;
+    case DIV: return ast_op::DIV;
+    case NEG: return ast_op::NEG;
+    case ABS: return ast_op::ABS;
+    case MOD: return ast_op::MOD;
+    case PYMOD: return ast_op::PYMOD;
+    case TRUE_DIV: return ast_op::TRUE_DIV;
+    case FLOOR_DIV: return ast_op::FLOOR_DIV;
+    case ADD_OVERFLOW: return ast_op::ADD_OVERFLOW;
+    case SUB_OVERFLOW: return ast_op::SUB_OVERFLOW;
+    case MUL_OVERFLOW: return ast_op::MUL_OVERFLOW;
+    case DIV_OVERFLOW: return ast_op::DIV_OVERFLOW;
+    case NEG_OVERFLOW: return ast_op::NEG_OVERFLOW;
+    case ABS_OVERFLOW: return ast_op::ABS_OVERFLOW;
+    case MOD_OVERFLOW: return ast_op::MOD_OVERFLOW;
+    case CHECK_PRECISION: return ast_op::CHECK_PRECISION;
+    case BITWISE_AND: return ast_op::BITWISE_AND;
+    case BITWISE_INVERT: return ast_op::BITWISE_INVERT;
+    case BITWISE_OR: return ast_op::BITWISE_OR;
+    case BITWISE_XOR: return ast_op::BITWISE_XOR;
+    case BITWISE_SHIFT_LEFT: return ast_op::BITWISE_SHIFT_LEFT;
+    case BITWISE_SHIFT_RIGHT: return ast_op::BITWISE_SHIFT_RIGHT;
+    case CAST_TO_BOOL8: return ast_op::CAST_TO_BOOL8;
+    case CAST_TO_INT8: return ast_op::CAST_TO_INT8;
+    case CAST_TO_INT16: return ast_op::CAST_TO_INT16;
+    case CAST_TO_INT32: return ast_op::CAST_TO_INT32;
+    case CAST_TO_INT64: return ast_op::CAST_TO_INT64;
+    case CAST_TO_UINT8: return ast_op::CAST_TO_UINT8;
+    case CAST_TO_UINT16: return ast_op::CAST_TO_UINT16;
+    case CAST_TO_UINT32: return ast_op::CAST_TO_UINT32;
+    case CAST_TO_UINT64: return ast_op::CAST_TO_UINT64;
+    case CAST_TO_FLOAT32: return ast_op::CAST_TO_FLOAT32;
+    case CAST_TO_FLOAT64: return ast_op::CAST_TO_FLOAT64;
+    case CAST_TO_DECIMAL32: return ast_op::CAST_TO_DECIMAL32;
+    case CAST_TO_DECIMAL64: return ast_op::CAST_TO_DECIMAL64;
+    case CAST_TO_DECIMAL128: return ast_op::CAST_TO_DECIMAL128;
+    case RESCALE: return ast_op::RESCALE;
+    case EQUAL: return ast_op::EQUAL;
+    case NOT_EQUAL: return ast_op::NOT_EQUAL;
+    case GREATER: return ast_op::GREATER;
+    case GREATER_EQUAL: return ast_op::GREATER_EQUAL;
+    case LESS: return ast_op::LESS;
+    case LESS_EQUAL: return ast_op::LESS_EQUAL;
+    case NULL_EQUAL: return ast_op::NULL_EQUAL;
+    case NULL_LOGICAL_AND: return ast_op::NULL_LOGICAL_AND;
+    case NULL_LOGICAL_OR: return ast_op::NULL_LOGICAL_OR;
+    case LOGICAL_AND: return ast_op::LOGICAL_AND;
+    case LOGICAL_OR: return ast_op::LOGICAL_OR;
+    case LOGICAL_NOT: return ast_op::LOGICAL_NOT;
+    case IF_ELSE: return ast_op::IF_ELSE;
+    case CBRT: return ast_op::CBRT;
+    case CEIL: return ast_op::CEIL;
+    case FLOOR: return ast_op::FLOOR;
+    case RINT: return ast_op::RINT;
+    case SQRT: return ast_op::SQRT;
+    case POW: return ast_op::POW;
+    case EXP: return ast_op::EXP;
+    case LOG: return ast_op::LOG;
+    case ARCCOS: return ast_op::ARCCOS;
+    case ARCCOSH: return ast_op::ARCCOSH;
+    case ARCSIN: return ast_op::ARCSIN;
+    case ARCSINH: return ast_op::ARCSINH;
+    case ARCTAN: return ast_op::ARCTAN;
+    case ARCTANH: return ast_op::ARCTANH;
+    case COS: return ast_op::COS;
+    case COSH: return ast_op::COSH;
+    case SIN: return ast_op::SIN;
+    case SINH: return ast_op::SINH;
+    case TAN: return ast_op::TAN;
+    case TANH: return ast_op::TANH;
+    case GET_INPUT:
+    case SET_OUTPUT:
+    case UDF_CALL: return std::nullopt;
+  }
+  CUDF_FAIL(std::format("Invalid opcode: {}", static_cast<int>(op)), std::runtime_error);
 }
 
 opcode as_opcode(ast::ast_operator op)
@@ -301,6 +391,18 @@ opcode as_opcode(ast::ast_operator op)
     case ast::ast_operator::CAST_TO_INT64: return opcode::CAST_TO_INT64;
     case ast::ast_operator::CAST_TO_UINT64: return opcode::CAST_TO_UINT64;
     case ast::ast_operator::CAST_TO_FLOAT64: return opcode::CAST_TO_FLOAT64;
+    case ast::ast_operator::CAST_TO_BOOL8: return opcode::CAST_TO_BOOL8;
+    case ast::ast_operator::CAST_TO_INT8: return opcode::CAST_TO_INT8;
+    case ast::ast_operator::CAST_TO_INT16: return opcode::CAST_TO_INT16;
+    case ast::ast_operator::CAST_TO_INT32: return opcode::CAST_TO_INT32;
+    case ast::ast_operator::CAST_TO_UINT8: return opcode::CAST_TO_UINT8;
+    case ast::ast_operator::CAST_TO_UINT16: return opcode::CAST_TO_UINT16;
+    case ast::ast_operator::CAST_TO_UINT32: return opcode::CAST_TO_UINT32;
+    case ast::ast_operator::CAST_TO_FLOAT32: return opcode::CAST_TO_FLOAT32;
+    case ast::ast_operator::CAST_TO_DECIMAL32: return opcode::CAST_TO_DECIMAL32;
+    case ast::ast_operator::CAST_TO_DECIMAL64: return opcode::CAST_TO_DECIMAL64;
+    case ast::ast_operator::CAST_TO_DECIMAL128: return opcode::CAST_TO_DECIMAL128;
+    case ast::ast_operator::RESCALE: return opcode::RESCALE;
     default:
       CUDF_FAIL(std::format("Unrecognized operator type: {}.", static_cast<int>(op)),
                 std::runtime_error);
@@ -541,8 +643,13 @@ size_t node::compute_hash() const
 node::node(opcode op,
            std::optional<int32_t> target_scale,
            error_policy error_policy,
-           std::vector<std::unique_ptr<node>> args)
-  : op_{op}, target_scale_{target_scale}, error_policy_{error_policy}, args_{std::move(args)}
+           std::vector<std::unique_ptr<node>> args,
+           std::optional<int32_t> expression_id)
+  : op_{op},
+    target_scale_{target_scale},
+    error_policy_{error_policy},
+    args_{std::move(args)},
+    expression_id_{expression_id}
 {
   auto op_info = get_op_info(op_, error_policy_);
   CUDF_EXPECTS(op_ != opcode::GET_INPUT && op_ != opcode::SET_OUTPUT,
@@ -585,8 +692,15 @@ node::node(input_reference input)
   hash_ = compute_hash();
 }
 
-node::node(ast::jit::udf udf, error_policy error_policy, std::vector<std::unique_ptr<node>> args)
-  : op_{opcode::UDF_CALL}, error_policy_{error_policy}, args_{std::move(args)}, udf_{std::move(udf)}
+node::node(ast::jit::udf udf,
+           error_policy error_policy,
+           std::vector<std::unique_ptr<node>> args,
+           std::optional<int32_t> expression_id)
+  : op_{opcode::UDF_CALL},
+    error_policy_{error_policy},
+    args_{std::move(args)},
+    expression_id_{expression_id},
+    udf_{std::move(udf)}
 {
   hash_ = compute_hash();
 }
@@ -595,6 +709,7 @@ node::node(repeated_reference reference)
   : op_{reference.first->op_},
     error_policy_{reference.first->error_policy_},
     hash_{reference.first->hash_},
+    expression_id_{reference.first->expression_id_},
     udf_{reference.first->udf_},
     alias_{reference.first}
 {
@@ -629,11 +744,9 @@ bool node::is_equivalent(node const& other) const
   }
   return hash_ == other.hash_ && op_ == other.op_ && target_scale_ == other.target_scale_ &&
          error_policy_ == other.error_policy_ && reference_ == other.reference_ &&
-         args_.size() == other.args_.size() &&
-         std::equal(
-           args_.begin(), args_.end(), other.args_.begin(), [](auto const& lhs, auto const& rhs) {
-             return lhs->is_equivalent(*rhs);
-           });
+         std::ranges::equal(args_, other.args_, [](auto const& lhs, auto const& rhs) {
+           return lhs->is_equivalent(*rhs);
+         });
 }
 
 std::string_view node::get_id() const { return id_; }
@@ -657,7 +770,7 @@ bool node::is_null_aware() const
   // nullable form of the generated code.
   if (op_ == opcode::UDF_CALL) {
     return udf_->is_null_aware == null_aware::YES || error_policy_ == cudf::error_policy::NULLIFY ||
-           std::ranges::any_of(args_, [](auto& a) { return a->is_null_aware(); });
+           std::ranges::any_of(args_, &node::is_null_aware);
   }
 
   // to emit nulls for always-nullable operators, we  need to mark them as null-aware
@@ -672,7 +785,7 @@ bool node::is_null_aware() const
                "have at least one argument.",
                std::runtime_error);
 
-  return std::ranges::any_of(args_, [](auto& a) { return a->is_null_aware(); });
+  return std::ranges::any_of(args_, &node::is_null_aware);
 }
 
 bool node::is_always_valid() const
@@ -684,7 +797,7 @@ bool node::is_always_valid() const
     if (udf_->is_null_aware == null_aware::YES || error_policy_ == cudf::error_policy::NULLIFY) {
       return false;
     }
-    return std::ranges::all_of(args_, [](auto& a) { return a->is_always_valid(); });
+    return std::ranges::all_of(args_, &node::is_always_valid);
   }
 
   auto null_policy = get_op_info(op_, error_policy_).null_policy;
@@ -705,7 +818,7 @@ bool node::is_always_valid() const
                "have at least one argument.",
                std::runtime_error);
 
-  return std::ranges::all_of(args_, [](auto& a) { return a->is_always_valid(); });
+  return std::ranges::all_of(args_, &node::is_always_valid);
 }
 
 std::string to_cuda_type(cudf::data_type type, bool nullable)
@@ -789,7 +902,16 @@ void node::emit_code(instance_context& instance, target_info const& info, code_s
 
       auto emit_call = [&](std::string const& call, bool is_fallible) {
         if (is_fallible && error_policy_ != cudf::error_policy::NULLIFY) {
-          sink.emit(std::format("CUDF_ROW_IR_PROPAGATE_ERROR({}, {}, {});\n", type, id_, call));
+          CUDF_EXPECTS(
+            instance.error_operator_map_.size() < evaluation_status::max_error_map_entries,
+            "Too many fallible operators in one row program",
+            std::invalid_argument);
+          auto const operator_id = instance.error_operator_map_.size();
+          instance.error_operator_map_.push_back(udf_.has_value()
+                                                   ? error_operator{udf_->symbol, expression_id_}
+                                                   : error_operator{op_, expression_id_});
+          sink.emit(std::format(
+            "CUDF_ROW_IR_PROPAGATE_ERROR({}, {}, {}, {});\n", type, id_, operator_id, call));
         } else {
           sink.emit(std::format("{} {} = {};\n", type, id_, call));
         }
@@ -892,8 +1014,11 @@ std::unique_ptr<row_ir::node> ast_converter::add_ir_node(ast::operation const& e
   for (auto& operand : expr.get_operands()) {
     args.emplace_back(operand.get().accept(*this));
   }
-  return std::make_unique<row_ir::node>(
-    as_opcode(expr.get_operator()), std::nullopt, error_policy::PROPAGATE, std::move(args));
+  return std::make_unique<row_ir::node>(as_opcode(expr.get_operator()),
+                                        expr.get_target_scale(),
+                                        error_policy::PROPAGATE,
+                                        std::move(args),
+                                        expr.get_expression_id());
 }
 
 std::unique_ptr<row_ir::node> ast_converter::add_ir_node(ast::detail::predicate const& expr)
@@ -910,8 +1035,11 @@ std::unique_ptr<row_ir::node> ast_converter::add_ir_node(ast::jit::detail::opera
   for (auto& arg : expr.get_arguments()) {
     args.emplace_back(arg.get().accept(*this));
   }
-  return std::make_unique<row_ir::node>(
-    expr.get_opcode(), expr.get_target_scale(), expr.get_error_policy(), std::move(args));
+  return std::make_unique<row_ir::node>(expr.get_opcode(),
+                                        expr.get_target_scale(),
+                                        expr.get_error_policy(),
+                                        std::move(args),
+                                        expr.get_expression_id());
 }
 
 std::unique_ptr<row_ir::node> ast_converter::add_ir_node(ast::jit::detail::udf_call const& expr)
@@ -926,8 +1054,8 @@ std::unique_ptr<row_ir::node> ast_converter::add_ir_node(ast::jit::detail::udf_c
   for (auto& arg : expr.get_arguments()) {
     args.emplace_back(arg.get().accept(*this));
   }
-  auto call =
-    std::make_unique<row_ir::node>(expr.get_function(), expr.get_error_policy(), std::move(args));
+  auto call = std::make_unique<row_ir::node>(
+    expr.get_function(), expr.get_error_policy(), std::move(args), expr.get_expression_id());
   calls_.emplace(&expr, call.get());
   return call;
 }
@@ -945,7 +1073,9 @@ bool is_nullable(scalar_input const& in)
 
 bool is_nullable(column_input const& in) { return in.column.nullable(); }
 
-void declare_udfs(std::span<std::unique_ptr<node> const> output_irs, code_sink& sink)
+void declare_udfs(std::string_view function_name,
+                  std::span<std::unique_ptr<node> const> output_irs,
+                  code_sink& sink)
 {
   auto by_symbol = [](ast::jit::udf const& lhs, ast::jit::udf const& rhs) {
     return lhs.symbol < rhs.symbol;
@@ -956,6 +1086,9 @@ void declare_udfs(std::span<std::unique_ptr<node> const> output_irs, code_sink& 
       self(self, *arg);
     }
     if (auto udf = ir.get_udf()) {
+      CUDF_EXPECTS(udf->symbol != function_name,
+                   "UDF symbol must differ from the generated function name",
+                   std::invalid_argument);
       // Only one declaration is emitted for each symbol. Decimal scales may differ between calls,
       // since the declared device types do not carry them.
       auto const same_type      = [](data_type lhs, data_type rhs) { return lhs.id() == rhs.id(); };
@@ -1002,8 +1135,7 @@ std::tuple<std::string, null_aware, std::vector<output_nullability>> ast_convert
     return std::visit([](auto& c) { return is_nullable(c); }, in);
   });
 
-  bool is_null_aware =
-    std::ranges::any_of(output_irs_, [](auto& ir) { return ir->is_null_aware(); });
+  bool is_null_aware = std::ranges::any_of(output_irs_, &node::is_null_aware);
 
   std::vector<output_nullability> null_policies;
   std::ranges::transform(output_irs_, std::back_inserter(null_policies), [&](auto& ir) {
@@ -1065,10 +1197,13 @@ std::tuple<std::string, null_aware, std::vector<output_nullability>> ast_convert
   }();
 
   code_sink sink;
-  declare_udfs(output_irs_, sink);
-  sink.emit(std::format("__device__ cudf::errc {}(", function_name));
-  sink.emit(args_decl);
-  sink.emit(")\n{\n");
+  sink.emit("#include <jit/pch.cuh>\n#pragma nv_hdrstop\n");
+  declare_udfs(function_name, output_irs_, sink);
+  sink.emit(std::format(R"CUDA(extern "C" __device__ cudf::errc {0}({1})
+{{
+)CUDA",
+                        function_name,
+                        args_decl));
   for (auto& ir : output_irs_) {
     ir->emit_code(instance_, target, sink);
   }
@@ -1077,7 +1212,7 @@ std::tuple<std::string, null_aware, std::vector<output_nullability>> ast_convert
     sink.get_code(), generate_null_aware_udf ? null_aware::YES : null_aware::NO, null_policies};
 }
 
-std::variant<column_view, scalar_column_view> get_column_view(scalar_input const& in)
+transform_input get_column_view(scalar_input const& in)
 {
   if (auto* s = std::get_if<std::unique_ptr<column>>(&in)) {
     return scalar_column_view{**s};
@@ -1086,10 +1221,7 @@ std::variant<column_view, scalar_column_view> get_column_view(scalar_input const
   }
 }
 
-std::variant<column_view, scalar_column_view> get_column_view(column_input const& in)
-{
-  return column_view{in.column};
-}
+transform_input get_column_view(column_input const& in) { return column_view{in.column}; }
 
 // Due to the AST expression tree structure, we can't generate the IR without the target
 // tables
@@ -1140,19 +1272,19 @@ transform_args ast_converter::compute_table(
                                        .nullability = output_nullabilities[i]});
   }
   auto row_size = std::max({left_table.num_rows(), right_table.num_rows()});
-  auto result   = transform_args{.scalar_columns       = std::move(scalar_columns),
-                                 .input_table_sources  = std::move(table_sources),
-                                 .input_column_indices = std::move(column_indices),
-                                 .udf                  = std::move(code),
-                                 .source_type          = cudf::udf_source_type::CUDA,
-                                 .is_null_aware        = is_null_aware,
-                                 .user_data            = std::nullopt,
-                                 .inputs               = inputs,
-                                 .outputs              = std::move(outputs),
-                                 .string_offsets{},
-                                 .row_size       = row_size,
-                                 .udf_expression = std::string{function_name},
-                                 .lto_fragments  = fragments};
+  auto result =
+    transform_args{.scalar_columns       = std::move(scalar_columns),
+                   .input_table_sources  = std::move(table_sources),
+                   .input_column_indices = std::move(column_indices),
+                   .udf                  = std::move(code),
+                   .is_null_aware        = is_null_aware,
+                   .inputs               = inputs,
+                   .outputs              = std::move(outputs),
+                   .string_offsets{},
+                   .row_size           = row_size,
+                   .udf_expression     = std::string{function_name},
+                   .lto_fragments      = fragments,
+                   .error_operator_map = std::move(converter.instance_.error_operator_map_)};
   if (get_context().dump_codegen()) {
     std::cout << "Generated code for transform: \n" << result.udf << std::endl;
   }

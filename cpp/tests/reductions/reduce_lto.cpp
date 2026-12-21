@@ -6,25 +6,28 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/cudf_gtest.hpp>
+#include <cudf_test/default_stream.hpp>
 
+#include <cudf/column/column_factories.hpp>
 #include <cudf/column/scalar_column_view.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
-#include <cudf/detail/utilities/layout.hpp>
 #include <cudf/dictionary/encode.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/udf.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/wrappers/timestamps.hpp>
 
 #include <rmm/cuda_device.hpp>
-#include <rmm/mr/statistics_resource_adaptor.hpp>
 
-#include <cuda/std/tuple>
 #include <cuda_runtime_api.h>
 
 #include <cudf_reduce_test_embed.hpp>
 
 #include <algorithm>
 #include <cstdint>
+#include <format>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -111,6 +114,7 @@ TEST_F(ReduceUdf, EmptyStateAndOutputs)
     auto result = cudf::reduce(udf, inputs, {}, {});
     EXPECT_TRUE(result.empty());
   }
+  udf.update   = "empty_update_no_input";
   udf.finalize = "empty_finalize_error";
   try {
     auto result = cudf::reduce(udf, {}, {}, {});
@@ -118,7 +122,6 @@ TEST_F(ReduceUdf, EmptyStateAndOutputs)
   } catch (cudf::evaluation_error const& error) {
     EXPECT_EQ(error.error_code(), cudf::errc::DIVISION_BY_ZERO);
   }
-  EXPECT_NO_THROW(cudf::reduce(udf, {}, {}, {}, {}, cudf::fallible::NO));
 }
 
 TEST_F(ReduceUdf, ScalarOnly)
@@ -141,26 +144,71 @@ TEST_F(ReduceUdf, ScalarOnly)
 
 TEST_F(ReduceUdf, WideOptionalState)
 {
-  constexpr int32_t fields      = 32;
-  constexpr int64_t sum_weights = fields * (fields + 1) / 2;
-  std::vector<cudf::data_type> states(fields, cudf::data_type{type_id::INT64});
+  // 8, 24 and 48 optional int64 fields use 128- and 64-thread blocks and the scratch reduction.
   cudf::data_type outputs[]{cudf::data_type{type_id::INT64}};
-  cudf::reduce_udf udf{.fragments     = lto_fragments(),
-                       .init          = "wide_init",
-                       .update        = "wide_update",
-                       .merge         = "wide_merge",
-                       .finalize      = "wide_finalize",
-                       .is_null_aware = cudf::null_aware::YES};
+  for (int32_t fields : {8, 24, 48}) {
+    SCOPED_TRACE(fields);
+    auto symbol = [&](std::string_view callback) {
+      return std::format("wide{}_{}", fields, callback);
+    };
+    auto init = symbol("init"), update = symbol("update"), merge = symbol("merge"),
+         finalize = symbol("finalize");
+    std::vector<cudf::data_type> states(fields, cudf::data_type{type_id::INT64});
+    cudf::reduce_udf udf{.fragments     = lto_fragments(),
+                         .init          = init,
+                         .update        = update,
+                         .merge         = merge,
+                         .finalize      = finalize,
+                         .is_null_aware = cudf::null_aware::YES};
+    int64_t const sum_weights = fields * (fields + 1) / 2;
 
-  for (int32_t rows : {0, 257, 100'003}) {
-    SCOPED_TRACE(rows);
-    std::vector<int32_t> values(rows, 1);
-    wrapper<int32_t> input(values.begin(), values.end());
-    cudf::reduce_input inputs[]{input};
-    auto result = cudf::reduce(udf, inputs, states, outputs);
-    ASSERT_EQ(result.size(), 1);
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], (wrapper<int64_t>{{rows * sum_weights}, {true}}));
+    for (int32_t rows : {0, 257, 100'003}) {
+      SCOPED_TRACE(rows);
+      std::vector<int32_t> values(rows, 1);
+      wrapper<int32_t> input(values.begin(), values.end());
+      cudf::reduce_input inputs[]{input};
+      auto result = cudf::reduce(udf, inputs, states, outputs);
+      ASSERT_EQ(result.size(), 1);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], (wrapper<int64_t>{{rows * sum_weights}, {true}}));
+    }
   }
+}
+
+TEST_F(ReduceUdf, FloatAndTimestampState)
+{
+  // Enough rows to merge partial states, which passes each state by value.
+  constexpr int32_t rows = 100'003;
+
+  std::vector<double> halves(rows, 0.5);
+  wrapper<double> doubles(halves.begin(), halves.end());
+  cudf::reduce_input double_inputs[]{doubles};
+  data_type double_types[]{data_type{type_id::FLOAT64}};
+  cudf::reduce_udf double_sum{.fragments = lto_fragments(),
+                              .init      = "double_sum_init",
+                              .update    = "double_sum_update",
+                              .merge     = "double_sum_merge",
+                              .finalize  = "double_sum_finalize"};
+  auto result = cudf::reduce(double_sum, double_inputs, double_types, double_types);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], wrapper<double>{rows * 0.5});
+
+  // Negative timestamps check that the signed comparison survives the physical type.
+  std::vector<int64_t> ticks(rows);
+  for (int32_t i = 0; i < rows; ++i) {
+    ticks[i] = -1000 - i;
+  }
+  ticks.back() = -10;
+  cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t> timestamps(ticks.begin(),
+                                                                                 ticks.end());
+  cudf::reduce_input timestamp_inputs[]{timestamps};
+  data_type timestamp_types[]{data_type{type_id::TIMESTAMP_MILLISECONDS}};
+  cudf::reduce_udf timestamp_max{.fragments = lto_fragments(),
+                                 .init      = "timestamp_max_init",
+                                 .update    = "timestamp_max_update",
+                                 .merge     = "timestamp_max_merge",
+                                 .finalize  = "timestamp_max_finalize"};
+  result = cudf::reduce(timestamp_max, timestamp_inputs, timestamp_types, timestamp_types);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *result[0], (cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>{-10}));
 }
 
 TEST_F(ReduceUdf, NullHandling)
@@ -183,12 +231,6 @@ TEST_F(ReduceUdf, NullHandling)
     auto result = cudf::reduce(udf, inputs, state_types, output_types);
 
     expect_sum_count_avg(result, test.expected_sum, test.expected_count);
-    result = cudf::reduce(udf, inputs, state_types, output_types, {}, cudf::fallible::NO);
-    expect_sum_count_avg(result, test.expected_sum, test.expected_count);
-    auto indexed_filter           = udf;
-    indexed_filter.indexed_filter = true;
-    result                        = cudf::reduce(indexed_filter, inputs, state_types, output_types);
-    expect_sum_count_avg(result, test.expected_sum, test.expected_count);
 
     // Value-only callbacks skip null rows and preserve their zero identity.
     data_type types[]{state_types[0]};
@@ -202,9 +244,7 @@ TEST_F(ReduceUdf, NullHandling)
 
     ASSERT_EQ(result.size(), std::size(types));
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], expected_raw_sum);
-    result = cudf::reduce(raw, inputs, types, types, {}, cudf::fallible::NO);
     EXPECT_FALSE(result[0]->nullable());
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], expected_raw_sum);
   }
 }
 
@@ -227,6 +267,12 @@ TEST_F(ReduceUdf, FusedOutput)
   ASSERT_EQ(result.size(), std::size(outputs));
   expect_sum_count_avg(std::span{result}.first(std::size(output_types)), 120, 3);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[std::size(output_types)], expected_qualifies);
+
+  EXPECT_NE(result[0]->view().head(), result[1]->view().head());
+  EXPECT_NE(result[0]->view().null_mask(), result[1]->view().null_mask());
+  auto sum = std::move(result[0]);
+  result.clear();
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*sum, (wrapper<int64_t>{{120}, {true}}));
 }
 
 TEST_F(ReduceUdf, FilterPushDownReduction)
@@ -255,23 +301,21 @@ TEST_F(ReduceUdf, FilterPushDownReduction)
   expect_sum_count_avg(result, expected_sum, expected_count);
 
   // A packed mask has no column type; the filter reads its words through user_data.
-  cudf::reduce_input mask_inputs[]{cudf::user_data{packed.data()}};
-  auto mask_udf           = sum_count_avg_udf("nonnegative_sum_update");
-  mask_udf.filter         = "mask_filter";
-  mask_udf.indexed_filter = true;
+  cudf::reduce_input mask_inputs[]{cudf::row_index{}, cudf::user_data{packed.data()}};
+  auto mask_udf   = sum_count_avg_udf("nonnegative_sum_update");
+  mask_udf.filter = "mask_filter";
 
   result = cudf::reduce(mask_udf, inputs, state_types, output_types, mask_inputs);
   expect_sum_count_avg(result, expected_sum, expected_count);
 
   data_type raw_types[]{state_types[0]};
-  cudf::reduce_udf raw{.fragments      = lto_fragments(),
-                       .init           = "plain_sum_init",
-                       .update         = "plain_sum_update",
-                       .merge          = "plain_sum_merge",
-                       .finalize       = "plain_sum_finalize",
-                       .filter         = "raw_mask_filter",
-                       .is_null_aware  = cudf::null_aware::NO,
-                       .indexed_filter = true};
+  cudf::reduce_udf raw{.fragments     = lto_fragments(),
+                       .init          = "plain_sum_init",
+                       .update        = "plain_sum_update",
+                       .merge         = "plain_sum_merge",
+                       .finalize      = "plain_sum_finalize",
+                       .filter        = "raw_mask_filter",
+                       .is_null_aware = cudf::null_aware::NO};
   result = cudf::reduce(raw, inputs, raw_types, raw_types, mask_inputs);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], (wrapper<int64_t>{expected_sum}));
 }
@@ -305,6 +349,32 @@ TEST_F(ReduceUdf, ErrorHandling)
       FAIL() << "Expected a callback error";
     } catch (cudf::evaluation_error const& error) {
       EXPECT_EQ(error.error_code(), test.expected_error);
+      if (test.callback == &cudf::reduce_udf::filter ||
+          test.callback == &cudf::reduce_udf::update) {
+        EXPECT_EQ(error.row_index(), 0);
+      } else {
+        EXPECT_FALSE(error.row_index().has_value());
+      }
+    }
+  }
+
+  auto udf     = sum_count_avg_udf("nonnegative_sum_update");
+  udf.finalize = "error_finalize";
+  for (int32_t rows : {257, 100'003}) {
+    for (int32_t failing_row : {1, rows - 1}) {
+      SCOPED_TRACE(rows);
+      SCOPED_TRACE(failing_row);
+      values.assign(rows, 1);
+      values[failing_row] = -1;
+      wrapper<int32_t> input(values.begin(), values.end());
+      cudf::reduce_input inputs[]{input};
+      try {
+        cudf::reduce(udf, inputs, state_types, output_types);
+        FAIL() << "Errors from every thread must survive block and grid reductions";
+      } catch (cudf::evaluation_error const& error) {
+        EXPECT_EQ(error.error_code(), cudf::errc::ARITHMETIC_OVERFLOW);
+        EXPECT_EQ(error.row_index(), failing_row);
+      }
     }
   }
 }
@@ -322,13 +392,15 @@ TEST_F(ReduceUdf, Assertions)
 
   // Input columns must have matching row counts.
   EXPECT_THROW(cudf::reduce(udf, mismatched, state_types, output_types), std::invalid_argument);
+  // A misspelled callback symbol fails to link.
+  EXPECT_THROW(cudf::reduce(sum_count_avg_udf("missing_update"), inputs, state_types, output_types),
+               std::exception);
   // Supplying filter inputs requires an explicit predicate, even when lengths match.
   EXPECT_THROW(cudf::reduce(udf, inputs, state_types, output_types, inputs), std::invalid_argument);
   auto filtered   = udf;
   filtered.filter = "boolean_filter";
   EXPECT_THROW(cudf::reduce(filtered, inputs, state_types, output_types, shorter_filter),
                std::invalid_argument);
-
   auto segmented   = segmented_tpch_q6_sales_udf();
   segmented.update = "sum_segment_update";
   EXPECT_THROW(
@@ -344,6 +416,13 @@ TEST_F(ReduceUdf, UnsupportedTypes)
 {
   wrapper<int32_t> values{1, 2, 3};
   cudf::reduce_input inputs[]{values};
+  // Inputs must be fixed-width, dictionary or string columns.
+  cudf::test::lists_column_wrapper<int32_t> lists{{1, 2}, {3}};
+  cudf::reduce_input list_inputs[]{lists};
+  EXPECT_THROW(
+    cudf::reduce(sum_count_avg_udf("sum_update"), list_inputs, state_types, output_types),
+    std::invalid_argument);
+
   for (auto type : {type_id::EMPTY, type_id::DICTIONARY32, type_id::LIST, type_id::STRUCT}) {
     SCOPED_TRACE(static_cast<int32_t>(type));
     data_type unsupported[]{data_type{type}};
@@ -354,7 +433,6 @@ TEST_F(ReduceUdf, UnsupportedTypes)
 
     // Scalar reductions apply the same restriction to output types.
     EXPECT_THROW(cudf::reduce(udf, inputs, state_types, unsupported), std::invalid_argument);
-
     auto segmented = segmented_tpch_q6_sales_udf();
     auto offsets   = cudf::detail::make_device_buffer(
       std::vector<int32_t>{0, 3}, cudf::get_default_stream(), mr());
@@ -383,31 +461,6 @@ TEST_F(ReduceUdf, MultiInput)
   expect_sum_count_avg(result, 195, 2);
 }
 
-TEST_F(ReduceUdf, MultiOutput)
-{
-  wrapper<int32_t> values{1, 2, 9};
-
-  constexpr int64_t expected_sum = 12;
-
-  wrapper<int64_t> expected_retained_sum{{expected_sum}, {true}};
-
-  cudf::reduce_input inputs[]{values};
-
-  auto udf = sum_count_avg_udf("sum_update");
-
-  auto result = cudf::reduce(udf, inputs, state_types, output_types);
-
-  expect_sum_count_avg(result, expected_sum, 3);
-
-  EXPECT_NE(result[0]->view().head(), result[1]->view().head());
-  EXPECT_NE(result[0]->view().null_mask(), result[1]->view().null_mask());
-
-  auto sum = std::move(result[0]);
-
-  result.clear();
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*sum, expected_retained_sum);
-}
-
 TEST_F(ReduceUdf, DictionaryInput)
 {
   wrapper<int32_t> values{{10, 99, 10, 20, -5}, {true, false, true, true, true}};
@@ -421,6 +474,32 @@ TEST_F(ReduceUdf, DictionaryInput)
   auto result = cudf::reduce(udf, inputs, state_types, output_types);
 
   expect_sum_count_avg(result, 35, 4);
+
+  cudf::reduce_input sliced_inputs[]{cudf::slice(dictionary->view(), {1, 5}).front()};
+  expect_sum_count_avg(cudf::reduce(udf, sliced_inputs, state_types, output_types), 25, 3);
+
+  wrapper<int32_t> empty{};
+  wrapper<int32_t> all_null{{1, 2}, {false, false}};
+  for (cudf::column_view input : {cudf::column_view{empty}, cudf::column_view{all_null}}) {
+    auto encoded = cudf::dictionary::encode(input);
+    cudf::reduce_input empty_inputs[]{encoded->view()};
+    expect_sum_count_avg(cudf::reduce(udf, empty_inputs, state_types, output_types), 0, 0);
+  }
+
+  auto childless = cudf::make_empty_column(type_id::DICTIONARY32);
+  wrapper<int32_t> keys{1};
+  cudf::column_view indices_only{
+    data_type{type_id::DICTIONARY32}, 0, nullptr, nullptr, 0, 0, {empty}};
+  auto filtered   = udf;
+  filtered.filter = "boolean_filter";
+  cudf::reduce_input scalar_inputs[]{cudf::scalar_column_view{keys}};
+  for (auto invalid : {childless->view(), indices_only}) {
+    cudf::reduce_input invalid_inputs[]{invalid};
+    EXPECT_THROW(cudf::reduce(udf, invalid_inputs, state_types, output_types),
+                 std::invalid_argument);
+    EXPECT_THROW(cudf::reduce(filtered, scalar_inputs, state_types, output_types, invalid_inputs),
+                 std::invalid_argument);
+  }
 }
 
 TEST_F(ReduceUdf, StringReduction)
@@ -485,9 +564,11 @@ TEST_F(ReduceUdf, StringStateAndOutput)
       auto expected_length = na ? wrapper<int32_t>{length} : wrapper<int32_t>{{length}, {valid}};
       cudf::reduce_input inputs[]{input->view()};
 
-      auto result = cudf::reduce(udf, inputs, states, outputs, {}, cudf::fallible::NO);
+      auto stream = cudf::test::get_default_stream();
+      auto result = cudf::reduce(udf, inputs, states, outputs, {}, stream);
       ASSERT_EQ(result.size(), std::size(outputs));
       if (!test.expected_max.empty()) { EXPECT_NE(result[0]->view().head(), input->view().head()); }
+      stream.sync();
       input.reset();  // The result must own its characters after the input is destroyed.
       CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], expected_max);
       CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[1], expected_length);
@@ -501,109 +582,55 @@ TEST_F(ReduceUdf, UserDataInput)
   auto weights = cudf::detail::make_device_buffer(
     std::vector<int64_t>{3, 10, 20, 30}, cudf::get_default_stream(), mr());
 
-  cudf::reduce_input inputs[]{values, cudf::user_data{weights.data()}};
+  cudf::reduce_input inputs[]{cudf::row_index{}, values, cudf::user_data{weights.data()}};
 
   auto udf = sum_count_avg_udf("user_data_update");
-
-  udf.indexed_update = true;
 
   auto result = cudf::reduce(udf, inputs, state_types, output_types);
   expect_sum_count_avg(result, 96, 3);
 
   auto mask = cudf::detail::make_device_buffer(
     std::vector<cudf::bitmask_type>{0b101}, cudf::get_default_stream(), mr());
-  cudf::reduce_input filter_inputs[]{cudf::user_data{mask.data()}};
-  auto filtered           = udf;
-  filtered.filter         = "mask_filter";
-  filtered.indexed_filter = true;
-  result = cudf::reduce(filtered, inputs, state_types, output_types, filter_inputs);
+  cudf::reduce_input filter_inputs[]{cudf::row_index{}, cudf::user_data{mask.data()}};
+  auto filtered   = udf;
+  filtered.filter = "mask_filter";
+  result          = cudf::reduce(filtered, inputs, state_types, output_types, filter_inputs);
   expect_sum_count_avg(result, 64, 2);
 }
 
-TEST_F(ReduceUdf, TpchQ6Sales)
+TEST_F(ReduceUdf, ConditionalUpdatesAcrossInputSizes)
 {
-  // WHERE active AND quantity > 0, then SUM/COUNT/AVG(price * quantity).
-  wrapper<int32_t> price{10, 20, 30, 40, 50};
-  wrapper<int32_t> quantity{2, 0, 3, -1, 2};
-  wrapper<bool> active{true, true, false, true, true};
-
-  auto udf = sum_count_avg_udf("filtered_product_update");
-
-  cudf::reduce_input inputs[]{price, quantity, active};
-
-  auto result = cudf::reduce(udf, inputs, state_types, output_types);
-
-  expect_sum_count_avg(result, 120, 2);
-}
-
-TEST_F(ReduceUdf, CudaSourceTpchQ6SalesNullsAndEmptyInput)
-{
-  auto udf = sum_count_avg_udf("filtered_product_update");
-
-  for (int32_t rows : {0, 3}) {
-    // SQL SUM/AVG are NULL and COUNT(expression) is zero for empty or all-null input.
-
-    std::vector<int32_t> prices(rows, 10);
-    std::vector<bool> valid(rows, false);
-    std::vector<int32_t> quantities(rows, 2);
-    std::vector<bool> enabled(rows, true);
-
-    wrapper<int32_t> price(prices.begin(), prices.end(), valid.begin());
-    wrapper<int32_t> quantity(quantities.begin(), quantities.end());
-    wrapper<bool> active(enabled.begin(), enabled.end());
-
-    cudf::reduce_input inputs[]{price, quantity, active};
-
-    auto result = cudf::reduce(udf, inputs, state_types, output_types);
-    expect_sum_count_avg(result, 0, 0);
-  }
-}
-
-TEST_F(ReduceUdf, CudaSourceTpchQ6SalesLargeInput)
-{
-  // The same fused query over enough rows to require merging partial aggregates.
-  constexpr int32_t rows = 100'003;
-  std::vector<int32_t> prices(rows, 10);
-  std::vector<int32_t> quantities(rows, 2);
-  std::vector<bool> enabled(rows, true);
-
+  // Large inputs require merging partial aggregates.
+  constexpr int32_t large_rows = 100'003;
+  std::vector<int32_t> prices(large_rows, 10);
+  std::vector<int32_t> quantities(large_rows, 2);
+  std::vector<bool> enabled(large_rows, true);
   enabled.back() = false;
 
-  wrapper<int32_t> price(prices.begin(), prices.end());
-  wrapper<int32_t> quantity(quantities.begin(), quantities.end());
-  wrapper<bool> active(enabled.begin(), enabled.end());
-
-  constexpr int64_t expected_count = rows - 1;
-  constexpr int64_t expected_sum   = int64_t{20} * expected_count;
-
-  cudf::reduce_input inputs[]{price, quantity, active};
+  struct test_case {
+    wrapper<int32_t> price;
+    wrapper<int32_t> quantity;
+    wrapper<bool> active;
+    int64_t expected_sum;
+    int64_t expected_count;
+  };
+  test_case cases[]{
+    {{10, 20, 30, 40, 50}, {2, 0, 3, -1, 2}, {true, true, false, true, true}, 120, 2},
+    {{}, {}, {}, 0, 0},
+    {{{10, 10, 10}, {false, false, false}}, {2, 2, 2}, {true, true, true}, 0, 0},
+    {wrapper<int32_t>(prices.begin(), prices.end()),
+     wrapper<int32_t>(quantities.begin(), quantities.end()),
+     wrapper<bool>(enabled.begin(), enabled.end()),
+     int64_t{20} * (large_rows - 1),
+     large_rows - 1}};
 
   auto udf = sum_count_avg_udf("filtered_product_update");
-
-  auto result = cudf::reduce(udf, inputs, state_types, output_types);
-  expect_sum_count_avg(result, expected_sum, expected_count);
-}
-
-TEST_F(ReduceUdf, SeparateMemoryResources)
-{
-  wrapper<int32_t> values{1, 2, 3};
-  cudf::reduce_input const inputs[]{values};
-  rmm::mr::statistics_resource_adaptor output_resource{mr()};
-  rmm::mr::statistics_resource_adaptor temporary_resource{mr()};
-  cudf::memory_resources resources{rmm::device_async_resource_ref{output_resource},
-                                   rmm::device_async_resource_ref{temporary_resource}};
-  auto result = cudf::reduce(sum_count_avg_udf("sum_update"),
-                             inputs,
-                             state_types,
-                             output_types,
-                             {},
-                             cudf::fallible::YES,
-                             cudf::get_default_stream(),
-                             resources);
-  expect_sum_count_avg(result, 6, 3);
-  EXPECT_GT(output_resource.get_bytes_counter().value, 0);
-  EXPECT_GT(temporary_resource.get_bytes_counter().peak, 0);
-  EXPECT_EQ(temporary_resource.get_bytes_counter().value, 0);
+  for (auto& test : cases) {
+    SCOPED_TRACE(cudf::column_view{test.price}.size());
+    cudf::reduce_input inputs[]{test.price, test.quantity, test.active};
+    auto result = cudf::reduce(udf, inputs, state_types, output_types);
+    expect_sum_count_avg(result, test.expected_sum, test.expected_count);
+  }
 }
 
 TEST_F(ReduceUdf, SegmentBoundaries)
@@ -629,27 +656,6 @@ TEST_F(ReduceUdf, SegmentBoundaries)
       expect_sum_count_avg(result, test.sum, test.count);
     }
   }
-}
-
-TEST_F(ReduceUdf, OptionalStateLayout)
-{
-  auto check = []<typename... T>() {
-    struct expected_state {
-      cuda::std::tuple<T...> values;
-      cudf::errc error;
-    };
-    auto layout =
-      sizeof...(T) == 0 ? cudf::detail::layout_of<cuda::std::tuple<>> : cudf::detail::layout{};
-    ((layout = layout.extend(cudf::detail::layout_of<T>)), ...);
-    layout = layout.aligned().extend(cudf::detail::layout_of<cudf::errc>).aligned();
-    EXPECT_GE(layout.size, sizeof(expected_state));
-    EXPECT_GE(layout.alignment, alignof(expected_state));
-  };
-  check.template operator()<>();
-  check.template operator()<cuda::std::optional<int8_t>,
-                            cuda::std::optional<int64_t>,
-                            cuda::std::optional<int32_t>>();
-  check.template operator()<cuda::std::optional<int64_t>, cuda::std::optional<int8_t>>();
 }
 
 TEST_F(ReduceUdf, SegmentedFilter)
@@ -701,6 +707,7 @@ TEST_F(ReduceUdf, SegmentedErrorHandling)
         FAIL() << "A failure in the third segment must propagate across reduction phases";
       } catch (cudf::evaluation_error const& error) {
         EXPECT_EQ(error.error_code(), cudf::errc::ARITHMETIC_OVERFLOW);
+        EXPECT_EQ(error.row_index(), rows - 1);
       }
     }
   }

@@ -5,7 +5,7 @@
 # cmake-format: on
 # =============================================================================
 
-cmake_minimum_required(VERSION 4.0 FATAL_ERROR)
+cmake_minimum_required(VERSION 4.3 FATAL_ERROR)
 
 include(../../../../cmake/rapids_config.cmake)
 include(rapids-cmake)
@@ -158,10 +158,13 @@ add_library(
   src/HybridScanReaderJniMaterialize.cpp
   src/JoinMatchContextJni.cpp
   src/KeyRemappingJni.cpp
+  src/LtoFragmentJni.cpp
   src/HostUDFWrapperJni.cpp
   src/NvcompJni.cpp
   src/NvtxRangeJni.cpp
   src/NvtxUniqueRangeJni.cpp
+  src/NvtxCounterJni.cpp
+  src/NvtxScopeJni.cpp
   src/PackedColumnMetadataJni.cpp
   src/RmmJni.cpp
   src/ScalarJni.cpp
@@ -228,6 +231,10 @@ set_target_properties(
              INTERFACE_POSITION_INDEPENDENT_CODE ON
 )
 
+if(BUILD_TESTS)
+  include("${CUDF_SOURCE_DIR}/cmake/Modules/ConfigureCUDA.cmake")
+endif()
+
 get_target_property(CUDF_CXX_FLAGS cudf::cudf CUDF_CXX_FLAGS)
 get_target_property(CUDF_CUDA_FLAGS cudf::cudf CUDF_CUDA_FLAGS)
 get_target_property(CUDF_CXX_DEFINITIONS cudf::cudf CUDF_CXX_DEFINITIONS)
@@ -290,3 +297,37 @@ else()
 endif()
 
 target_link_libraries(cudfjni PRIVATE nvtx3::nvtx3-cpp)
+
+if(BUILD_TESTS)
+  set(test_udf_output "${CMAKE_CURRENT_BINARY_DIR}/test-resources")
+  set(test_udf_resource "${test_udf_output}/transform_test_udfs.fatbin")
+  add_library(transform_test_udfs OBJECT "../../test/resources/transform_test_udfs.cu")
+  target_link_libraries(transform_test_udfs PRIVATE cudf::cudf)
+  target_compile_options(
+    transform_test_udfs
+    PRIVATE ${CUDF_CUDA_FLAGS}
+            "$<$<VERSION_LESS:${CMAKE_CUDA_COMPILER_VERSION},13.0.0>:-Wno-deprecated-gpu-targets>"
+  )
+  set_target_properties(
+    transform_test_udfs
+    PROPERTIES CUDA_ARCHITECTURES ${CUDF_LTO_ARCHITECTURE}-real
+               CUDA_FATBIN_COMPILATION ON
+               CUDA_SEPARABLE_COMPILATION ON
+               CUDA_STANDARD 20
+               CUDA_STANDARD_REQUIRED ON
+               INTERPROCEDURAL_OPTIMIZATION ON
+  )
+  add_custom_command(
+    OUTPUT "${test_udf_resource}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${test_udf_output}"
+    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_OBJECTS:transform_test_udfs> "${test_udf_resource}"
+    DEPENDS transform_test_udfs $<TARGET_OBJECTS:transform_test_udfs>
+    COMMENT "Copying the transform UDF fatbin to the Java test resources"
+    VERBATIM
+  )
+  add_custom_target(
+    cudf_java_test_fragments ALL
+    DEPENDS "${test_udf_resource}"
+    COMMENT "Preparing Java UDF test resources"
+  )
+endif()

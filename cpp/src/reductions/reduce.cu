@@ -24,6 +24,7 @@
 #include <cudf/reduction.hpp>
 #include <cudf/strings/detail/strings_column_factories.cuh>
 #include <cudf/strings/string_view.cuh>
+#include <cudf/table/table.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -496,7 +497,7 @@ struct scope_t {
       stream);
   }
 
-  std::vector<std::unique_ptr<column>> finalize()
+  std::unique_ptr<table> finalize()
   {
     detail::cuda_memcpy_async<detail::packed_evaluation_status>(
       host_span<detail::packed_evaluation_status>{host_status.data(), host_status.size(), true},
@@ -531,7 +532,7 @@ struct scope_t {
       }
     }
 
-    return columns;
+    return std::make_unique<table>(std::move(columns), num_rows);
   }
 };
 
@@ -676,13 +677,13 @@ void launch_small_groups_segmented_reduce(kernel_ref kernel,
 
 }  // namespace
 
-std::vector<std::unique_ptr<column>> reduce(reduce_udf const& udf,
-                                            std::span<reduce_input const> inputs,
-                                            std::span<data_type const> state_types,
-                                            std::span<data_type const> types,
-                                            std::span<reduce_input const> filter_inputs,
-                                            cuda::stream_ref stream,
-                                            memory_resources mr)
+std::unique_ptr<table> reduce(reduce_udf const& udf,
+                              std::span<reduce_input const> inputs,
+                              std::span<data_type const> state_types,
+                              std::span<data_type const> types,
+                              std::span<reduce_input const> filter_inputs,
+                              cuda::stream_ref stream,
+                              memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -701,15 +702,15 @@ std::vector<std::unique_ptr<column>> reduce(reduce_udf const& udf,
   return scope.finalize();
 }
 
-std::vector<std::unique_ptr<column>> segmented_reduce(reduce_udf const& udf,
-                                                      std::span<reduce_input const> inputs,
-                                                      device_span<size_type const> offsets,
-                                                      std::span<data_type const> state_types,
-                                                      std::span<data_type const> types,
-                                                      std::optional<size_type> max_segment_size,
-                                                      std::span<reduce_input const> filter_inputs,
-                                                      cuda::stream_ref stream,
-                                                      memory_resources mr)
+std::unique_ptr<table> segmented_reduce(reduce_udf const& udf,
+                                        std::span<reduce_input const> inputs,
+                                        device_span<size_type const> offsets,
+                                        std::span<data_type const> state_types,
+                                        std::span<data_type const> types,
+                                        std::optional<size_type> max_segment_size,
+                                        std::span<reduce_input const> filter_inputs,
+                                        cuda::stream_ref stream,
+                                        memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -728,7 +729,7 @@ std::vector<std::unique_ptr<column>> segmented_reduce(reduce_udf const& udf,
     for (auto type : types) {
       outputs.push_back(make_empty_column(type));
     }
-    return outputs;
+    return std::make_unique<table>(std::move(outputs), segments);
   }
 
   auto optional_values    = udf.is_null_aware == null_aware::YES;

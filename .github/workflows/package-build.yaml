@@ -38,7 +38,7 @@ on:
         required: false
         type: boolean
       include-noarch:
-        default: false
+        default: true
         required: false
         type: boolean
       include-python:
@@ -50,7 +50,7 @@ on:
         required: false
         type: boolean
       include-quent:
-        default: false
+        default: true
         required: false
         type: boolean
       sha:
@@ -166,14 +166,14 @@ jobs:
           if [[ "${INPUTS_PURE_PACKAGE}" == false ]]; then
             export CPM_SOURCE_CACHE="${CPM_CACHE_DIR}"
           fi
-          if [[ "${INPUTS_INCLUDE_NOARCH}" == true && "${MATRIX_ARCH}" == amd64 ]]; then
+          if [[ "${INPUTS_PURE_PACKAGE}" == false && "${INPUTS_INCLUDE_NOARCH}" == true && "${MATRIX_ARCH}" == amd64 ]]; then
             # Noarch artifacts are keyed by CUDA major; pick the newest (CUDA, Python) per major.
             selected_noarch=$(python -c 'import json, os; ver = lambda s: tuple(map(int, s.split("."))); m = json.loads(os.environ["BUILD_MATRIX"])["include"]; major = os.environ["MATRIX_CUDA_VER"].split(".")[0]; best = max((e for e in m if e["ARCH"] == "amd64" and e["CUDA_VER"].split(".")[0] == major), key=lambda e: (ver(e["CUDA_VER"]), ver(e["PY_VER"]))); print(best["CUDA_VER"], best["PY_VER"])')
             if [[ "${MATRIX_CUDA_VER} ${MATRIX_PY_VER}" == "${selected_noarch}" ]]; then
               export INCLUDE_NOARCH=true
             fi
           fi
-          if [[ "${INPUTS_INCLUDE_QUENT}" == true && ("${INPUTS_PACKAGE_FORMAT}" == conda || "${MATRIX_ARCH}" == amd64) ]]; then
+          if [[ "${INPUTS_PURE_PACKAGE}" == false && "${INPUTS_INCLUDE_QUENT}" == true && ("${INPUTS_PACKAGE_FORMAT}" == conda || "${INPUTS_BUILD_TYPE}" != pull-request || "${MATRIX_ARCH}" == amd64) ]]; then
             # Quent is CUDA-independent; run it on the newest CUDA entry per arch where build slack is largest.
             selected_quent=$(python -c 'import json, os; ver = lambda s: tuple(map(int, s.split("."))); m = json.loads(os.environ["BUILD_MATRIX"])["include"]; arch = os.environ["MATRIX_ARCH"]; best = max((e for e in m if e["ARCH"] == arch), key=lambda e: (ver(e["CUDA_VER"]), tuple(-x for x in ver(e["PY_VER"])))); print(best["CUDA_VER"], best["PY_VER"])')
             if [[ "${MATRIX_CUDA_VER} ${MATRIX_PY_VER}" == "${selected_quent}" ]]; then
@@ -186,6 +186,7 @@ jobs:
           CUDF_CI_RAPIDS_CMAKE_SOURCE_DIR: ${{ steps.rapids-cmake.outputs.source-dir }}
           INCLUDE_PYTHON: ${{ inputs.include-python }}
           INCLUDE_STREAMING: ${{ inputs.include-streaming }}
+          INPUTS_BUILD_TYPE: ${{ inputs.build_type }}
           INPUTS_INCLUDE_NOARCH: ${{ inputs.include-noarch }}
           INPUTS_INCLUDE_QUENT: ${{ inputs.include-quent }}
           INPUTS_PACKAGE_FORMAT: ${{ inputs.package-format }}

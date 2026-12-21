@@ -137,8 +137,29 @@ __device__ errc concat_with_metadata(int32_t* ab_size,
   return errc::SUCCESS;
 }
 
-__device__ errc format_name(size_type row,
-                            string_view* out,
+__device__ errc copy_row_index(int32_t* output, size_type row)
+{
+  *output = row;
+  return errc::SUCCESS;
+}
+
+__device__ errc nullable_index_input(cuda::std::optional<int32_t>* output,
+                                     cuda::std::optional<int32_t> value,
+                                     size_type row,
+                                     cuda::std::optional<int32_t> bias)
+{
+  *output = value.value_or(-1) + row + bias.value_or(0);
+  return errc::SUCCESS;
+}
+
+__device__ errc join_index_inputs(bool* output, int32_t, int32_t, size_type left, size_type right)
+{
+  *output = left < right;
+  return errc::SUCCESS;
+}
+
+__device__ errc format_name(string_view* out,
+                            size_type row,
                             void* user_data,
                             string_view first_name,
                             string_view last_name,
@@ -547,7 +568,7 @@ __device__ errc join_overflow_filter(bool* output, int32_t a, int32_t b, int32_t
 }
 
 __device__ errc join_overflow_filter_with_user_data(
-  size_type left_row, size_type, bool* output, int32_t a, int32_t b, void* user_data)
+  bool* output, int32_t a, int32_t b, size_type left_row, size_type, void* user_data)
 {
   return join_overflow_filter(output, a, b, static_cast<int32_t const*>(user_data)[left_row]);
 }

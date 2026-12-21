@@ -51,7 +51,7 @@ macro(add_fragment)
       GENERATE
       OUTPUT "${INSTANTIATION_DIR}/cudf/detail/kernel_instance.cuh"
       CONTENT
-        "#define CUDF_KERNEL_INSTANCE ${ARG_KERNEL_INSTANCE}\n#define CUDF_TRANSFORM_UDF_TYPE ${ARG_UDF_TYPE}\n#define CUDF_TRANSFORM_UDF_INDEXED 0"
+        "#define CUDF_KERNEL_INSTANCE ${ARG_KERNEL_INSTANCE}\n#define CUDF_TRANSFORM_UDF_TYPE ${ARG_UDF_TYPE}"
     )
   endif()
 

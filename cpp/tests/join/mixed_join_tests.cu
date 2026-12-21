@@ -7,6 +7,7 @@
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/cudf_gtest.hpp>
 #include <cudf_test/debug_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 #include <cudf_test/type_lists.hpp>
@@ -2394,6 +2395,30 @@ TEST_F(FilteredFullJoinTest, StringUdf)
             (std::vector<index_pair>{{0, 0}, {2, 2}, {3, 3}}));
 }
 
+TEST_F(FilteredFullJoinTest, IndexPseudoInputs)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> values{0, 1, 2, 3};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> left_indices{3, 1, 0, 2};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> right_indices{0, 2, 3, 1};
+  cudf::column_view const left_map  = left_indices;
+  cudf::column_view const right_map = right_indices;
+  auto filter                       = [&](std::span<cudf::transform_input const> inputs) {
+    return cudf::filter_join_indices_jit(
+      cudf::table_view{{values}},
+      cudf::table_view{{values}},
+      cudf::device_span<cudf::size_type const>{left_map.data<cudf::size_type>(), 4},
+      cudf::device_span<cudf::size_type const>{right_map.data<cudf::size_type>(), 4},
+      cudf::test::get_udf("join_index_inputs"),
+      cudf::join_kind::INNER_JOIN,
+      inputs);
+  };
+  cudf::transform_input inputs[]{cudf::left_row_index{}, cudf::right_row_index{}};
+  EXPECT_EQ(to_pairs(filter(inputs)), (std::vector<index_pair>{{0, 3}, {1, 2}}));
+
+  cudf::transform_input invalid_inputs[]{cudf::row_index{}};
+  EXPECT_THROW(filter(invalid_inputs), std::invalid_argument);
+}
+
 TEST_F(FilteredFullJoinTest, NullAwareUdfWithUserData)
 {
   cudf::test::fixed_width_column_wrapper<int> fallback{7};
@@ -2422,14 +2447,14 @@ struct FilterJoinJitErrorTest : public FilteredFullJoinTest,
 TEST_P(FilterJoinJitErrorTest, UdfErrorHandling)
 {
   // Read the overflow limit from user data at the left row or from a per-pair extra column.
-  auto const predicate =
-    cudf::test::get_udf("join_overflow_filter_with_user_data", cudf::null_aware::NO, true);
+  auto const predicate = cudf::test::get_udf("join_overflow_filter_with_user_data");
 
   cudf::test::fixed_width_column_wrapper<int> limits{0, 0, 0, 3};
   cudf::column_view const limits_view = limits;
   void* const user_data               = const_cast<int*>(limits_view.data<int>());
   std::vector<cudf::transform_input> const extra_inputs{limits_view};
-  std::vector<cudf::transform_input> const user_inputs{cudf::user_data{user_data}};
+  std::vector<cudf::transform_input> const user_inputs{
+    cudf::left_row_index{}, cudf::right_row_index{}, cudf::user_data{user_data}};
 
   cudf::test::fixed_width_column_wrapper<int> left{1, -1, 3, 4};
   cudf::test::fixed_width_column_wrapper<int> right{1, 1, 0, 2};

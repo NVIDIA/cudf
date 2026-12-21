@@ -23,7 +23,7 @@ public final class TransformUDF {
    * Create a UDF with explicit null-awareness and indexing.
    * @param symbol exact exported device symbol, expressible as a CUDA identifier
    * @param nullAware whether column and output values use {@code cuda::std::optional}
-   * @param indexed whether a logical row index precedes all other arguments
+   * @param indexed whether a logical row index is the first input after the output pointer
    * @param fragments compiled fragments defining the function and its dependencies
    */
   public TransformUDF(String symbol, boolean nullAware, boolean indexed,
@@ -53,7 +53,7 @@ public final class TransformUDF {
     return nullAware;
   }
 
-  /** @return whether a logical row index precedes all other arguments */
+  /** @return whether a logical row index is the first input after the output pointer */
   public boolean isIndexed() {
     return indexed;
   }

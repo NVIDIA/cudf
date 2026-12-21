@@ -223,6 +223,24 @@ foreach(test AST_TEST DOCS_TEST FILTER_TEST MIXED_JOIN_TEST STREAM_JOIN_TEST
 endforeach()
 
 # ##################################################################################################
+# * reduction LTO tests ---------------------------------------------------------------------------
+rtcx_add_embed(cudf_reduce_test_embed)
+add_fragment(cudf_reduce_test_embed FRAGMENT fragment SOURCE reductions/udfs/udf.cu)
+rtcx_embed_blob(
+  cudf_reduce_test_embed FILE "${CMAKE_CURRENT_SOURCE_DIR}/reductions/udfs/udf.cu" DEST
+  cudf/src/reductions/udfs/udf.cu ID udf_cuda
+)
+rtcx_embed(
+  cudf_reduce_test_embed COMPRESSION none OUTPUT_DIRECTORY
+  "${CMAKE_CURRENT_BINARY_DIR}/reduce_lto_embed"
+)
+target_sources(
+  REDUCTIONS_TEST PRIVATE ${cudf_reduce_test_embed_SOURCE_DIR}/cudf_reduce_test_embed.s
+)
+target_include_directories(REDUCTIONS_TEST PRIVATE ${cudf_reduce_test_embed_SOURCE_DIR})
+add_dependencies(REDUCTIONS_TEST cudf_reduce_test_embed)
+
+# ##################################################################################################
 # Install tests ####################################################################################
 # ##################################################################################################
 rapids_test_install_relocatable(INSTALL_COMPONENT_SET testing DESTINATION bin/gtests/libcudf)

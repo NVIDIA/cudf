@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <xxhash.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -41,41 +43,58 @@ namespace CUDF_EXPORT cudf {
 
 namespace {
 
-void hash(XXH3_state_t* ctx, std::span<char const> input)
-{
-  XXH3_128bits_update(ctx, input.data(), input.size());
-}
-
-void hash(XXH3_state_t* ctx, std::span<char const* const> inputs)
-{
-  for (auto const* input : inputs) {
-    XXH3_128bits_update(ctx, input, std::strlen(input));
-    XXH3_128bits_update(ctx, "\0", 1);  // null terminator
+struct xxhash_builder {
+  xxhash_builder()
+  {
+    XXH3_INITSTATE(&_state);
+    XXH3_128bits_reset(&_state);
   }
-}
 
-void hash(XXH3_state_t* ctx, std::span<rtcx::file_fragment const> file_fragments)
-{
-  for (auto const& fragment : file_fragments) {
-    XXH3_128bits_update(ctx, fragment.path, std::strlen(fragment.path));
-    XXH3_128bits_update(ctx, "\0", 1);  // null terminator
+  void add(std::span<char const> input)
+  {
+    XXH3_128bits_update(&_state, input.data(), input.size());
   }
-}
 
-void hash(XXH3_state_t* ctx, std::span<rtcx::memory_fragment const> memory_fragments)
-{
-  for (auto const& fragment : memory_fragments) {
-    if (fragment.name != nullptr) {
-      XXH3_128bits_update(ctx, fragment.name, std::strlen(fragment.name));
-      XXH3_128bits_update(ctx, "\0", 1);  // null terminator
-    } else {
-      // The bytes are linked as the given type, so both identify an unnamed fragment.
-      XXH3_128bits_update(ctx, &fragment.type, sizeof(fragment.type));
-      XXH3_128bits_update(ctx, fragment.data.data(), fragment.data.size());
-      XXH3_128bits_update(ctx, "\0", 1);  // null terminator
+  void add(std::span<char const* const> inputs)
+  {
+    for (auto const* input : inputs) {
+      XXH3_128bits_update(&_state, input, std::strlen(input));
+      XXH3_128bits_update(&_state, "\0", 1);  // null terminator
     }
   }
-}
+
+  void add(std::span<rtcx::file_fragment const> file_fragments)
+  {
+    for (auto const& fragment : file_fragments) {
+      XXH3_128bits_update(&_state, fragment.path, std::strlen(fragment.path));
+      XXH3_128bits_update(&_state, "\0", 1);  // null terminator
+    }
+  }
+
+  void add(std::span<rtcx::memory_fragment const> memory_fragments)
+  {
+    for (auto const& fragment : memory_fragments) {
+      if (fragment.name != nullptr) {
+        XXH3_128bits_update(&_state, fragment.name, std::strlen(fragment.name));
+        XXH3_128bits_update(&_state, "\0", 1);  // null terminator
+      } else {
+        // The bytes are linked as the given type, so both identify an unnamed fragment.
+        XXH3_128bits_update(&_state, &fragment.type, sizeof(fragment.type));
+        XXH3_128bits_update(&_state, fragment.data.data(), fragment.data.size());
+        XXH3_128bits_update(&_state, "\0", 1);  // null terminator
+      }
+    }
+  }
+
+  [[nodiscard]] rtcx::hash128 digest() const
+  {
+    auto const result = XXH3_128bits_digest(&_state);
+    return {result.high64, result.low64};
+  }
+
+ private:
+  XXH3_state_t _state;
+};
 
 void install_file_set(std::string_view target_dir,
                       std::span<uint8_t const> compressed_binary,
@@ -457,22 +476,19 @@ rtcx::blob get_user_fragment(char const* name,
     ctx.jit_bundle().get_hash(),
     use_pch);
 
-  XXH3_state_t state;
-  XXH3_INITSTATE(&state);
-  XXH3_128bits_reset(&state);
-  hash(&state, spec);
-  hash(&state, "include_names: ");
-  hash(&state, header_include_names);
-  hash(&state, "includes: ");
-  hash(&state, headers);
-  hash(&state, "include_paths: ");
-  hash(&state, include_paths);
+  xxhash_builder builder;
+  builder.add(spec);
+  builder.add("include_names: ");
+  builder.add(header_include_names);
+  builder.add("includes: ");
+  builder.add(headers);
+  builder.add("include_paths: ");
+  builder.add(include_paths);
 
-  hash(&state, "source: ");
-  hash(&state, std::string_view{source_code});
+  builder.add("source: ");
+  builder.add(std::string_view{source_code});
 
-  auto const digest = XXH3_128bits_digest(&state);
-  auto const key    = rtcx::hash128{digest.high64, digest.low64};
+  auto key = builder.digest();
 
   auto compile = [&] {
     return compile_user_fragment(
@@ -503,20 +519,33 @@ rtcx::blob get_udf_adapter(std::string_view symbol,
                            std::string_view target_symbol,
                            std::span<std::string const> parameters)
 {
-  // Skip the adapter if the UDF already exports the entry point.
-  if (symbol == target_symbol) { return {}; }
+  udf_adapter const callback{symbol, target_symbol, parameters};
+  return get_udf_adapter({&callback, 1});
+}
 
-  auto indices      = std::views::iota(size_t{0}, parameters.size());
-  auto declarations = detail::string_join(
-    indices, [&](auto i) { return std::format("{} arg_{}", parameters[i], i); }, ", ");
-  auto arguments =
-    detail::string_join(indices, [](auto i) { return std::format("arg_{}", i); }, ", ");
+rtcx::blob get_udf_adapter(std::span<udf_adapter const> callbacks)
+{
+  if (std::ranges::all_of(callbacks, [](auto const& callback) {
+        return callback.symbol == callback.target_symbol;
+      })) {
+    return {};
+  }
 
-  // Forward the UDF arguments to the adapted function.
-  auto source = std::format(R"CUDA(
+  std::string source = R"CUDA(
 #include <jit/udf_abi.cuh>
 #pragma nv_hdrstop
 
+)CUDA";
+  for (auto const& callback : callbacks) {
+    if (callback.symbol == callback.target_symbol) { continue; }
+
+    auto indices      = std::views::iota(size_t{0}, callback.parameters.size());
+    auto parameter    = [&](auto i) { return std::format("{} arg_{}", callback.parameters[i], i); };
+    auto declarations = detail::string_join(indices, parameter, ", ");
+    auto arguments =
+      detail::string_join(indices, [](auto i) { return std::format("arg_{}", i); }, ", ");
+
+    source += std::format(R"CUDA(
 namespace cudf::jit::abi::adapted {{
 extern "C" __device__ cudf::errc {0}({1});
 }}
@@ -525,10 +554,11 @@ namespace cudf::jit::abi {{
 extern "C" __device__ cudf::errc {3}({1}) {{ return ::cudf::jit::abi::adapted::{0}({2}); }}
 }}
 )CUDA",
-                            symbol,
-                            declarations,
-                            arguments,
-                            target_symbol);
+                          callback.symbol,
+                          declarations,
+                          arguments,
+                          callback.target_symbol);
+  }
   return get_user_fragment("cudf_udf_adapter.cu", source.c_str(), {}, {}, {}, true);
 }
 
@@ -568,17 +598,14 @@ kernel_instance={}
                           source_file,
                           kernel_instance);
 
-  XXH3_state_t state;
-  XXH3_INITSTATE(&state);
-  XXH3_128bits_reset(&state);
-  hash(&state, spec);
-  hash(&state, "header_include_names: ");
-  hash(&state, header_include_names);
-  hash(&state, "headers: ");
-  hash(&state, headers);
+  xxhash_builder builder;
+  builder.add(spec);
+  builder.add("header_include_names: ");
+  builder.add(header_include_names);
+  builder.add("headers: ");
+  builder.add(headers);
 
-  auto digest = XXH3_128bits_digest(&state);
-  auto key    = rtcx::hash128{digest.high64, digest.low64};
+  auto key = builder.digest();
 
   auto compile = [&] {
     auto bundle_dir = cudf::get_context().jit_bundle().get_directory();
@@ -677,17 +704,14 @@ bundle={}
                           sm,
                           bundle_hash);
 
-  XXH3_state_t state;
-  XXH3_INITSTATE(&state);
-  XXH3_128bits_reset(&state);
-  hash(&state, spec);
-  hash(&state, "file_fragments: ");
-  hash(&state, file_fragments);
-  hash(&state, "memory_fragments: ");
-  hash(&state, memory_fragments);
+  xxhash_builder builder;
+  builder.add(spec);
+  builder.add("file_fragments: ");
+  builder.add(file_fragments);
+  builder.add("memory_fragments: ");
+  builder.add(memory_fragments);
 
-  auto digest = XXH3_128bits_digest(&state);
-  auto key    = rtcx::hash128{digest.high64, digest.low64};
+  auto key = builder.digest();
 
   auto compile = [&] {
     return link_library_uncached(name.c_str(), file_fragments, memory_fragments);

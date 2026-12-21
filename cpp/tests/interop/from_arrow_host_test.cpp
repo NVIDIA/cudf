@@ -1230,7 +1230,7 @@ TEST_F(FromArrowHostDeviceTest, SlicedBitBuffersStayInBounds)
       std::array<uint8_t, guard_size> guard{};
       stream.sync();
       CUDF_CUDA_TRY(cudaMemcpy(
-        guard.data(), static_cast<uint8_t*>(ptr) + bytes, guard_size, cudaMemcpyDeviceToHost));
+        guard.data(), static_cast<uint8_t*>(ptr) + bytes, guard_size, cudaMemcpyDefault));
       if (std::any_of(guard.begin(), guard.end(), [](auto b) { return b != guard_byte; })) {
         ++guard_violations;
       }

@@ -6,6 +6,12 @@ use std::path::{Path, PathBuf};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     quent_build_info::emit_source();
 
+    let quent = quent_build_info::quent();
+    println!(
+        "cargo:rustc-env=CUDF_POLARS_QUENT_REVISION={}",
+        quent.commit.unwrap_or(quent.version)
+    );
+
     let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../model.yaml");
     println!("cargo:rerun-if-changed={}", model.display());
 
@@ -62,6 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for file in &mut stubs {
         if file.name == "_quent_generated/__init__.pyi" {
             file.name = "cudf_polars_quent.pyi".to_owned();
+            file.content.push_str("\nQUENT_REVISION: str\n");
         }
 
         if file.name.ends_with(".pyi") {

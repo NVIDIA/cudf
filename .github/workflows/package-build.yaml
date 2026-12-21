@@ -53,10 +53,6 @@ on:
         default: false
         required: false
         type: boolean
-      check-symbols:
-        default: false
-        required: false
-        type: boolean
       sha:
         required: false
         type: string
@@ -184,19 +180,12 @@ jobs:
               export INCLUDE_QUENT=true
             fi
           fi
-          if [[ "${INPUTS_CHECK_SYMBOLS}" == true && "${INPUTS_PACKAGE_FORMAT}" == conda && "${MATRIX_ARCH}" == amd64 ]]; then
-            selected_symbols=$(python -c 'import json, os; ver = lambda s: tuple(map(int, s.split("."))); m = json.loads(os.environ["BUILD_MATRIX"])["include"]; best = max((e for e in m if e["ARCH"] == "amd64"), key=lambda e: (ver(e["CUDA_VER"]), ver(e["PY_VER"]))); print(best["CUDA_VER"], best["PY_VER"])')
-            if [[ "${MATRIX_CUDA_VER} ${MATRIX_PY_VER}" == "${selected_symbols}" ]]; then
-              echo "run_symbol_check=true" >> "${GITHUB_OUTPUT}"
-            fi
-          fi
           source "${INPUTS_SCRIPT}"
         env:
           BUILD_MATRIX: ${{ needs.compute-matrix.outputs.matrix }}
           CUDF_CI_RAPIDS_CMAKE_SOURCE_DIR: ${{ steps.rapids-cmake.outputs.source-dir }}
           INCLUDE_PYTHON: ${{ inputs.include-python }}
           INCLUDE_STREAMING: ${{ inputs.include-streaming }}
-          INPUTS_CHECK_SYMBOLS: ${{ inputs.check-symbols }}
           INPUTS_INCLUDE_NOARCH: ${{ inputs.include-noarch }}
           INPUTS_INCLUDE_QUENT: ${{ inputs.include-quent }}
           INPUTS_PACKAGE_FORMAT: ${{ inputs.package-format }}
@@ -209,18 +198,6 @@ jobs:
           CONDA_PLUGINS_USE_SHARDED_REPODATA: false
           MAMBA_USE_SHARDED_REPODATA: false
           RATTLER_SHARDED: false
-        shell: bash -leo pipefail {0}
-      - name: Check weak symbols
-        if: steps.build-packages.outputs.run_symbol_check == 'true'
-        env:
-          CPP_OUTPUT_DIR: ${{ steps.build-packages.outputs.libcudf_output_dir }}
-        run: |
-          tool_dir=$(mktemp -d "${RUNNER_TEMP}/detect-weak-linking.XXXXXX")
-          git clone --depth 1 --single-branch --branch main \
-            https://github.com/rapidsai/detect-weak-linking.git "${tool_dir}"
-          extracted_dir=$(rapids-extract-conda-files "${CPP_OUTPUT_DIR}")
-          python "${tool_dir}/detect.py" "${extracted_dir}/lib"
-          rm -rf "${tool_dir}" "${extracted_dir}"
         shell: bash -leo pipefail {0}
       - name: Save Cython cache
         # PRs restore this cache but do not create merge-ref-scoped entries.

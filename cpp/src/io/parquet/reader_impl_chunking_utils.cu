@@ -36,6 +36,7 @@
 #include <array>
 #include <iostream>
 #include <numeric>
+#include <ranges>
 
 namespace cudf::io::parquet::detail {
 
@@ -136,6 +137,9 @@ void codec_stats::add_pages(host_span<ColumnChunkDesc const> chunks,
           (selection == page_selection::DICT_PAGES)) {
       auto const input = get_decompression_input(page);
       if (input.is_page_compressed) {
+        // A page without values to decompress must declare exactly its level bytes
+        CUDF_EXPECTS(not input.values.empty() or page.uncompressed_page_size == input.level_bytes,
+                     "Page size does not match its level bytes");
         total_output_size += page.uncompressed_page_size;
         if (input.needs_level_copy()) { ++num_level_pages; }
         if (not input.values.empty()) {
@@ -472,6 +476,80 @@ std::vector<row_range> compute_page_splits_by_row(device_span<cumulative_page_in
   return splits;
 }
 
+namespace {
+
+/**
+ * @brief Decompresses pages again on the host if a device decompressor left them short.
+ *
+ * Some device decompressors (nvCOMP's GZIP and ZSTD) stop after the first member or frame of a
+ * page and still report success. The host decompressors decode every member or frame, so GZIP and
+ * ZSTD pages that failed or wrote the wrong number of bytes are retried there. Such a page in any
+ * other codec is an error.
+ *
+ * @throws cudf::logic_error if a page that needs a retry can't be retried, or still fails on the
+ * host
+ *
+ * @param codecs Codecs in the order their pages appear in the other arguments
+ * @param comp_in Compressed input of every page
+ * @param comp_out Expected output buffer of every page
+ * @param comp_res Device decompression result of every page, copied to the host
+ * @param stream CUDA stream used for device operations and synchronization
+ * @param mr Memory resources used for temporary allocations
+ */
+void retry_short_pages_on_host(host_span<codec_stats const> codecs,
+                               host_span<device_span<uint8_t const> const> comp_in,
+                               host_span<device_span<uint8_t> const> comp_out,
+                               host_span<codec_exec_result const> comp_res,
+                               cuda::stream_ref stream,
+                               cudf::memory_resources mr)
+{
+  auto const needs_retry = [&](size_t i) {
+    return comp_res[i].status != codec_status::SUCCESS or
+           comp_res[i].bytes_written != comp_out[i].size();
+  };
+
+  size_t first_page = 0;
+  for (auto const& codec : codecs) {
+    auto const pages = std::views::iota(first_page, first_page + codec.num_pages);
+    first_page += codec.num_pages;
+    if (std::ranges::none_of(pages, needs_retry)) { continue; }
+
+    // Only GZIP and ZSTD pages can hold several members or frames
+    auto const type = from_parquet_compression(codec.compression_type);
+    CUDF_EXPECTS(type == compression_type::GZIP or type == compression_type::ZSTD,
+                 "Error during decompression");
+
+    auto short_in =
+      cudf::detail::make_empty_pinned_vector<device_span<uint8_t const>>(codec.num_pages, stream);
+    auto short_out =
+      cudf::detail::make_empty_pinned_vector<device_span<uint8_t>>(codec.num_pages, stream);
+    for (auto const i : pages | std::views::filter(needs_retry)) {
+      short_in.push_back(comp_in[i]);
+      short_out.push_back(comp_out[i]);
+    }
+
+    auto const d_in  = cudf::detail::make_device_buffer_async(short_in, stream, mr.as_temporary());
+    auto const d_out = cudf::detail::make_device_buffer_async(short_out, stream, mr.as_temporary());
+    cuda::device_buffer<codec_exec_result> d_res(
+      stream, mr.get_temporary_mr(), short_in.size(), cuda::no_init);
+    cudf::io::detail::host_decompress(type,
+                                      {d_in.data(), d_in.size()},
+                                      {d_out.data(), d_out.size()},
+                                      {d_res.data(), d_res.size()},
+                                      stream);
+    CUDF_EXPECTS(std::ranges::equal(
+                   cudf::detail::make_pinned_vector(
+                     device_span<codec_exec_result const>{d_res.data(), d_res.size()}, stream),
+                   short_out,
+                   [](auto const& res, auto const& out) {
+                     return res.status == codec_status::SUCCESS and res.bytes_written == out.size();
+                   }),
+                 "Error during decompression");
+  }
+}
+
+}  // namespace
+
 [[nodiscard]] std::pair<cuda::device_buffer<std::uint8_t>, cuda::device_buffer<std::uint8_t>>
 decompress_page_data(host_span<ColumnChunkDesc const> chunks,
                      host_span<PageInfo> pass_pages,
@@ -663,15 +741,27 @@ decompress_page_data(host_span<ColumnChunkDesc const> chunks,
       src_iter, dst_iter, size_iter, curr_copy_page, stream, mr.as_temporary());
   }
 
-  CUDF_EXPECTS(
-    cudf::detail::all_of(comp_res.begin(),
-                         comp_res.end(),
-                         cuda::proclaim_return_type<bool>([] __device__(auto const& res) {
-                           return res.status == codec_status::SUCCESS;
-                         }),
-                         stream,
-                         mrs.as_temporary()),
-    "Error during decompression");
+  // Every page must decompress without error and fill its whole output buffer
+  auto const all_pages_decompressed = cudf::detail::all_of(
+    cuda::counting_iterator<size_t>{0},
+    cuda::counting_iterator<size_t>{num_comp_pages},
+    cuda::proclaim_return_type<bool>(
+      [results = comp_res.data(), outputs = d_comp_out.data()] __device__(size_t i) {
+        return results[i].status == codec_status::SUCCESS and
+               results[i].bytes_written == outputs[i].size();
+      }),
+    stream,
+    mrs.as_temporary());
+  if (not all_pages_decompressed) {
+    retry_short_pages_on_host(
+      {codecs.data(), codecs.size()},
+      comp_in,
+      comp_out,
+      cudf::detail::make_pinned_vector(
+        device_span<codec_exec_result const>{comp_res.data(), comp_res.size()}, stream),
+      stream,
+      mr);
+  }
 
   return {std::move(pass_decomp_pages), std::move(subpass_decomp_pages)};
 }
@@ -958,8 +1048,10 @@ struct compute_page_nz_map_size {
   {
     if (page.flags & PAGEINFO_FLAGS_DICTIONARY) { return 0; }
     auto const& chunk = chunks[page.chunk_idx];
-    if (classify_nz_map_kind(page, chunk) == nz_map_kind::NONE) { return 0; }
-    return sizeof(page_nz_map) + compute_page_rank_map_size(page, chunk, skip_rows, num_rows);
+    auto const kind   = classify_nz_map_kind(page, chunk);
+    if (kind == nz_map_kind::NONE) { return 0; }
+    return sizeof(page_nz_map) + compute_page_rank_map_size(page, chunk, skip_rows, num_rows) +
+           compute_page_level_null_counts_size(kind, chunk);
   }
 };
 

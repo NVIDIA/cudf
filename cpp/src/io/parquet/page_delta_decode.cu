@@ -2026,18 +2026,13 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
   // `consumer_stream` is ordered after the producer by the caller. The level-decoding kernel below
   // needs no such ordering because it reads only fields set on the host. Not templated on
   // `level_t`: these kernels never read levels.
-  if (has_nonlist_map) {
-    decode_delta_binary_kernel_with_nz_map<false>
-      <<<dim_grid, dim_block_nz_map, 0, consumer_stream.get()>>>(
-        pages.device_ptr(), chunks, min_row, num_rows, page_mask, error_code);
+  auto const launch_nz_map = [&](auto kernel) {
+    kernel<<<dim_grid, dim_block_nz_map, 0, consumer_stream.get()>>>(
+      pages.device_ptr(), chunks, min_row, num_rows, page_mask, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
-  }
-  if (has_list_map) {
-    decode_delta_binary_kernel_with_nz_map<true>
-      <<<dim_grid, dim_block_nz_map, 0, consumer_stream.get()>>>(
-        pages.device_ptr(), chunks, min_row, num_rows, page_mask, error_code);
-    CUDF_CUDA_TRY(cudaGetLastError());
-  }
+  };
+  if (has_nonlist_map) { launch_nz_map(decode_delta_binary_kernel_with_nz_map<false>); }
+  if (has_list_map) { launch_nz_map(decode_delta_binary_kernel_with_nz_map<true>); }
   bool const has_mapped_pages = has_nonlist_map or has_list_map;
 
   // Skip the launch when every DELTA_BINARY page has a map, since every block would just return.
@@ -2079,18 +2074,13 @@ void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
 
   // `consumer_stream` is ordered after the producer by the caller. The level-decoding kernel below
   // needs no such ordering because it reads only fields set on the host.
-  if (has_nonlist_map) {
-    decode_delta_byte_array_kernel_with_nz_map<false>
-      <<<dim_grid, dim_block_nz_map, 0, consumer_stream.get()>>>(
-        pages.device_ptr(), chunks, min_row, num_rows, page_mask, initial_str_offsets, error_code);
+  auto const launch_nz_map = [&](auto kernel) {
+    kernel<<<dim_grid, dim_block_nz_map, 0, consumer_stream.get()>>>(
+      pages.device_ptr(), chunks, min_row, num_rows, page_mask, initial_str_offsets, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
-  }
-  if (has_list_map) {
-    decode_delta_byte_array_kernel_with_nz_map<true>
-      <<<dim_grid, dim_block_nz_map, 0, consumer_stream.get()>>>(
-        pages.device_ptr(), chunks, min_row, num_rows, page_mask, initial_str_offsets, error_code);
-    CUDF_CUDA_TRY(cudaGetLastError());
-  }
+  };
+  if (has_nonlist_map) { launch_nz_map(decode_delta_byte_array_kernel_with_nz_map<false>); }
+  if (has_list_map) { launch_nz_map(decode_delta_byte_array_kernel_with_nz_map<true>); }
   bool const has_mapped_pages = has_nonlist_map or has_list_map;
 
   // Skip the launch when every DELTA_BYTE_ARRAY page has a map, since every block would just
@@ -2149,18 +2139,13 @@ void decode_delta_length_byte_array(cudf::detail::hostdevice_span<PageInfo> page
 
   // `consumer_stream` is ordered after the producer by the caller. The level-decoding kernel below
   // needs no such ordering because it reads only fields set on the host.
-  if (has_nonlist_map) {
-    decode_delta_length_byte_array_kernel_with_nz_map<false>
-      <<<dim_grid, dim_block, 0, consumer_stream.get()>>>(
-        pages.device_ptr(), chunks, min_row, num_rows, page_mask, initial_str_offsets, error_code);
+  auto const launch_nz_map = [&](auto kernel) {
+    kernel<<<dim_grid, dim_block, 0, consumer_stream.get()>>>(
+      pages.device_ptr(), chunks, min_row, num_rows, page_mask, initial_str_offsets, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
-  }
-  if (has_list_map) {
-    decode_delta_length_byte_array_kernel_with_nz_map<true>
-      <<<dim_grid, dim_block, 0, consumer_stream.get()>>>(
-        pages.device_ptr(), chunks, min_row, num_rows, page_mask, initial_str_offsets, error_code);
-    CUDF_CUDA_TRY(cudaGetLastError());
-  }
+  };
+  if (has_nonlist_map) { launch_nz_map(decode_delta_length_byte_array_kernel_with_nz_map<false>); }
+  if (has_list_map) { launch_nz_map(decode_delta_length_byte_array_kernel_with_nz_map<true>); }
   bool const has_mapped_pages = has_nonlist_map or has_list_map;
 
   // Skip the launch when every DELTA_LENGTH_BYTE_ARRAY page has a map, since every block would just

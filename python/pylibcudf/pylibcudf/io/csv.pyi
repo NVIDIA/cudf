@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 from rmm.pylibrmm.memory_resource import DeviceMemoryResource
 
 from pylibcudf.io.types import (
@@ -84,10 +86,16 @@ def write_csv(
     options: CsvWriterOptions, stream: CudaStreamLike | None = None
 ): ...
 
+class _ScopedFileSink:
+    def __init__(self, path: str | os.PathLike[str]) -> None: ...
+    def close(self) -> None: ...
+
 class CsvWriterOptions:
     def __init__(self): ...
     @staticmethod
-    def builder(sink: SinkInfo, table: Table) -> CsvWriterOptionsBuilder: ...
+    def builder(
+        sink: SinkInfo | _ScopedFileSink, table: Table
+    ) -> CsvWriterOptionsBuilder: ...
 
 class CsvWriterOptionsBuilder:
     def __init__(self): ...

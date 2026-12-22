@@ -3121,10 +3121,9 @@ class RangeIndex(Index):
         if not len(self) or not len(target_col):
             return cupy.full(len(target_col), -1, dtype=np.int64)
 
-        # Internal access bypasses the memory reclamation normally done by
-        # mark_exposed. Make room before bringing a spilled target back.
-        data = target_col.data
-        if isinstance(data, SpillableBuffer) and data._owner.is_spilled:
+        # Internal access bypasses the reclamation in mark_exposed. Make
+        # room for the result even when the target is already on the GPU.
+        if isinstance(target_col.data, SpillableBuffer):
             from cudf.core.buffer.spill_manager import get_global_manager
 
             if (manager := get_global_manager()) is not None:

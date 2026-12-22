@@ -121,13 +121,14 @@ def manager(request):
 @pytest.mark.parametrize(
     "manager", [{"device_memory_limit": 0}], indirect=True
 )
-def test_range_index_preserves_spillability(manager: SpillManager):
+@pytest.mark.parametrize("target", ["cpu", "gpu"])
+def test_range_index_preserves_spillability(manager: SpillManager, target):
     df = cudf.DataFrame({"a": [10, 0, 2, 5, 8]}).iloc[1:]
     labels = df.set_index("a").index
     assert labels._column.data.owner.spillable
-    labels._column.data.owner.spill(target="cpu")
     resident = cudf.Series([1, 2])._column.data.owner
     resident.spill(target="gpu")
+    labels._column.data.owner.spill(target=target)
     with cupy.cuda.Stream(non_blocking=True) as stream:
         actual = cudf.RangeIndex(0, 9, 2).get_indexer(labels)
         assert stream.done or not labels._column.data.owner.spillable

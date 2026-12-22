@@ -95,5 +95,24 @@ int64_t get_offset_value(cudf::column_view const& offsets,
 std::pair<int64_t, int64_t> get_first_and_last_offset(cudf::strings_column_view const& input,
                                                       cuda::stream_ref stream);
 
+/**
+ * @brief Byte range and average non-null string length for a strings column slice.
+ */
+struct strings_column_sizes {
+  int64_t first_offset{};  ///< Start byte offset of the slice
+  int64_t last_offset{};   ///< Exclusive end byte offset of the slice
+  int64_t avg_bytes{};     ///< Average byte length per non-null string
+};
+
+/**
+ * @brief Return the byte range and average non-null string length for kernel selection.
+ *
+ * @param input Strings column
+ * @param stream CUDA stream used for device memory operations
+ * @return Byte offsets and average length in bytes, or all zeros for empty or all-null input
+ */
+[[nodiscard]] strings_column_sizes get_strings_column_sizes(strings_column_view const& input,
+                                                            cuda::stream_ref stream);
+
 }  // namespace strings::detail
 }  // namespace CUDF_EXPORT cudf

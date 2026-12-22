@@ -17,6 +17,7 @@
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/strings_column_factories.cuh>
 #include <cudf/strings/detail/utilities.cuh>
+#include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/replace.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/strings/strings_column_view.hpp>
@@ -262,6 +263,8 @@ std::unique_ptr<column> replace_character_parallel(strings_column_view const& in
                                                    string_view const& d_target,
                                                    string_view const& d_replacement,
                                                    cudf::size_type maxrepl,
+                                                   int64_t chars_offset,
+                                                   int64_t chars_bytes,
                                                    cuda::stream_ref stream,
                                                    cudf::memory_resources mr)
 {
@@ -269,9 +272,6 @@ std::unique_ptr<column> replace_character_parallel(strings_column_view const& in
   auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   auto const strings_count = input.size();
-  auto const chars_offset  = get_offset_value(input.offsets(), input.offset(), stream);
-  auto const chars_bytes =
-    get_offset_value(input.offsets(), input.offset() + strings_count, stream) - chars_offset;
 
   auto const offsets_begin =
     cudf::detail::offsetalator_factory::make_input_iterator(input.offsets(), input.offset());
@@ -494,9 +494,8 @@ std::unique_ptr<column> replace(strings_column_view const& input,
   string_view d_target(target.data(), target.size());
   string_view d_repl(repl.data(), repl.size());
 
-  if (input.size() == input.null_count() ||
-      ((input.chars_size(stream) / (input.size() - input.null_count())) <
-       AVG_CHAR_BYTES_THRESHOLD)) {
+  auto const sizes = get_strings_column_sizes(input, stream);
+  if (sizes.avg_bytes < AVG_CHAR_BYTES_THRESHOLD) {
     auto result = replace_string_parallel(input,
                                           cuda::constant_iterator(d_target),
                                           cuda::constant_iterator(d_repl),
@@ -510,7 +509,14 @@ std::unique_ptr<column> replace(strings_column_view const& input,
     }
     return result;
   }
-  return replace_character_parallel(input, d_target, d_repl, maxrepl, stream, mr);
+  return replace_character_parallel(input,
+                                    d_target,
+                                    d_repl,
+                                    maxrepl,
+                                    sizes.first_offset,
+                                    sizes.last_offset - sizes.first_offset,
+                                    stream,
+                                    mr);
 }
 
 std::unique_ptr<column> replace(strings_column_view const& input,

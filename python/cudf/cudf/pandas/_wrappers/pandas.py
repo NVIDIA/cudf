@@ -10,6 +10,7 @@ import os
 import pickle
 
 import pandas as pd
+import pyarrow as pa
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
 # fails without this pyarrow.dataset import
@@ -39,6 +40,7 @@ from pandas.tseries.holiday import (
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.core.series import _UnsupportedArrowLocalization
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -174,10 +176,70 @@ Timestamp = make_final_proxy_type(
     },
 )
 
+
+def _datetime_tz_localize(self, tz, ambiguous="raise", nonexistent="raise"):
+    def localize(obj, *args, **kwargs):
+        return obj.tz_localize(*args, **kwargs)
+
+    def fast(obj, tz, ambiguous, nonexistent):
+        is_accessor = isinstance(obj, cudf.core.series.DatetimeProperties)
+        source = (obj.series if is_accessor else obj)._column
+        if is_accessor and isinstance(source.dtype, pd.ArrowDtype):
+            try:
+                return obj.tz_localize(
+                    tz, ambiguous=ambiguous, nonexistent=nonexistent
+                )
+            except pa.ArrowInvalid as error:
+                # Propagate the diagnostic without retrying the whole Series.
+                return pa.ArrowInvalid(str(error))
+            except _UnsupportedArrowLocalization as error:
+                return NotImplementedError(str(error))
+
+        raise_ambiguous = isinstance(ambiguous, str) and ambiguous == "raise"
+        raise_nonexistent = (
+            isinstance(nonexistent, str) and nonexistent == "raise"
+        )
+        result = obj.tz_localize(
+            tz,
+            ambiguous="NaT" if raise_ambiguous else ambiguous,
+            nonexistent="NaT" if raise_nonexistent else nonexistent,
+        )
+        if (
+            raise_ambiguous or raise_nonexistent
+        ) and result._column.null_count > source.null_count:
+            if raise_ambiguous != raise_nonexistent:
+                # The other transition policy may explicitly allow these nulls.
+                fold, gap = source._find_ambiguous_and_nonexistent(
+                    str(result._column.tz)
+                )
+                rejected = fold if raise_ambiguous else gap
+                if rejected is False or not rejected.any():
+                    return result
+            else:
+                rejected = result._column.isnull() & source.notnull()
+            # Return just the first offending scalar. Raising inside the
+            # proxy would retry the entire localization on the CPU.
+            return (source.element_indexing(rejected.find_first_value(True)),)
+        return result
+
+    result = _FunctionProxy(fast, localize)(
+        self, tz, ambiguous=ambiguous, nonexistent=nonexistent
+    )
+    if isinstance(result, (pa.ArrowInvalid, NotImplementedError)):
+        raise result
+    if isinstance(result, tuple):
+        pd.DatetimeIndex(result).tz_localize(
+            tz, ambiguous=ambiguous, nonexistent=nonexistent
+        )
+        raise ValueError("Time zone transition data disagrees with pandas")
+    return result
+
+
 DatetimeProperties = make_intermediate_proxy_type(
     "DatetimeProperties",
     cudf.core.series.DatetimeProperties,
     pd.core.indexes.accessors.DatetimeProperties,
+    additional_attributes={"tz_localize": _datetime_tz_localize},
 )
 
 TimedeltaProperties = make_intermediate_proxy_type(
@@ -190,6 +252,7 @@ CombinedDatetimelikeProperties = make_intermediate_proxy_type(
     "CombinedDatetimelikeProperties",
     cudf.core.series.DatetimeProperties,
     pd.core.indexes.accessors.CombinedDatetimelikeProperties,
+    additional_attributes={"tz_localize": _datetime_tz_localize},
 )
 
 StringMethods = make_intermediate_proxy_type(
@@ -646,6 +709,7 @@ DatetimeIndex = make_final_proxy_type(
     bases=(Index,),
     additional_attributes={
         "__init__": _DELETE,
+        "tz_localize": _datetime_tz_localize,
         "__setattr__": Index__setattr__,
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),

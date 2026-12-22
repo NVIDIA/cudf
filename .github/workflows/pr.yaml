@@ -629,7 +629,7 @@ jobs:
       container-options: "--cap-add CAP_SYS_PTRACE --shm-size=8g --ulimit=nofile=1000000:1000000"
       script: "ci/test_python_cudf_polars_integrations.sh"
       # Optional non-blocking integration test: run only the newest amd64 CUDA/Python entry on PRs.
-      matrix_filter: map(select(.ARCH == "amd64" and .GPU != "gb300" and .GPU != "gh200")) | sort_by([(.CUDA_VER|split(".")|map(tonumber)), (.PY_VER|split(".")|map(tonumber))]) | .[-1:]
+      matrix_filter: map(select(.ARCH == "amd64") | sort_by([(.CUDA_VER|split(".")|map(tonumber)), (.PY_VER|split(".")|map(tonumber))]) | .[-1:]
       matrix_type: pull-request
   conda-python-other-tests:
     # Tests for dask_cudf and cudf_streaming run separately from cudf_polars.

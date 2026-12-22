@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <cudf/column/column_view.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -12,6 +14,7 @@
 
 #include <cuda/stream>
 
+#include <cstdint>
 #include <memory>
 
 namespace cudf::strings::detail {
@@ -45,5 +48,30 @@ std::unique_ptr<table> gather_non_null_permutation(table_view const& input,
                                                    device_span<size_type const> gather_map,
                                                    cuda::stream_ref stream,
                                                    cudf::memory_resources mr);
+
+/**
+ * @brief Copies the unchanged rows from the input to the output
+ *
+ * This is for functions (e.g. replace) whose output row is the input row when nothing in
+ * it changes. A sizing pass records which rows change, this copies the others, and the write
+ * pass can then return immediately for the unchanged rows.
+ *
+ * The number of threads per row is chosen from the average row size so that each thread
+ * copies about 8 bytes of an average row. Rows averaging 256 bytes or more are each copied
+ * by a full warp using `copy_string_warp`.
+ *
+ * @param input Input strings column
+ * @param d_changed Per row: true if the row is written by the caller and so is not copied
+ * @param d_out_chars Output chars buffer
+ * @param out_offsets Output offsets column
+ * @param avg_bytes Average number of bytes per output row
+ * @param stream CUDA stream used for the kernel launch
+ */
+void copy_unchanged_rows(strings_column_view const& input,
+                         bool const* d_changed,
+                         char* d_out_chars,
+                         column_view const& out_offsets,
+                         int64_t avg_bytes,
+                         cuda::stream_ref stream);
 
 }  // namespace cudf::strings::detail

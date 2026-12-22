@@ -719,6 +719,34 @@ TEST_F(HybridScanFiltersTest, FilterColumnSelection)
                 .build();
     test_filter_column_selection(options);
   }
+
+  // Pandas index columns are selected with the filter columns only
+  {
+    auto col0 = cudf::test::fixed_width_column_wrapper<T>{1};
+    auto col1 = cudf::test::fixed_width_column_wrapper<T>{2};
+    auto col2 = cudf::test::fixed_width_column_wrapper<T>{3};
+    std::vector<char> buffer;
+    cudf::io::write_parquet(cudf::io::parquet_writer_options::builder(
+                              cudf::io::sink_info{&buffer}, cudf::table_view{{col0, col1, col2}})
+                              .key_value_metadata({{{"pandas", R"("index_columns": ["_col1"])"}}})
+                              .build());
+
+    auto col_name = cudf::ast::column_name_reference("_col0");
+    auto filter_expression =
+      cudf::ast::operation(cudf::ast::ast_operator::LESS, col_name, literal1);
+    auto const options = cudf::io::parquet_reader_options::builder()
+                           .filter(filter_expression)
+                           .column_names({"_col1", "_col2"})
+                           .build();
+    auto const footer = cudf::io::parquet::fetch_footer_to_host(
+      *cudf::io::datasource::create(cudf::host_span<std::byte const>(
+        reinterpret_cast<std::byte const*>(buffer.data()), buffer.size())));
+    auto const reader =
+      std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(*footer, options);
+    auto const row_groups = reader->all_row_groups(options);
+    EXPECT_EQ(reader->filter_column_chunks_byte_ranges(row_groups, options).size(), 2);
+    EXPECT_EQ(reader->payload_column_chunks_byte_ranges(row_groups, options).size(), 1);
+  }
 }
 
 TEST_F(HybridScanFiltersTest, CaseInsensitiveFilterByColumnIndex)

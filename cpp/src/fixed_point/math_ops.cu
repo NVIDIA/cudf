@@ -10,12 +10,12 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/detail/device_scalar.hpp>
-#include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/operators/decimal_division.cuh>
 #include <cudf/detail/transform.hpp>
 #include <cudf/fixed_point/math_ops.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -55,26 +55,69 @@ using compute_rep_t =
   wider_rep_t<wider_rep_t<typename LhsT::rep, typename RhsT::rep>, typename OutT::rep>;
 
 /**
+ * @brief Unified device operand yielding an optional decimal representation for either a column
+ * or a scalar.
+ *
+ * Columns and scalars share one operand type so each `(Lhs, Rhs, Out)` decimal combination
+ * compiles a single kernel (27 total) instead of separate instantiations for col/col, col/scalar,
+ * and scalar/col pairings (81 total). Both `is_scalar` and `has_nulls` are uniform across the
+ * launch grid (zero warp divergence), so the branch overhead is negligible compared to
+ * `divide_and_round`.
+ */
+template <typename Rep>
+struct decimal_operand {
+  Rep const* data;
+  bitmask_type const* null_mask;
+  bool const* scalar_valid;
+  size_type offset;
+  bool has_nulls;
+  bool is_scalar;
+
+  __device__ cuda::std::optional<Rep> operator[](size_type i) const
+  {
+    if (is_scalar) { return *scalar_valid ? cuda::std::optional<Rep>{*data} : cuda::std::nullopt; }
+    if (has_nulls && !bit_is_set(null_mask, offset + i)) { return cuda::std::nullopt; }
+    return data[i];
+  }
+};
+
+/**
+ * @brief Build a `decimal_operand` backed by a fixed-point column.
+ */
+template <cudf::concepts::fixed_point T>
+decimal_operand<typename T::rep> make_column_operand(column_device_view const& d_col,
+                                                     bool has_nulls)
+{
+  return {
+    d_col.data<typename T::rep>(), d_col.null_mask(), nullptr, d_col.offset(), has_nulls, false};
+}
+
+/**
+ * @brief Build a `decimal_operand` backed by a fixed-point scalar.
+ */
+template <cudf::concepts::fixed_point T>
+decimal_operand<typename T::rep> make_scalar_operand(scalar const& s)
+{
+  auto const& ds = static_cast<fixed_point_scalar<T> const&>(s);
+  return {ds.data(), nullptr, ds.validity_data(), 0, false, true};
+}
+
+/**
  * @brief Functor that divides `lhs[i]` by `rhs[i]` and writes the quotient to `output[i]`.
  *
  * The quotient is `lhs * 10^exponent / rhs`, rounded using `method`. A row is null, and its
  * output value is 0, if either operand is null or the division fails. The first failing row and
  * its error code are written to `status`.
  *
- * @tparam OutRep The representation type of the output
- * @tparam RhsRep The representation type of the divisor
- * @tparam CompRep The representation type both operands are widened to for the division
- * @tparam LhsIterator Iterator yielding optional dividends
- * @tparam RhsIterator Iterator yielding optional divisors
+ * @tparam LhsRep Underlying integer representation of the dividend.
+ * @tparam RhsRep Underlying integer representation of the divisor.
+ * @tparam OutRep Underlying integer representation of the quotient.
+ * @tparam CompRep Widened integer representation used to hold both operands during division.
  */
-template <typename OutRep,
-          typename RhsRep,
-          typename CompRep,
-          typename LhsIterator,
-          typename RhsIterator>
+template <typename LhsRep, typename RhsRep, typename OutRep, typename CompRep>
 struct divide_decimal_fn {
-  LhsIterator lhs;
-  RhsIterator rhs;
+  decimal_operand<LhsRep> lhs;
+  decimal_operand<RhsRep> rhs;
   int32_t exponent;
   rounding_method method;
   decimal_intermediate intermediate;
@@ -91,13 +134,10 @@ struct divide_decimal_fn {
       output_valid[i] = false;
       return;
     }
-    auto const quotient = ops::divide_and_round<OutRep, RhsRep>(static_cast<CompRep>(l->value()),
-                                                                static_cast<CompRep>(r->value()),
-                                                                exponent,
-                                                                method,
-                                                                intermediate);
-    output[i]           = quotient.value_or(OutRep{0});
-    output_valid[i]     = quotient.has_value();
+    auto const quotient = ops::divide_and_round<OutRep, RhsRep>(
+      static_cast<CompRep>(*l), static_cast<CompRep>(*r), exponent, method, intermediate);
+    output[i]       = quotient.value_or(OutRep{0});
+    output_valid[i] = quotient.has_value();
     if (!quotient.has_value()) {
       cuda::atomic_ref ref(*status);
       ref.fetch_min(evaluation_status::make(quotient.error(), i), cuda::std::memory_order_relaxed);
@@ -108,16 +148,14 @@ struct divide_decimal_fn {
 /**
  * @brief Divides `lhs[i]` by `rhs[i]` for each row into a new column of type `output_type`.
  *
- * The iterators yield `cuda::std::optional<LhsT>` and `cuda::std::optional<RhsT>`. A row is null
- * if either operand is null, or if the division fails and `policy` is `error_policy::NULLIFY`.
+ * A row is null if either operand is null, or if the division fails and `policy` is
+ * `error_policy::NULLIFY`.
  */
 template <cudf::concepts::fixed_point LhsT,
           cudf::concepts::fixed_point RhsT,
-          cudf::concepts::fixed_point OutT,
-          typename LhsIterator,
-          typename RhsIterator>
-std::unique_ptr<column> divide_decimal_impl(LhsIterator lhs,
-                                            RhsIterator rhs,
+          cudf::concepts::fixed_point OutT>
+std::unique_ptr<column> divide_decimal_impl(decimal_operand<typename LhsT::rep> lhs,
+                                            decimal_operand<typename RhsT::rep> rhs,
                                             int32_t exponent,
                                             data_type output_type,
                                             size_type size,
@@ -136,7 +174,7 @@ std::unique_ptr<column> divide_decimal_impl(LhsIterator lhs,
   cudf::detail::device_scalar<packed_evaluation_status> status{
     evaluation_status::success, stream, mr.get_temporary_mr()};
 
-  using Fn = divide_decimal_fn<OutRep, typename RhsT::rep, CompRep, LhsIterator, RhsIterator>;
+  using Fn = divide_decimal_fn<typename LhsT::rep, typename RhsT::rep, OutRep, CompRep>;
   thrust::for_each_n(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
                      cuda::counting_iterator<size_type>{0},
                      size,
@@ -251,11 +289,11 @@ std::unique_ptr<column> divide_decimal_column_scalar(column_view const& col,
       using ColT        = std::conditional_t<ScalarIsLhs, RhsT, LhsT>;
       using ScalarT     = std::conditional_t<ScalarIsLhs, LhsT, RhsT>;
       auto const d_col  = column_device_view::create(col, stream);
-      auto const col_it = make_optional_iterator<ColT>(*d_col, nullate::DYNAMIC{col.has_nulls()});
-      auto const s_it   = make_optional_iterator<ScalarT>(s, nullate::YES{});
+      auto const col_op = make_column_operand<ColT>(*d_col, col.has_nulls());
+      auto const s_op   = make_scalar_operand<ScalarT>(s);
       if constexpr (ScalarIsLhs) {
-        return divide_decimal_impl<LhsT, RhsT, OutT>(s_it,
-                                                     col_it,
+        return divide_decimal_impl<LhsT, RhsT, OutT>(s_op,
+                                                     col_op,
                                                      exponent,
                                                      output_type,
                                                      col.size(),
@@ -265,8 +303,8 @@ std::unique_ptr<column> divide_decimal_column_scalar(column_view const& col,
                                                      stream,
                                                      mr);
       } else {
-        return divide_decimal_impl<LhsT, RhsT, OutT>(col_it,
-                                                     s_it,
+        return divide_decimal_impl<LhsT, RhsT, OutT>(col_op,
+                                                     s_op,
                                                      exponent,
                                                      output_type,
                                                      col.size(),
@@ -306,8 +344,8 @@ std::unique_ptr<column> divide_decimal(column_view const& lhs,
       auto const d_lhs = column_device_view::create(lhs, stream);
       auto const d_rhs = column_device_view::create(rhs, stream);
       return divide_decimal_impl<LhsT, RhsT, OutT>(
-        make_optional_iterator<LhsT>(*d_lhs, nullate::DYNAMIC{lhs.has_nulls()}),
-        make_optional_iterator<RhsT>(*d_rhs, nullate::DYNAMIC{rhs.has_nulls()}),
+        make_column_operand<LhsT>(*d_lhs, lhs.has_nulls()),
+        make_column_operand<RhsT>(*d_rhs, rhs.has_nulls()),
         exponent,
         output_type,
         lhs.size(),

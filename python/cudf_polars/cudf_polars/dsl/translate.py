@@ -668,11 +668,6 @@ def _scan_may_need_struct_field_projection(
 @_translate_ir.register
 def _(node: plrs._ir_nodes.Scan, translator: Translator, schema: Schema) -> ir.IR:
     typ, *options = node.scan_type
-    if any(
-        _contains_dtype(dtype.polars_type, (pl.Categorical, pl.Enum))
-        for dtype in schema.values()
-    ):
-        raise NotImplementedError("Reading Categorical/Enum columns is not supported")
     paths = [strip_file_uri(p) for p in node.paths]
     # Polars can produce a Scan with an empty ``node.paths`` (eg. the native
     # Iceberg reader on a table with no data files yet). In this case, polars returns an
@@ -710,6 +705,31 @@ def _(node: plrs._ir_nodes.Scan, translator: Translator, schema: Schema) -> ir.I
     lake_options = LakehouseScanOptions.from_file_options(file_options, node.paths)
     if lake_options is not None:
         lake_options.check_field_ids(paths)
+    categorical_names = sorted(
+        name
+        for name, dtype in schema.items()
+        if _contains_dtype(dtype.polars_type, (pl.Categorical, pl.Enum))
+    )
+    if categorical_names:
+        if typ != "parquet" or lake_options is not None:
+            source = "Iceberg/Delta" if lake_options is not None else typ.upper()
+            raise NotImplementedError(
+                f"Columns {categorical_names} have Categorical/Enum types, which "
+                f"cannot be read from {source} scans on the GPU, only from Parquet "
+                "scans. Run the query on the CPU engine."
+            )
+        if reader_options["schema"] is not None and (
+            overridden := [
+                name
+                for name in categorical_names
+                if name in reader_options["schema"]["fields"]
+            ]
+        ):
+            raise NotImplementedError(
+                f"Columns {overridden} have Categorical/Enum types in the schema "
+                "passed to scan_parquet, which cannot be read on the GPU. Remove "
+                "the schema argument or run the query on the CPU engine."
+            )
     config_options = translator.config_options
     parquet_options = config_options.parquet_options
 

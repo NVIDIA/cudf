@@ -698,14 +698,21 @@ std::unique_ptr<table> compute_table_jit(
   cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  auto args     = detail::row_ir::ast_converter::compute_table(detail::row_ir::target::CUDA,
+  auto args = detail::row_ir::ast_converter::compute_table(detail::row_ir::target::CUDA,
                                                            expressions,
                                                            fragments,
                                                            table,
-                                                               {},
+                                                           {},
                                                            jit::transform_entry_point,
                                                            stream,
                                                            mr);
+  return detail::row_ir::transform(std::move(args), stream, mr);
+}
+
+std::unique_ptr<table> detail::row_ir::transform(transform_args args,
+                                                 cuda::stream_ref stream,
+                                                 cudf::memory_resources mr)
+{
   auto compiled = get_user_fragment("cudf_row_ir.cu", args.udf.c_str(), {}, {}, {}, true);
   std::vector<lto_fragment> modules(args.lto_fragments.begin(), args.lto_fragments.end());
   modules.push_back({lto_binary_type::LTO_IR, compiled->view()});

@@ -112,6 +112,11 @@ def _get_result_name(
     return left_name if _is_same_name(left_name, right_name) else None
 
 
+@cupy.fuse()
+def _has_constant_step(left, middle, right):
+    return cupy.all(right - middle == middle - left)
+
+
 def _tag_levels(names: list[Hashable]) -> list[tuple[Hashable, int]]:
     """Tag each level name with its occurrence index.
 
@@ -717,7 +722,7 @@ class Index(SingleColumnFrame):
         >>> renamed_index.name
         'two'
         """
-        if inplace is True:
+        if inplace:
             self.name = name
             return None
         else:
@@ -2601,6 +2606,7 @@ class RangeIndex(Index):
     """
 
     _range: range
+    _materialized_dtype: np.dtype | None = None
 
     @_performance_tracking
     def __init__(
@@ -2623,6 +2629,8 @@ class RangeIndex(Index):
             self._range = start
         elif isinstance(start, (pd.RangeIndex, RangeIndex)):
             self._range = range(start.start, start.stop, start.step)
+            if isinstance(start, RangeIndex):
+                self._materialized_dtype = start._materialized_dtype
             if name is None:
                 self._name = start.name
         else:
@@ -2640,6 +2648,14 @@ class RangeIndex(Index):
                 if step == 0:
                     raise ValueError("Step must not be zero.") from err
                 raise
+
+    @classmethod
+    def _from_range(
+        cls, labels: range, dtype: np.dtype | None, *, name=None
+    ) -> Self:
+        result = cls(labels, name=name)
+        result._materialized_dtype = dtype
+        return result
 
     @property
     @_performance_tracking
@@ -2770,7 +2786,7 @@ class RangeIndex(Index):
 
         name = self.name if name is None else name
 
-        return RangeIndex(self._range, name=name)
+        return RangeIndex(self, name=name)
 
     @_performance_tracking
     def astype(self, dtype: Dtype, copy: bool = True) -> Self:
@@ -2821,7 +2837,9 @@ class RangeIndex(Index):
         if index is Ellipsis:
             index = slice(None)
         if isinstance(index, slice):
-            return type(self)(self._range[index], name=self.name)
+            return self._from_range(
+                self._range[index], self._materialized_dtype, name=self.name
+            )
         elif is_integer(index):
             new_key = int(index)
             try:
@@ -2892,9 +2910,8 @@ class RangeIndex(Index):
         start = h["start"]
         stop = h["stop"]
         step = h.get("step", 1)
-        dtype = np.dtype(header["dtype"])
-        return RangeIndex(
-            start=start, stop=stop, step=step, dtype=dtype, name=name
+        return cls._from_range(
+            range(start, stop, step), np.dtype(header["dtype"]), name=name
         )
 
     @property
@@ -2904,10 +2921,21 @@ class RangeIndex(Index):
         `dtype` of the range of values in RangeIndex.
 
         By default the dtype is 64 bit signed integer. This is configurable
-        via `default_integer_bitwidth` as 32 bit in `cudf.options`
+        via `default_integer_bitwidth` as 32 bit in `cudf.options` when all
+        labels fit in 32 bits. Ranges reconstructed from an integer index
+        retain its signed integer dtype.
         """
-        dtype: np.dtype = np.dtype(np.int64)
-        return _maybe_convert_to_default_type(dtype)
+        if self._materialized_dtype is not None:
+            return self._materialized_dtype
+        dtype = _maybe_convert_to_default_type(np.dtype(np.int64))
+        if dtype == np.dtype(np.int32) and self._range:
+            limits = np.iinfo(np.int32)
+            if not all(
+                limits.min <= value <= limits.max
+                for value in (self.start, self._range[-1])
+            ):
+                return np.dtype(np.int64)
+        return dtype
 
     @property
     def _dtypes(self) -> Generator[tuple[Hashable, np.dtype], None, None]:
@@ -2916,7 +2944,11 @@ class RangeIndex(Index):
     @cached_property
     @_performance_tracking
     def values(self) -> cupy.ndarray:
-        return cupy.arange(self.start, self.stop, self.step)
+        limits = np.iinfo(self.dtype)
+        if not limits.min <= self.step <= limits.max:
+            # The labels fit but the step does not, so there are at most two.
+            return cupy.asarray(self._range, dtype=self.dtype)
+        return cupy.arange(self.start, self.stop, self.step, dtype=self.dtype)
 
     @_performance_tracking
     def to_numpy(
@@ -2952,11 +2984,17 @@ class RangeIndex(Index):
 
     @cache
     def _to_numpy(self, dtype=None, na_value=None) -> np.ndarray:
-        return self.to_pandas().to_numpy(dtype=dtype, na_value=na_value)
+        return self.to_pandas().to_numpy(
+            dtype=self.dtype if dtype is None else dtype, na_value=na_value
+        )
 
     @_performance_tracking
-    def to_cupy(self) -> cupy.ndarray:
-        return self.values
+    def to_cupy(
+        self, dtype: Dtype | None = None, copy: bool = False, na_value=None
+    ) -> cupy.ndarray:
+        return self.values.astype(
+            self.dtype if dtype is None else dtype, copy=copy
+        )
 
     @_performance_tracking
     def to_pandas(
@@ -3110,6 +3148,22 @@ class RangeIndex(Index):
             locs[target_col.isnull().values] = -1
         return locs
 
+    @copy_docstring(Index.take)
+    def take(
+        self, indices, axis=0, allow_fill: bool = True, fill_value=None
+    ) -> Self:
+        result = super().take(
+            indices, axis=axis, allow_fill=allow_fill, fill_value=fill_value
+        )
+        if len(result) == 1 and not result._column.has_nulls():
+            start = int(result[0])
+            return self._from_range(
+                range(start, start + self.step, self.step),
+                result.dtype,
+                name=self.name,
+            )
+        return cast("Self", self._try_reconstruct_range_index(result))
+
     @_performance_tracking
     def get_loc(self, key) -> int:
         if not is_scalar(key):
@@ -3183,6 +3237,9 @@ class RangeIndex(Index):
                 half_step = step_s // 2
                 result = type(self)(start_r, end_r + half_step, half_step)
             if result is not None:
+                result._materialized_dtype = np.promote_types(
+                    self.dtype, other.dtype
+                )
                 if sort in {None, True}:
                     return result
                 # An unsorted union keeps the left labels first, then
@@ -3208,8 +3265,9 @@ class RangeIndex(Index):
                 super()._intersection(other, sort=sort)
             )
 
+        dtype = np.promote_types(self.dtype, other.dtype)
         if not len(self) or not len(other):
-            return RangeIndex(0)
+            return self._from_range(range(0), dtype)
 
         first = self._range[::-1] if self.step < 0 else self._range
         second = other._range[::-1] if other.step < 0 else other._range
@@ -3219,7 +3277,7 @@ class RangeIndex(Index):
         int_low = max(first.start, second.start)
         int_high = min(first.stop, second.stop)
         if int_high <= int_low:
-            return RangeIndex(0)
+            return self._from_range(range(0), dtype)
 
         # Method hint: linear Diophantine equation
         # solve intersection problem
@@ -3229,7 +3287,7 @@ class RangeIndex(Index):
 
         # check whether element sets intersect
         if (first.start - second.start) % gcd:
-            return RangeIndex(0)
+            return self._from_range(range(0), dtype)
 
         # calculate parameters for the RangeIndex describing the
         # intersection disregarding the lower bounds
@@ -3240,14 +3298,14 @@ class RangeIndex(Index):
         no_steps = -(-(int_low - tmp_start) // abs(new_step))
         new_start = tmp_start + abs(new_step) * no_steps
         new_range = range(new_start, int_high, new_step)
-        new_index = RangeIndex(new_range)
+        new_index = self._from_range(new_range, dtype)
 
         if (self.step < 0 and other.step < 0) is not (new_index.step < 0):
             new_index = new_index[::-1]
         if sort in {None, True}:
             new_index = new_index.sort_values()
 
-        return self._try_reconstruct_range_index(new_index)
+        return new_index
 
     @_performance_tracking
     def difference(self, other, sort=None):
@@ -3258,28 +3316,52 @@ class RangeIndex(Index):
             super().difference(other, sort=sort)
         )
 
-    def _try_reconstruct_range_index(self, index: Index) -> Self | Index:
-        if isinstance(index, RangeIndex) or index.dtype.kind not in "iu":
+    @classmethod
+    def _try_reconstruct_range_index(cls, index: Index) -> Self | Index:
+        if (
+            isinstance(index, RangeIndex)
+            or not isinstance(index.dtype, np.dtype)
+            or index.dtype.kind != "i"
+            or index._column.has_nulls()
+        ):
             return index
-        # Evenly spaced values can return a
-        # RangeIndex instead of a materialized Index.
-        if not index._column.has_nulls():
-            if len(index) > 1:
-                uniques = cupy.unique(cupy.diff(index.values))
-                if len(uniques) == 1 and (diff := uniques[0].get()) != 0:
-                    new_range = range(index[0], index[-1] + diff, diff)
-                    return type(self)(new_range, name=index.name)
-            elif index.dtype == np.dtype(np.int64):
-                # 0- and 1-element results are always representable as a
-                # range, but only when int64: a narrower dtype means the
-                # result was deliberately materialized (e.g. under
-                # default_integer_bitwidth) and must be preserved.
+
+        if len(index) < 2:
+            # Preserve deliberately materialized narrower dtypes.
+            if index.dtype == np.dtype(np.int64):
                 if len(index) == 0:
-                    return type(self)(range(0), name=index.name)
+                    return cls._from_range(
+                        range(0), index.dtype, name=index.name
+                    )
                 start = int(index[0])
                 if start < np.iinfo(np.int64).max:
-                    return type(self)(range(start, start + 1), name=index.name)
-        return index
+                    return cls._from_range(
+                        range(start, start + 1), index.dtype, name=index.name
+                    )
+            return index
+
+        with _range_index_view(index._column) as values:
+            # Use Python integers so the step and endpoints cannot wrap.
+            start, second = values[:2].get().tolist()
+            step = second - start
+            stop = start + len(index) * step
+            limits = np.iinfo(np.int64)
+            if not step or not all(
+                limits.min <= value <= limits.max
+                for value in (start, step, stop)
+            ):
+                return index
+            # Equal differences in a narrow dtype can hide a wrapped sequence.
+            bounds = np.iinfo(values.dtype)
+            if not bounds.min <= stop - step <= bounds.max:
+                return index
+            if len(index) > 2 and not _has_constant_step(
+                values[:-2], values[1:-1], values[2:]
+            ):
+                return index
+        return cls._from_range(
+            range(start, stop, step), index.dtype, name=index.name
+        )
 
     def sort_values(
         self,
@@ -6118,8 +6200,14 @@ def _concat_range_index(indexes: list[RangeIndex]) -> Index:
         if step is not None:
             next_ = obj[-1] + step
 
-    stop = non_empty_indexes[-1].stop if next_ is None else next_
-    return RangeIndex(start, stop, step)
+    if next_ is None:
+        # A lone singleton has no second label to infer the step from.
+        return non_empty_indexes[0].copy()
+    assert start is not None and step is not None
+    return RangeIndex._from_range(
+        range(start, next_, step),
+        find_common_type([obj.dtype for obj in non_empty_indexes]),
+    )
 
 
 @_performance_tracking

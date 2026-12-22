@@ -80,23 +80,7 @@ if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" ]]; th
       "$(echo "${LIBCUDF_WHEELHOUSE}"/libcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
       "$(echo "${PYLIBCUDF_WHEELHOUSE}"/pylibcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)"
 
-    python - <<'PY'
-import importlib.util
-import pylibcudf as plc
-
-for optional_dep in ("pyarrow", "numpy"):
-    assert importlib.util.find_spec(optional_dep) is None, (
-        f"Unexpected optional dependency installed: {optional_dep}"
-    )
-
-dt = plc.DataType(plc.TypeId.INT32)
-s = plc.Scalar.from_py(2, dt)
-col = plc.filling.sequence(4, plc.Scalar.from_py(0, dt), plc.Scalar.from_py(1, dt))
-res = plc.binaryop.binary_operation(col, s, plc.binaryop.BinaryOperator.ADD, dt)
-tbl = plc.Table([col, res])
-assert tbl.num_columns() == 2
-assert tbl.num_rows() == 4
-PY
+    python ci/test_pylibcudf_no_optionals.py
 
     deactivate
   fi

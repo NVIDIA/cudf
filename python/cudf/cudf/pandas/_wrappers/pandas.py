@@ -502,8 +502,9 @@ class _IndexRename(_MethodProxy):
     def __call__(self, index, name, *, inplace=False):
         return self._rename(index, name, inplace)
 
-    def _rename(self, index, name, inplace, **kwargs):
+    def _rename(self, index, name, inplace, *, level=None):
         inplace = bool(inplace)
+        kwargs = {} if level is None else {"level": level}
         # A slow Index can be shared with a Categorical or another pandas owner.
         # Mutating a GPU copy would leave that original owner's name unchanged.
         if is_proxy_object(index):
@@ -524,8 +525,7 @@ class _IndexRename(_MethodProxy):
 
 class _MultiIndexRename(_IndexRename):
     def __call__(self, index, names, *, level=None, inplace=False):
-        kwargs = {} if level is None else {"level": level}
-        return self._rename(index, names, inplace, **kwargs)
+        return self._rename(index, names, inplace, level=level)
 
 
 Index = make_final_proxy_type(

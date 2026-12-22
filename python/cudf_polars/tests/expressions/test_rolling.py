@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Literal, cast
 import pytest
 
 import polars as pl
-from polars.testing import assert_frame_equal
 
 from cudf_polars.containers import DataType
 from cudf_polars.dsl import expr
@@ -261,24 +260,7 @@ def test_rolling_sum_over(engine: pl.GPUEngine) -> None:
         "notional_before",
         "volume_after",
     )
-    expected = pl.DataFrame(
-        {
-            "ric": ["A", "A", "A", "B", "B", "B"],
-            "ts": [
-                dt.datetime(2025, 1, 1, 9, 0),
-                dt.datetime(2025, 1, 1, 9, 1),
-                dt.datetime(2025, 1, 1, 9, 3),
-                dt.datetime(2025, 1, 1, 9, 0),
-                dt.datetime(2025, 1, 1, 9, 2),
-                dt.datetime(2025, 1, 1, 9, 3),
-            ],
-            "volume_before": [0, 100, 200, 0, 400, 500],
-            "notional_before": [0.0, 1000.0, 2200.0, 0.0, 8000.0, 10500.0],
-            "volume_after": [100, 300, 300, 400, 500, 1100],
-        }
-    )
     assert_gpu_result_equal(q, engine=engine)
-    assert_frame_equal(q.collect(engine=engine), expected)
 
 
 def test_rolling_over_with_order_by_raises(in_memory_engine) -> None:
@@ -312,17 +294,7 @@ def test_rolling_common_aggs_over(engine: pl.GPUEngine) -> None:
         pl.col("x").count().rolling("ts", period="2i").over("g").alias("count"),
         pl.len().rolling("ts", period="2i").over("g").alias("len"),
     )
-    expected = pl.DataFrame(
-        {
-            "sum": [100, 300, 300, 400, 500, 1100],
-            "min": [100, 100, 300, 400, 500, 500],
-            "max": [100, 200, 300, 400, 500, 600],
-            "mean": [100.0, 150.0, 300.0, 400.0, 500.0, 550.0],
-            "count": pl.Series([1, 2, 1, 1, 1, 2], dtype=pl.UInt32),
-            "len": pl.Series([1, 2, 1, 1, 1, 2], dtype=pl.UInt32),
-        }
-    )
-    assert_frame_equal(q.collect(engine=engine), expected)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.parametrize(
@@ -359,8 +331,7 @@ def test_rolling_sum_over_index_types_and_group_sizes(
     q = df.select(
         pl.col("x").sum().rolling("idx", period=period).over("g").alias("sum")
     )
-    expected = pl.DataFrame({"sum": [10, 20, 30, 40, 90, 60, 130]})
-    assert_frame_equal(q.collect(engine=engine), expected)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_rolling_sum_over_null_index_raises(
@@ -398,107 +369,35 @@ def test_rolling_orderby_name_multiple_index_columns_raises() -> None:
 
 
 @pytest.mark.parametrize(
-    "lf,expected",
+    "lf",
     [
-        (
-            pl.LazyFrame(
-                {
-                    "g": pl.Series([], dtype=pl.String),
-                    "ts": pl.Series([], dtype=pl.Int64),
-                    "x": pl.Series([], dtype=pl.Int64),
-                }
-            ),
-            pl.DataFrame(
-                {
-                    "sum": pl.Series([], dtype=pl.Int64),
-                    "min": pl.Series([], dtype=pl.Int64),
-                    "max": pl.Series([], dtype=pl.Int64),
-                    "mean": pl.Series([], dtype=pl.Float64),
-                    "count": pl.Series([], dtype=pl.UInt32),
-                    "len": pl.Series([], dtype=pl.UInt32),
-                }
-            ),
+        pl.LazyFrame(
+            {
+                "g": pl.Series([], dtype=pl.String),
+                "ts": pl.Series([], dtype=pl.Int64),
+                "x": pl.Series([], dtype=pl.Int64),
+            }
         ),
-        (
-            pl.LazyFrame(
-                {
-                    "g": ["A", "A", "B"],
-                    "ts": [1, 2, 1],
-                    "x": pl.Series([None, None, None], dtype=pl.Int64),
-                }
-            ),
-            pl.DataFrame(
-                {
-                    "sum": [0, 0, 0],
-                    "min": [None, None, None],
-                    "max": [None, None, None],
-                    "mean": [None, None, None],
-                    "count": pl.Series([0, 0, 0], dtype=pl.UInt32),
-                    "len": pl.Series([1, 2, 1], dtype=pl.UInt32),
-                },
-                schema={
-                    "sum": pl.Int64,
-                    "min": pl.Int64,
-                    "max": pl.Int64,
-                    "mean": pl.Float64,
-                    "count": pl.UInt32,
-                    "len": pl.UInt32,
-                },
-            ),
+        pl.LazyFrame(
+            {
+                "g": ["A", "A", "B"],
+                "ts": [1, 2, 1],
+                "x": pl.Series([None, None, None], dtype=pl.Int64),
+            }
         ),
-        (
-            pl.LazyFrame(
-                {
-                    "g": ["A", "A", "A", "B", "B"],
-                    "ts": [1, 2, 3, 1, 3],
-                    "x": pl.Series([10, None, 30, None, 50], dtype=pl.Int64),
-                }
-            ),
-            pl.DataFrame(
-                {
-                    "sum": [10, 10, 30, 0, 50],
-                    "min": [10, 10, 30, None, 50],
-                    "max": [10, 10, 30, None, 50],
-                    "mean": [10.0, 10.0, 30.0, None, 50.0],
-                    "count": pl.Series([1, 1, 1, 0, 1], dtype=pl.UInt32),
-                    "len": pl.Series([1, 2, 2, 1, 1], dtype=pl.UInt32),
-                },
-                schema={
-                    "sum": pl.Int64,
-                    "min": pl.Int64,
-                    "max": pl.Int64,
-                    "mean": pl.Float64,
-                    "count": pl.UInt32,
-                    "len": pl.UInt32,
-                },
-            ),
+        pl.LazyFrame(
+            {
+                "g": ["A", "A", "A", "B", "B"],
+                "ts": [1, 2, 3, 1, 3],
+                "x": pl.Series([10, None, 30, None, 50], dtype=pl.Int64),
+            }
         ),
-        (
-            pl.LazyFrame(
-                {
-                    "g": ["A", "B"],
-                    "ts": [1, 1],
-                    "x": pl.Series([10, None], dtype=pl.Int64),
-                }
-            ),
-            pl.DataFrame(
-                {
-                    "sum": [10, 0],
-                    "min": [10, None],
-                    "max": [10, None],
-                    "mean": [10.0, None],
-                    "count": pl.Series([1, 0], dtype=pl.UInt32),
-                    "len": pl.Series([1, 1], dtype=pl.UInt32),
-                },
-                schema={
-                    "sum": pl.Int64,
-                    "min": pl.Int64,
-                    "max": pl.Int64,
-                    "mean": pl.Float64,
-                    "count": pl.UInt32,
-                    "len": pl.UInt32,
-                },
-            ),
+        pl.LazyFrame(
+            {
+                "g": ["A", "B"],
+                "ts": [1, 1],
+                "x": pl.Series([10, None], dtype=pl.Int64),
+            }
         ),
     ],
     ids=["empty", "all_null", "mixed_null", "single_row_groups"],
@@ -506,7 +405,6 @@ def test_rolling_orderby_name_multiple_index_columns_raises() -> None:
 def test_rolling_common_aggs_over_edge_cases(
     engine: pl.GPUEngine,
     lf: pl.LazyFrame,
-    expected: pl.DataFrame,
 ) -> None:
     q = lf.sort("g", "ts").select(
         pl.col("x").sum().rolling("ts", period="2i").over("g").alias("sum"),
@@ -516,7 +414,7 @@ def test_rolling_common_aggs_over_edge_cases(
         pl.col("x").count().rolling("ts", period="2i").over("g").alias("count"),
         pl.len().rolling("ts", period="2i").over("g").alias("len"),
     )
-    assert_frame_equal(q.collect(engine=engine), expected)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_range_rolling_nested_under_range_rolling_over_raises(

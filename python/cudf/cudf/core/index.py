@@ -234,7 +234,7 @@ def _index_from_data(data: MutableMapping, name: Any = no_default):
 
 @contextlib.contextmanager
 def _range_index_view(column: ColumnBase) -> Generator[cupy.ndarray]:
-    """Read numeric data without exporting the buffer or casting nulls to float."""
+    # column.values exports the buffer and casts nullable integers to floats.
     dtype = getattr(column.dtype, "numpy_dtype", column.dtype)
     with column.access(mode="read", scope="internal"):
         data = column.data
@@ -267,18 +267,18 @@ def validate_range_arg(arg, arg_name: Literal["start", "stop", "step"]) -> int:
 @cupy.fuse()
 def _range_positions(target, first, last, step, origin, stride, bits):
     if target.dtype.kind == "f":
-        # Check the signed bounds before casting, then subtract in integer
-        # arithmetic so a large start cannot round away a small difference.
-        integral = (
-            (target >= -(2.0**63))
-            & (target < 2.0**63)
-            & (target == cupy.trunc(target))
-        )
+        # Check bounds before casting, then subtract in integer arithmetic
+        # so a large start cannot round away a small difference.
+        if first.dtype.kind == "u":
+            in_bounds = (target >= 0) & (target < 2.0**64)
+        else:
+            in_bounds = (target >= -(2.0**63)) & (target < 2.0**63)
+        integral = in_bounds & (target == cupy.trunc(target))
         if target.dtype == cupy.float32:
             # Float32 comparisons may flush subnormals to zero. Accept only
             # a true signed zero when matching the zero label.
             integral = integral & ((target != 0) | ((bits & 0x7FFFFFFF) == 0))
-        target = cupy.where(integral, target, 0).astype(cupy.int64)
+        target = cupy.where(integral, target, 0).astype(first.dtype)
     else:
         integral = True
     # Unsigned offsets span the full int64 domain without rounding.
@@ -288,11 +288,36 @@ def _range_positions(target, first, last, step, origin, stride, bits):
     return cupy.where(valid & integral, positions, -1)
 
 
+def _range_indexer(values, labels, dtype):
+    # Clip to representable labels before converting Python ints.
+    ascending = labels.step > 0
+    bounds = labels if ascending else labels[::-1]
+    start, stop, step = bounds.start, bounds.stop, bounds.step
+    limits = np.iinfo(dtype)
+    skipped = max(0, (limits.min - start + step - 1) // step)
+    first = start + skipped * step
+    last = min(stop - 1, limits.max)
+    if first > last:
+        return cupy.full(len(values), -1, dtype=np.int64)
+    if first + step > last:
+        # A singleton's step may not fit in uint64.
+        last, step = first, 1
+    return _range_positions(
+        values,
+        dtype.type(first),
+        dtype.type(last),
+        np.uint64(step),
+        np.int64(skipped if ascending else len(labels) - 1 - skipped),
+        np.int64(1 if ascending else -1),
+        values.view(cupy.uint32) if values.dtype == cupy.float32 else None,
+    )
+
+
 def _accept_legacy_range_indexer_args(func):
     @wraps(func)
     def wrapper(self, target, *args, **kwargs):
-        # RangeIndex used to accept limit before method. Disambiguate
-        # positional arguments before Python binds the keyword arguments.
+        # Keep positional callers of the old public (limit, method)
+        # signature working while matching pandas' (method, limit) order.
         if args and (args[0] is None or is_integer(args[0])):
             if len(args) > 1 and (args[1] is None or isinstance(args[1], str)):
                 args = (args[1], args[0], *args[2:])
@@ -3058,34 +3083,20 @@ class RangeIndex(Index):
         if not len(self) or not len(target_col):
             return cupy.full(len(target_col), -1, dtype=np.int64)
 
-        ascending = self.step > 0
-        bounds = self._range if ascending else self._range[::-1]
-        start, stop, step = bounds.start, bounds.stop, bounds.step
         with _range_index_view(target_col) as values:
-            # Clip to representable labels before converting Python ints.
-            dtype = (
-                np.dtype("int64") if values.dtype.kind == "f" else values.dtype
-            )
-            limits = np.iinfo(dtype)
-            skipped = max(0, (limits.min - start + step - 1) // step)
-            first = start + skipped * step
-            last = min(stop - 1, limits.max)
-            if first > last:
-                return cupy.full(len(values), -1, dtype=np.int64)
-            if first + step > last:
-                # A singleton's step may not fit in uint64.
-                last, step = first, 1
-            locs = _range_positions(
-                values,
-                dtype.type(first),
-                dtype.type(last),
-                np.uint64(step),
-                np.int64(skipped if ascending else len(self) - 1 - skipped),
-                np.int64(1 if ascending else -1),
-                values.view(cupy.uint32)
-                if values.dtype == cupy.float32
-                else None,
-            )
+            dtype = values.dtype
+            if dtype.kind == "f":
+                dtype = np.dtype("uint64" if self.max() >= 2**63 else "int64")
+            locs = _range_indexer(values, self._range, dtype)
+            if (
+                values.dtype.kind == "f"
+                and dtype.kind == "u"
+                and self.min() < 0
+            ):
+                # A range spanning negative labels and labels above int64
+                # needs both domains to cover all exact floating probes.
+                signed = _range_indexer(values, self._range, np.dtype("int64"))
+                cupy.maximum(locs, signed, out=locs)
         if target_col.has_nulls():
             locs[target_col.isnull().values] = -1
         return locs

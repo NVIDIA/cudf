@@ -205,6 +205,26 @@ class TimeDeltaColumn(TemporalBaseColumn):
             elif op in {"__add__", "__sub__"}:
                 out_dtype = find_common_type((self.dtype, other_cudf_dtype))
         elif other_cudf_dtype.kind in {"f", "i", "u"}:
+            if (
+                PANDAS_GE_31
+                and op == "__mul__"
+                and other_cudf_dtype.kind == "f"
+                and not isinstance(self.dtype, pd.ArrowDtype)
+                and not isinstance(other_cudf_dtype, pd.ArrowDtype)
+            ):
+                factors = (
+                    other.as_py() if isinstance(other, pa.Scalar) else other
+                )
+                products = self.astype(self._UNDERLYING_DTYPE) * factors
+                if ((products >= 2.0**63) | (products <= -(2.0**63))).any():
+                    raise pd.errors.OutOfBoundsTimedelta(
+                        "Overflow in timedelta multiplication"
+                    )
+                return (
+                    products.nans_to_nulls()
+                    .cast(self._UNDERLYING_DTYPE)
+                    .astype(self.dtype)
+                )
             if op in {"__mul__", "__mod__", "__truediv__", "__floordiv__"}:
                 out_dtype = self.dtype
             elif op in {"__eq__", "__ne__", "NULL_EQUALS", "NULL_NOT_EQUALS"}:

@@ -1871,7 +1871,27 @@ bool aggregate_reader_metadata::is_binary_leaf(int schema_idx, int pfm_idx) cons
   auto const& schema_elem = get_schema(schema_idx, pfm_idx);
   if (schema_elem.type != Type::BYTE_ARRAY or schema_elem.num_children != 0) { return false; }
   auto const& parent = get_schema(schema_elem.parent_idx, pfm_idx);
-  if (not parent.logical_type.has_value()) { return false; }
+  if (not parent.logical_type.has_value()) {
+    if (schema_elem.logical_type.has_value() or schema_elem.name != "value") { return false; }
+
+    // Walk from a shredded object field or array element to the group owning its typed_value.
+    auto const& schema = get_schema_tree(pfm_idx);
+    for (auto field_idx = schema_elem.parent_idx; field_idx > 0;) {
+      auto const& field = schema[field_idx];
+      if (field.logical_type.has_value()) {
+        return field.logical_type->type == LogicalType::VARIANT;
+      }
+      auto const& wrapper     = schema[field.parent_idx];
+      auto const& typed_value = wrapper.is_stub() ? schema[wrapper.parent_idx] : wrapper;
+      if (typed_value.name != "typed_value" or
+          (typed_value.logical_type.has_value() and
+           typed_value.logical_type->type != LogicalType::LIST)) {
+        return false;
+      }
+      field_idx = typed_value.parent_idx;
+    }
+    return false;
+  }
   switch (parent.logical_type->type) {
     case LogicalType::VARIANT: return schema_elem.name == "metadata" or schema_elem.name == "value";
     case LogicalType::FILE:
@@ -2489,9 +2509,7 @@ aggregate_reader_metadata::select_columns(
         // pop off the extra nesting element.
         if (one_level_list) { nesting.pop_back(); }
 
-        // Flag binary leaves of logical groups (the `inline` child of a valid FILE group and the
-        // `metadata` / `value` children of a VARIANT group) so that `make_column` materializes
-        // them as `list<uint8>` instead of strings.
+        // Materialize binary leaves of FILE and VARIANT as `list<uint8>`.
         if (binary_leaf) { output_col.string_as_binary = true; }
 
         path_is_valid = true;  // If we're able to reach leaf then path is valid

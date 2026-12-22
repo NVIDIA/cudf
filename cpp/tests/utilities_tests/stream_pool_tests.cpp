@@ -126,6 +126,8 @@ TEST_F(StreamPoolTest, ForkGuardJoinsOnDestruction)
 
   try {
     cudf::detail::stream_fork_guard forks{parent, 1};
+    // Drain the event `fork_streams` recorded on `parent` so the query below tests the join.
+    CUDF_CUDA_TRY(cudaStreamSynchronize(parent.get()));
     fork = forks.streams()[0].get();
     // Block the fork until `gate` is set
     CUDF_CUDA_TRY(cudaLaunchHostFunc(

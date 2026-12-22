@@ -14,6 +14,7 @@ import pytest
 from packaging.version import parse
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.buffer.spill_manager import get_global_manager
 from cudf.core.column.column import as_column
 from cudf.errors import MixedTypeError
@@ -214,6 +215,35 @@ def test_timedelta_from_pandas(timedelta_data, timedelta_types_as_str):
     gsr = cudf.from_pandas(psr)
 
     assert_eq(psr, gsr)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 calendar-unit alignment"
+)
+@pytest.mark.parametrize("unit", ["M", "Y"])
+def test_timedelta_calendar_units_match_pandas(unit):
+    values = np.array([1, 2, -1, 0, "NaT"], dtype=f"m8[{unit}]")
+    assert_eq(pd.Series(values), cudf.Series(values))
+    with cudf.option_context("mode.pandas_compatible", False):
+        assert_eq(
+            cudf.Series(values).astype(object),
+            cudf.Series(values, dtype=object),
+        )
+    assert_eq(
+        pd.Series(values, dtype="category"),
+        cudf.Series(values, dtype="category"),
+    )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 calendar-unit alignment"
+)
+@pytest.mark.parametrize("unit,value", [("Y", 1000), ("M", 12000)])
+def test_timedelta_calendar_units_validate_explicit_resolution(unit, value):
+    invalid = np.array([value], dtype=f"m8[{unit}]")
+    for mod in (pd, cudf):
+        with pytest.raises(pd.errors.OutOfBoundsTimedelta):
+            mod.Series(invalid, dtype="m8[ns]")
 
 
 def test_construct_int_series_with_nulls_compat_mode():

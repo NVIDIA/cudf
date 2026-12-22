@@ -1187,6 +1187,7 @@ dependencies:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
         packages:
+          - adlfs
           - boto3>=1.21.21
           - s3fs>=2022.3.0
       - output_types: conda

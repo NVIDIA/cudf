@@ -1273,7 +1273,7 @@ class Scan(IR):
             header = 0 if has_header else -1
 
             # polars defaults to no null recognition
-            null_values = [""]
+            null_values: list[str] = []
             if parse_options["null_values"] is not None:
                 ((typ, nulls),) = parse_options["null_values"].items()
                 if typ == "AllColumnsSingle":
@@ -1282,6 +1282,9 @@ class Scan(IR):
                 else:
                     # List of values
                     null_values.extend(nulls)
+            empty_quoted_as_null = "" in null_values
+            if not empty_quoted_as_null:
+                null_values.append("")
             if parse_options["comment_prefix"] is not None:
                 comment = chr(parse_options["comment_prefix"]["Single"])
             else:
@@ -1310,6 +1313,9 @@ class Scan(IR):
                     .decimal(decimal)
                     .keep_default_na(keep_default_na=False)
                     .na_filter(na_filter=True)
+                    .empty_quoted_strings_as_null(
+                        empty_quoted_strings_as_null=empty_quoted_as_null
+                    )
                     .delimiter(str(sep))
                 )
                 if quote_char is None:

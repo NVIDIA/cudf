@@ -69,27 +69,74 @@ if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" ]]; th
     python -c "import libcudf; assert libcudf.load_library() is not None"
     deactivate
 
-    # To test pylibcudf without its optional dependencies, we create a virtual environment.
+    # Verify pylibcudf installs and runs core ops without optional dependencies.
     uv venv --python "$(command -v python)" pylibcudf-env
     . pylibcudf-env/bin/activate
 
-    rapids-logger "Install pylibcudf and its basic dependencies"
+    rapids-logger "Install pylibcudf without optional dependencies and run smoke test"
 
-    # Notes:
-    #
-    #   * echo to expand wildcard before adding `[test]` requires for the installer
-    #   * just providing --constraint="${PIP_CONSTRAINT}" to be explicit, and because
-    #     that environment variable is ignored if any other --constraint are passed via the CLI
-    #
     rapids-uv-pip install \
       --constraint "${PIP_CONSTRAINT}" \
-      "${CUPY_NIGHTLY_UV_ARGS[@]}" \
       "$(echo "${LIBCUDF_WHEELHOUSE}"/libcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
-      "$(echo "${PYLIBCUDF_WHEELHOUSE}"/pylibcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[test]"
+      "$(echo "${PYLIBCUDF_WHEELHOUSE}"/pylibcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)"
 
-    check_cupy_nightly
+    python - <<'PY'
+import importlib.util
+import pylibcudf as plc
 
-    rapids-logger "pytest pylibcudf without optional dependencies"
+for optional_dep in ("pyarrow", "numpy"):
+    assert importlib.util.find_spec(optional_dep) is None, (
+        f"Unexpected optional dependency installed: {optional_dep}"
+    )
+
+dt = plc.DataType(plc.TypeId.INT32)
+s = plc.Scalar.from_py(2, dt)
+col = plc.filling.sequence(4, plc.Scalar.from_py(0, dt), plc.Scalar.from_py(1, dt))
+res = plc.binaryop.binary_operation(col, s, plc.binaryop.BinaryOperator.ADD, dt)
+tbl = plc.Table([col, res])
+assert tbl.num_columns() == 2
+assert tbl.num_rows() == 4
+PY
+
+    deactivate
+  fi
+
+  INSTALL_WHEELS=(
+    "$(echo "${LIBCUDF_WHEELHOUSE}"/libcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)"
+    "$(echo "${PYLIBCUDF_WHEELHOUSE}"/pylibcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[test, pyarrow, numpy]"
+  )
+
+  if [[ "${RUN_CUDF_TESTS}" == "true" ]]; then
+    CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")
+
+    RESULTS_DIR=${RAPIDS_TESTS_DIR:-"$(mktemp -d)"}
+    RAPIDS_TESTS_DIR=${RAPIDS_TESTS_DIR:-"${RESULTS_DIR}/test-results"}/
+    mkdir -p "${RAPIDS_TESTS_DIR}"
+
+    INSTALL_WHEELS=(
+      "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[test]"
+      "${INSTALL_WHEELS[@]}"
+    )
+    rapids-logger "Install cudf, pylibcudf, and test requirements"
+  else
+    rapids-logger "Install pylibcudf and test requirements"
+  fi
+
+  # Notes:
+  #
+  #   * echo to expand wildcard before adding `[test]` requires for the installer
+  #   * just providing --constraint="${PIP_CONSTRAINT}" to be explicit, and because
+  #     that environment variable is ignored if any other --constraint are passed via the CLI
+  #
+  rapids-uv-pip install \
+    --constraint "${PIP_CONSTRAINT}" \
+    "${CUPY_NIGHTLY_UV_ARGS[@]}" \
+    "${INSTALL_WHEELS[@]}"
+
+  check_cupy_nightly
+
+  if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" ]]; then
+    rapids-logger "pytest pylibcudf"
     pushd python/pylibcudf/tests
     timeout "${pylibcudf_timeout}" python -m pytest \
       --cache-clear \
@@ -99,41 +146,9 @@ if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" ]]; th
       --durations-min=1 \
       .
     popd
-
-    deactivate
   fi
 
   if [[ "${RUN_CUDF_TESTS}" == "true" ]]; then
-    CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")
-
-    RESULTS_DIR=${RAPIDS_TESTS_DIR:-"$(mktemp -d)"}
-    RAPIDS_TESTS_DIR=${RAPIDS_TESTS_DIR:-"${RESULTS_DIR}/test-results"}/
-    mkdir -p "${RAPIDS_TESTS_DIR}"
-
-    rapids-logger "Install cudf, pylibcudf, and test requirements"
-
-    rapids-uv-pip install \
-      --constraint "${PIP_CONSTRAINT}" \
-      "${CUPY_NIGHTLY_UV_ARGS[@]}" \
-      "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[test]" \
-      "$(echo "${LIBCUDF_WHEELHOUSE}"/libcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
-      "$(echo "${PYLIBCUDF_WHEELHOUSE}"/pylibcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[test, pyarrow, numpy]"
-
-    check_cupy_nightly
-
-    if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" ]]; then
-      rapids-logger "pytest pylibcudf"
-      pushd python/pylibcudf/tests
-      timeout "${pylibcudf_timeout}" python -m pytest \
-        --cache-clear \
-        --numprocesses=8 \
-        --dist=worksteal \
-        --durations=50 \
-        --durations-min=1 \
-        .
-      popd
-    fi
-
     rapids-logger "pytest cudf"
     pushd python/cudf/cudf/tests
     timeout "${cudf_timeout}" python -m pytest \

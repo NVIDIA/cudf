@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <numeric>
 #include <string>
@@ -1195,53 +1196,54 @@ TEST_F(FromArrowHostDeviceTest, SlicedBitBuffersStayInBounds)
 {
   // A host array whose offset is not a multiple of 8 copies `ceil((offset % 8 + length) / 8)`
   // bytes of validity and BOOL8 data, which can exceed the words the `length`-bit output needs.
-  // A copy past the end of its device allocation fails with cudaErrorInvalidValue.
-  for (int64_t length : {1, 31, 32, 33, 510, 511, 512, 513}) {
-    for (int64_t offset : {0, 1, 3, 7, 9}) {
-      SCOPED_TRACE("length " + std::to_string(length) + " offset " + std::to_string(offset));
-      auto const bits = static_cast<cudf::size_type>(length + offset);
+  // A copy past the end of its device allocation fails with cudaErrorInvalidValue. With offset 1
+  // or 9, length 32 copies 5 bytes of BOOL8 data into 4, and length 512 copies 65 bytes of
+  // validity and BOOL8 data into 64. Offset 0 copies exactly the output's bytes.
+  for (cudf::size_type length : {32, 512}) {
+    for (cudf::size_type offset : {0, 1, 9}) {
+      SCOPED_TRACE(std::format("length {} offset {}", length, offset));
+      auto const bits = length + offset;
       std::vector<cudf::bitmask_type> valid(cudf::num_bitmask_words(bits), 0);
       std::vector<cudf::bitmask_type> value(cudf::num_bitmask_words(bits), 0);
       for (cudf::size_type i = 0; i < bits; ++i) {
         if (i % 5 != 2) { cudf::set_bit_unsafe(valid.data(), i); }
         if (i % 3 == 1) { cudf::set_bit_unsafe(value.data(), i); }
       }
-      std::vector<int32_t> ints(bits);
-      std::iota(ints.begin(), ints.end(), 0);
+      std::vector<int32_t> const ints(cuda::counting_iterator<int32_t>{0},
+                                      cuda::counting_iterator<int32_t>{bits});
 
-      std::vector<bool> expected_bools(length);
-      std::vector<bool> expected_valid(length);
-      for (cudf::size_type i = 0; i < length; ++i) {
-        expected_bools[i] = cudf::bit_is_set(value.data(), i + offset);
-        expected_valid[i] = cudf::bit_is_set(valid.data(), i + offset);
-      }
-      auto const nulls = std::count(expected_valid.begin(), expected_valid.end(), false);
+      auto const expected_valid = cudf::detail::make_counting_transform_iterator(
+        0, [&](auto i) { return cudf::bit_is_set(valid.data(), i + offset); });
+      auto const expected_bools = cudf::detail::make_counting_transform_iterator(
+        0, [&](auto i) { return cudf::bit_is_set(value.data(), i + offset); });
       auto const expected_bool_col = cudf::test::fixed_width_column_wrapper<bool>(
-        expected_bools.begin(), expected_bools.end(), expected_valid.begin());
+        expected_bools, expected_bools + length, expected_valid);
       auto const expected_int_col = cudf::test::fixed_width_column_wrapper<int32_t>(
-        ints.begin() + offset, ints.end(), expected_valid.begin());
+        ints.begin() + offset, ints.end(), expected_valid);
 
-      for (bool boolean : {true, false}) {
+      for (auto const type : {cudf::type_id::BOOL8, cudf::type_id::INT32}) {
+        auto const is_bool = type == cudf::type_id::BOOL8;
+        auto const expected =
+          is_bool ? cudf::column_view{expected_bool_col} : cudf::column_view{expected_int_col};
         nanoarrow::UniqueSchema schema;
         NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(
-          schema.get(), boolean ? NANOARROW_TYPE_BOOL : NANOARROW_TYPE_INT32));
+          schema.get(), is_bool ? NANOARROW_TYPE_BOOL : NANOARROW_TYPE_INT32));
         std::array<void const*, 2> buffers{
           valid.data(),
-          boolean ? static_cast<void const*>(value.data()) : static_cast<void const*>(ints.data())};
+          is_bool ? static_cast<void const*>(value.data()) : static_cast<void const*>(ints.data())};
         ArrowDeviceArray input{};
         input.array.length     = length;
         input.array.offset     = offset;
-        input.array.null_count = nulls;
+        input.array.null_count = expected.null_count();
         input.array.n_buffers  = 2;
         input.array.buffers    = buffers.data();
         input.array.release    = [](ArrowArray* array) { array->release = nullptr; };
         input.device_id        = -1;
         input.device_type      = ARROW_DEVICE_CPU;
         auto got               = cudf::from_arrow_host_column(schema.get(), &input);
-        EXPECT_EQ(got->null_count(), nulls);
-        CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
-          boolean ? cudf::column_view{expected_bool_col} : cudf::column_view{expected_int_col},
-          got->view());
+        EXPECT_EQ(got->type().id(), type);
+        EXPECT_EQ(got->null_count(), expected.null_count());
+        CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, got->view());
       }
     }
   }

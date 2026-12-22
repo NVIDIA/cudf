@@ -1578,3 +1578,23 @@ def test_groupby_numeric_sum_skipna_false(key, sort):
     expected = pdf.groupby(key, as_index=False).sum(**kwargs)
     actual = gdf.groupby(key, as_index=False, sort=sort).sum(**kwargs)
     assert_groupby_results_equal(expected, actual, as_index=False, by=key)
+
+
+@pytest.mark.parametrize(
+    "by, selection, numeric_only",
+    [
+        ("key", ["key", "x"], True),
+        (["key", "tag"], ["key", "x"], True),
+        ("key", "key", False),
+    ],
+)
+@pytest.mark.parametrize("min_count", [0, 2])
+def test_groupby_sum_reselected_key(by, selection, numeric_only, min_count):
+    pdf = pd.DataFrame({"key": [2, 2, 3], "tag": [0, 0, 1], "x": [2, 3, 4]})
+    gdf = cudf.from_pandas(pdf)
+    kwargs = {"numeric_only": numeric_only, "min_count": min_count}
+    expected = pdf.groupby(by, as_index=False)[selection].sum(**kwargs)
+    actual = gdf.groupby(by, as_index=False, sort=True)[selection].sum(
+        **kwargs
+    )
+    assert_eq(actual, expected)

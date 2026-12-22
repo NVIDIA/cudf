@@ -1550,7 +1550,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                 )
 
         if not self._as_index and not is_scan:
-            result = result.reset_index()
+            result = self._reset_group_index(result)
         if is_scan:
             # Scan aggregations are transforms: rows are returned in the
             # original index order and the grouping keys are never part of
@@ -1558,6 +1558,20 @@ class GroupBy(Serializable, Reducible, Scannable):
             return self._mimic_pandas_order(result)
 
         return result
+
+    @staticmethod
+    def _reset_group_index(result):
+        # A reselected grouping key is a value column. Keep its aggregate
+        # and insert only the other grouping keys, as pandas does.
+        keys = list(result.index._columns_for_reset_index(None))
+        if not any(name in result._data for name, _ in keys):
+            return result.reset_index()
+        if result.ndim == 1:
+            result = result.to_frame()
+        for name, col in reversed(keys):
+            if name not in result._data:
+                result.insert(0, name, col)
+        return result.reset_index(drop=True)
 
     def _as_indexed(self):
         if self._as_index:
@@ -1646,7 +1660,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                 result = result.where(counts == group_sizes, None)
         if check_min_count:
             result = result.where(counts >= min_count, None)
-        return result if self._as_index else result.reset_index()
+        return result if self._as_index else self._reset_group_index(result)
 
     def _scan(self, op: str, *args, **kwargs):
         """{op_name} for each group."""
@@ -4400,10 +4414,14 @@ class SeriesGroupBy(GroupBy):
             func, *args, engine=engine, engine_kwargs=engine_kwargs, **kwargs
         )
 
-        # downcast the result to a Series:
-        if result._num_columns:
-            if result.shape[1] == 1 and not is_list_like(func):
-                return result.iloc[:, 0]
+        # A reduction with as_index=False stays a frame even when its
+        # only column is a reselected grouping key.
+        if (
+            result._num_columns == 1
+            and not is_list_like(func)
+            and (self._as_index or _is_all_scan_aggregate([[func]]))
+        ):
+            return result.iloc[:, 0]
 
         # Collapse the column MultiIndex produced by a list aggregation down to
         # the aggregation names. With ``as_index=False`` the group-key columns

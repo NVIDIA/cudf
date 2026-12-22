@@ -1571,12 +1571,12 @@ TEST_F(groupby_key_shape_test, FusedValidityAcrossReductionBoundaries)
   cudf::test::fixed_width_column_wrapper<cudf::size_type> expected_max(
     maxima.begin(), maxima.end(), group_valid.begin());
   cudf::test::fixed_width_column_wrapper<int64_t> expected_sum(sums.begin(), sums.end());
-  auto const no_overflow = cuda::make_constant_iterator(false);
-  cudf::test::fixed_width_column_wrapper<bool> expected_flags(no_overflow,
-                                                              no_overflow + num_groups);
+  auto const no_overflow = cuda::make_constant_iterator(int64_t{0});
+  cudf::test::fixed_width_column_wrapper<int64_t> expected_wraps(no_overflow,
+                                                                 no_overflow + num_groups);
   std::vector<std::unique_ptr<cudf::column>> children;
   children.push_back(expected_sum.release());
-  children.push_back(expected_flags.release());
+  children.push_back(expected_wraps.release());
   auto [mask, null_count] =
     cudf::test::detail::make_null_mask(group_valid.begin(), group_valid.end());
   auto expected_overflow =

@@ -141,13 +141,13 @@ struct grouped_sum_overflow_fn {
   }
 };
 
-/// Splits a reduced accumulator into the sum and overflow-flag children of the output struct.
+/// Splits a reduced accumulator into the sum and wrap-count children of the output struct.
 template <typename DeviceType>
 struct split_sum_overflow_fn {
-  __device__ cuda::std::tuple<DeviceType, bool> operator()(
+  __device__ cuda::std::tuple<DeviceType, int64_t> operator()(
     cudf::reduction::detail::sum_overflow_result<DeviceType> const& accumulator) const
   {
-    return {accumulator.sum, accumulator.wraps != 0};
+    return {accumulator.sum, accumulator.wraps};
   }
 };
 
@@ -235,7 +235,7 @@ struct grouped_reduction_fn {
 
     auto sum_child = make_fixed_width_column(
       ctx.values_type, ctx.num_groups, mask_state::UNALLOCATED, stream, mr.get_output_mr());
-    auto overflow_child = make_fixed_width_column(data_type{type_id::BOOL8},
+    auto overflow_child = make_fixed_width_column(data_type{type_id::INT64},
                                                   ctx.num_groups,
                                                   mask_state::UNALLOCATED,
                                                   stream,
@@ -253,10 +253,10 @@ struct grouped_reduction_fn {
             ctx.grouped.rows.data(), ctx.accessor<Source>(), ctx.values.has_nulls()});
         auto const output = cuda::tabulate_output_iterator{
           [sums      = sum_child->mutable_view().begin<Source>(),
-           overflows = overflow_child->mutable_view().begin<bool>(),
+           overflows = overflow_child->mutable_view().begin<int64_t>(),
            mask] __device__(cuda::std::ptrdiff_t group, valid_value<accumulator> const& result) {
             sums[group]      = result.value.sum;
-            overflows[group] = result.value.wraps != 0;
+            overflows[group] = result.value.wraps;
             if (!result.valid) { cudf::clear_bit(mask, static_cast<size_type>(group)); }
           }};
         reduce_groups(
@@ -275,7 +275,7 @@ struct grouped_reduction_fn {
             ctx.grouped.rows.data(), ctx.accessor<Source>(), ctx.values.has_nulls()});
         auto const children = cuda::transform_output_iterator{
           cuda::make_zip_iterator(sum_child->mutable_view().begin<Source>(),
-                                  overflow_child->mutable_view().begin<bool>()),
+                                  overflow_child->mutable_view().begin<int64_t>()),
           split_sum_overflow_fn<Source>{}};
         reduce_groups(ctx.grouped,
                       values,

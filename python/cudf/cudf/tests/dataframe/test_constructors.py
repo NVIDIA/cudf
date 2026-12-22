@@ -295,6 +295,22 @@ def test_pandas_non_contiguious(order):
     assert_eq(gdf.to_pandas(), df)
 
 
+@pytest.mark.parametrize("unit", ["M", "Y"])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        cudf.Decimal128Dtype(10, 2),
+        cudf.ListDtype("int64"),
+        cudf.StructDtype({"x": "int64"}),
+        cudf.IntervalDtype("int64"),
+    ],
+)
+def test_empty_calendar_units_cudf_dtype(unit, dtype):
+    values = np.empty(0, dtype=f"m8[{unit}]")
+    assert cudf.Series(values, dtype=dtype).dtype == dtype
+    assert cudf.DataFrame(values, dtype=dtype)[0].dtype == dtype
+
+
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 calendar-unit alignment"
 )

@@ -69,6 +69,7 @@ from cudf.core.dtypes import (
     IntervalDtype,
     ListDtype,
     StructDtype,
+    _BaseDtype,
     _dtype_to_metadata,
 )
 from cudf.core.mixins import BinaryOperand, Reducible
@@ -3775,9 +3776,9 @@ def as_column(
             ):
                 # pandas interprets these host-array units as calendar offsets
                 # from the epoch rather than NumPy's average year/month length.
-                cast_after = _is_categorical_dtype(dtype) or dtype == np.dtype(
-                    "object"
-                )
+                cast_after = isinstance(
+                    dtype, (_BaseDtype, pd.CategoricalDtype)
+                ) or dtype == np.dtype("object")
                 return as_column(
                     pd.Series(arbitrary, dtype=None if cast_after else dtype),
                     dtype=dtype if cast_after else None,

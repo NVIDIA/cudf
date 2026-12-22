@@ -132,13 +132,43 @@ def test_searchsorted_boolean(value):
 
 @pytest.mark.parametrize("array", [np.asarray, cp.asarray])
 @pytest.mark.parametrize(
-    "value", [True, 1, np.uint64(2**63), 1.5, np.nan, [1]]
+    "value", [True, 1, np.uint64(2**63), 1.5, np.nan, [1], [np.float16(1.5)]]
 )
 def test_searchsorted_array_shape(array, value):
     expected = pd.RangeIndex(3).searchsorted(np.asarray(value))
     actual = cudf.RangeIndex(3).searchsorted(array(value))
     assert np.shape(actual) == expected.shape
     assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize("na_position", ["first", "last"])
+def test_searchsorted_float_array(side, ascending, na_position):
+    start = 2**53
+    index = pd.RangeIndex(start, start + 5)
+    keys = [float(start), float(start + 2), np.nan, None]
+    actual = cudf.from_pandas(index if ascending else index[::-1])
+    search_side = "left" if (side == "left") == ascending else "right"
+    expected = index.searchsorted(keys[:2], side=search_side)
+    if not ascending:
+        expected = len(index) - expected
+    missing = 0 if na_position == "first" else len(index)
+    result = actual.searchsorted(
+        cudf.Series(keys, nan_as_null=False),
+        side=side,
+        ascending=ascending,
+        na_position=na_position,
+    )
+    assert_eq(np.append(expected, [missing, missing]), result)
+    assert "_column" not in vars(actual)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_searchsorted_float32_subnormals(side):
+    keys = np.array([-1e-45, -0.0, 0.0, 1e-45], dtype="float32")
+    expected = pd.RangeIndex(-1, 2).searchsorted(keys, side=side)
+    assert_eq(expected, cudf.RangeIndex(-1, 2).searchsorted(keys, side=side))
 
 
 @pytest.mark.parametrize("dtype", ["int64", "float64"])

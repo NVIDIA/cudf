@@ -162,6 +162,45 @@ def _accept_legacy_range_searchsorted_args(func):
     return wrapper
 
 
+# Bisect implicit labels on device. Integer arithmetic must precede the
+# float64 conversion so adjacent labels that round to a tie stay together.
+_searchsorted_float = cupy.ElementwiseKernel(
+    "T key, int64 start, uint64 step, int64 n, bool left, "
+    "bool ascending, int64 missing",
+    "int64 position",
+    """
+    if (isnan(key)) {
+        position = missing;
+    } else {
+        double probe = key;
+        // Conversion may flush float32 subnormals to zero. Any nonzero
+        // fraction of the same sign compares identically to integer labels.
+        if (sizeof(T) == 4) {
+            const unsigned bits = __float_as_uint(static_cast<float>(key));
+            const unsigned magnitude = bits & 0x7fffffffU;
+            if (magnitude && magnitude < 0x00800000U) {
+                probe = (bits >> 31) ? -0.5 : 0.5;
+            }
+        }
+        long long lo = 0, hi = n;
+        while (lo < hi) {
+            const long long mid = lo + (hi - lo) / 2;
+            // Unsigned offsets can span the full signed 64-bit domain.
+            const long long label = static_cast<long long>(start + mid * step);
+            const double value = __ll2double_rn(label);
+            if (value < probe || (!left && value == probe)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        position = ascending ? lo : n - lo;
+    }
+    """,
+    "cudf_range_searchsorted_float",
+)
+
+
 def _searchsorted_integer(
     ri: range, keys: ColumnBase, left: bool
 ) -> cupy.ndarray:
@@ -3535,30 +3574,44 @@ class RangeIndex(Index):
                 raise ValueError("Mismatch number of columns to search for.")
             value = value._columns[0]
         if not is_scalar(value):
-            value = as_column(value)
-            if value.dtype.kind in "biu":
-                positions = _searchsorted_integer(ri, value, left)
-                if not ascending:
-                    positions = len(ri) - positions
-                if value.has_nulls():
-                    positions[value.isnull().values] = (
-                        0 if na_position == "first" else len(ri)
-                    )
-                return positions
             if (
-                value.dtype.kind == "f"
-                and len(ri) > np.iinfo(SIZE_TYPE_DTYPE).max
+                isinstance(value, (np.ndarray, cupy.ndarray))
+                and value.dtype == np.float16
             ):
-                # libcudf cannot materialize a range this long. Bisect the
-                # Python range for each key, including rounded ties and NaNs.
-                keys = value.to_arrow().to_numpy(zero_copy_only=False)
-                return cupy.asarray(
-                    np.fromiter(
-                        map(float_position, keys),
-                        dtype=np.int64,
-                        count=len(keys),
+                value = value.astype(np.float32)
+            value = as_column(value)
+            if value.dtype.kind in "biuf":
+                if not len(value) or not ri:
+                    return cupy.zeros(len(value), dtype=np.int64)
+                missing = 0 if na_position == "first" else len(ri)
+                if value.dtype.kind != "f":
+                    positions = _searchsorted_integer(ri, value, left)
+                    if not ascending:
+                        positions = len(ri) - positions
+                elif -(2**63) <= ri.start and ri[-1] < 2**63:
+                    with _range_index_view(value) as keys:
+                        positions = _searchsorted_float(
+                            keys,
+                            ri.start,
+                            ri.step if len(ri) > 1 else 1,
+                            len(ri),
+                            left,
+                            ascending,
+                            missing,
+                        )
+                else:
+                    # These labels exceed the signed range of the kernel.
+                    keys = value.to_arrow().to_numpy(zero_copy_only=False)
+                    return cupy.asarray(
+                        np.fromiter(
+                            map(float_position, keys),
+                            dtype=np.int64,
+                            count=len(keys),
+                        )
                     )
-                )
+                if value.has_nulls():
+                    positions[value.isnull().values] = missing
+                return positions
         return super().searchsorted(
             value,
             side=side,

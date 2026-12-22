@@ -162,18 +162,22 @@ def _accept_legacy_range_searchsorted_args(func):
     return wrapper
 
 
-def _searchsorted_uint64(
+def _searchsorted_integer(
     ri: range, keys: ColumnBase, left: bool
 ) -> cupy.ndarray:
     # Count labels <= key, shifting them by one for a left insertion.
-    # Negative labels always count, labels above uint64 never count.
-    shift = int(left)
+    # Flipping the sign bit maps signed keys into uint64 in sorted order.
+    # Shift the range by the same amount without materializing its labels.
+    signed = keys.dtype.kind == "i"
+    shift = int(left) + (2**63 if signed else 0)
     lo = bisect_left(ri, -shift)
     hi = bisect_left(ri, 2**64 - shift)
     if lo == hi:
         return cupy.full(len(keys), lo, dtype=np.int64)
 
     keys = keys.astype(np.dtype("uint64"))
+    if signed:
+        keys = keys ^ np.uint64(2**63)
     first = np.uint64(ri[lo] + shift)
     last = np.uint64(ri[hi - 1] + shift)
     # Clip before subtracting to avoid unsigned wraparound.
@@ -3513,12 +3517,14 @@ class RangeIndex(Index):
                 ],
                 dtype=np.int64,
             )
-        if not is_scalar(value) and not isinstance(value, cudf.DataFrame):
+        if isinstance(value, cudf.DataFrame):
+            if value._num_columns != 1:
+                raise ValueError("Mismatch number of columns to search for.")
+            value = value._columns[0]
+        if not is_scalar(value):
             value = as_column(value)
-            if value.dtype.kind == "b":
-                value = value.astype(self.dtype)
-            elif value.dtype.kind == "u" and value.dtype.itemsize == 8:
-                positions = _searchsorted_uint64(ri, value, left)
+            if value.dtype.kind in "biu":
+                positions = _searchsorted_integer(ri, value, left)
                 if not ascending:
                     positions = len(ri) - positions
                 if value.has_nulls():

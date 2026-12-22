@@ -130,9 +130,19 @@ def test_searchsorted_boolean(value):
         assert_eq(expected, cudf.RangeIndex(3).searchsorted(value))
 
 
+def test_searchsorted_large_range():
+    index = cudf.RangeIndex(-(2**30), 2**30)
+    keys = np.array([-(2**63), -1, 5, 2**63 - 1], dtype="int64")
+    expected = np.array([0, 2**30, 2**30 + 6, 2**31])
+    assert_eq(expected, index.searchsorted(keys, side="right"))
+    assert "_column" not in vars(index)
+
+
 @pytest.mark.parametrize("side", ["left", "right"])
 @pytest.mark.parametrize("ascending", [True, False])
-@pytest.mark.parametrize("array", [np.asarray, cp.asarray, pa.array])
+@pytest.mark.parametrize(
+    "array", [np.asarray, cp.asarray, pa.array, cudf.DataFrame]
+)
 def test_searchsorted_uint64(side, ascending, array):
     start = 2**53
     index = cudf.RangeIndex(start, start + 3)

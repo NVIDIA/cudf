@@ -12,6 +12,16 @@ from cudf.pandas.fast_slow_proxy import _slow_arg
 from cudf.pandas.module_accelerator import disable_module_accelerator
 
 
+def test_series_to_numpy_copy_false_is_readonly():
+    # Sharing host memory across conversions is not guaranteed, but the
+    # read-only contract applies to each result.
+    series = pd.Series([1.0, 2.0, 3.0])
+    result = series.to_numpy(copy=False)
+    assert not result.flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        result[0] = 99
+
+
 @pytest.mark.parametrize("operation", ["setitem", "fill", "ufunc_out"])
 def test_readonly_numpy_array_rejects_mutation(operation):
     data = np.arange(3)

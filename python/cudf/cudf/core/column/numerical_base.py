@@ -15,7 +15,6 @@ from cudf.core.column import column_empty
 from cudf.core.column.column import (
     ColumnBase,
     PylibcudfFunction,
-    pylibcudf_result_dtype_policy,
     pylibcudf_result_same_kind_dtype_policy,
     same_dtype_policy,
 )
@@ -266,13 +265,16 @@ class NumericalBaseColumn(ColumnBase, Scannable):
             raise TypeError("Argument 'decimals' must an integer")
         if how not in {"half_even", "half_up"}:
             raise ValueError(f"{how=} must be either 'half_even' or 'half_up'")
-        plc_how = plc.round.RoundingMethod[how.upper()]
+        return self._round(decimals, plc.round.RoundingMethod[how.upper()])
 
+    def _round(
+        self, decimals: int, plc_how: plc.round.RoundingMethod
+    ) -> NumericalBaseColumn:
         return cast(
             "cudf.core.column.numerical_base.NumericalBaseColumn",
             PylibcudfFunction(
                 plc.round.round,
-                pylibcudf_result_dtype_policy,
+                pylibcudf_result_same_kind_dtype_policy,
             ).execute_with_args(self, decimals, plc_how),
         )
 

@@ -760,17 +760,20 @@ class MultiIndex(Index):
         array([ True, False, False])
         """
         if level is None:
-            if PANDAS_GE_31 and (
+            if isinstance(values, cudf.MultiIndex):
+                values_idx = values
+            elif PANDAS_GE_31 and (
                 is_list_like(values)
                 or isinstance(values, (set, pd.Index, Generator))
             ):
-                tuples = []
+                if isinstance(values, Generator):
+                    values = list(values)
+                # Validate every width before consuming any nested iterator.
                 for position, value in enumerate(values):
-                    # cuDF's is_list_like rejects Series and accepts 0-D arrays.
+                    # cuDF's classifier rejects Series and accepts 0-D arrays.
                     if pd.api.types.is_list_like(value):  # noqa: TID251
                         width = len(value)
                         if width == self.nlevels:
-                            tuples.append(tuple(value))
                             continue
                         problem = f"an element of length {width}"
                     else:
@@ -781,18 +784,9 @@ class MultiIndex(Index):
                         f"{problem} at position {position}. To match on a "
                         "single level, pass the level= argument."
                     )
-                if (
-                    tuples
-                    and isinstance(values, np.ndarray)
-                    and values.ndim > 1
-                ):
-                    raise ValueError(
-                        "Buffer has wrong number of dimensions "
-                        f"(expected 1, got {values.ndim})"
-                    )
-                values = tuples
-            if isinstance(values, cudf.MultiIndex):
-                values_idx = values
+                values_idx = cudf.MultiIndex.from_tuples(
+                    values, names=self.names
+                )
             elif (
                 (
                     isinstance(

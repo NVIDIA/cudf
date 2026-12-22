@@ -146,8 +146,15 @@ def test_multiindex_isin_accepts_series_entry():
 )
 def test_isin_does_not_consume_nested_iterator():
     source = pd.MultiIndex.from_tuples([(1, 2)])
+
+    class UnreadEntry(tuple):
+        def __iter__(self):
+            raise AssertionError("entry consumed before validation finished")
+
     for index in (source, cudf.from_pandas(source)):
         entry = iter([1, 2])
         with pytest.raises(TypeError, match="has no len"):
             index.isin(UserList([entry]))
         assert list(entry) == [1, 2]
+        with pytest.raises(ValueError, match="position 1"):
+            index.isin(UserList([UnreadEntry((1, 2)), (3,)]))

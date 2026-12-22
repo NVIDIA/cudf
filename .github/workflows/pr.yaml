@@ -26,7 +26,6 @@ jobs:
       - conda-python-other-tests
       - java-build
       - java-test
-      - conda-notebook-tests
       - docs-build
       - docs-build-matrix
       - publish-api-docs
@@ -84,6 +83,7 @@ jobs:
           - 'ci/build_docs.sh'
           - 'java/doxygen/**'
           - 'java/src/main/java/**'
+          - 'notebooks/**'
           - 'python/**'
         test_cpp_common:
           - 'conda/recipes/libcudf/**'
@@ -158,14 +158,6 @@ jobs:
           - '.github/workflows/cudf-spark-jni.yaml'
         test_java_packaged:
           - 'ci/test_packaged_java.sh'
-        test_notebooks:
-          - 'python/cudf/**'
-          - '!python/cudf/cudf/pandas/**'
-          - 'python/dask_cudf/**'
-          - 'notebooks/**'
-          - 'dependencies.yaml'
-          - 'ci/test_notebooks.sh'
-          - 'ci/utils/nbtest.sh'
         test_python_all:
           - 'python/libcudf/**'
           - 'python/pylibcudf/**'
@@ -286,7 +278,6 @@ jobs:
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_streaming ||
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_pandas_third_party_integration ||
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_notebooks ||
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_builds ||
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_common ||
@@ -325,7 +316,6 @@ jobs:
         fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_pandas_third_party_integration ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent ||
-        fromJSON(needs.changed-files.outputs.changed_file_groups).test_notebooks ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_builds ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_common ||
@@ -349,7 +339,6 @@ jobs:
         fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_pandas_third_party_integration ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent ||
-        fromJSON(needs.changed-files.outputs.changed_file_groups).test_notebooks ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_builds ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_common ||
@@ -725,22 +714,6 @@ jobs:
       build_type: pull-request
       script: "ci/test_packaged_java.sh"
       matrix_filter: 'map(.GPU = (if .ARCH == "amd64" then "rtxpro6000" else "l4" end))'
-  conda-notebook-tests:
-    needs: [conda-build, changed-files]
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-      packages: read
-      pull-requests: read
-    uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
-    if: fromJSON(needs.changed-files.outputs.changed_file_groups).test_notebooks
-    with:
-      build_type: pull-request
-      node_type: "gpu-rtxpro6000-latest-1"
-      arch: "amd64"
-      container_image: "rapidsai/ci-conda:27.02-latest"
-      script: "ci/test_notebooks.sh"
   docs-build-matrix:
     permissions:
       contents: read

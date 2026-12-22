@@ -7,6 +7,7 @@ import itertools
 import operator
 import warnings
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import cupy
@@ -24,12 +25,14 @@ from cudf.api.types import (
     is_scalar,
     is_string_dtype,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying, sorting
 from cudf.core.abc import Serializable
 from cudf.core.column import (
     ColumnBase,
     access_columns,
     as_column,
+    column_empty,
     deserialize_columns,
     serialize_columns,
 )
@@ -1441,6 +1444,12 @@ class Frame(BinaryOperand, Scannable, Serializable):
     # Alias for notna
     notnull = notna
 
+    @staticmethod
+    def _searchsorted_scalar(position: int) -> int | np.intp:
+        if PANDAS_GE_31 and pd.get_option("future.python_scalars"):
+            return int(position)
+        return np.intp(position)
+
     @_performance_tracking
     def searchsorted(
         self,
@@ -1470,12 +1479,14 @@ class Frame(BinaryOperand, Scannable, Serializable):
 
         Returns
         -------
-        1-D cupy array of insertion points
+        int, numpy.integer or cupy.ndarray
+            A scalar insertion point for a scalar input, or a one-dimensional
+            array of insertion points for an array-like input.
 
         Examples
         --------
         >>> s = cudf.Series([1, 2, 3])
-        >>> s.searchsorted(4)
+        >>> print(s.searchsorted(4))
         3
         >>> s.searchsorted([0, 4])
         array([0, 3])
@@ -1488,7 +1499,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
         locations may be returned:
 
         >>> s = cudf.Series([2, 1, 3])
-        >>> s.searchsorted(1)
+        >>> print(s.searchsorted(1))
         0
 
         >>> df = cudf.DataFrame({'a': [1, 3, 5, 7], 'b': [10, 12, 14, 16]})
@@ -1516,16 +1527,33 @@ class Frame(BinaryOperand, Scannable, Serializable):
         elif sorter is not None:
             raise NotImplementedError("sorter is currently not supported.")
 
-        scalar_flag = None
-        if is_scalar(values):
-            scalar_flag = True
-
+        scalar_flag = is_scalar(values)
+        if (
+            scalar_flag
+            and self.ndim == 1
+            and self._columns[0].dtype.kind == "m"
+            and not isinstance(values, np.datetime64)
+        ):
+            missing = pd.isna(values)
+            if isinstance(values, Decimal):
+                raise TypeError(
+                    "searchsorted requires compatible dtype or scalar"
+                )
+            if missing:
+                # A missing scalar searches for NaT even when its dtype is float.
+                values = column_empty(1, dtype=self._columns[0].dtype)
         if not isinstance(values, Frame):
             values = [as_column(values)]
         else:
             values = [*values._columns]
         if len(values) != self._num_columns:
             raise ValueError("Mismatch number of columns to search for.")
+
+        if self.ndim == 1 and any(
+            col.dtype.kind == "m" and val.dtype.kind in "biuf"
+            for col, val in zip(self._columns, values, strict=True)
+        ):
+            raise TypeError("searchsorted requires compatible dtype or scalar")
 
         if cudf.get_option("mode.pandas_compatible"):
             if any(
@@ -1576,9 +1604,8 @@ class Frame(BinaryOperand, Scannable, Serializable):
         # If values is scalar, result is expected to be scalar.
         result = outcol.values
         if scalar_flag:
-            return result[0].item()
-        else:
-            return result
+            return self._searchsorted_scalar(result[0].item())
+        return result
 
     @_performance_tracking
     def argsort(

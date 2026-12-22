@@ -438,16 +438,22 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                                 return
                         elif len(row_key) == 0:
                             return
-                    for col in columns_df._column_names:
-                        self._frame[col].loc[key[0]] = value
+                    # Stage multi-column writes. A later column can reject
+                    # the scalar after an earlier scatter has succeeded.
+                    targets = columns_df._data
+                    if len(targets) > 1:
+                        targets = targets.copy(deep=False)
+                    for col in targets.values():
+                        Series._from_column(col, index=self._frame.index).iloc[
+                            row_key
+                        ] = value
+                    if len(targets) > 1:
+                        self._frame._data.update(targets)
                 except KeyError:
                     if not is_scalar(key[0]):
                         raise
                     if not columns_df._num_columns:
                         return
-                    # TODO: There is a potential bug here if the inplace modifications
-                    # done above fail half-way we are left with a partially modified
-                    # frame. Need to handle this case better.
                     self.append_new_row(key, value, columns_df=columns_df)
 
             elif isinstance(value, cudf.DataFrame):

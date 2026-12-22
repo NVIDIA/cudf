@@ -2801,7 +2801,6 @@ NODEIDS_THAT_FAIL = {
     "tests/series/methods/test_map.py::test_map_simple_str_callables_same_as_astype[<lambda>]": "TODO: Add a reason for failure",
     "tests/series/methods/test_nlargest.py::TestSeriesNLargestNSmallest::test_nlargest_boundary_datetimelike[nsmallest-datetime64[ns]]": "TODO: Add a reason for failure",
     "tests/series/methods/test_nlargest.py::TestSeriesNLargestNSmallest::test_nlargest_boundary_datetimelike[nsmallest-timedelta64[ns]]": "TODO: Add a reason for failure",
-    "tests/series/methods/test_nlargest.py::TestSeriesNLargestNSmallest::test_nlargest_misc": "TODO: Add a reason for failure",
     "tests/series/methods/test_rank.py::TestSeriesRank::test_rank_categorical": "TODO: Add a reason for failure",
     "tests/series/methods/test_reindex.py::test_reindex": "TODO: Add a reason for failure",
     "tests/series/methods/test_reindex.py::test_reindex_downcasting": "AssertionError: Attributes of Series are different",

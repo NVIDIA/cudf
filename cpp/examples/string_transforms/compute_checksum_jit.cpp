@@ -7,6 +7,7 @@
 
 #include <cudf/table/table_view.hpp>
 #include <cudf/transform.hpp>
+#include <cudf/udf.hpp>
 
 #include <cuda/stream>
 
@@ -20,7 +21,8 @@ std::tuple<std::unique_ptr<cudf::column>, std::vector<int32_t>> transform(
   auto mr     = cudf::get_current_device_resource_ref();
 
   auto udf = R"***(
- __device__ void checksum(uint16_t* out,
+#include <cudf/udf_includes.hpp>
+ extern "C" __device__ cudf::errc checksum(uint16_t* out,
                           cudf::string_view const name,
                           cudf::string_view const email)
  {
@@ -34,8 +36,12 @@ std::tuple<std::unique_ptr<cudf::column>, std::vector<int32_t>> transform(
      return (sum2 << 8) | sum1;
    };
    *out = fletcher16(name) ^ fletcher16(email);
+   return cudf::errc::SUCCESS;
  }
    )***";
+
+  auto compiled = cudf::compile_cuda_to_lto_ir(udf);
+  auto fragment = compiled.view();
 
   auto transformed               = std::vector<int32_t>{0, 1};
   auto name                      = table.column(0);
@@ -43,10 +49,7 @@ std::tuple<std::unique_ptr<cudf::column>, std::vector<int32_t>> transform(
   cudf::transform_input inputs[] = {name, email};
 
   auto result = std::move(
-    cudf::transform(udf,
-                    cudf::udf_source_type::CUDA,
-                    cudf::null_aware::NO,
-                    std::nullopt,
+    cudf::transform(cudf::transform_udf{"checksum", {&fragment, 1}},
                     inputs,
                     std::array{cudf::transform_output{cudf::data_type{cudf::type_id::UINT16},
                                                       cudf::output_nullability::PRESERVE}},

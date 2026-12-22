@@ -264,6 +264,35 @@ __device__ __forceinline__ match_pair match_positions_to_bytes(match_pair const 
 }
 
 /**
+ * @brief Converts a match_pair from character positions to byte positions
+ * that are always within the string
+ *
+ * The returned byte range is within `[min_byte, d_str.size_bytes()]` and
+ * its end is never before its begin. For valid UTF-8 data the result is the same as
+ * match_positions_to_bytes. For invalid UTF-8 data, the character positions and byte
+ * offsets may not agree so this keeps the result inside the string (though it may be
+ * garbage). Use this when the result is used to compute output sizes or copy data.
+ *
+ * @param result Match positions in characters
+ * @param d_str The string that was matched
+ * @param last Iterator at or before the match start
+ * @param min_byte Minimum byte offset for the returned begin position
+ * @return The match positions in bytes
+ */
+__device__ __forceinline__ match_pair
+clamped_match_positions_to_bytes(match_pair const result,
+                                 string_view d_str,
+                                 string_view::const_iterator last,
+                                 size_type min_byte = 0)
+{
+  auto [begin, end]     = match_positions_to_bytes(result, d_str, last);
+  auto const size_bytes = d_str.size_bytes();
+  begin = cuda::std::min(cuda::std::max(begin, cuda::std::min(min_byte, size_bytes)), size_bytes);
+  end   = cuda::std::min(cuda::std::max(end, begin), size_bytes);
+  return {begin, end};
+}
+
+/**
  * @brief Creates a string_view from a match result
  */
 __device__ __forceinline__ string_view string_from_match(match_pair const result,

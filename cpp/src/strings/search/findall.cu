@@ -46,10 +46,11 @@ struct findall_fn {
     auto const nchars = d_str.length();
 
     auto d_output        = d_indices + d_offsets[idx];
+    auto const max_out   = d_offsets[idx + 1] - d_offsets[idx];  // guards invalid UTF-8
     size_type output_idx = 0;
 
     auto itr = d_str.begin();
-    while (itr.position() <= nchars) {
+    while (itr.position() <= nchars && output_idx < max_out) {
       auto const match = prog.template find(prog_idx, d_str, itr);
       if (!match) { break; }
 
@@ -57,6 +58,10 @@ struct findall_fn {
       d_output[output_idx++] = string_index_pair{d_result.data(), d_result.size_bytes()};
 
       itr += (match->second - itr.position()) + (match->first == match->second);
+    }
+    // only for invalid UTF-8 data: fill any slots this loop did not find matches for
+    while (output_idx < max_out) {
+      d_output[output_idx++] = string_index_pair{"", 0};
     }
   }
 };
@@ -78,11 +83,12 @@ struct one_capture_fn {
     auto const d_str = d_strings.element<string_view>(idx);
     auto const bytes = d_str.size_bytes();
 
-    auto d_output   = d_indices + d_offsets[idx];
-    auto output_idx = size_type{0};
+    auto d_output      = d_indices + d_offsets[idx];
+    auto const max_out = d_offsets[idx + 1] - d_offsets[idx];  // guards invalid UTF-8
+    auto output_idx    = size_type{0};
 
     auto itr = d_str.begin();
-    while (itr.byte_offset() <= bytes) {
+    while (itr.byte_offset() <= bytes && output_idx < max_out) {
       auto const match = d_prog.find(prog_idx, d_str, itr);
       if (!match) { break; }
       itr += (match->first - itr.position());  // position to beginning of the match
@@ -93,9 +99,13 @@ struct one_capture_fn {
       } else {
         d_output[output_idx] = string_index_pair{"", 0};  // empty string
       }
+      ++output_idx;
       if (itr.byte_offset() >= bytes) { break; }
       itr += (match->second - itr.position()) + (match->first == match->second);
-      ++output_idx;
+    }
+    // only for invalid UTF-8 data: fill any slots this loop did not find matches for
+    while (output_idx < max_out) {
+      d_output[output_idx++] = string_index_pair{"", 0};
     }
   }
 };

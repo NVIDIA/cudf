@@ -16,6 +16,28 @@ from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal, expect_warning_if
 
 
+@pytest.mark.parametrize("multi_rows", [False, True])
+def test_loc_multiindex_column_slice_lexsort_depth(multi_rows):
+    columns = pd.MultiIndex.from_tuples(
+        [("a", "foo"), ("a", "bar"), ("b", "foo"), ("b", "bah")]
+    )
+    index = pd.MultiIndex.from_tuples([("x", 0)]) if multi_rows else ["x"]
+    expected = pd.DataFrame([[1, 2, 3, 4]], index=index, columns=columns)
+    actual = cudf.from_pandas(expected)
+    key = ("x", ("a", slice("foo")))
+    with pytest.raises(
+        pd.errors.UnsortedIndexError, match="lexsort depth 1"
+    ) as error:
+        expected.loc[key]
+    with pytest.raises(pd.errors.UnsortedIndexError) as result:
+        actual.loc[key]
+    assert str(result.value) == str(error.value)
+    assert_eq(
+        expected.sort_index(axis=1).loc[key],
+        actual.sort_index(axis=1).loc[key],
+    )
+
+
 def test_dataframe_midx_columns_loc():
     idx_1 = ["Hi", "Lo"]
     idx_2 = ["I", "II", "III"]
@@ -80,7 +102,6 @@ def test_multiindex_wildcard_selection_all():
     assert_eq(expect, got)
 
 
-@pytest.mark.xfail(reason="Not yet properly supported.")
 def test_multiindex_wildcard_selection_partial():
     midx = cudf.MultiIndex.from_tuples(
         [(c1, c2) for c1 in "abc" for c2 in "ab"]
@@ -1696,3 +1717,34 @@ def test_loc_one_level_multiindex_keeps_frame():
     )
     gdf = cudf.from_pandas(pdf)
     assert_eq(pdf.loc["a"], gdf.loc["a"])
+
+
+def test_row_slice_has_independent_column_level_names():
+    columns = pd.MultiIndex(
+        levels=[["unused", "b", "a"], [2, 1]],
+        codes=[[1, 2], [0, 1]],
+        names=["key", "field"],
+    )
+    source = cudf.from_pandas(pd.DataFrame([[1, 2], [3, 4]], columns=columns))
+    result = source.iloc[:1]
+    for actual, expected in zip(
+        result.columns.levels, columns.levels, strict=True
+    ):
+        pd.testing.assert_index_equal(actual, expected)
+    result.columns.set_names(["x", "y"], inplace=True)
+    assert source.columns.names == ["key", "field"]
+    assert result.columns.names == ["x", "y"]
+
+
+def test_multiindex_column_slice_keeps_unused_levels():
+    axis = pd.MultiIndex(
+        levels=[["unused", "A", "B"], ["y", "x"]],
+        codes=[[1, 2], [1, 0]],
+        names=["letter", "field"],
+    )
+    frame = pd.DataFrame([[1, 2]], columns=axis)
+    key = (slice("A", "A"), slice(None))
+    actual = cudf.from_pandas(frame).loc[:, key].columns
+    expected = frame.loc[:, key].columns
+    for left, right in zip(actual.levels, expected.levels, strict=True):
+        pd.testing.assert_index_equal(left, right)

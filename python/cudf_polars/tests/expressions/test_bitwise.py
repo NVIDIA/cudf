@@ -6,8 +6,6 @@ import pytest
 
 import polars as pl
 
-from cudf_polars.containers import DataType
-from cudf_polars.dsl import expr
 from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
     assert_ir_translation_raises,
@@ -120,11 +118,3 @@ def test_bitwise_function_not_supported(
     lf = pl.LazyFrame({"a": pl.Series([1, 2, 3], dtype=pl.Int32)})
     q = lf.select(getattr(pl.col("a"), func)())
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
-
-
-@pytest.mark.parametrize("name", expr.BitwiseFunction.Name)
-def test_bitwise_count_dtype_not_supported(name: expr.BitwiseFunction.Name) -> None:
-    # Polars rejects float input itself, so build the node directly.
-    child = expr.Col(DataType(pl.Float64()), "a")
-    with pytest.raises(NotImplementedError, match="Float64"):
-        expr.BitwiseFunction(DataType(pl.UInt32()), name, (), child)

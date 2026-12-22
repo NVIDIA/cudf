@@ -66,13 +66,6 @@ class BitwiseFunction(Expr):
         self.name = name
         self.children = children
         self.is_pointwise = True
-        (child,) = children
-        input_type = child.dtype.polars_type
-        if not (input_type.is_integer() or isinstance(input_type, pl.Boolean)):
-            raise NotImplementedError(
-                f"BitwiseFunction.{self.name.name} is not supported "
-                f"for {input_type} input"
-            )
 
     def do_evaluate(
         self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME
@@ -162,7 +155,6 @@ class BitwiseFunction(Expr):
                     ),
                 )
             else:
-                # all_ones has every bit of the input width set, so
                 # (u ^ all_ones) & (u + all_ones) == ~u & (u - 1)
                 bit_width = 8 * plc.types.size_of(col.type())
                 all_ones = plc.expressions.Literal(

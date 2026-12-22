@@ -456,7 +456,6 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                         value.shape,
                         self._frame.loc[key[0]].shape,
                     )
-                value_column_names = set(value._column_names)
                 row_key = key[0]
                 if (
                     isinstance(row_key, (Series, pd.Series))
@@ -490,10 +489,19 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     scatter_map = row_key_col
                 else:
                     scatter_map = _indices_from_labels(self._frame, row_key)
-                for col in columns_df._column_names:
-                    columns_df[col][scatter_map] = (
-                        value._data[col] if col in value_column_names else NA
+                # Reject ambiguous source matches before modifying any
+                # destination columns. Exact NaN keys still take precedence.
+                replacements = [
+                    value._data.get(
+                        value._data._resolve_nan_key(col, for_update=True),
+                        NA,
                     )
+                    for col in columns_df._column_names
+                ]
+                for col, replacement in zip(
+                    columns_df._column_names, replacements, strict=True
+                ):
+                    columns_df[col][scatter_map] = replacement
 
             else:
                 if not is_column_like(value):
@@ -1838,9 +1846,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             # only this column instead of rebuilding them.
                             self._data[arg] = value
                             return
+                        # Set membership also matches NaN keys by identity.
+                        target = {
+                            self._data._resolve_nan_key(arg, for_update=True)
+                        }
                         new_columns = (
                             value
-                            if key == arg
+                            if key in target
                             else column_empty(
                                 row_count=length, dtype=col.dtype
                             )
@@ -1908,6 +1920,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     for col_name in self._data:
                         self._data[col_name][mask] = value
             else:
+                # Resolve ambiguous NaN targets before replacing any columns.
+                arg = [
+                    self._data._resolve_nan_key(
+                        self._data._pad_key(col), for_update=True
+                    )
+                    for col in arg
+                ]
                 if isinstance(value, (cupy.ndarray, np.ndarray)):
                     _setitem_with_dataframe(
                         input_df=self,
@@ -4148,6 +4167,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
 
         if len(self) == 0:
+            # Reject a duplicate before adopting the inserted values' index.
+            name = self._data._pad_key(name)
+            if name in self._data:
+                raise ValueError(f"Cannot insert '{name}', already exists")
             if isinstance(value, (pd.Series, Series)):
                 if not ignore_index:
                     self.index = Index(value.index)
@@ -4480,9 +4503,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
             * Not Supporting: level
 
-            Rename will not overwrite column names. If a list with
-            duplicates is passed, column names will be postfixed
-            with a number.
+            Column labels must be unique after renaming. Two NaN labels
+            count as duplicates even if neither label was renamed.
         """
         inplace = self._check_inplace_deprecation(inplace, "rename")
         if errors != "ignore":
@@ -4550,24 +4572,53 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 except OverflowError:
                     pass
 
+        if columns:
+            if result._data.multiindex:
+                new_ca = result._data.rename_levels(
+                    mapper=columns, level=level
+                )
+                new_ca._level_dtypes = None
+                result._data = new_ca
+            else:
+                # Keep the mapper outputs as well as pandas' normalized
+                # labels, without calling user code twice.
+                mapped = []
+                # A pandas display Index can round wide integer keys to
+                # floats. Feed the mapper the stored keys in column order.
+                stored = iter(self._column_names)
+
+                def rename_label(_):
+                    label = next(stored)
+                    new = (
+                        columns.get(label, label)
+                        if isinstance(columns, Mapping)
+                        else columns(label)
+                    )
+                    mapped.append(new)
+                    return new
+
+                labels = (
+                    pd.DataFrame(index=self._data.to_pandas_index)
+                    .rename(index=rename_label, level=level)
+                    .index
+                )
+                # Float and complex labels can round distinct integer keys
+                # to the same real component.
+                if labels.dtype.kind in "fc" and any(
+                    is_integer(raw) and int(raw) != float(normalized.real)
+                    for raw, normalized in zip(mapped, labels, strict=True)
+                ):
+                    labels = pd.Index(
+                        mapped,
+                        dtype=object,
+                        name=labels.name,
+                        tupleize_cols=False,
+                    )
+                result.columns = labels
+
+        # A rejected column rename must leave both axes intact.
         if out_index is not None:
             result.index = out_index
-
-        if columns:
-            new_ca = result._data.rename_levels(mapper=columns, level=level)
-            # pandas' rename rebuilds the columns Index from the transformed
-            # labels (``Index(items, tupleize_cols=False)`` in
-            # ``_transform_index``), re-inferring dtypes rather than
-            # preserving the originals: renaming object-dtype columns to
-            # all-string labels yields ``str``, and MultiIndex level dtypes
-            # are likewise re-inferred.
-            if new_ca.multiindex:
-                new_ca._level_dtypes = None
-            else:
-                new_ca.label_dtype = pd.Index(
-                    new_ca.names, tupleize_cols=False
-                ).dtype
-            result._data = new_ca
 
         return result
 
@@ -9777,7 +9828,7 @@ def _setitem_with_dataframe(
         replace_df = replace_df.reindex(input_df.index)
 
     for col_1, col_2 in zip(input_cols, replace_df._column_names, strict=True):
-        if col_1 in input_df._column_names:
+        if col_1 in input_df._data:
             if mask is not None:
                 input_df._data[col_1][mask] = as_column(replace_df[col_2])
             else:

@@ -24,6 +24,37 @@ def test_dataframe_setitem_bool_mask_scalar(arg, value):
     assert_eq(df, gdf)
 
 
+@pytest.mark.parametrize("key", [float("nan"), [float("nan")]])
+def test_setitem_nan_column_from_dataframe(key):
+    expected = pd.DataFrame({np.nan: [1], 2.0: [2]})
+    frame = cudf.from_pandas(expected)
+    replacement = pd.DataFrame({"x": [9]})
+    frame[key] = cudf.from_pandas(replacement)
+    expected[key] = replacement
+    assert_eq(frame, expected)
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_ambiguous_nan_column_mutation(empty):
+    first, second = float("nan"), float("nan")
+    frame = cudf.DataFrame(
+        {first: [] if empty else [1], second: [] if empty else [2]}
+    )
+    with pytest.raises(ValueError, match="ambiguous"):
+        frame[float("nan")] = [9]
+    with pytest.raises(ValueError, match="ambiguous"):
+        del frame[float("nan")]
+    assert frame.shape == (0 if empty else 1, 2)
+    frame[second] = [7]
+    assert frame[second].iloc[0] == 7
+    if empty:
+        assert frame[first].isna().all()
+    else:
+        assert frame[first].iloc[0] == 1
+    del frame[first]
+    assert frame[float("nan")].iloc[0] == 7
+
+
 def test_dataframe_setitem_scalar_bool():
     df = pd.DataFrame({"a": [1, 2, 3]})
     df[[True, False, True]] = pd.DataFrame({"a": [-1, -2]})
@@ -869,3 +900,58 @@ def test_loc_setitem_bool_mask_dataframe_rhs_label_aligned():
     pdf.loc[[True] * 5, ["x", "y"]] = pval
     gdf.loc[[True] * 5, ["x", "y"]] = gval
     assert_eq(pdf, gdf)
+
+
+@pytest.mark.parametrize(
+    "value", [9, np.array([[9, 8]]), pd.DataFrame([[9, 8]])]
+)
+def test_setitem_ambiguous_nan_is_atomic(value):
+    first, second = float("nan"), float("nan")
+    frame = cudf.DataFrame({"a": [1], first: [2], second: [3]})
+    if isinstance(value, pd.DataFrame):
+        value = cudf.from_pandas(value)
+    with pytest.raises(ValueError, match="ambiguous"):
+        frame[["a", float("nan")]] = value
+    assert frame["a"].iloc[0] == 1
+    assert frame[first].iloc[0] == 2
+    assert frame[second].iloc[0] == 3
+
+
+@pytest.mark.parametrize("rows", [[0], [True, False]])
+def test_loc_aligns_fresh_nan_replacement_column(rows):
+    expected = pd.DataFrame({float("nan"): [1, 2]})
+    replacement = pd.DataFrame({float("nan"): [9]})
+    actual = cudf.from_pandas(expected)
+    key = (rows, [float("nan")])
+    expected.loc[key] = replacement
+    actual.loc[key] = cudf.from_pandas(replacement)
+    assert_eq(actual, expected)
+
+
+def test_loc_ambiguous_nan_source_preserves_destination():
+    key = float("nan")
+    frame = cudf.DataFrame({"a": [1], key: [2]})
+    replacement = cudf.DataFrame({float("nan"): [3], float("nan"): [4]})
+    with pytest.raises(ValueError, match="ambiguous"):
+        frame.loc[[0], ["a", key]] = replacement
+    assert frame["a"].iloc[0] == 1
+    assert frame[key].iloc[0] == 2
+
+
+def test_loc_exact_nan_source_wins():
+    key = float("nan")
+    frame = cudf.DataFrame({"a": [1], key: [2]})
+    replacement = cudf.DataFrame({float("nan"): [3], key: [4]})
+    frame.loc[[0], [key]] = replacement
+    assert frame[key].iloc[0] == 4
+
+
+def test_setitem_repeated_nan_destination():
+    key = float("nan")
+    actual = cudf.DataFrame({"a": [1], key: [2]})
+    expected = pd.DataFrame({"a": [1], key: [2]})
+    labels = [key, float("nan")]
+    replacement = pd.DataFrame({"x": [10], "y": [20]})
+    expected[labels] = replacement
+    actual[labels] = cudf.from_pandas(replacement)
+    assert_eq(actual, expected)

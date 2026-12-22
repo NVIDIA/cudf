@@ -220,34 +220,48 @@ class ColumnAccessor(MutableMapping):
     def __iter__(self) -> Iterator:
         return iter(self._data)
 
+    def _resolve_nan_key(
+        self, key: Hashable, *, for_update: bool = False
+    ) -> Hashable:
+        # Iterating a pandas Index creates fresh NaNs. Resolve the stored
+        # key before lookup or mutation, including NaNs inside tuple keys.
+        resolved = key
+        if _label_contains_nan(key) and key not in self._data:
+            canon = _canonicalize_nan_label(key)
+            for existing in self._data:
+                candidate = _canonicalize_nan_label(existing)
+                try:
+                    match = candidate is canon or bool(candidate == canon)
+                except (TypeError, ValueError):
+                    # pd.NA and NumPy scalar-to-tuple comparisons can
+                    # produce ambiguous truth values.
+                    continue
+                if match:
+                    if not for_update:
+                        return existing
+                    # Distinct NaN objects can both be keys in a mapping.
+                    if resolved is not key:
+                        raise ValueError(
+                            f"Cannot modify ambiguous column label {key!r}"
+                        )
+                    resolved = existing
+        return resolved
+
     def __getitem__(self, key: Hashable) -> ColumnBase:
         try:
             return self._data[key]
         except KeyError:
-            if _label_contains_nan(key):
-                # NaN labels lose object identity when round-tripped through
-                # a pandas Index; retry with NaNs canonicalized so all NaNs
-                # match by identity, as pandas label semantics require.
-                canon = _canonicalize_nan_label(key)
-                for existing in self._data:
-                    c = _canonicalize_nan_label(existing)
-                    try:
-                        match = c is canon or bool(c == canon)
-                    except TypeError:
-                        # e.g. a pd.NA label: its comparisons return pd.NA,
-                        # whose truthiness raises. Ambiguity is not a match;
-                        # keep scanning for a genuine NaN label.
-                        match = False
-                    if match:
-                        return self._data[existing]
-            raise
+            resolved = self._resolve_nan_key(key)
+            if resolved is key:
+                raise
+            return self._data[resolved]
 
     def __setitem__(self, key: Hashable, value: ColumnBase) -> None:
         self.set_by_label(key, value)
 
     def __delitem__(self, key: Hashable) -> None:
         old_ncols = len(self)
-        del self._data[key]
+        del self._data[self._resolve_nan_key(key, for_update=True)]
         new_ncols = len(self)
         self._clear_cache(old_ncols, new_ncols)
 
@@ -483,7 +497,7 @@ class ColumnAccessor(MutableMapping):
         None, this function operates in-place.
         """
         name = self._pad_key(name)
-        if name in self._data:
+        if self._resolve_nan_key(name) in self._data:
             raise ValueError(f"Cannot insert '{name}', already exists")
 
         old_ncols = len(self)
@@ -703,7 +717,7 @@ class ColumnAccessor(MutableMapping):
             raise ValueError("All columns must be of equal length")
 
         old_ncols = len(self)
-        self._data[key] = value
+        self._data[self._resolve_nan_key(key, for_update=True)] = value
         new_ncols = len(self)
         self._clear_cache(old_ncols, new_ncols)
 
@@ -722,7 +736,10 @@ class ColumnAccessor(MutableMapping):
                 if keep
             )
         else:
-            data = {k: self._grouped_data[k] for k in key}
+            labels = (
+                key if self.multiindex else map(self._resolve_nan_key, key)
+            )
+            data = {k: self._grouped_data[k] for k in labels}
             if len(data) != len(key):
                 raise ValueError(
                     "Selecting duplicate column labels is not supported."
@@ -739,7 +756,8 @@ class ColumnAccessor(MutableMapping):
         )
 
     def _select_by_label_grouped(self, key: Hashable) -> Self:
-        result = self._grouped_data[key]
+        # Flat labels use the same NaN-aware lookup as scalar access.
+        result = self._grouped_data[key] if self.multiindex else self[key]
         if isinstance(result, column.ColumnBase):
             # self._grouped_data[key] = self._data[key] so skip validation
             return type(self)(

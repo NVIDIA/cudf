@@ -11,14 +11,38 @@
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 
+#include <cudf/detail/utilities/cuda.hpp>
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/io/config_utils.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/utilities/default_stream.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
 #include <cudf/utilities/span.hpp>
 
+#include <rmm/aligned.hpp>
+#include <rmm/cuda_device.hpp>
+#include <rmm/cuda_stream.hpp>
+#include <rmm/device_uvector.hpp>
+
 #include <cuda/iterator>
+#include <cuda/memory_resource>
+#include <cuda/stream>
+#include <cuda_runtime_api.h>
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <stop_token>
+#include <thread>
+#include <vector>
 
 using cudf::host_span;
 using cudf::detail::host_2dspan;
@@ -217,4 +241,238 @@ TEST_F(PinnedMemoryTest, HostDeviceVectorMemoryResources)
       {},
       stream);
   }
+}
+
+TEST_F(PinnedMemoryTest, AllocateSyncSynchronizesRecycledBlock)
+{
+  constexpr std::size_t size = 4 * 1024 * 1024;
+  constexpr int iterations   = 20;
+
+  // Mirror make_default_pinned_mr's cap when no explicit maximum is configured.
+  auto const max_size = []() -> std::size_t {
+    if (auto const value = std::getenv("LIBCUDF_PINNED_POOL_MAX_SIZE"); value != nullptr) {
+      return std::atol(value);
+    }
+    if (auto const value = std::getenv("LIBCUDF_PINNED_POOL_SIZE"); value != nullptr) {
+      return std::atol(value) * 16;
+    }
+    return std::min(rmm::available_device_memory().second / 200, std::size_t{64} * 1024 * 1024) *
+           16;
+  }();
+  // The pool cannot supply more than this many distinct size-byte blocks.
+  auto const max_probes = rmm::align_up(max_size, rmm::CUDA_ALLOCATION_ALIGNMENT) / size;
+  if (max_probes == 0) {
+    GTEST_SKIP() << "Pinned memory pool is disabled or too small for the recycling test";
+  }
+
+  auto mr                   = cudf::get_pinned_memory_resource();
+  auto const default_stream = cudf::get_default_stream();
+
+  // Zero-byte synchronous calls are no-ops.
+  EXPECT_EQ(mr.allocate_sync(0, rmm::CUDA_ALLOCATION_ALIGNMENT), nullptr);
+  mr.deallocate_sync(nullptr, 0, rmm::CUDA_ALLOCATION_ALIGNMENT);
+
+  // RAII guard returning a pinned allocation to the memory resource, either
+  // through the synchronous or the stream-ordered deallocation path.
+  struct allocation_guard {
+    cuda::mr::host_device_resource_ref mr;
+    cuda::stream_ref stream;
+    void* ptr;
+    std::size_t bytes;
+    bool use_sync;
+
+    allocation_guard(cuda::mr::host_device_resource_ref mr,
+                     cuda::stream_ref stream,
+                     void* ptr,
+                     std::size_t bytes,
+                     bool use_sync)
+      : mr{mr}, stream{stream}, ptr{ptr}, bytes{bytes}, use_sync{use_sync}
+    {
+    }
+
+    allocation_guard(allocation_guard const&)            = delete;
+    allocation_guard& operator=(allocation_guard const&) = delete;
+
+    ~allocation_guard() noexcept
+    {
+      if (ptr == nullptr) { return; }
+      if (use_sync) {
+        mr.deallocate_sync(ptr, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+      } else {
+        mr.deallocate(stream, ptr, bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+        try {
+          cudf::detail::sync_stream(stream);
+        } catch (...) {
+        }
+      }
+    }
+
+    void release() noexcept { ptr = nullptr; }
+  };
+
+  rmm::cuda_stream const donor_stream{rmm::cuda_stream::flags::non_blocking};
+  rmm::device_uvector<uint8_t> d_buf(size, donor_stream);
+  std::vector<uint8_t> observed(size);
+
+  {
+    // Release only the block under test to a fresh stream. Keeping other allocations
+    // alive prevents them from coalescing with the test block or being selected again.
+    std::deque<allocation_guard> other_blocks;
+    auto* const first = mr.allocate_sync(size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    ASSERT_NE(first, nullptr);
+    allocation_guard block{mr, donor_stream, first, size, false};
+
+    for (int i = 0; i < iterations; ++i) {
+      uint8_t const old_byte  = static_cast<uint8_t>('A' + (i % 26));
+      uint8_t const repl_byte = static_cast<uint8_t>('a' + (i % 26));
+
+      auto* const released = block.ptr;
+      std::memset(released, old_byte, size);
+      cudf::detail::cuda_memcpy_async(
+        cudf::device_span<uint8_t>{d_buf},
+        host_span<uint8_t const>{static_cast<uint8_t const*>(released), size, true},
+        donor_stream);
+      cuda::event const copy_done{donor_stream};
+      mr.deallocate(donor_stream, released, size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+      block.release();
+
+      // Hold competing blocks while searching the pool for the donor's block.
+      for (std::size_t attempt = 0; attempt < max_probes; ++attempt) {
+        auto* const probe = mr.allocate_sync(size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+        ASSERT_NE(probe, nullptr);
+        if (probe == released) {
+          block.ptr = probe;
+          break;
+        }
+        other_blocks.emplace_back(mr, default_stream, probe, size, false);
+      }
+      ASSERT_EQ(block.ptr, released)
+        << "Failed to recycle the donor stream block on iteration " << i;
+
+      ASSERT_TRUE(copy_done.is_done()) << "Donor stream copy still pending after allocate_sync";
+
+      // Overwrite on the host without manually synchronizing the donor stream.
+      std::memset(block.ptr, repl_byte, size);
+      cudf::detail::cuda_memcpy(
+        host_span<uint8_t>{observed}, cudf::device_span<uint8_t const>{d_buf}, donor_stream);
+      ASSERT_TRUE(std::ranges::all_of(observed, [old_byte](uint8_t b) { return b == old_byte; }))
+        << "Corrupted H2D transfer on iteration " << i;
+    }
+  }
+
+  // Verify deallocate_sync waits for pending default-stream work on a pooled block.
+  {
+    constexpr std::size_t dealloc_size = size / 2;
+    void* const h = mr.allocate_sync(dealloc_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    allocation_guard h_guard{mr, default_stream, h, dealloc_size, true};
+    ASSERT_NE(h, nullptr);
+    cudf::detail::cuda_memcpy_async(
+      host_span<uint8_t>{static_cast<uint8_t*>(h), dealloc_size, true},
+      cudf::device_span<uint8_t const>{d_buf.data(), dealloc_size},
+      default_stream);
+    cuda::event const copy_done{default_stream};
+    mr.deallocate_sync(h, dealloc_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    h_guard.release();
+    ASSERT_TRUE(copy_done.is_done()) << "D2H copy still pending after deallocate_sync";
+  }
+}
+
+TEST_F(PinnedMemoryTest, AllocateSyncDoesNotDrainDefaultStream)
+{
+  auto mr                   = cudf::get_pinned_memory_resource();
+  auto const default_stream = cudf::get_default_stream();
+
+  constexpr std::size_t alloc_size = 64 * 1024;
+
+  // Warm up the sync-stream path once while the default stream is idle.
+  void* const warmup = mr.allocate_sync(alloc_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  ASSERT_NE(warmup, nullptr);
+  mr.deallocate_sync(warmup, alloc_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  cudf::detail::sync_stream(default_stream);
+
+  struct stream_gate {
+    std::mutex mutex;
+    std::condition_variable_any cv;
+    bool started{false};
+    bool release{false};
+    bool timed_out{false};
+  };
+
+  stream_gate gate;
+
+  // Releases the gate and drains the default stream before `gate` is destroyed so
+  // the queued host callback can never dangle or deadlock.
+  struct gate_guard {
+    stream_gate* gate;
+    cuda::stream_ref stream;
+
+    gate_guard(stream_gate* gate, cuda::stream_ref stream) : gate{gate}, stream{stream} {}
+
+    gate_guard(gate_guard const&)            = delete;
+    gate_guard& operator=(gate_guard const&) = delete;
+
+    ~gate_guard() noexcept
+    {
+      {
+        std::lock_guard lock{gate->mutex};
+        gate->release = true;
+      }
+      gate->cv.notify_all();
+      try {
+        cudf::detail::sync_stream(stream);
+      } catch (...) {
+      }
+    }
+  };
+  gate_guard const guard{&gate, default_stream};
+
+  auto const block_stream = [](void* data) {
+    auto* g = static_cast<stream_gate*>(data);
+    std::unique_lock lock{g->mutex};
+    g->started = true;
+    g->cv.notify_all();
+    g->cv.wait(lock, [g] { return g->release; });
+  };
+
+  // Keep the default stream blocked until the event has been checked.
+  CUDF_CUDA_TRY(cudaLaunchHostFunc(default_stream.get(), block_stream, &gate));
+  cuda::event const default_work_done{default_stream};
+
+  {
+    std::unique_lock lock{gate.mutex};
+    ASSERT_TRUE(gate.cv.wait_for(lock, std::chrono::seconds{5}, [&gate] { return gate.started; }))
+      << "Timed out waiting for the default-stream host callback to start";
+  }
+
+  // Release the callback only if the allocation stalls, so a regression cannot hang
+  // the test. Stop the watchdog before checking whether the event is still pending.
+  std::jthread watchdog{[&gate](std::stop_token stop) {
+    std::unique_lock lock{gate.mutex};
+    gate.cv.wait_for(lock, stop, std::chrono::seconds{5}, [] { return false; });
+    if (!stop.stop_requested()) {
+      gate.timed_out = true;
+      gate.release   = true;
+      gate.cv.notify_all();
+    }
+  }};
+  void* const ptr = mr.allocate_sync(alloc_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  watchdog.request_stop();
+  watchdog.join();
+
+  ASSERT_NE(ptr, nullptr);
+  if (gate.timed_out) {
+    ADD_FAILURE() << "allocate_sync did not return while the default stream was blocked";
+  } else {
+    EXPECT_FALSE(default_work_done.is_done())
+      << "allocate_sync unexpectedly drained unrelated work on the default stream";
+  }
+
+  {
+    std::lock_guard lock{gate.mutex};
+    gate.release = true;
+  }
+  gate.cv.notify_all();
+  cudf::detail::sync_stream(default_stream);
+  EXPECT_TRUE(default_work_done.is_done());
+  mr.deallocate_sync(ptr, alloc_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
 }

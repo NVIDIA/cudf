@@ -377,4 +377,23 @@ WIDE_UDFS(48)
 #undef FIELDS24
 #undef FIELDS8
 
+__device__ errc segment_mask_filter(bool* selected,
+                                    size_type row,
+                                    void* user_data,
+                                    size_type segment)
+{
+  auto const error = mask_filter(selected, row, user_data);
+  *selected        = *selected && segment != 1;
+  return error;
+}
+
+__device__ errc checked_segment_update(optional<int64_t>* sum,
+                                       optional<int64_t>* count,
+                                       optional<int32_t> value,
+                                       size_type segment)
+{
+  if (segment == 2 && value && *value < 0) { return errc::ARITHMETIC_OVERFLOW; }
+  return sum_update(sum, count, value);
+}
+
 }  // extern "C"

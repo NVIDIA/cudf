@@ -253,6 +253,9 @@ struct user_data {
 /// @brief Supplies the current transform or reduction row as a non-nullable `size_type` UDF input.
 struct row_index {};
 
+/// @brief Supplies the current segment as a non-nullable `size_type` input to segmented reductions.
+struct segment_index {};
+
 /// @brief Supplies the left row of a join pair as a non-nullable `size_type` UDF input.
 struct left_row_index {};
 

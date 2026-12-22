@@ -30,6 +30,8 @@
 #include <optional>
 #include <shared_mutex>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace cudf {
 
@@ -94,22 +96,15 @@ class pinned_pool_with_fallback_memory_resource {
   // intentionally leaked at process exit to avoid racing CUDA driver teardown.
   struct sync_stream_state {
     std::mutex mutex;
-    std::size_t num_devices;
-    std::unique_ptr<std::atomic<cudaStream_t>[]> streams;
+    std::vector<std::atomic<cudaStream_t>> streams;
 
-    explicit sync_stream_state(std::size_t count)
-      : num_devices{count}, streams{std::make_unique<std::atomic<cudaStream_t>[]>(count)}
-    {
-      for (std::size_t i = 0; i < count; ++i) {
-        streams[i].store(nullptr, std::memory_order_relaxed);
-      }
-    }
+    explicit sync_stream_state(std::size_t count) : streams(count) {}
 
     cudaError_t try_get(cudaStream_t& out) noexcept
     {
       int device_id = 0;
       if (auto const err = cudaGetDevice(&device_id); err != cudaSuccess) { return err; }
-      if (device_id < 0 || static_cast<std::size_t>(device_id) >= num_devices) {
+      if (device_id < 0 || std::cmp_greater_equal(device_id, streams.size())) {
         return cudaErrorInvalidDevice;
       }
 

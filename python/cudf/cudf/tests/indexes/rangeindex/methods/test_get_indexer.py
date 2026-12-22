@@ -144,7 +144,12 @@ def test_get_indexer_positional_method(method):
 def test_get_indexer_positional_limit():
     index = cudf.RangeIndex(0, 4, 2)
     target = [0, 1, 2]
-    assert_eq(index.get_indexer(target, limit=1), index.get_indexer(target, 1))
+    expected = pd.RangeIndex(0, 4, 2).get_indexer(
+        target, method="pad", limit=1
+    )
+    assert_eq(expected, index.get_indexer(target, method="pad", limit=1))
+    assert_eq(expected, index.get_indexer(target, "pad", 1))
+    assert_eq(expected, index.get_indexer(target, 1, method="pad"))
 
 
 @pytest.mark.parametrize("dtype", ["int64", "Int64", "uint64", "UInt64"])

@@ -38,13 +38,17 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @throws AssertionError if the address points to a nested-type view with non-empty nulls
    */
   ColumnView(long address) {
+    this(address, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  ColumnView(long address, Cuda.Stream stream, MemoryResources mr) {
     this.viewHandle = address;
     try {
       this.type = DType.fromNative(ColumnView.getNativeTypeId(viewHandle), ColumnView.getNativeTypeScale(viewHandle));
       this.rows = ColumnView.getNativeRowCount(viewHandle);
       this.nullCount = ColumnView.getNativeNullCount(viewHandle);
       this.offHeap = null;
-      AssertEmptyNulls.assertNullsAreEmpty(this);
+      AssertEmptyNulls.assertNullsAreEmpty(this, stream, mr);
     } catch (Throwable t) {
       // offHeap state is null, so there is nothing to clean in offHeap
       // delete ColumnView to avoid memory leak
@@ -63,13 +67,17 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @throws AssertionError if offHeapState points to a nested-type view with non-empty nulls
    */
   protected ColumnView(ColumnVector.OffHeapState state) {
+    this(state, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  ColumnView(ColumnVector.OffHeapState state, Cuda.Stream stream, MemoryResources mr) {
     offHeap = state;
     try {
       viewHandle = state.getViewHandle();
       type = DType.fromNative(ColumnView.getNativeTypeId(viewHandle), ColumnView.getNativeTypeScale(viewHandle));
       rows = ColumnView.getNativeRowCount(viewHandle);
       nullCount = ColumnView.getNativeNullCount(viewHandle);
-      AssertEmptyNulls.assertNullsAreEmpty(this);
+      AssertEmptyNulls.assertNullsAreEmpty(this, stream, mr);
     } catch (Throwable t) {
       // cleanup offHeap, without letting a cleanup failure hide the original one
       try {
@@ -210,6 +218,17 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return an array of child column views
    */
   public final ColumnView[] getChildColumnViews() {
+    return getChildColumnViews(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Returns the child column views for this view.
+   * Please note that it is the responsibility of the caller to close these views.
+   * @param stream CUDA stream used for non-empty null validation if enabled
+   * @param mr device memory resources (temporary resource is used for validation if enabled)
+   * @return an array of child column views
+   */
+  public final ColumnView[] getChildColumnViews(Cuda.Stream stream, MemoryResources mr) {
     int numChildren = getNumChildren();
     if (!getType().isNestedType()) {
       return null;
@@ -217,7 +236,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     ColumnView[] views = new ColumnView[numChildren];
     try {
       for (int i = 0; i < numChildren; i++) {
-        views[i] = getChildColumnView(i);
+        views[i] = getChildColumnView(i, stream, mr);
       }
       return views;
     } catch(Throwable t) {
@@ -237,13 +256,26 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return a column view
    */
   public final ColumnView getChildColumnView(int childIndex) {
+    return getChildColumnView(childIndex, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Returns the child column view at a given index.
+   * Please note that it is the responsibility of the caller to close this view.
+   * @param childIndex the index of the child
+   * @param stream CUDA stream used for non-empty null validation if enabled
+   * @param mr device memory resources (temporary resource is used for validation if enabled)
+   * @return a column view
+   */
+  public final ColumnView getChildColumnView(int childIndex, Cuda.Stream stream,
+      MemoryResources mr) {
     int numChildren = getNumChildren();
     assert childIndex < numChildren : "children index should be less than " + numChildren;
     if (!getType().isNestedType()) {
       return null;
     }
     long childColumnView = ColumnView.getChildCvPointer(viewHandle, childIndex);
-    return new ColumnView(childColumnView);
+    return new ColumnView(childColumnView, stream, mr);
   }
 
   /**
@@ -263,7 +295,18 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    *            else return the data device buffer
    */
   public final BaseDeviceMemoryBuffer getData() {
-    return getDataBuffer(viewHandle);
+    return getData(Cuda.DEFAULT_STREAM);
+  }
+
+  /**
+   * Gets the data buffer for the current column view (viewHandle) on {@code stream}.
+   * If the type is LIST, STRUCT it returns null.
+   * @param stream CUDA stream used for device memory reads (e.g., string character length)
+   * @return    If the type is LIST, STRUCT or data buffer is empty it returns null,
+   *            else return the data device buffer
+   */
+  public final BaseDeviceMemoryBuffer getData(Cuda.Stream stream) {
+    return getDataBuffer(viewHandle, stream);
   }
 
   public final BaseDeviceMemoryBuffer getOffsets() {
@@ -302,7 +345,15 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * Returns the amount of device memory used.
    */
   public long getDeviceMemorySize() {
-    return getDeviceMemorySize(getNativeView(), false);
+    return getDeviceMemorySize(Cuda.DEFAULT_STREAM);
+  }
+
+  /**
+   * Returns the amount of device memory used, reading device metadata on {@code stream}.
+   * @param stream CUDA stream used for device memory reads (e.g., string character length)
+   */
+  public long getDeviceMemorySize(Cuda.Stream stream) {
+    return getDeviceMemorySize(getNativeView(), false, stream.getStream());
   }
 
   @Override
@@ -394,7 +445,20 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return - Boolean vector
    */
   public final ColumnVector isNotNull() {
-    return new ColumnVector(isNotNullNative(getNativeView()));
+    return isNotNull(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Returns a Boolean vector with the same number of rows as this instance, that has
+   * TRUE for any entry that is not null, and FALSE for any null entry (as per the validity mask)
+   *
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   * @return - Boolean vector
+   */
+  public final ColumnVector isNotNull(Cuda.Stream stream, MemoryResources mr) {
+    return new ColumnVector(isNotNullNative(getNativeView(),
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
@@ -404,7 +468,20 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return - Boolean vector
    */
   public final ColumnVector isNull() {
-    return new ColumnVector(isNullNative(getNativeView()));
+    return isNull(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Returns a Boolean vector with the same number of rows as this instance, that has
+   * FALSE for any entry that is not null, and TRUE for any null entry (as per the validity mask)
+   *
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   * @return - Boolean vector
+   */
+  public final ColumnVector isNull(Cuda.Stream stream, MemoryResources mr) {
+    return new ColumnVector(isNullNative(getNativeView(),
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
@@ -491,7 +568,19 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return - Boolean vector
    */
   public final ColumnVector isNan() {
-    return new ColumnVector(isNanNative(getNativeView()));
+    return isNan(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Returns a Boolean vector with the same number of rows as this instance, that has
+   * TRUE for any entry that is NaN, and FALSE if null or a valid floating point value
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   * @return - Boolean vector
+   */
+  public final ColumnVector isNan(Cuda.Stream stream, MemoryResources mr) {
+    return new ColumnVector(isNanNative(getNativeView(),
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
@@ -500,7 +589,19 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return - Boolean vector
    */
   public final ColumnVector isNotNan() {
-    return new ColumnVector(isNotNanNative(getNativeView()));
+    return isNotNan(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Returns a Boolean vector with the same number of rows as this instance, that has
+   * TRUE for any entry that is null or a valid floating point value, FALSE otherwise
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   * @return - Boolean vector
+   */
+  public final ColumnVector isNotNan(Cuda.Stream stream, MemoryResources mr) {
+    return new ColumnVector(isNotNanNative(getNativeView(),
+        stream.getStream(), mr), stream, mr);
   }
 
   /////////////////////////////////////////////////////////////////////////////
@@ -540,7 +641,21 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return - ColumnVector with nulls replaced by scalar
    */
   public final ColumnVector replaceNulls(Scalar scalar) {
-    return new ColumnVector(replaceNullsScalar(getNativeView(), scalar.getScalarHandle()));
+    return replaceNulls(scalar, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Returns a ColumnVector with any null values replaced with a scalar.
+   * The types of the input ColumnVector and Scalar must match, else an error is thrown.
+   *
+   * @param scalar - Scalar value to use as replacement
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   * @return - ColumnVector with nulls replaced by scalar
+   */
+  public final ColumnVector replaceNulls(Scalar scalar, Cuda.Stream stream, MemoryResources mr) {
+    return new ColumnVector(replaceNullsScalar(getNativeView(), scalar.getScalarHandle(),
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
@@ -552,11 +667,33 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return column with nulls replaced by corresponding row of replacements column
    */
   public final ColumnVector replaceNulls(ColumnView replacements) {
-    return new ColumnVector(replaceNullsColumn(getNativeView(), replacements.getNativeView()));
+    return replaceNulls(replacements, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Returns a ColumnVector with any null values replaced with the corresponding row in the
+   * specified replacement column.
+   * This column and the replacement column must have the same type and number of rows.
+   *
+   * @param replacements column of replacement values
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   * @return column with nulls replaced by corresponding row of replacements column
+   */
+  public final ColumnVector replaceNulls(ColumnView replacements,
+      Cuda.Stream stream, MemoryResources mr) {
+    return new ColumnVector(replaceNullsColumn(getNativeView(), replacements.getNativeView(),
+        stream.getStream(), mr), stream, mr);
   }
 
   public final ColumnVector replaceNulls(ReplacePolicy policy) {
-    return new ColumnVector(replaceNullsPolicy(getNativeView(), policy.isPreceding));
+    return replaceNulls(policy, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  public final ColumnVector replaceNulls(ReplacePolicy policy,
+      Cuda.Stream stream, MemoryResources mr) {
+    return new ColumnVector(replaceNullsPolicy(getNativeView(), policy.isPreceding,
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
@@ -571,11 +708,30 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return the computed vector
    */
   public final ColumnVector ifElse(ColumnView trueValues, ColumnView falseValues) {
+    return ifElse(trueValues, falseValues, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * For a BOOL8 vector, computes a vector whose rows are selected from two other vectors
+   * based on the boolean value of this vector in the corresponding row.
+   * If the boolean value in a row is true, the corresponding row is selected from trueValues
+   * otherwise the corresponding row from falseValues is selected.
+   * Note that trueValues and falseValues vectors must be the same length as this vector,
+   * and trueValues and falseValues must have the same data type.
+   * @param trueValues the values to select if a row in this column is true
+   * @param falseValues the values to select if a row in this column is not true
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   * @return the computed vector
+   */
+  public final ColumnVector ifElse(ColumnView trueValues, ColumnView falseValues,
+      Cuda.Stream stream, MemoryResources mr) {
     if (!type.equals(DType.BOOL8)) {
       throw new IllegalArgumentException("Cannot select with a predicate vector of type " + type);
     }
-    long result = ifElseVV(getNativeView(), trueValues.getNativeView(), falseValues.getNativeView());
-    return new ColumnVector(result);
+    long result = ifElseVV(getNativeView(), trueValues.getNativeView(), falseValues.getNativeView(),
+        stream.getStream(), mr);
+    return new ColumnVector(result, stream, mr);
   }
 
   /**
@@ -591,11 +747,31 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return the computed vector
    */
   public final ColumnVector ifElse(ColumnView trueValues, Scalar falseValue) {
+    return ifElse(trueValues, falseValue, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * For a BOOL8 vector, computes a vector whose rows are selected from two other inputs
+   * based on the boolean value of this vector in the corresponding row.
+   * If the boolean value in a row is true, the corresponding row is selected from trueValues
+   * otherwise the value from falseValue is selected.
+   * Note that trueValues must be the same length as this vector,
+   * and trueValues and falseValue must have the same data type.
+   * Note that the trueValues vector and falseValue scalar must have the same data type.
+   * @param trueValues the values to select if a row in this column is true
+   * @param falseValue the value to select if a row in this column is not true
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   * @return the computed vector
+   */
+  public final ColumnVector ifElse(ColumnView trueValues, Scalar falseValue,
+      Cuda.Stream stream, MemoryResources mr) {
     if (!type.equals(DType.BOOL8)) {
       throw new IllegalArgumentException("Cannot select with a predicate vector of type " + type);
     }
-    long result = ifElseVS(getNativeView(), trueValues.getNativeView(), falseValue.getScalarHandle());
-    return new ColumnVector(result);
+    long result = ifElseVS(getNativeView(), trueValues.getNativeView(), falseValue.getScalarHandle(),
+        stream.getStream(), mr);
+    return new ColumnVector(result, stream, mr);
   }
 
   /**
@@ -611,11 +787,31 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return the computed vector
    */
   public final ColumnVector ifElse(Scalar trueValue, ColumnView falseValues) {
+    return ifElse(trueValue, falseValues, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * For a BOOL8 vector, computes a vector whose rows are selected from two other inputs
+   * based on the boolean value of this vector in the corresponding row.
+   * If the boolean value in a row is true, the value from trueValue is selected
+   * otherwise the corresponding row from falseValues is selected.
+   * Note that falseValues must be the same length as this vector,
+   * and trueValue and falseValues must have the same data type.
+   * Note that the trueValue scalar and falseValues vector must have the same data type.
+   * @param trueValue the value to select if a row in this column is true
+   * @param falseValues the values to select if a row in this column is not true
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   * @return the computed vector
+   */
+  public final ColumnVector ifElse(Scalar trueValue, ColumnView falseValues,
+      Cuda.Stream stream, MemoryResources mr) {
     if (!type.equals(DType.BOOL8)) {
       throw new IllegalArgumentException("Cannot select with a predicate vector of type " + type);
     }
-    long result = ifElseSV(getNativeView(), trueValue.getScalarHandle(), falseValues.getNativeView());
-    return new ColumnVector(result);
+    long result = ifElseSV(getNativeView(), trueValue.getScalarHandle(), falseValues.getNativeView(),
+        stream.getStream(), mr);
+    return new ColumnVector(result, stream, mr);
   }
 
   /**
@@ -629,11 +825,29 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return the computed vector
    */
   public final ColumnVector ifElse(Scalar trueValue, Scalar falseValue) {
+    return ifElse(trueValue, falseValue, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * For a BOOL8 vector, computes a vector whose rows are selected from two other inputs
+   * based on the boolean value of this vector in the corresponding row.
+   * If the boolean value in a row is true, the value from trueValue is selected
+   * otherwise the value from falseValue is selected.
+   * Note that the trueValue and falseValue scalars must have the same data type.
+   * @param trueValue the value to select if a row in this column is true
+   * @param falseValue the value to select if a row in this column is not true
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   * @return the computed vector
+   */
+  public final ColumnVector ifElse(Scalar trueValue, Scalar falseValue,
+      Cuda.Stream stream, MemoryResources mr) {
     if (!type.equals(DType.BOOL8)) {
       throw new IllegalArgumentException("Cannot select with a predicate vector of type " + type);
     }
-    long result = ifElseSS(getNativeView(), trueValue.getScalarHandle(), falseValue.getScalarHandle());
-    return new ColumnVector(result);
+    long result = ifElseSS(getNativeView(), trueValue.getScalarHandle(), falseValue.getScalarHandle(),
+        stream.getStream(), mr);
+    return new ColumnVector(result, stream, mr);
   }
 
   /////////////////////////////////////////////////////////////////////////////
@@ -1204,127 +1418,328 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   }
 
   /**
-   * Multiple different unary operations. The output is the same type as input.
+   * Multiple different unary operations. The output type depends on the operation (for example,
+   * {@link UnaryOp#BIT_COUNT} returns {@link DType#INT32} and {@link UnaryOp#NOT} returns
+   * {@link DType#BOOL8}).
    * @param op      the operation to perform
    * @return the result
    */
   public final ColumnVector unaryOp(UnaryOp op) {
-    return new ColumnVector(unaryOperation(getNativeView(), op.nativeId));
+    return unaryOp(op, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Multiple different unary operations. The output type depends on the operation (for example,
+   * {@link UnaryOp#BIT_COUNT} returns {@link DType#INT32} and {@link UnaryOp#NOT} returns
+   * {@link DType#BOOL8}).
+   * @param op      the operation to perform
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   * @return the result
+   */
+  public final ColumnVector unaryOp(UnaryOp op, Cuda.Stream stream, MemoryResources mr) {
+    return new ColumnVector(unaryOperation(getNativeView(), op.nativeId,
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
    * Calculate the sin, output is the same type as input.
    */
   public final ColumnVector sin() {
-    return unaryOp(UnaryOp.SIN);
+    return sin(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the sin, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector sin(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.SIN, stream, mr);
   }
 
   /**
    * Calculate the cos, output is the same type as input.
    */
   public final ColumnVector cos() {
-    return unaryOp(UnaryOp.COS);
+    return cos(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the cos, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector cos(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.COS, stream, mr);
   }
 
   /**
    * Calculate the tan, output is the same type as input.
    */
   public final ColumnVector tan() {
-    return unaryOp(UnaryOp.TAN);
+    return tan(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the tan, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector tan(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.TAN, stream, mr);
   }
 
   /**
    * Calculate the arcsin, output is the same type as input.
    */
   public final ColumnVector arcsin() {
-    return unaryOp(UnaryOp.ARCSIN);
+    return arcsin(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the arcsin, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector arcsin(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.ARCSIN, stream, mr);
   }
 
   /**
    * Calculate the arccos, output is the same type as input.
    */
   public final ColumnVector arccos() {
-    return unaryOp(UnaryOp.ARCCOS);
+    return arccos(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the arccos, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector arccos(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.ARCCOS, stream, mr);
   }
 
   /**
    * Calculate the arctan, output is the same type as input.
    */
   public final ColumnVector arctan() {
-    return unaryOp(UnaryOp.ARCTAN);
+    return arctan(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the arctan, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector arctan(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.ARCTAN, stream, mr);
   }
 
   /**
    * Calculate the hyperbolic sin, output is the same type as input.
    */
   public final ColumnVector sinh() {
-    return unaryOp(UnaryOp.SINH);
+    return sinh(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the hyperbolic sin, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector sinh(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.SINH, stream, mr);
   }
 
   /**
    * Calculate the hyperbolic cos, output is the same type as input.
    */
   public final ColumnVector cosh() {
-    return unaryOp(UnaryOp.COSH);
+    return cosh(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the hyperbolic cos, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector cosh(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.COSH, stream, mr);
   }
 
   /**
    * Calculate the hyperbolic tan, output is the same type as input.
    */
   public final ColumnVector tanh() {
-    return unaryOp(UnaryOp.TANH);
+    return tanh(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the hyperbolic tan, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector tanh(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.TANH, stream, mr);
   }
 
   /**
    * Calculate the hyperbolic arcsin, output is the same type as input.
    */
   public final ColumnVector arcsinh() {
-    return unaryOp(UnaryOp.ARCSINH);
+    return arcsinh(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the hyperbolic arcsin, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector arcsinh(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.ARCSINH, stream, mr);
   }
 
   /**
    * Calculate the hyperbolic arccos, output is the same type as input.
    */
   public final ColumnVector arccosh() {
-    return unaryOp(UnaryOp.ARCCOSH);
+    return arccosh(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the hyperbolic arccos, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector arccosh(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.ARCCOSH, stream, mr);
   }
 
   /**
    * Calculate the hyperbolic arctan, output is the same type as input.
    */
   public final ColumnVector arctanh() {
-    return unaryOp(UnaryOp.ARCTANH);
+    return arctanh(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the hyperbolic arctan, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector arctanh(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.ARCTANH, stream, mr);
   }
 
   /**
    * Calculate the exp, output is the same type as input.
    */
   public final ColumnVector exp() {
-    return unaryOp(UnaryOp.EXP);
+    return exp(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the exp, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector exp(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.EXP, stream, mr);
   }
 
   /**
    * Calculate the log, output is the same type as input.
    */
   public final ColumnVector log() {
-    return unaryOp(UnaryOp.LOG);
+    return log(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the log, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector log(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.LOG, stream, mr);
   }
 
   /**
    * Calculate the log with base 2, output is the same type as input.
    */
   public final ColumnVector log2() {
-    try (Scalar base = Scalar.fromInt(2)) {
-      return binaryOp(BinaryOp.LOG_BASE, base, getType());
-    }
+    return log2(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the log with base 2, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector log2(Cuda.Stream stream, MemoryResources mr) {
+    return logBase(2, stream, mr);
   }
 
   /**
    * Calculate the log with base 10, output is the same type as input.
    */
   public final ColumnVector log10() {
-    try (Scalar base = Scalar.fromInt(10)) {
-      return binaryOp(BinaryOp.LOG_BASE, base, getType());
+    return log10(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the log with base 10, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector log10(Cuda.Stream stream, MemoryResources mr) {
+    return logBase(10, stream, mr);
+  }
+
+  private ColumnVector logBase(int base, Cuda.Stream stream, MemoryResources mr) {
+    if (stream.getStream() == Cuda.DEFAULT_STREAM.getStream()) {
+      try (Scalar baseScalar = Scalar.fromInt(base)) {
+        return binaryOp(BinaryOp.LOG_BASE, baseScalar, getType(), stream, mr);
+      }
+    }
+    // The base scalar is written and freed on the default stream, so order it with stream.
+    ColumnVector result = null;
+    try {
+      try (Scalar baseScalar = Scalar.fromInt(base);
+           Cuda.Event event = new Cuda.Event()) {
+        event.record(Cuda.DEFAULT_STREAM);
+        stream.waitOn(event);
+        Throwable primary = null;
+        try {
+          result = binaryOp(BinaryOp.LOG_BASE, baseScalar, getType(), stream, mr);
+        } catch (Throwable t) {
+          primary = t;
+          throw t;
+        } finally {
+          try {
+            event.record(stream);
+            Cuda.DEFAULT_STREAM.waitOn(event);
+          } catch (Throwable handoffError) {
+            try {
+              // Ensure stream finishes reading baseScalar before try-with-resources closes it.
+              stream.sync();
+            } catch (Throwable syncError) {
+              handoffError.addSuppressed(syncError);
+            }
+            if (primary != null) {
+              primary.addSuppressed(handoffError);
+            } else {
+              throw handoffError;
+            }
+          }
+        }
+      }
+      return result;
+    } catch (Throwable t) {
+      CleanupHelpers.closeAndSuppress(result, t);
+      throw t;
     }
   }
 
@@ -1332,49 +1747,112 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * Calculate the sqrt, output is the same type as input.
    */
   public final ColumnVector sqrt() {
-    return unaryOp(UnaryOp.SQRT);
+    return sqrt(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the sqrt, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector sqrt(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.SQRT, stream, mr);
   }
 
   /**
    * Calculate the cube root, output is the same type as input.
    */
   public final ColumnVector cbrt() {
-    return unaryOp(UnaryOp.CBRT);
+    return cbrt(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the cube root, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector cbrt(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.CBRT, stream, mr);
   }
 
   /**
    * Calculate the ceil, output is the same type as input.
    */
   public final ColumnVector ceil() {
-    return unaryOp(UnaryOp.CEIL);
+    return ceil(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the ceil, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector ceil(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.CEIL, stream, mr);
   }
 
   /**
    * Calculate the floor, output is the same type as input.
    */
   public final ColumnVector floor() {
-    return unaryOp(UnaryOp.FLOOR);
+    return floor(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the floor, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector floor(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.FLOOR, stream, mr);
   }
 
   /**
    * Calculate the abs, output is the same type as input.
    */
   public final ColumnVector abs() {
-    return unaryOp(UnaryOp.ABS);
+    return abs(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Calculate the abs, output is the same type as input.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector abs(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.ABS, stream, mr);
   }
 
   /**
    * Rounds a floating-point argument to the closest integer value, but returns it as a float.
    */
   public final ColumnVector rint() {
-    return unaryOp(UnaryOp.RINT);
+    return rint(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Rounds a floating-point argument to the closest integer value, but returns it as a float.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector rint(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.RINT, stream, mr);
   }
 
   /**
    * Count the number of set bit for each integer value.
    */
   public final ColumnVector bitCount() {
-    return unaryOp(UnaryOp.BIT_COUNT);
+    return bitCount(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Count the number of set bit for each integer value.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector bitCount(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.BIT_COUNT, stream, mr);
   }
 
   /**
@@ -1383,7 +1861,18 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * matter since Spark does not support bitwise inverting on boolean type.
    */
   public final ColumnVector bitInvert() {
-    return unaryOp(UnaryOp.BIT_INVERT);
+    return bitInvert(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Invert the bits, output is the same type as input.
+   * For BOOL8 type, this is equivalent to logical not (UnaryOp.NOT), but this does not
+   * matter since Spark does not support bitwise inverting on boolean type.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector bitInvert(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.BIT_INVERT, stream, mr);
   }
 
   /**
@@ -1391,26 +1880,33 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @param op      the operation to perform
    * @param rhs     the rhs of the operation
    * @param outType the type of output you want.
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
    * @return the result
    */
   @Override
-  public final ColumnVector binaryOp(BinaryOp op, BinaryOperable rhs, DType outType) {
+  public final ColumnVector binaryOp(BinaryOp op, BinaryOperable rhs, DType outType,
+      Cuda.Stream stream, MemoryResources mr) {
     if (rhs instanceof ColumnView) {
       assert rows == ((ColumnView) rhs).getRowCount();
-      return new ColumnVector(binaryOp(this, (ColumnView) rhs, op, outType));
+      return new ColumnVector(binaryOp(this, (ColumnView) rhs, op, outType, stream, mr), stream, mr);
     } else {
-      return new ColumnVector(binaryOp(this, (Scalar) rhs, op, outType));
+      return new ColumnVector(binaryOp(this, (Scalar) rhs, op, outType, stream, mr), stream, mr);
     }
   }
 
-  static long binaryOp(ColumnView lhs, ColumnView rhs, BinaryOp op, DType outputType) {
+  static long binaryOp(ColumnView lhs, ColumnView rhs, BinaryOp op, DType outputType,
+      Cuda.Stream stream, MemoryResources mr) {
     return binaryOpVV(lhs.getNativeView(), rhs.getNativeView(),
-        op.nativeId, outputType.typeId.getNativeId(), outputType.getScale());
+        op.nativeId, outputType.typeId.getNativeId(), outputType.getScale(),
+        stream.getStream(), mr);
   }
 
-  static long binaryOp(ColumnView lhs, Scalar rhs, BinaryOp op, DType outputType) {
+  static long binaryOp(ColumnView lhs, Scalar rhs, BinaryOp op, DType outputType,
+      Cuda.Stream stream, MemoryResources mr) {
     return binaryOpVS(lhs.getNativeView(), rhs.getScalarHandle(),
-        op.nativeId, outputType.typeId.getNativeId(), outputType.getScale());
+        op.nativeId, outputType.typeId.getNativeId(), outputType.getScale(),
+        stream.getStream(), mr);
   }
 
   /////////////////////////////////////////////////////////////////////////////
@@ -2255,7 +2751,17 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * column (this)
    */
   public final ColumnVector not() {
-    return unaryOp(UnaryOp.NOT);
+    return not(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Returns a vector of the logical `not` of each value in the input
+   * column (this)
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   */
+  public final ColumnVector not(Cuda.Stream stream, MemoryResources mr) {
+    return unaryOp(UnaryOp.NOT, stream, mr);
   }
 
   /////////////////////////////////////////////////////////////////////////////
@@ -2386,7 +2892,35 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return A new vector allocated on the GPU
    */
   public ColumnVector castTo(DType type) {
-    return new ColumnVector(castTo(getNativeView(), type.typeId.getNativeId(), type.getScale()));
+    return castTo(type, Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Generic method to cast ColumnVector
+   * When casting from a Date, Timestamp, or Boolean to a numerical type the underlying numerical
+   * representation of the data will be used for the cast.
+   *
+   * For Strings:
+   * Casting strings from/to timestamp isn't supported atm.
+   * Please look at {@link ColumnVector#asTimestamp(DType, String)}
+   * and {@link ColumnVector#asStrings(String)} for casting string to timestamp when the format
+   * is known
+   *
+   * Float values when converted to String could be different from the expected default behavior in
+   * Java
+   * e.g.
+   * 12.3 => "12.30000019" instead of "12.3"
+   * Double.POSITIVE_INFINITY => "Inf" instead of "INFINITY"
+   * Double.NEGATIVE_INFINITY => "-Inf" instead of "-INFINITY"
+   *
+   * @param type type of the resulting ColumnVector
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources for the returned column and for temporary allocations
+   * @return A new vector allocated on the GPU
+   */
+  public ColumnVector castTo(DType type, Cuda.Stream stream, MemoryResources mr) {
+    return new ColumnVector(castTo(getNativeView(), type.typeId.getNativeId(), type.getScale(),
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
@@ -4589,11 +5123,16 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   /////////////////////////////////////////////////////////////////////////////
 
   static DeviceMemoryBufferView getDataBuffer(long viewHandle) {
-    long address = getNativeDataAddress(viewHandle);
+    return getDataBuffer(viewHandle, Cuda.DEFAULT_STREAM);
+  }
+
+  static DeviceMemoryBufferView getDataBuffer(long viewHandle, Cuda.Stream stream) {
+    long streamHandle = stream.getStream();
+    long address = getNativeDataAddress(viewHandle, streamHandle);
     if (address == 0) {
       return null;
     }
-    long length = getNativeDataLength(viewHandle);
+    long length = getNativeDataLength(viewHandle, streamHandle);
     return new DeviceMemoryBufferView(address, length);
   }
 
@@ -5057,9 +5596,11 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   private static native long pad(long nativeHandle, int width, int side, String fillChar);
 
-  private static native long binaryOpVS(long lhs, long rhs, int op, int dtype, int scale);
+  private static native long binaryOpVS(long lhs, long rhs, int op, int dtype, int scale,
+      long stream, MemoryResources mr);
 
-  private static native long binaryOpVV(long lhs, long rhs, int op, int dtype, int scale);
+  private static native long binaryOpVV(long lhs, long rhs, int op, int dtype, int scale,
+      long stream, MemoryResources mr);
 
   private static native long countElements(long viewHandle);
 
@@ -5132,7 +5673,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   private static native long getElement(long nativeView, int index);
 
-  private static native long castTo(long nativeHandle, int type, int scale);
+  private static native long castTo(long nativeHandle, int type, int scale,
+      long stream, MemoryResources mr);
 
   private static native long bitCastTo(long nativeHandle, int type, int scale);
 
@@ -5191,19 +5733,26 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   private static native long charLengths(long viewHandle) throws CudfException;
 
-  private static native long replaceNullsScalar(long viewHandle, long scalarHandle) throws CudfException;
+  private static native long replaceNullsScalar(long viewHandle, long scalarHandle,
+      long stream, MemoryResources mr) throws CudfException;
 
-  private static native long replaceNullsColumn(long viewHandle, long replaceViewHandle) throws CudfException;
+  private static native long replaceNullsColumn(long viewHandle, long replaceViewHandle,
+      long stream, MemoryResources mr) throws CudfException;
 
-  private static native long replaceNullsPolicy(long nativeView, boolean isPreceding) throws CudfException;
+  private static native long replaceNullsPolicy(long nativeView, boolean isPreceding,
+      long stream, MemoryResources mr) throws CudfException;
 
-  private static native long ifElseVV(long predVec, long trueVec, long falseVec) throws CudfException;
+  private static native long ifElseVV(long predVec, long trueVec, long falseVec,
+      long stream, MemoryResources mr) throws CudfException;
 
-  private static native long ifElseVS(long predVec, long trueVec, long falseScalar) throws CudfException;
+  private static native long ifElseVS(long predVec, long trueVec, long falseScalar,
+      long stream, MemoryResources mr) throws CudfException;
 
-  private static native long ifElseSV(long predVec, long trueScalar, long falseVec) throws CudfException;
+  private static native long ifElseSV(long predVec, long trueScalar, long falseVec,
+      long stream, MemoryResources mr) throws CudfException;
 
-  private static native long ifElseSS(long predVec, long trueScalar, long falseScalar) throws CudfException;
+  private static native long ifElseSS(long predVec, long trueScalar, long falseScalar,
+      long stream, MemoryResources mr) throws CudfException;
 
   private static native long reduce(long viewHandle, long aggregation, int dtype, int scale) throws CudfException;
 
@@ -5213,9 +5762,11 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   private static native long segmentedGather(long sourceColumnHandle, long gatherMapListHandle,
       boolean isNullifyOutBounds) throws CudfException;
 
-  private static native long isNullNative(long viewHandle);
+  private static native long isNullNative(long viewHandle,
+      long stream, MemoryResources mr);
 
-  private static native long isNanNative(long viewHandle);
+  private static native long isNanNative(long viewHandle,
+      long stream, MemoryResources mr);
 
   private static native long isFloat(long viewHandle);
 
@@ -5223,11 +5774,14 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   private static native long isIntegerWithType(long viewHandle, int typeId, int typeScale);
 
-  private static native long isNotNanNative(long viewHandle);
+  private static native long isNotNanNative(long viewHandle,
+      long stream, MemoryResources mr);
 
-  private static native long isNotNullNative(long viewHandle);
+  private static native long isNotNullNative(long viewHandle,
+      long stream, MemoryResources mr);
 
-  private static native long unaryOperation(long viewHandle, int op);
+  private static native long unaryOperation(long viewHandle, int op,
+      long stream, MemoryResources mr);
 
   private static native long extractDateTimeComponent(long viewHandle, int component);
 
@@ -5311,8 +5865,10 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   static native void deleteColumnView(long viewHandle) throws CudfException;
 
-  private static native long getNativeDataAddress(long viewHandle) throws CudfException;
-  private static native long getNativeDataLength(long viewHandle) throws CudfException;
+  private static native long getNativeDataAddress(long viewHandle, long stream)
+      throws CudfException;
+  private static native long getNativeDataLength(long viewHandle, long stream)
+      throws CudfException;
 
   private static native long getNativeOffsetsAddress(long viewHandle) throws CudfException;
   private static native long getNativeOffsetsLength(long viewHandle) throws CudfException;
@@ -5331,7 +5887,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   static native int getNativeNumChildren(long viewHandle) throws CudfException;
 
   // calculate the amount of device memory used by this column including any child columns
-  static native long getDeviceMemorySize(long viewHandle, boolean shouldPadForCpu) throws CudfException;
+  static native long getDeviceMemorySize(long viewHandle, boolean shouldPadForCpu, long stream)
+      throws CudfException;
 
   static native long copyColumnViewToCV(long viewHandle) throws CudfException;
 
@@ -5340,7 +5897,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   static native long applyRetentionMask(long arrayColumnView, long retentionMaskHandle)
       throws CudfException;
 
-  static native boolean hasNonEmptyNulls(long handle) throws CudfException;
+  static native boolean hasNonEmptyNulls(long handle, long stream, MemoryResources mr)
+      throws CudfException;
 
   static native long purgeNonEmptyNulls(long handle) throws CudfException;
 
@@ -5705,7 +6263,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * queued.
    */
   private static PendingHostCopy allocateHostCopyTree(
-      ColumnView cv, HostMemoryAllocator hostMemoryAllocator, boolean isRoot) {
+      ColumnView cv, Cuda.Stream stream, HostMemoryAllocator hostMemoryAllocator, boolean isRoot) {
     if (cv == null) {
       return null;
     }
@@ -5719,7 +6277,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       node.devValid = cv.getValid();
       node.devOffsets = cv.getOffsets();
       if (!isRoot || !type.isNestedType()) {
-        node.devData = cv.getData();
+        node.devData = cv.getData(stream);
       }
       if (isRoot && !type.isNestedType()) {
         if (node.devValid != null) {
@@ -5745,8 +6303,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
         int numChildren = cv.getNumChildren();
         node.children = new ArrayList<>(numChildren);
         for (int i = 0; i < numChildren; i++) {
-          try (ColumnView childDevPtr = cv.getChildColumnView(i)) {
-            node.children.add(allocateHostCopyTree(childDevPtr, hostMemoryAllocator, false));
+          try (ColumnView childDevPtr = cv.getChildColumnView(i, stream, MemoryResources.CURRENT)) {
+            node.children.add(allocateHostCopyTree(childDevPtr, stream, hostMemoryAllocator, false));
           }
         }
       }
@@ -5860,7 +6418,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   public HostColumnVector copyToHostAsync(Cuda.Stream stream,
                                           HostMemoryAllocator hostMemoryAllocator) {
     try (NvtxRange toHost = new NvtxRange("toHostAsync", NvtxColor.BLUE)) {
-      PendingHostCopy root = allocateHostCopyTree(this, hostMemoryAllocator, true);
+      PendingHostCopy root = allocateHostCopyTree(this, stream, hostMemoryAllocator, true);
       Throwable primary = null;
       try {
         queueCopies(root, stream, true);
@@ -5893,7 +6451,16 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * the alignment that the CPU requires.
    */
   public long getHostBytesRequired() {
-    return getDeviceMemorySize(getNativeView(), true);
+    return getHostBytesRequired(Cuda.DEFAULT_STREAM);
+  }
+
+  /**
+   * Calculate the total space required to copy the data to the host, reading device metadata on
+   * {@code stream}. This should be padded to the alignment that the CPU requires.
+   * @param stream CUDA stream used for device memory reads (e.g., string character length)
+   */
+  public long getHostBytesRequired(Cuda.Stream stream) {
+    return getDeviceMemorySize(getNativeView(), true, stream.getStream());
   }
 
   /**
@@ -5907,7 +6474,18 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return Whether the column or its descendants have non-empty null rows
    */
   public boolean hasNonEmptyNulls() {
-    return hasNonEmptyNulls(viewHandle);
+    return hasNonEmptyNulls(Cuda.DEFAULT_STREAM, MemoryResources.CURRENT);
+  }
+
+  /**
+   * Exact check if a column or its descendants have non-empty null rows.
+   *
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr device memory resources (temporary resource is used for scratch allocations)
+   * @return Whether the column or its descendants have non-empty null rows
+   */
+  public boolean hasNonEmptyNulls(Cuda.Stream stream, MemoryResources mr) {
+    return hasNonEmptyNulls(viewHandle, stream.getStream(), mr);
   }
 
   /**

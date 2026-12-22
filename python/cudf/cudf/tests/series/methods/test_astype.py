@@ -1756,3 +1756,15 @@ def test_astype_masked_equivalent_dtype_no_source_mutation(
         result.to_pandas(),
         pd.Series(data, dtype=src_dtype).astype(masked_dtype),
     )
+
+
+@pytest.mark.parametrize("as_frame", [False, True])
+def test_ignore_unsupported_list_cast_in_pandas_mode(as_frame):
+    data = cudf.Series([[1], [2]])
+    if as_frame:
+        data = data.to_frame()
+    target = cudf.ListDtype("float64")
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(NotImplementedError, match="Casting list columns"):
+            data.astype(target)
+        assert data.astype(target, errors="ignore") is data

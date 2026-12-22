@@ -145,7 +145,10 @@ def cudf_dtype_from_pa_type(typ: pa.DataType) -> DtypeObj:
             return cudf.Decimal64Dtype.from_arrow(typ)
         return cudf.Decimal128Dtype.from_arrow(typ)
     elif pa.types.is_timestamp(typ) and typ.tz is not None:
-        return get_compatible_timezone(pd.DatetimeTZDtype(typ.unit, typ.tz))
+        dtype = pd.DatetimeTZDtype(typ.unit, typ.tz)
+        if typ.tz == "UTC" and cudf.get_option("mode.pandas_compatible"):
+            return dtype
+        return get_compatible_timezone(dtype)
     elif (
         pa.types.is_large_string(typ)
         or pa.types.is_string(typ)

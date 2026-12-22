@@ -1046,7 +1046,6 @@ NODEIDS_THAT_FAIL = {
     "tests/frame/indexing/test_mask.py::TestDataFrameMask::test_mask_inplace": "assert None is              0            1            2\n0  0.189053382          NaN          NaN\n1          NaN  1....",
     "tests/frame/indexing/test_setitem.py::TestDataFrameSetItem::test_setitem_list_missing_columns[columns3-box3-expected3]": "TODO: Add a reason for failure",
     "tests/frame/indexing/test_setitem.py::TestDataFrameSetItemWithExpansion::test_setitem_listlike_views": "TODO: Add a reason for failure",
-    "tests/frame/indexing/test_setitem.py::TestDataFrameSetItemWithExpansion::test_setitem_newcol_tuple_key": "AssertionError: assert ('A', 'B') in Index(['A', 'B', 'C', 'D', '('A', 'B')'], dtype='str')",
     "tests/frame/indexing/test_setitem.py::TestDataFrameSetitemCopyViewSemantics::test_frame_setitem_empty_dataframe": "object vs str dtype mismatch: cudf constructs zero-row columns as object to match pandas, but cudf operations produce the default string dtype for empty columns",
     "tests/frame/indexing/test_setitem.py::TestDataFrameSetitemCopyViewSemantics::test_iloc_setitem_view_2dblock": "TODO: Add a reason for failure",
     "tests/frame/indexing/test_setitem.py::TestDataFrameSetitemCopyViewSemantics::test_setitem_listlike_key_scalar_value_not_inplace[value2]": 'AssertionError: Column name="B" are different',

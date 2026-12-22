@@ -6481,16 +6481,20 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
         out = super().from_arrow(table)
         if table.num_columns == 0:
-            # Match pyarrow's to_pandas: empty tables produce object dtype
-            # columns, not the cudf default string dtype.
+            # Arrow retains its row count when a projection drops every field.
+            out._index = cudf.RangeIndex(table.num_rows)
+            # Arrow defaults to object for empty column labels unless the
+            # schema records their original dtype.
             out._data.label_dtype = np.dtype("O")
-        if isinstance(table.schema.pandas_metadata, dict):
-            # Maybe set .index or .columns attributes
-            pd_meta = table.schema.pandas_metadata
+        pd_meta = table.schema.pandas_metadata
+        if isinstance(pd_meta, dict):
             if "column_indexes" in pd_meta:
-                out._data._level_names = [
-                    col_meta["name"] for col_meta in pd_meta["column_indexes"]
-                ]
+                axes = pd_meta["column_indexes"]
+                out._data._level_names = [axis["name"] for axis in axes]
+                if table.num_columns == 0 and len(axes) == 1:
+                    out._data.label_dtype = cudf.api.types.pandas_dtype(
+                        axes[0].get("numpy_type", "object")
+                    )
             if index_col := pd_meta["index_columns"]:
                 if isinstance(index_col[0], dict):
                     range_meta = index_col[0]
@@ -6500,22 +6504,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         step=range_meta["step"],
                         name=range_meta["name"],
                     )
+                    # Slices can retain the original range metadata.
+                    # https://github.com/apache/arrow/issues/15178
                     if len(idx) == len(out):
-                        # `idx` is generated from arrow `pandas_metadata`
-                        # which can get out of date with many of the
-                        # arrow operations. Hence verifying if the
-                        # lengths match, or else don't need to set
-                        # an index at all i.e., Default RangeIndex
-                        # will be set.
-                        # See more about the discussion here:
-                        # https://github.com/apache/arrow/issues/15178
-                        out = out.set_index(idx)
+                        out.index = idx
                 else:
                     out = out.set_index(index_col)
-            if (
-                len(out.index.names) == 1
-                and out.index.names[0] == "__index_level_0__"
-            ):
+            if index_col == ["__index_level_0__"]:
                 for col_meta in pd_meta["columns"]:
                     if col_meta["field_name"] == "__index_level_0__":
                         out.index.name = col_meta["name"]
@@ -6618,7 +6613,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         _update_pandas_metadata_types_inplace(self, md_dict)
 
-        return out.replace_schema_metadata({b"pandas": json.dumps(md_dict)})
+        metadata = {b"pandas": json.dumps(md_dict)}
+        if keep_range_index and not out.num_columns and len(self):
+            # Replacing metadata on a zero-column table drops its row count.
+            return pa.table(
+                {"_": pa.nulls(len(self))}, metadata=metadata
+            ).select([])
+        return out.replace_schema_metadata(metadata)
 
     @_performance_tracking
     def to_records(self, index=True, column_dtypes=None, index_dtypes=None):

@@ -8,8 +8,11 @@ import functools
 import inspect
 import os
 import pickle
+import re
 
+import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
 # fails without this pyarrow.dataset import
@@ -268,6 +271,107 @@ def _DataFrame_columns(self):
     return result
 
 
+def _supports_arrow_index_metadata(data, metadata):
+    axes = metadata.get("column_indexes", [])
+    columns = metadata.get("columns", [])
+    index = metadata.get("index_columns", [])
+    if (
+        metadata.get("attributes")
+        or len(axes) != 1
+        or (
+            axes[0].get("pandas_type") != "unicode"
+            and not (
+                data.num_columns == 0
+                and cudf.api.types.is_integer_dtype(axes[0].get("pandas_type"))
+            )
+        )
+        or len(columns) != data.num_columns
+        or len(index) > 1
+    ):
+        return False
+    for col, field, info in zip(
+        data.columns, data.schema, columns, strict=True
+    ):
+        # Check that pandas requested the native field dtype and axis names.
+        if (
+            not (
+                pa.types.is_integer(col.type)
+                or pa.types.is_floating(col.type)
+                or pa.types.is_boolean(col.type)
+                or pa.types.is_timestamp(col.type)
+                and col.type.tz is None
+                and not (
+                    info.get("pandas_type") == "datetimetz"
+                    and (info.get("metadata") or {}).get("timezone")
+                )
+            )
+            or info.get("numpy_type")
+            != np.dtype(col.type.to_pandas_dtype()).name
+            or info.get("field_name") != field.name
+            or info.get("name") != field.name
+            and not (info.get("name") is None and index == [field.name])
+            or index == [field.name]
+            and col.null_count
+        ):
+            return False
+    return True
+
+
+class _FromArrowProxy(_FunctionProxy):
+    # Check the pandas signature before dispatch, even in strict mode.
+    def __call__(self, data):
+        return super().__call__(data)
+
+
+def _from_arrow_fast(data):
+    if not isinstance(data, pa.Table) or (
+        (metadata := data.schema.pandas_metadata) is not None
+        and not _supports_arrow_index_metadata(data, metadata)
+    ):
+        raise NotImplementedError(
+            "Arrow conversion requires pandas schema handling"
+        )
+    if len(set(data.column_names)) != data.num_columns:
+        raise NotImplementedError(
+            "Arrow conversion requires unique column names"
+        )
+    for col in data.columns:
+        typ = col.type
+        if (
+            pa.types.is_floating(typ)
+            or pa.types.is_integer(typ)
+            or pa.types.is_boolean(typ)
+            and not col.null_count
+            or (pa.types.is_string(typ) or pa.types.is_large_string(typ))
+            and isinstance(cudf.api.types.pandas_dtype(str), pd.StringDtype)
+            or pa.types.is_timestamp(typ)
+            and typ.tz is None
+            or pa.types.is_duration(typ)
+        ):
+            continue
+        raise NotImplementedError(
+            "Arrow conversion requires pandas dtype handling"
+        )
+    result = cudf.DataFrame.from_arrow(data)
+    # Physical field names need not be logical index names. A RangeIndex
+    # described solely by metadata already has its logical name.
+    if metadata and (index := metadata.get("index_columns")):
+        field = index[0]
+        if isinstance(field, str):
+            position = data.schema.get_field_index(field)
+            if position >= 0:
+                result.index.name = (
+                    None
+                    if re.match(r"^__index_level_\d+__$", field)
+                    else metadata["columns"][position]["name"]
+                )
+    # pandas promotes plain Arrow integer columns containing nulls to float.
+    for name, col in zip(data.column_names, data.columns, strict=True):
+        if pa.types.is_integer(col.type) and col.null_count:
+            result._data[name] = result._data[name].astype(np.dtype("float64"))
+    return result
+
+
 def _to_xarray(self):
     # Call xarray conversion functions directly with self (the proxy object).
     # We must pass the proxy (self), not the slow pandas object, because xarray
@@ -335,6 +439,11 @@ DataFrame = make_final_proxy_type(
         "_mgr": _FastSlowAttribute("_mgr", private=True),
         "plot": _FastSlowAttribute("plot", private=True),
         "sparse": _FastSlowAttribute("sparse", private=True),
+        "from_arrow": _FromArrowProxy(
+            _from_arrow_fast, pd.DataFrame.from_arrow
+        )
+        if PANDAS_GE_31
+        else _FastSlowAttribute("from_arrow"),
         "expanding": _FastSlowAttribute("expanding", private=True),
         "_AXIS_LEN": _FastSlowAttribute("_AXIS_LEN", private=True),
         "_AXIS_TO_AXIS_NUMBER": _FastSlowAttribute(

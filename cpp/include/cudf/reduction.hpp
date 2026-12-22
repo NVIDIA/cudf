@@ -9,6 +9,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 #include <cudf/udf.hpp>
 #include <cudf/udf_input.hpp>
@@ -20,7 +21,6 @@
 #include <optional>
 #include <span>
 #include <string_view>
-#include <vector>
 
 /**
  * @file
@@ -335,7 +335,9 @@ struct reduce_udf {
 };
 
 /**
- * @brief Reduces the input rows to one single-row column per output type.
+ * @brief Reduces the input rows to a single-row table with one column per output type.
+ *
+ * The returned table has one row even when no output types are requested.
  *
  * @throws std::invalid_argument if input lengths differ, a type is unsupported, or filter inputs
  * are given without a filter
@@ -347,13 +349,62 @@ struct reduce_udf {
  * @param filter_inputs Inputs passed to `filter`
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resources used to allocate the returned columns and temporary memory
- * @return One single-row column per output type
+ * @return A single-row table with columns in output type order
  */
-std::vector<std::unique_ptr<column>> reduce(
+std::unique_ptr<table> reduce(reduce_udf const& udf,
+                              std::span<reduce_input const> inputs,
+                              std::span<data_type const> state_types,
+                              std::span<data_type const> outputs,
+                              std::span<reduce_input const> filter_inputs = {},
+                              cuda::stream_ref stream   = cudf::get_default_stream(),
+                              cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Reduces each segment to a row in a table with one column per output type.
+ *
+ * Segment `i` contains the rows from `offsets[i]` up to, but not including, `offsets[i + 1]`.
+ * Equal consecutive offsets define an empty segment. Offsets must contain at least one entry.
+ * They must be nonnegative, sorted in ascending order, and within the input bounds. Segments
+ * do not have to cover the entire input: the first offset may be nonzero, and the last may be
+ * less than the input size. When there are no column inputs, the offsets define the row bounds.
+ *
+ * The returned table has `offsets.size() - 1` rows, even when no output types are requested.
+ * Each column corresponds to an output type, in the order requested.
+ * Row `i` holds the result for segment `i`. A single offset defines zero segments and returns
+ * one empty column of each requested output type. Empty segments and segments whose rows are
+ * all filtered out produce the result of finalizing the state created by the init callback.
+ *
+ * Use a `row_index` pseudo-input to pass the input row number to a callback, or a `segment_index`
+ * pseudo-input to pass the segment number. Segment numbering includes empty segments. Both
+ * indices are non-nullable `cudf::size_type` values, even for null-aware callbacks. You can place
+ * either pseudo-input anywhere in `inputs` or `filter_inputs` to control its callback argument
+ * position.
+ *
+ * Init, merge, and finalize callbacks have the same signatures as in @ref reduce. Errors from
+ * filter and update callbacks report the input row where they occurred. All other requirements
+ * follow @ref reduce.
+ *
+ * @throws std::invalid_argument for mismatched lengths, unsupported state/output types,
+ * empty/oversized offsets, or a negative maximum-length hint
+ * @throws cudf::evaluation_error for callback failures
+ * @param udf Compiled fragments and callback symbols
+ * @param inputs Inputs in callback order
+ * @param offsets Device segment boundaries, with num_segments + 1 entries
+ * @param state_types State fields in callback order
+ * @param outputs Returned types in finalization order
+ * @param max_segment_size Upper bound on every segment length, or std::nullopt when unknown
+ * @param filter_inputs Inputs for the filter callback; empty by default
+ * @param stream Execution stream
+ * @param mr Output and temporary memory resources
+ * @return A table with columns in output type order and rows in segment order
+ */
+std::unique_ptr<table> segmented_reduce(
   reduce_udf const& udf,
   std::span<reduce_input const> inputs,
+  device_span<size_type const> offsets,
   std::span<data_type const> state_types,
   std::span<data_type const> outputs,
+  std::optional<size_type> max_segment_size,
   std::span<reduce_input const> filter_inputs = {},
   cuda::stream_ref stream                     = cudf::get_default_stream(),
   cudf::memory_resources mr                   = cudf::get_current_device_resource_ref());

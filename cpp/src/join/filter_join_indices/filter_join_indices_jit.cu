@@ -329,9 +329,13 @@ void validate_filter_inputs(cudf::table_view const& left,
   }
 
   for (auto const& input : extra_inputs) {
-    CUDF_EXPECTS(!std::holds_alternative<row_index>(input),
-                 "Join index inputs must be left_row_index or right_row_index",
-                 std::invalid_argument);
+    CUDF_EXPECTS(
+      std::holds_alternative<column_view>(input) ||
+        std::holds_alternative<scalar_column_view>(input) ||
+        std::holds_alternative<user_data>(input) || std::holds_alternative<left_row_index>(input) ||
+        std::holds_alternative<right_row_index>(input),
+      "Join inputs must be columns, scalars, user data, left_row_index, or right_row_index",
+      std::invalid_argument);
     validate_column_type(jit::as_column_view(input), "extra inputs");
     auto const* col = std::get_if<column_view>(&input);
     CUDF_EXPECTS(col == nullptr || std::cmp_equal(col->size(), left_indices.size()),

@@ -77,7 +77,7 @@ struct transform_input_spec {
     {};  ///< Specifications of dictionary children or string offsets
 
   /// Supplies an index without column value storage.
-  std::optional<std::variant<row_index, left_row_index, right_row_index>> index = {};
+  std::optional<std::variant<row_index, left_row_index, right_row_index, segment_index>> index = {};
 };
 
 /**

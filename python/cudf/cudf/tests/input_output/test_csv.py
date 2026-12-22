@@ -2086,6 +2086,16 @@ def test_csv_category_retains_string_labels():
     assert actual["a"].cat.categories.to_arrow().to_pylist() == ["001", "1"]
 
 
+@pytest.mark.parametrize("label", [str(2**64), str(-(2**63) - 1)])
+def test_csv_category_outside_integer_range(label):
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(
+            StringIO(f"a\n001\n{label}\n"), dtype="category"
+        )
+    categories = actual["a"].cat.categories.to_arrow().to_pylist()
+    assert categories == sorted(["001", label])
+
+
 def test_csv_writer_datetime_sep():
     df = cudf.DataFrame(
         {"a": cudf.Series([22343, 2323423, 234324234], dtype="datetime64[ns]")}

@@ -107,20 +107,9 @@ def _infer_csv_categories(
         except OverflowError:
             if float_only:
                 return stripped.astype(np.dtype("float64"))
-            # A mix of negative and large unsigned integers has no common
-            # integer dtype. pandas keeps the strings in this case.
-            negative = stripped.matches_re("-", flags=0)
-            signed = cast(
-                "StringColumn", stripped.apply_retention_mask(negative)
-            )
-            unsigned = cast(
-                "StringColumn", stripped.apply_retention_mask(~negative)
-            )
-            if signed.is_all_integer(
-                np.dtype("int64")
-            ) and unsigned.is_all_integer(np.dtype("uint64")):
-                return tokens
-            raise
+            # No common 64-bit integer dtype can represent these labels.
+            # Keep the original strings instead of rounding through float.
+            return tokens
         except ValueError:
             pass
         else:
@@ -438,6 +427,7 @@ def read_csv(
         if not isinstance(cat_dtype, CategoricalDtype) or name not in df._data:
             continue
         col = df._data[name]
+        # Native reads must keep distinct labels such as "001" and "1".
         if (
             not PANDAS_GE_31
             or not _infer_category_labels

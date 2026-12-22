@@ -704,6 +704,33 @@ INSTANTIATE_TEST_CASE_P(HostDecompression,
                                           cudf::io::compression_type::ZLIB,
                                           cudf::io::compression_type::ZSTD));
 
+TEST(HostZstdDecompressTest, TooSmallDestinationReportsLibzstdError)
+{
+  // ZSTD frame containing "hello" (14 bytes); a 4-byte destination is too small
+  auto const frame = std::vector<uint8_t>{0x28,
+                                          0xb5,
+                                          0x2f,
+                                          0xfd,
+                                          0x20,
+                                          0x05,
+                                          0x29,
+                                          0x00,
+                                          0x00,
+                                          0x68,
+                                          0x65,
+                                          0x6c,
+                                          0x6c,
+                                          0x6f};
+  auto dst         = std::vector<uint8_t>(4);
+  try {
+    cudf::io::detail::decompress(cudf::io::compression_type::ZSTD, frame, dst);
+    FAIL() << "Expected cudf::logic_error for a too-small destination";
+  } catch (cudf::logic_error const& e) {
+    auto const msg = std::string(e.what());
+    EXPECT_NE(msg.find("Destination buffer is too small"), std::string::npos) << "message: " << msg;
+  }
+}
+
 struct DeviceCodecMemoryResourceTest
   : public cudf::test::BaseFixture,
     public ::testing::WithParamInterface<cudf::io::compression_type> {

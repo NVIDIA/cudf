@@ -1625,6 +1625,10 @@ def _fast_slow_function_call(
                             f"The exception was {e}."
                         )
     except Exception as err:
+        if isinstance(err, cudf.errors._UnsafeWriteError) or getattr(
+            err, "_cudf_no_fallback", False
+        ):
+            raise
         if type(err) is cudf.errors.MixedTypeError:
             block_transfer_to_fast = True
         with nvtx.annotate(

@@ -3390,7 +3390,19 @@ class RangeIndex(Index):
             cast = np.promote_types(np.int64, type(value)).type
             offset = search(ri, value, key=cast)
             return offset if ascending else len(ri) - offset
-        value, wide = _normalize_range_index_target(value)
+        if isinstance(value, (range, pd.RangeIndex, RangeIndex)):
+            # Build int64 keys directly on device, bypassing the configured
+            # integer width. Wider labels need Python integer arithmetic.
+            value = range(value.start, value.stop, value.step)
+            limits = np.iinfo(np.int64)
+            wide = not value or not all(
+                limits.min <= n <= limits.max
+                for n in (value.start, value[-1], value.step)
+            )
+            if not wide:
+                value = ColumnBase.from_range(value)
+        else:
+            value, wide = _normalize_range_index_target(value)
         if wide:
             # Comparing a uint64 array with the signed range via a common
             # dtype would round distinct integers above 2**53.

@@ -73,6 +73,15 @@ def test_searchsorted_preserves_large_labels():
         expected = index.searchsorted(values)
         assert_eq(expected, actual.searchsorted(values))
         assert_eq(expected, actual.searchsorted(iter(values)))
+        assert_eq(expected, actual.searchsorted(range(0, 2**33, 2**32)))
+        assert_eq(expected, actual.searchsorted(index))
+        assert_eq(expected, actual.searchsorted(actual))
+
+
+def test_searchsorted_range_beyond_int64():
+    keys = range(2**63 - 1, 2**63 + 2)
+    index = cudf.RangeIndex(2**63 - 1, 2**63 + 2)
+    assert_eq(np.arange(3), index.searchsorted(keys))
 
 
 def test_index_rangeindex_searchsorted():

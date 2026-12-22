@@ -462,9 +462,10 @@ def read_csv(
                 false_values=false_values or [],
             )
             # Sort after conversion and merge equivalent labels such as
-            # "1" and "1.0". Restore null rows after gathering by code.
+            # "1" and "1.0".
             values = converted.as_categorical_column(cat_dtype)
             codes = col._label_encoding(tokens)
+            # Null codes (-1) wrap to the last token before we restore the mask.
             df._data[name] = values.take(codes, check_bounds=False).set_mask(
                 col.mask, col.null_count
             )

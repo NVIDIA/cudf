@@ -14,6 +14,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import pylibcudf as plc
+
 import cudf
 from cudf import read_csv
 from cudf.core._compat import PANDAS_GE_31
@@ -2053,8 +2055,6 @@ def test_csv_inferred_categories(rows, options):
 @pytest.mark.parametrize("usecols", [None, [2, 1], ["a", "b"]])
 @pytest.mark.parametrize("broadcast", [True, False])
 def test_csv_category_single_read(monkeypatch, usecols, broadcast):
-    import pylibcudf as plc
-
     data = "n,a,b\n1,001,True\n2,1.2-,TRUE\n3,,False\n"
     reader = plc.io.csv.read_csv
     calls = 0
@@ -2081,7 +2081,8 @@ def test_csv_category_single_read(monkeypatch, usecols, broadcast):
 
 
 def test_csv_category_retains_string_labels():
-    actual = cudf.read_csv(StringIO("a\n001\n1\n"), dtype="category")
+    with cudf.option_context("mode.pandas_compatible", False):
+        actual = cudf.read_csv(StringIO("a\n001\n1\n"), dtype="category")
     assert actual["a"].cat.categories.to_arrow().to_pylist() == ["001", "1"]
 
 

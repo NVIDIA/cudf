@@ -95,6 +95,22 @@ void segmented_reduce(InputIterator,
     "supported.");
 }
 
+// Named functor independent of InputIterator/OffsetIterator so post-reduction finalization
+// instantiates once per (Op, OutputType, IntermediateType) instead of per input type and iterator.
+template <typename Op, typename OutputType, typename IntermediateType>
+struct segmented_compound_finalize_fn {
+  IntermediateType const* ir;
+  op::compound_op<Op> op;
+  size_type const* d_valid_counts;
+  size_type ddof;
+
+  __device__ OutputType operator()(size_type idx) const
+  {
+    auto const count = d_valid_counts[idx];
+    return count > 0 ? op.template compute_result<OutputType>(ir[idx], count, ddof) : OutputType{0};
+  }
+};
+
 /**
  * @brief Compute reduction by the compound operator (reduce and transform)
  *
@@ -160,16 +176,12 @@ void segmented_reduce(InputIterator d_in,
                                                    env));
 
   // compute the result value from intermediate value in device
-  thrust::transform(
-    cudf::detail::exec_policy_nosync(stream, mr),
-    cuda::counting_iterator<size_type>{0},
-    cuda::counting_iterator<size_type>{num_segments},
-    d_out,
-    [ir = intermediate_result.data(), op, d_valid_counts, ddof] __device__(auto idx) {
-      auto const count = d_valid_counts[idx];
-      return count > 0 ? op.template compute_result<OutputType>(ir[idx], count, ddof)
-                       : OutputType{0};
-    });
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
+                    cuda::counting_iterator<size_type>{0},
+                    cuda::counting_iterator<size_type>{num_segments},
+                    d_out,
+                    segmented_compound_finalize_fn<Op, OutputType, IntermediateType>{
+                      intermediate_result.data(), op, d_valid_counts, ddof});
 }
 
 }  // namespace detail

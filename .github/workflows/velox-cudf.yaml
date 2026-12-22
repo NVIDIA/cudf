@@ -45,12 +45,12 @@ jobs:
         with:
           persist-credentials: false
           repository: ${{ inputs.velox_repository || 'velox-foundation/velox' }}
-          ref: ${{ inputs.velox_commit || 'main' }}
+          ref: ${{ inputs.velox_commit }}
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
-          repository: ${{ inputs.cudf_repository || github.repository }}
-          ref: ${{ inputs.cudf_commit || github.sha }}
+          repository: ${{ inputs.cudf_repository }}
+          ref: ${{ inputs.cudf_commit }}
           path: cudf-local
       - name: Install gha-tools
         run: |

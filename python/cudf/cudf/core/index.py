@@ -2856,18 +2856,13 @@ class RangeIndex(Index):
     @_performance_tracking
     def to_pandas(
         self, *, nullable: bool = False, arrow_type: bool = False
-    ) -> pd.RangeIndex:
-        if nullable:
-            raise NotImplementedError(f"{nullable=} is not implemented.")
-        elif arrow_type:
-            raise NotImplementedError(f"{arrow_type=} is not implemented.")
-        return pd.RangeIndex(
-            start=self.start,
-            stop=self.stop,
-            step=self.step,
-            dtype=self.dtype,
-            name=self.name,
-        )
+    ) -> pd.Index:
+        if nullable or arrow_type:
+            # The cached column may predate a change in default_integer_bitwidth.
+            index = self._as_int_index().astype(self.dtype, copy=False)
+            return index.to_pandas(nullable=nullable, arrow_type=arrow_type)
+        # Pandas uses int64 even for ranges inferred from narrower keys.
+        return pd.RangeIndex(self.start, self.stop, self.step, name=self.name)
 
     @_performance_tracking
     def to_arrow(self) -> pa.Array:

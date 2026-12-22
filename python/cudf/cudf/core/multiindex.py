@@ -588,12 +588,18 @@ class MultiIndex(Index):
                 if indices is not None and temporal:
                     code = code.take(indices, check_bounds=False)
 
+            codes = code.to_numpy()
+            # With a missing code, pandas formats RangeIndex labels as
+            # float64. Keep integers outside its exact range nullable.
+            nullable = not isinstance(level, cudf.RangeIndex) or (
+                max(abs(level.start), abs(level.stop)) > 2**53 and -1 in codes
+            )
             try:
-                pd_idx = level.to_pandas(nullable=True)
+                pd_idx = level.to_pandas(nullable=nullable)
             except NotImplementedError:
                 pd_idx = level.to_pandas(nullable=False)
             pd_levels.append(pd_idx)
-            pd_codes.append(code.to_numpy())
+            pd_codes.append(codes)
 
         preprocess_pd = pd.MultiIndex(
             levels=pd_levels,

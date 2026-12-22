@@ -9,6 +9,7 @@
 #include <cudf_test/iterator_utilities.hpp>
 
 #include <cudf/column/column.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
@@ -109,6 +110,26 @@ TEST_F(TextTokenizeTest, CharacterTokenize)
 
   auto results = nvtext::character_tokenize(cudf::strings_column_view(input));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+}
+
+TEST_F(TextTokenizeTest, CharacterTokenizeSliced)
+{
+  cudf::test::strings_column_wrapper input({"ab", "cd", "éé", "the mousé", "", "tail"});
+
+  using LCW = cudf::test::lists_column_wrapper<cudf::string_view>;
+  {
+    auto const sliced  = cudf::slice(input, {1, 5}).front();
+    auto const results = nvtext::character_tokenize(cudf::strings_column_view(sliced));
+    LCW expected{{"c", "d"}, {"é", "é"}, {"t", "h", "e", " ", "m", "o", "u", "s", "é"}, {}};
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
+  {
+    // multi-byte characters only; a shifted read would find more characters than counted
+    auto const sliced  = cudf::slice(input, {2, 3}).front();
+    auto const results = nvtext::character_tokenize(cudf::strings_column_view(sliced));
+    LCW expected{{"é", "é"}};
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
 }
 
 TEST_F(TextTokenizeTest, TokenizeEmptyTest)

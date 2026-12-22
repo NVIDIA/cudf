@@ -107,8 +107,12 @@ std::unique_ptr<cudf::column> generate_ngrams(cudf::strings_column_view const& s
 
   // first create a new offsets vector removing nulls and empty strings from the input column
   std::unique_ptr<cudf::column> non_empty_offsets_column = [&] {
-    cudf::column_view offsets_view(
-      strings.offsets().type(), strings_count + 1, strings.offsets().head(), nullptr, 0);
+    cudf::column_view offsets_view(strings.offsets().type(),
+                                   strings_count + 1,
+                                   strings.offsets().head(),
+                                   nullptr,
+                                   0,
+                                   strings.offset());
     auto table_offsets = cudf::detail::copy_if(
                            cudf::table_view({offsets_view}),
                            [d_strings, strings_count] __device__(cudf::size_type idx) -> bool {

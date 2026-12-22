@@ -13,7 +13,6 @@
 #include <cuda/numeric>
 #include <cuda/std/algorithm.min.h>
 #include <cuda/std/cassert>
-#include <cuda/std/cmath>
 #include <cuda/std/concepts>
 #include <cuda/std/limits>
 #include <cuda/std/type_traits>

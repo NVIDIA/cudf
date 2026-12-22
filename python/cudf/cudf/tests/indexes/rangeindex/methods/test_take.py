@@ -17,6 +17,8 @@ def test_rangeindex_take_default_user_option(indices, bits):
         actual = cudf.RangeIndex(100, name="k").take(indices)
     dtype = np.dtype(f"int{bits}")
     assert actual.dtype == actual[:].dtype == dtype
+    assert actual.values.dtype == actual.to_cupy().dtype == dtype
+    assert actual.to_numpy().dtype == dtype
     assert type(actual).deserialize(*actual.serialize()).dtype == dtype
     assert_eq(
         cudf.Series(indices, dtype=dtype, name="k"),
@@ -76,3 +78,26 @@ def test_rangeindex_take_overflow(bounds, indices):
     labels = range(*bounds)
     result = cudf.RangeIndex(*bounds).take(indices)
     assert_eq(pd.Index([labels[i] for i in indices]), result)
+
+
+def test_rangeindex_take_wide_step_export():
+    with cudf.option_context("default_integer_bitwidth", 32):
+        actual = cudf.RangeIndex(-(2**31), 2**31, 2**32 - 1).take([0, 1])
+    expected = np.array([-(2**31), 2**31 - 1], dtype="int32")
+    assert_eq(expected, actual.values)
+    assert_eq(
+        expected.astype("float64"),
+        actual.to_cupy(dtype="float64", copy=True, na_value=0),
+    )
+
+
+def test_rangeindex_take_reconstructed_dtype():
+    with cudf.option_context("default_integer_bitwidth", 32):
+        left = cudf.RangeIndex(10).take([1, 3, 5])
+        right = cudf.RangeIndex(10).take([7, 9])
+    dtype = np.dtype("int32")
+    assert left.append(cudf.Index([7], dtype=dtype)).dtype == dtype
+    assert cudf.concat([left, right]).dtype == dtype
+    assert left.union(right).dtype == dtype
+    assert left.intersection(left[1:]).dtype == dtype
+    assert left.difference(right).dtype == dtype

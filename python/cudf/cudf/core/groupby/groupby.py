@@ -1559,7 +1559,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                 )
 
         if not self._as_index and not is_scan:
-            result = result.reset_index()
+            result = self._reset_group_index(result)
         if is_scan:
             # Scan aggregations are transforms: rows are returned in the
             # original index order and the grouping keys are never part of
@@ -1568,7 +1568,32 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         return result
 
-    def _reduce_numeric_only(self, op: str):
+    @staticmethod
+    def _reset_group_index(result):
+        # A reselected grouping key is a value column. Keep its aggregate
+        # and insert only the other grouping keys, as pandas does.
+        if result.ndim == 1:
+            # Preserve a selected None label instead of defaulting to 0.
+            result = result.to_frame(name=result.name)
+        keys = list(result.index._columns_for_reset_index(None))
+        if not any(name in result._data for name, _ in keys):
+            return result.reset_index()
+        for name, col in reversed(keys):
+            if name not in result._data:
+                result._insert(0, name, col, ignore_index=True)
+        return result.reset_index(drop=True)
+
+    def _as_indexed(self):
+        if self._as_index:
+            return self
+        # Only the output layout changes. copy.copy would use Serializable's
+        # pickle protocol and copy all columns through host memory.
+        gb = object.__new__(type(self))
+        gb.__dict__ = self.__dict__.copy()
+        gb._as_index = True
+        return gb
+
+    def _select_numeric_columns(self):
         raise NotImplementedError(
             f"numeric_only is not implemented for {type(self)}"
         )
@@ -1605,7 +1630,9 @@ class GroupBy(Serializable, Reducible, Scannable):
             The numeric_only, min_count
         """
         if numeric_only:
-            return self._reduce_numeric_only(op)
+            return self._select_numeric_columns()._reduce(
+                op, False, min_count, *args, **kwargs
+            )
 
         if op == "sum" and self._has_string_value_column():
             return self._string_sum(
@@ -1620,40 +1647,33 @@ class GroupBy(Serializable, Reducible, Scannable):
             # returned even when it is null, matching pandas.
             agg_op = _FirstLastAggSpec(op, skipna=False)
 
-        result = self.agg(agg_op)
-        if op in _NULL_PROPAGATING_REDUCTIONS and not skipna:
-            # libcudf reductions always drop nulls. With ``skipna=False`` a
-            # group containing any null in a column yields a null result for
-            # that (group, column), matching pandas. A (group, column) is
-            # all-non-null when its non-null count equals the group size
-            # (``size()`` is used instead of the ``size`` aggregation because
-            # the latter is unsupported for string columns).
+        propagate_nulls = op in _NULL_PROPAGATING_REDUCTIONS and not skipna
+        check_min_count = min_count and min_count > 0
+        if not propagate_nulls and not check_min_count:
+            return self.agg(agg_op)
+
+        # Keep keys in the index until masking is complete. Otherwise a key
+        # named "size" collides with the internal group sizes on reset_index.
+        gb = self._as_indexed()
+        result = gb.agg(agg_op)
+        # Unsorted aggregations can return the same groups in different orders.
+        counts = gb.agg("count")._align_to_index(result.index, how="right")
+        if propagate_nulls:
+            # libcudf drops nulls. A group has no nulls in a column when its
+            # non-null count matches the group size.
             from cudf.core.dataframe import DataFrame
 
-            non_null_counts = self.agg("count")
-            group_sizes = self.size()
-            if isinstance(group_sizes, DataFrame):
-                # With ``as_index=False`` the per-group counts are returned as
-                # the "size" column of a DataFrame; reduce it to a Series so it
-                # aligns with each value column below.
-                group_sizes = group_sizes["size"]
+            group_sizes = gb.size()._align_to_index(result.index, how="right")
             if isinstance(result, DataFrame):
-                # ``as_index=False`` keeps the grouping keys as columns of
-                # ``result``; they must never be nulled out, so mask only the
-                # value columns.
-                key_names = set(self.grouping.names)
                 for name in result._column_names:
-                    if name in key_names:
-                        continue
                     result[name] = result[name].where(
-                        non_null_counts[name] == group_sizes, None
+                        counts[name] == group_sizes, None
                     )
             else:
-                result = result.where(non_null_counts == group_sizes, None)
-        if min_count and min_count > 0:
-            counts = self.agg("count")
+                result = result.where(counts == group_sizes, None)
+        if check_min_count:
             result = result.where(counts >= min_count, None)
-        return result
+        return result if self._as_index else self._reset_group_index(result)
 
     def _scan(self, op: str, *args, **kwargs):
         """{op_name} for each group."""
@@ -2333,6 +2353,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             "sort": self._sort,
             "dropna": self._dropna,
             "as_index": self._as_index,
+            "group_keys": self._group_keys,
         }
 
         obj_header, obj_frames = self.obj.serialize()
@@ -2343,6 +2364,16 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         grouping_header, grouping_frames = self.grouping.serialize()
         header["grouping"] = grouping_header
+        header["has_selection"] = self._selection is not None
+        if self._selection is not None:
+            # Store positions so typed column labels use the frame's own
+            # serialization and a row mask does not enter the header.
+            selected = set(self._selection)
+            header["selected_columns"] = [
+                i
+                for i, name in enumerate(self.obj._column_names)
+                if name in selected
+            ]
         header["num_grouping_frames"] = len(grouping_frames)
         frames.extend(grouping_frames)
 
@@ -2356,10 +2387,28 @@ class GroupBy(Serializable, Reducible, Scannable):
         obj = obj_type.deserialize(
             header["obj"], frames[: header["num_obj_frames"]]
         )
-        grouping = _Grouping.deserialize(
-            header["grouping"], frames[header["num_obj_frames"] :]
+        grouping_header = header["grouping"]
+        # Bin labels identify the resample grouping in older headers too.
+        has_bins = "__bin_labels" in grouping_header
+        if has_bins:
+            from cudf.core.resample import _ResampleGrouping
+
+            grouping_type = _ResampleGrouping
+        else:
+            grouping_type = _Grouping
+        grouping = grouping_type.deserialize(
+            grouping_header, frames[header["num_obj_frames"] :]
         )
-        return cls(obj, grouping, **kwargs)
+        result = cls(obj, grouping, **kwargs)
+        if "selected_columns" in header:
+            names = obj._column_names
+            result._selection = tuple(
+                names[i] for i in header["selected_columns"]
+            )
+        elif header.get("has_selection", has_bins):
+            # Older headers only recorded that the child had a selection.
+            result._selection = tuple(obj._column_names)
+        return result
 
     def _grouped(
         self, *, include_groups: bool = True, order_groups: bool | None = None
@@ -2941,13 +2990,8 @@ class GroupBy(Serializable, Reducible, Scannable):
             raise TypeError(
                 "Aggregation must be a named aggregation or a callable"
             )
-        gb = self
-        if not self._as_index:
-            # as_index has no effect on transform in pandas (GH#49834):
-            # the key-column reset that agg/size apply for as_index=False
-            # must not leak into the broadcast result.
-            gb = copy.copy(self)
-            gb._as_index = True
+        # as_index has no effect on transform in pandas (GH#49834).
+        gb = self._as_indexed()
         if func == "size":
             # size counts group rows rather than aggregating each value
             # column, so pandas broadcasts GroupBy.size() as a single
@@ -3964,18 +4008,23 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
 
     _PROTECTED_KEYS = frozenset(("obj",))
 
-    def _reduce_numeric_only(self, op: str):
-        columns = list(
-            name
-            for name, dtype in self.obj._dtypes
-            if (
-                is_dtype_obj_numeric(dtype) and name not in self.grouping.names
-            )
+    def _select_numeric_columns(self):
+        # Boolean column labels would be interpreted as a row mask by [].
+        positions = [
+            i
+            for i, (name, dtype) in enumerate(self.obj._dtypes)
+            if is_dtype_obj_numeric(dtype)
+            and name not in self.grouping._named_columns
+        ]
+        return self._groupby_selection(
+            self.obj.iloc[:, positions], column_selection=True
         )
-        return self[columns].agg(op)
 
     def __getitem__(self, key):
-        new = self.obj[key].groupby(
+        return self._groupby_selection(*self.obj._getitem_with_selection(key))
+
+    def _groupby_selection(self, selected, column_selection):
+        new = selected.groupby(
             by=self.grouping.keys,
             dropna=self._dropna,
             sort=self._sort,
@@ -3985,9 +4034,7 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
         # Track explicit column selection so include_groups=False does not
         # strip columns the user explicitly asked for (matches pandas
         # behavior of returning group-key columns when reselected).
-        new._selection = (
-            tuple(key) if isinstance(key, (list, tuple)) else (key,)
-        )
+        new._selection = new.obj._column_names if column_selection else ()
         return new
 
     def idxmin(
@@ -4391,10 +4438,14 @@ class SeriesGroupBy(GroupBy):
             func, *args, engine=engine, engine_kwargs=engine_kwargs, **kwargs
         )
 
-        # downcast the result to a Series:
-        if result._num_columns:
-            if result.shape[1] == 1 and not is_list_like(func):
-                return result.iloc[:, 0]
+        # A reduction with as_index=False stays a frame even when its
+        # only column is a reselected grouping key.
+        if (
+            result._num_columns == 1
+            and not is_list_like(func)
+            and (self._as_index or _is_all_scan_aggregate([[func]]))
+        ):
+            return result.iloc[:, 0]
 
         # Collapse the column MultiIndex produced by a list aggregation down to
         # the aggregation names. With ``as_index=False`` the group-key columns
@@ -4648,8 +4699,13 @@ class _Grouping(Serializable):
 
         This is mainly used in transform-like operations.
         """
-        value_columns = self._obj._data.select_by_label(
-            self._values_column_names
+        # Boolean column labels would be interpreted as a mask by
+        # select_by_label. Construct the positional mask explicitly.
+        value_columns = self._obj._data.select_by_index(
+            [
+                name not in self._named_columns
+                for name in self._obj._column_names
+            ]
         )
         return self._obj.__class__._from_data(value_columns)
 

@@ -134,8 +134,8 @@ class ColumnAccessor(MutableMapping):
         column length and data.values() are all Columns
     pandas_index : pd.Index, optional
         The source pandas index the keys were taken from, if any.
-        A matching pd.MultiIndex primes the ``to_pandas_index`` cache
-        (see ``_prime_to_pandas_index``).
+        A matching MultiIndex or a DatetimeIndex with a frequency primes
+        the ``to_pandas_index`` cache (see ``_prime_to_pandas_index``).
     """
 
     _data: dict[Hashable, ColumnBase]
@@ -207,15 +207,16 @@ class ColumnAccessor(MutableMapping):
         its levels, losing an explicit unsorted level layout (the level
         order affects pandas operations that work on level codes, e.g.
         legacy ``stack(sort=True)``). Keeping the source MultiIndex itself
-        preserves that fidelity. Only a hierarchical columns axis whose
-        length matches the data is primed; anything else is ignored.
+        preserves that fidelity. Likewise, datetime labels alone cannot
+        recover an explicitly supplied frequency.
         """
-        if (
-            self.multiindex
-            and isinstance(index, pd.MultiIndex)
-            and len(self._data) == len(index)
-        ):
-            self.to_pandas_index = index
+        if len(self._data) != len(index):
+            return
+        if self.multiindex and isinstance(index, pd.MultiIndex):
+            self.to_pandas_index = index.copy()
+        elif isinstance(index, pd.DatetimeIndex) and index.freq is not None:
+            # A shallow pandas copy still shares the mutable frequency.
+            self.to_pandas_index = index.copy(deep=True)
 
     def __iter__(self) -> Iterator:
         return iter(self._data)
@@ -288,6 +289,7 @@ class ColumnAccessor(MutableMapping):
             label_dtype=self.label_dtype,
             verify=verify,
             level_dtypes=self._level_dtypes,
+            pandas_index=self.__dict__.get("to_pandas_index"),
         )
 
     @property
@@ -540,6 +542,7 @@ class ColumnAccessor(MutableMapping):
             label_dtype=self.label_dtype,
             verify=False,
             level_dtypes=self._level_dtypes,
+            pandas_index=self.__dict__.get("to_pandas_index"),
         )
 
     def select_by_label(self, key: Any) -> Self:
@@ -704,8 +707,12 @@ class ColumnAccessor(MutableMapping):
 
         old_ncols = len(self)
         self._data[key] = value
-        new_ncols = len(self)
-        self._clear_cache(old_ncols, new_ncols)
+        if len(self) == old_ncols:
+            # Replacing a column changes values, but not the cached axis.
+            self.__dict__.pop("columns", None)
+            self.__dict__.pop("_grouped_data", None)
+        else:
+            self._clear_cache(old_ncols, len(self))
 
     def _select_by_label_list_like(self, key: tuple) -> Self:
         # Special-casing for boolean mask

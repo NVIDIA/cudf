@@ -625,11 +625,6 @@ class IndexedFrame(Frame):
                 index.names = index_names
             else:
                 index.name = index_names[0]
-            # Preserve DatetimeIndex frequency if the original index had one
-            if isinstance(self.index, cudf.DatetimeIndex) and isinstance(
-                index, cudf.DatetimeIndex
-            ):
-                index._freq = self.index._freq
 
         data = dict(zip(column_names, data_columns, strict=True))
         out = type(self)._from_data(data, index)
@@ -3175,7 +3170,7 @@ class IndexedFrame(Frame):
             if keep_index
             else self._columns
         )
-        return self._from_columns_like_self(
+        result = self._from_columns_like_self(
             [
                 ColumnBase.create(col, orig_col.dtype)
                 for col, orig_col in zip(
@@ -3191,6 +3186,32 @@ class IndexedFrame(Frame):
             self._column_names,
             index_names,
         )
+
+        if (
+            keep_index
+            and not gather_map.nullify
+            and isinstance(self.index, cudf.DatetimeIndex)
+            and self.index.freq is not None
+        ):
+            positions = gather_map.column.astype(SIZE_TYPE_DTYPE)
+            if len(positions) > 1:
+                # Normalize negative indices before comparing strides.
+                positions = positions % len(self)
+            result.index._freq = self._selection_frequency(positions)
+        return result
+
+    def _selection_frequency(self, positions, *, contiguous_only=False):
+        # Use source positions, not timestamp differences. Calendar offsets
+        # can span unequal numbers of hours or days.
+        if len(positions) < 2:
+            return self.index.freq
+        steps = positions.slice(1, len(positions)) - positions.slice(
+            0, len(positions) - 1
+        )
+        lo, hi = steps.minmax()
+        if lo == hi and lo != 0 and (not contiguous_only or lo == 1):
+            return self.index.freq * int(lo)
+        return None
 
     def _slice(self, arg: slice, keep_index: bool = True) -> Self:
         """Slice a frame.
@@ -3212,6 +3233,20 @@ class IndexedFrame(Frame):
         """
         if arg.step == 0:
             raise ValueError("slice step cannot be zero")
+        if (
+            keep_index
+            and isinstance(self.index, cudf.DatetimeIndex)
+            and self.index.freq is not None
+        ):
+            # Slice the index itself so its frequency follows the stride,
+            # including for reversed, singleton and empty selections.
+            result = (
+                self._slice(arg, keep_index=False)
+                if len(self)
+                else self.copy(deep=False)
+            )
+            result.index = self.index[arg]
+            return result
         num_rows = len(self)
         if num_rows == 0:
             return self

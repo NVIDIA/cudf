@@ -612,7 +612,7 @@ class Index(SingleColumnFrame):
         >>> renamed_index.name
         'two'
         """
-        if inplace is True:
+        if inplace:
             self.name = name
             return None
         else:

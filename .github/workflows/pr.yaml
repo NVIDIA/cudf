@@ -16,13 +16,10 @@ jobs:
       - changed-files
       - checks
       - cmake-tests
-      - cudf-polars-quent
       - conda-build
       - cpp-linters
       - conda-cpp-checks
       - conda-cpp-tests
-      - conda-build-noarch
-      - conda-build-cudf-polars-quent
       - conda-python-import-tests
       - conda-python-cudf-tests
       - conda-python-cudf-polars-tests
@@ -36,7 +33,6 @@ jobs:
       - wheel-tests-cudf
       - wheel-tests-cudf-polars
       - cudf-polars-polars-tests
-      - wheel-build-noarch
       - wheel-tests-dask-cudf
       - devcontainer
       - unit-tests-cudf-pandas
@@ -277,6 +273,32 @@ jobs:
       packages: read
       pull-requests: read
     uses: $/.github/workflows/package-build.yaml
+    if: >
+      fromJSON(needs.changed-files.outputs.changed_file_groups).build_docs ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_common ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_examples ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_libcudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_streaming ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_pandas_third_party_integration ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_notebooks ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_builds ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_common ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_cudf_tests ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_pylibcudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming_runner ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cuml ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_dask_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_other
     with:
       package-format: conda
       build_type: pull-request
@@ -293,6 +315,66 @@ jobs:
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_streaming)
         && 'ci/build_conda.sh' || 'ci/build_conda_runtime.sh' }}
       matrix_filter: group_by({CUDA_VER, ARCH}) | map(min_by(.PY_VER | split(".") | map(tonumber)))
+      include-python: >-
+        ${{
+        fromJSON(needs.changed-files.outputs.changed_file_groups).build_docs ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_pandas_third_party_integration ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_notebooks ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_builds ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_common ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_cudf_tests ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_pylibcudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming_runner ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cuml ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_dask_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_other
+        }}
+      include-noarch: >-
+        ${{
+        fromJSON(needs.changed-files.outputs.changed_file_groups).build_docs ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_pandas_third_party_integration ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_notebooks ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_builds ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_common ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_cudf_tests ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_pylibcudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming_runner ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cuml ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_dask_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_other
+        }}
+      include-quent: >-
+        ${{
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_builds ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_common ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent
+        }}
       matrix_type: pull-request
   cmake-tests:
     needs: [checks, changed-files]
@@ -314,34 +396,6 @@ jobs:
       arch: "amd64"
       container_image: "rapidsai/ci-conda:27.02-latest"
       script: "ci/test_cmake.sh"
-  cudf-polars-quent:
-    needs: [build-details, checks, changed-files]
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-      packages: read
-      pull-requests: read
-    uses: rapidsai/shared-workflows/.github/workflows/wheels-build.yaml@main
-    if: >
-      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf_polars ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent
-    with:
-      build_type: pull-request
-      build-datetime: ${{ needs.build-details.outputs.build-datetime }}
-      node_type: cpu8
-      script: ci/build_wheel_cudf_polars_quent.sh
-      package-name: cudf_polars_quent
-      package-type: python
-      append-cuda-suffix: false
-      matrix_filter: map(select(.ARCH == "amd64")) | group_by(.ARCH) | map(min_by([(.PY_VER | split(".") | map(tonumber)), (.CUDA_VER | split(".") | map(tonumber))]))
   cpp-linters:
     permissions:
       actions: read
@@ -442,52 +496,8 @@ jobs:
       # https://github.com/NVIDIA/cudf/issues/23498
       matrix_filter: map(select(.GPU != "gb300" and .GPU != "gh200"))
       matrix_type: pull-request
-  conda-build-noarch:
-    needs: [build-details, checks]
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-      packages: read
-      pull-requests: read
-    uses: $/.github/workflows/package-build.yaml
-    with:
-      package-format: conda
-      build_type: pull-request
-      build-datetime: ${{ needs.build-details.outputs.build-datetime }}
-      script: ci/build_conda_noarch.sh
-      pure-package: true
-      node_type: cpu8
-      matrix_type: pull-request
-  conda-build-cudf-polars-quent:
-    needs: [build-details, checks, changed-files]
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-      packages: read
-      pull-requests: read
-    uses: rapidsai/shared-workflows/.github/workflows/conda-python-build.yaml@main
-    if: >
-      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_builds ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_conda_common ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent
-    with:
-      build_type: pull-request
-      build-datetime: ${{ needs.build-details.outputs.build-datetime }}
-      script: ci/build_conda_cudf_polars_quent.sh
-      # The package is abi3 and has no CUDA dependency, so build one per architecture (the
-      # cudf-polars tests run on both): pick the entry with the oldest Python, then the oldest CUDA.
-      matrix_filter: group_by(.ARCH) | map(min_by([(.PY_VER | split(".") | map(tonumber)), (.CUDA_VER | split(".") | map(tonumber))]))
-      matrix_type: pull-request
   conda-python-import-tests:
-    needs: [conda-build, conda-build-noarch, changed-files]
+    needs: [conda-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -519,7 +529,7 @@ jobs:
       container_image: "rapidsai/ci-conda:27.02-latest"
       script: "ci/test_python_imports.sh"
   conda-python-cudf-tests:
-    needs: [conda-build, conda-build-noarch, changed-files]
+    needs: [conda-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -569,13 +579,7 @@ jobs:
       matrix_filter: map(select(.GPU != "gb300" and .GPU != "gh200"))
       matrix_type: pull-request
   conda-python-cudf-polars-tests:
-    needs:
-      [
-        conda-build,
-        conda-build-noarch,
-        conda-build-cudf-polars-quent,
-        changed-files,
-      ]
+    needs: [conda-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -604,7 +608,7 @@ jobs:
       matrix_filter: map(select(.GPU != "gb300" and .GPU != "gh200"))
       matrix_type: pull-request
   conda-python-cudf-polars-tests-integration-optional:
-    needs: [conda-build, conda-build-noarch, changed-files]
+    needs: [conda-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -633,7 +637,7 @@ jobs:
       matrix_type: pull-request
   conda-python-other-tests:
     # Tests for dask_cudf and cudf_streaming run separately from cudf_polars.
-    needs: [conda-build, conda-build-noarch, changed-files]
+    needs: [conda-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -722,7 +726,7 @@ jobs:
       script: "ci/test_packaged_java.sh"
       matrix_filter: 'map(.GPU = (if .ARCH == "amd64" then "rtxpro6000" else "l4" end))'
   conda-notebook-tests:
-    needs: [conda-build, conda-build-noarch, changed-files]
+    needs: [conda-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -748,7 +752,7 @@ jobs:
       matrix_name: docs-build
       matrix_type: pull-request
   docs-build:
-    needs: [docs-build-matrix, conda-build, conda-build-noarch, changed-files]
+    needs: [docs-build-matrix, conda-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -777,7 +781,7 @@ jobs:
       docs-preview-urls: ${{ needs.docs-build.outputs.docs-preview-urls }}
       sha: ${{ github.sha }}
   wheel-build:
-    needs: [build-details, checks]
+    needs: [build-details, checks, changed-files]
     permissions:
       actions: read
       contents: read
@@ -785,6 +789,24 @@ jobs:
       packages: read
       pull-requests: read
     uses: $/.github/workflows/package-build.yaml
+    if: >
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_pandas_pandas_tests ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_polars ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf_polars ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_dask_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_wheel_dask_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).unit_tests_cudf_pandas
     with:
       package-format: wheel
       # Build all non-noarch wheels for each CUDA x ARCH x minimum Python.
@@ -792,27 +814,36 @@ jobs:
       build_type: pull-request
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
       node_type: cpu16
-      matrix_type: pull-request
-  wheel-build-noarch:
-    needs: [build-details, checks]
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-      packages: read
-      pull-requests: read
-    uses: $/.github/workflows/package-build.yaml
-    with:
-      package-format: wheel
-      # This selects amd64 and the latest Python for each CUDA major version.
-      matrix_filter: map(select(.ARCH == "amd64")) | group_by(.CUDA_VER|split(".")|map(tonumber)|.[0]) | map(max_by([(.PY_VER|split(".")|map(tonumber)), (.CUDA_VER|split(".")|map(tonumber))]))
-      build_type: pull-request
-      build-datetime: ${{ needs.build-details.outputs.build-datetime }}
-      node_type: cpu8
-      pure-package: true
+      include-streaming: >-
+        ${{
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_polars ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf_polars
+        }}
+      include-quent: >-
+        ${{
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf_polars ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
+        fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent
+        }}
       matrix_type: pull-request
   wheel-tests-cudf:
-    needs: [wheel-build, wheel-build-noarch, changed-files]
+    needs: [wheel-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -862,8 +893,7 @@ jobs:
       matrix_filter: map(select(.GPU != "gb300" and .GPU != "gh200"))
       matrix_type: pull-request
   wheel-tests-cudf-polars:
-    needs:
-      [wheel-build, wheel-build-noarch, cudf-polars-quent, changed-files]
+    needs: [wheel-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -871,6 +901,16 @@ jobs:
       packages: read
       pull-requests: read
     uses: rapidsai/shared-workflows/.github/workflows/wheels-test.yaml@main
+    if: >
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_libcudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_streaming ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf_polars ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent
     with:
       # This selects "ARCH=amd64 + the latest supported Python + CUDA".
       matrix_filter: map(select(.ARCH == "amd64")) | group_by(.CUDA_VER|split(".")|map(tonumber)|.[0]) | map(max_by([(.PY_VER|split(".")|map(tonumber)), (.CUDA_VER|split(".")|map(tonumber))]))
@@ -879,7 +919,7 @@ jobs:
       script: "env POLARS_VERSIONS=earliest ci/test_wheel_cudf_polars.sh"
       matrix_type: pull-request
   cudf-polars-polars-tests:
-    needs: [wheel-build, wheel-build-noarch, changed-files]
+    needs: [wheel-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -912,7 +952,7 @@ jobs:
       file_to_upload: cudf-polars-fallback-diagnostics
       artifact-name: cudf-polars-fallback-diagnostics
   wheel-tests-dask-cudf:
-    needs: [wheel-build, wheel-build-noarch, changed-files]
+    needs: [wheel-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -956,7 +996,7 @@ jobs:
         build-all -j0 --verbose -DBUILD_BENCHMARKS=ON;
         sccache --show-adv-stats;
   unit-tests-cudf-pandas:
-    needs: [wheel-build, wheel-build-noarch, changed-files]
+    needs: [wheel-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -976,7 +1016,7 @@ jobs:
       script: ci/cudf_pandas_scripts/run_tests.sh
       matrix_type: pull-request
   third-party-integration-tests-cudf-pandas:
-    needs: [conda-build, conda-build-noarch, changed-files]
+    needs: [conda-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -1000,7 +1040,7 @@ jobs:
       script: |
         ci/cudf_pandas_scripts/third-party-integration/test.sh python/cudf/cudf_pandas_tests/third_party_integration_tests/dependencies.yaml
   cuml-compat-tests:
-    needs: [conda-build, conda-build-noarch, changed-files]
+    needs: [conda-build, changed-files]
     permissions:
       actions: read
       contents: read
@@ -1043,7 +1083,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
   pandas-tests:
     # run the Pandas unit tests using PR branch, sharded across runners.
-    needs: [wheel-build, wheel-build-noarch, changed-files, pandas-tests-shards]
+    needs: [wheel-build, changed-files, pandas-tests-shards]
     strategy:
       fail-fast: false
       matrix:

@@ -45,6 +45,13 @@ def test_transform_broadcast(agg, df):
     assert_eq(got, expect, check_dtype=False)
 
 
+def test_transform_boolean_column_labels():
+    pdf = pd.DataFrame({False: [1, 1, 2], True: [2, 3, 4]})
+    expected = pdf.groupby(False).transform("sum")
+    actual = cudf.from_pandas(pdf).groupby(False).transform("sum")
+    assert_eq(actual, expected)
+
+
 def test_transform_invalid():
     df = cudf.DataFrame({"key": [1, 1], "values": [4, 5]})
     with pytest.raises(TypeError):

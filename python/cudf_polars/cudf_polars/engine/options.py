@@ -467,6 +467,23 @@ class StreamingOptions:
         ``CUDF_POLARS__EXECUTOR__JOIN_FILTER_PUSHDOWN__*``.
         Default: disabled.
         Category: executor.
+    sort_strategy
+        How multi-partition ``Sort`` nodes execute. ``"in-memory"`` buffers the
+        local input, range-shuffles it and sorts each received partition in
+        device memory. ``"external"`` streams the input into the (disk-spilling)
+        shuffler as it arrives and sorts each partition with an external merge
+        sort (sorted runs written as parquet files under ``sort_run_dir``, which
+        is then required), so neither the full shard nor a full partition is
+        ever resident in device memory.
+        Env: ``CUDF_POLARS__EXECUTOR__SORT_STRATEGY``.
+        Default: ``"in-memory"``.
+        Category: executor.
+    sort_run_dir
+        Directory for the external sort's run pages (parquet files). Required
+        when ``sort_strategy="external"``.
+        Env: ``CUDF_POLARS__EXECUTOR__SORT_RUN_DIR``.
+        Default: ``None``.
+        Category: executor.
     sink_to_directory
         Whether multi-partition sink operations should write to a directory
         rather than a single file. The ``spmd``/``ray``/``dask`` engines
@@ -630,6 +647,12 @@ class StreamingOptions:
     )
     parallel_sink_batches: bool | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__PARALLEL_SINK_BATCHES", parse_boolean
+    )
+    sort_strategy: Literal["in-memory", "external"] | Unspecified = _opt(
+        "executor", "CUDF_POLARS__EXECUTOR__SORT_STRATEGY"
+    )
+    sort_run_dir: str | Unspecified | None = _opt(
+        "executor", "CUDF_POLARS__EXECUTOR__SORT_RUN_DIR"
     )
     quent_context: QuentConfig | Unspecified | None = _opt(
         "executor",
@@ -996,8 +1019,9 @@ class StreamingOptions:
             default=None,
             type=str,
             help=textwrap.dedent("""\
-                Directory for disk-backed buffers (enables the disk memory tier).
-                Env: RAPIDSMPF_DISK_SPILL_DIR. Built-in default: disabled."""),
+                Directory for disk-backed buffers (disk memory tier, external sort
+                run pages). Env: RAPIDSMPF_DISK_SPILL_DIR. Built-in default:
+                disabled."""),
         )
         g.add_argument(
             "--experimental-unbounded-file-read-cache",
@@ -1119,6 +1143,27 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 Target IO partition size in bytes. 0 = auto.
                 Env: CUDF_POLARS__EXECUTOR__TARGET_PARTITION_SIZE. Built-in default: auto."""),
+        )
+        g.add_argument(
+            "--sort-strategy",
+            dest="sort_strategy",
+            default=None,
+            type=str,
+            choices=["in-memory", "external"],
+            help=textwrap.dedent("""\
+                Multi-partition Sort strategy: "in-memory" (default) or "external"
+                (stream into the shuffler; external merge sort per partition with
+                runs under --sort-run-dir, which is then required).
+                Env: CUDF_POLARS__EXECUTOR__SORT_STRATEGY."""),
+        )
+        g.add_argument(
+            "--sort-run-dir",
+            dest="sort_run_dir",
+            default=None,
+            type=str,
+            help=textwrap.dedent("""\
+                Directory for the external sort's run pages; required with
+                --sort-strategy external. Env: CUDF_POLARS__EXECUTOR__SORT_RUN_DIR."""),
         )
         g.add_argument(
             "--parquet-options",

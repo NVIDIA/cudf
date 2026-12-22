@@ -8,7 +8,9 @@ import functools
 import inspect
 import os
 import pickle
+from collections.abc import Iterator
 
+import numpy as np
 import pandas as pd
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
@@ -45,6 +47,7 @@ from ..annotation import nvtx
 from ..fast_slow_proxy import (
     _CUDF_PANDAS_NVTX_COLORS,
     _DELETE,
+    _BlockState,
     _fast_slow_function_call,
     _FastSlowAttribute,
     _FunctionProxy,
@@ -309,13 +312,42 @@ def _groupby_fast_rejection(*args, **kwargs):
     return None
 
 
+def as_gpu_object(self):
+    # Only an explicit transfer may normalize the caller's byte order.
+    obj = self._fsproxy_wrapped
+    if isinstance(obj, (pd.Series, cudf.Series)):
+        if isinstance(obj.dtype, np.dtype) and not obj.dtype.isnative:
+            if isinstance(obj, cudf.Series):
+                return obj.astype(obj.dtype.newbyteorder("="))
+            return cudf.from_pandas(obj)
+    elif isinstance(obj, (pd.DataFrame, cudf.DataFrame)):
+        dtypes = (
+            obj._dtypes
+            if isinstance(obj, cudf.DataFrame)
+            else obj.dtypes.items()
+        )
+        native = {
+            name: dtype.newbyteorder("=")
+            for name, dtype in dtypes
+            if isinstance(dtype, np.dtype) and not dtype.isnative
+        }
+        if native:
+            return (
+                obj.astype(native)
+                if isinstance(obj, cudf.DataFrame)
+                else cudf.from_pandas(obj)
+            )
+    return self._fsproxy_slow_to_fast()
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
     pd.DataFrame,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=cudf.DataFrame,
     additional_attributes={
+        "as_gpu_object": as_gpu_object,
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
         ),
@@ -381,6 +413,8 @@ def _Series_dtype(self):
 
 
 def _slow_to_fast_series(slow):
+    if isinstance(slow.dtype, np.dtype) and not slow.dtype.isnative:
+        return cudf.Series(slow)
     # Series.array would wrap ordinary NumPy storage just to check this flag.
     if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
         # Even a read can replace the proxy's backing Series with a writable
@@ -413,6 +447,7 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
+        "as_gpu_object": as_gpu_object,
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
         ),
@@ -2757,6 +2792,7 @@ for typ in _PANDAS_OBJ_INTERMEDIATE_TYPES:
 # Save the original __init__ methods
 _original_Series_init = cudf.Series.__init__
 _original_DataFrame_init = cudf.DataFrame.__init__
+_original_proxy_dataframe_init = DataFrame.__init__
 _original_Index_init = cudf.Index.__init__
 _original_from_pandas = cudf.from_pandas
 
@@ -2853,10 +2889,70 @@ def wrap_from_pandas_multiindex(original_call):
     return wrapped_from_pandas_multiindex
 
 
+def _dataframe_constructor_data(data, columns, dtype):
+    if (
+        (columns is not None or dtype is not None)
+        and is_proxy_object(data)
+        and isinstance(data._fsproxy_wrapped, (pd.Series, pd.DataFrame))
+        and data._fsproxy_transfer_block
+        not in (
+            _BlockState.TO_FAST,
+            _BlockState.TO_FAST_DUE_TO_MIXED_TYPE_ERROR,
+        )
+    ):
+        # Apply projection and casting before requiring GPU-representable data.
+        return data._fsproxy_wrapped
+    return data
+
+
+def _needs_pandas_row_selection(data):
+    if is_proxy_object(data):
+        if data._fsproxy_transfer_block in (
+            _BlockState.TO_FAST,
+            _BlockState.TO_SLOW,
+            _BlockState.TO_FAST_DUE_TO_MIXED_TYPE_ERROR,
+        ):
+            return False
+        data = data._fsproxy_wrapped
+    if isinstance(data, (pd.Series, cudf.Series)):
+        dtypes = (data.dtype,)
+    elif isinstance(data, pd.DataFrame):
+        dtypes = data.dtypes
+    elif isinstance(data, cudf.DataFrame):
+        dtypes = (dt for _, dt in data._dtypes)
+    else:
+        return False
+    return any(isinstance(dt, np.dtype) and not dt.isnative for dt in dtypes)
+
+
+@functools.wraps(pd.DataFrame.__init__)
+def _proxy_dataframe_init(
+    self, data=None, index=None, columns=None, dtype=None, copy=None
+):
+    data = _dataframe_constructor_data(data, columns, dtype)
+    if index is not None and _needs_pandas_row_selection(data):
+        # pandas can reject a non-native buffer during row selection,
+        # before the cast. Only these inputs need host-side alignment.
+        if is_proxy_object(data):
+            data = data.as_cpu_object()
+        elif isinstance(data, (cudf.Series, cudf.DataFrame)):
+            data = data.to_pandas()
+        data = pd.DataFrame(
+            data, index=index, columns=columns, dtype=dtype, copy=copy
+        )
+        index = columns = dtype = copy = None
+    if copy is None and dtype is None:
+        _original_proxy_dataframe_init(self, data, index, columns)
+    else:
+        _original_proxy_dataframe_init(self, data, index, columns, dtype, copy)
+
+
 @functools.wraps(_original_DataFrame_init)
 def DataFrame_init_(
     self, data=None, index=None, columns=None, *args, **kwargs
 ):
+    dtype = args[0] if args else kwargs.get("dtype")
+    data = _dataframe_constructor_data(data, columns, dtype)
     data_is_proxy = is_proxy_object(data)
 
     if data_is_proxy:
@@ -2865,6 +2961,18 @@ def DataFrame_init_(
         index = index.as_gpu_object()
     if is_proxy_object(columns):
         columns = columns.as_cpu_object()
+    # pandas treats a named Series as a dict entry and casts the selected
+    # column before row alignment. An unnamed Series is reindexed first.
+    if (
+        index is not None
+        and dtype is not None
+        and isinstance(data, (pd.Series, cudf.Series))
+        and data.name is not None
+    ):
+        if isinstance(columns, Iterator):
+            columns = list(columns)
+        if columns is None or data.name in columns:
+            data = data.astype(dtype)
     if (
         (
             (data_is_proxy and isinstance(data, type(self)))
@@ -2888,6 +2996,7 @@ def initial_setup():
     """
     cudf.Series.__init__ = wrap_init(_original_Series_init)
     cudf.Index.__init__ = wrap_init(_original_Index_init)
+    DataFrame.__init__ = _proxy_dataframe_init
     cudf.DataFrame.__init__ = DataFrame_init_
     cudf.from_pandas = wrap_from_pandas(_original_from_pandas)
     cudf.set_option("mode.pandas_compatible", True)

@@ -94,7 +94,12 @@ def dtype(arbitrary: Any) -> DtypeObj:
             # Like pandas, allow users to pass this object to signal "string"
             # but the dtype metadata should result in np.dtype(object)
             return np_dtype
-        elif np_dtype not in SUPPORTED_NUMPY_TO_PYLIBCUDF_TYPES:
+        elif np_dtype not in SUPPORTED_NUMPY_TO_PYLIBCUDF_TYPES and not (
+            np_dtype.kind in "iuf"
+            and not np_dtype.isnative
+            and np_dtype.newbyteorder("=")
+            in SUPPORTED_NUMPY_TO_PYLIBCUDF_TYPES
+        ):
             raise TypeError(f"Unsupported type {np_dtype}")
         return np_dtype
 

@@ -657,11 +657,14 @@ def test_non_strings_dtype_object_pandas_compat_raises():
 def test_construct_nonnative_array(arr):
     data = [1, 2, 3.5, 4]
     dtype = np.dtype("f4")
-    native = arr(data, dtype=dtype)
     nonnative = arr(data, dtype=dtype.newbyteorder())
     result = cudf.Series(nonnative)
-    expected = cudf.Series(native)
-    assert_eq(result, expected)
+    # CuPy has already normalized device inputs. Host inputs retain their
+    # logical dtype, while device storage always uses native byte order.
+    assert_eq(result, pd.Series(data, dtype=nonnative.dtype))
+    np.testing.assert_array_equal(
+        result.to_cupy().get(), np.array(data, dtype=dtype), strict=True
+    )
 
 
 @pytest.mark.parametrize("input_obj", [[1, cudf.NA, 3]])

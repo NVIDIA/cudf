@@ -1181,8 +1181,11 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         elif nullable or (
             not arrow_type and is_pandas_nullable_extension_dtype(self.dtype)
         ):
+            dtype = self.dtype
+            if isinstance(dtype, np.dtype) and not dtype.isnative:
+                dtype = dtype.newbyteorder("=")
             pandas_nullable_dtype = np_dtypes_to_pandas_dtypes.get(
-                self.dtype, self.dtype
+                dtype, dtype
             )
             pandas_array = pandas_nullable_dtype.__from_arrow__(pa_array)
             return pd.Index(pandas_array, copy=False)
@@ -1190,6 +1193,14 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             # xref https://github.com/NVIDIA/cudf/issues/21120
             # TODO: Revisit using pa_array.to_pandas() once pandas 3.0 is supported
             np_array = pa_array.to_numpy(zero_copy_only=False, writable=True)
+            if isinstance(self.dtype, np.dtype) and not self.dtype.isnative:
+                # Arrow promotes nullable integers to floats to represent NaN.
+                dtype = (
+                    self.dtype
+                    if np_array.dtype.kind == self.dtype.kind
+                    else np_array.dtype.newbyteorder(self.dtype.byteorder)
+                )
+                np_array = np_array.astype(dtype)
             return pd.Index(
                 np_array,
                 dtype=np_array.dtype,
@@ -2509,7 +2520,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 "strides": (self.dtype.itemsize,),
                 "typestr": self.dtype.numpy_dtype.str
                 if not isinstance(self.dtype, np.dtype)
-                else self.dtype.str,
+                else self.dtype.newbyteorder("=").str,
                 "data": (
                     data_buf.ptr + self.offset * self.dtype.itemsize,
                     False,
@@ -2773,11 +2784,16 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             frames.extend(dtype_frames)
             header["dtype-is-cudf-serialized"] = True
         except AttributeError:
-            header["dtype"] = (
-                col_to_serialize.dtype.str
-                if isinstance(col_to_serialize.dtype, np.dtype)
-                else pickle.dumps(col_to_serialize.dtype)
-            )
+            dtype = col_to_serialize.dtype
+            if isinstance(dtype, np.dtype):
+                # Device bytes are native. Older readers can use the
+                # physical dtype without interpreting byte-order metadata.
+                header["dtype"] = dtype.str
+                if not dtype.isnative:
+                    header["dtype"] = dtype.newbyteorder("=").str
+                    header["logical-dtype"] = dtype.str
+            else:
+                header["dtype"] = pickle.dumps(dtype)
             header["dtype-is-cudf-serialized"] = False
 
         # Serialize entire plc_column (data, mask, children)
@@ -2803,7 +2819,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             dtype, frames = cls._unpack_buffer(header["dtype"], frames)
         else:
             try:
-                dtype = np.dtype(header["dtype"])
+                dtype = np.dtype(header.get("logical-dtype", header["dtype"]))
             except TypeError:
                 dtype = pickle.loads(header["dtype"])
 
@@ -3558,8 +3574,8 @@ def as_column(
             arb_dtype = np.dtype(arbitrary.dtype)
             if arb_dtype.kind == "f" and arb_dtype.itemsize == 2:
                 raise TypeError("Unsupported type float16")
-            elif arb_dtype.kind in "mM":
-                # not supported by cupy
+            elif arb_dtype.kind in "mM" or not arb_dtype.isnative:
+                # Normalize non-native host buffers in the NumPy import path.
                 arbitrary = np.asarray(arbitrary)
             else:
                 arbitrary = cp.asarray(arbitrary)
@@ -3777,6 +3793,8 @@ def as_column(
             return result_column
         elif arbitrary.dtype.kind in "biuf":
             if not arbitrary.dtype.isnative:
+                if dtype is None:
+                    dtype = arbitrary.dtype
                 # Not supported by pylibcudf
                 arbitrary = arbitrary.astype(arbitrary.dtype.newbyteorder("="))
             result_column = ColumnBase.create(

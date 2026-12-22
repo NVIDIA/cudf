@@ -63,6 +63,16 @@ if TYPE_CHECKING:
     from cudf.core.series import Series
 
 
+def _cupy_dtype(dtype):
+    """CuPy buffers use native byte order, independent of the host dtype."""
+    dtype = getattr(dtype, "numpy_dtype", dtype)
+    if isinstance(dtype, str):
+        dtype = np.dtype(dtype)
+    if isinstance(dtype, np.dtype) and not dtype.isnative:
+        return dtype.newbyteorder("=")
+    return dtype
+
+
 class Frame(BinaryOperand, Scannable, Serializable):
     """A collection of Column objects.
 
@@ -812,23 +822,22 @@ class Frame(BinaryOperand, Scannable, Serializable):
                     f"{to_dtype} cannot be exposed as an array"
                 )
 
+        target_dtype = to_dtype if dtype is None else dtype
+        if module is cupy:
+            target_dtype = _cupy_dtype(target_dtype)
         if self.ndim == 1:
-            return to_array(
-                self._columns[0], to_dtype if dtype is None else dtype
-            )
+            return to_array(self._columns[0], target_dtype)
         else:
             matrix = module.empty(
                 shape=(len(self), ncol),
-                dtype=to_dtype if dtype is None else dtype,
+                dtype=target_dtype,
                 order="F",
             )
             for i, col in enumerate(self._columns):
                 # TODO: col.values may fail if there is nullable data or an
                 # unsupported dtype. We may want to catch and provide a more
                 # suitable error.
-                matrix[:, i] = to_array(
-                    col, to_dtype if dtype is None else dtype
-                )
+                matrix[:, i] = to_array(col, target_dtype)
             return matrix
 
     @_performance_tracking
@@ -912,7 +921,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
         ):
             if dtype is None:
                 dtype = self._columns[0].dtype
-            dtype = getattr(dtype, "numpy_dtype", dtype)
+            dtype = _cupy_dtype(dtype)
 
             shape = (len(self), self._num_columns)
             out = cupy.empty(shape, dtype=dtype, order="F")
@@ -926,8 +935,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
             return out
         elif self._num_columns == 1:
             col = self._columns[0]
-            final_dtype = col.dtype if dtype is None else dtype
-            final_dtype = getattr(final_dtype, "numpy_dtype", final_dtype)
+            final_dtype = _cupy_dtype(col.dtype if dtype is None else dtype)
             col_dtype = getattr(col.dtype, "numpy_dtype", col.dtype)
 
             if (

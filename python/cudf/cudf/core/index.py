@@ -9,8 +9,8 @@ import itertools
 import operator
 import warnings
 from collections import Counter
-from collections.abc import Hashable, MutableMapping
-from functools import cache, cached_property
+from collections.abc import Hashable, Iterator, MutableMapping
+from functools import cache, cached_property, wraps
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import cupy
@@ -24,6 +24,7 @@ import pylibcudf as plc
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
+    infer_dtype,
     is_float,
     is_hashable,
     is_integer,
@@ -190,6 +191,21 @@ def _lexsorted_equal_range(
     return cast("int", lower_bound), cast("int", upper_bound), sort_inds
 
 
+def _normalize_range_index_target(target):
+    # Preserve integer labels before as_column can narrow them to int32
+    # or convert them to float64 when a missing value is present.
+    if isinstance(target, Iterator):
+        target = list(target)
+    if isinstance(target, (list, tuple)) and infer_dtype(target) == "integer":
+        try:
+            target = pa.array(target, type=pa.int64(), from_pandas=True)
+        except OverflowError:
+            # Keep the Python integers exact. A common floating-point
+            # dtype for signed and unsigned labels would lose precision.
+            return target, True
+    return target, False
+
+
 def _index_from_data(data: MutableMapping, name: Any = no_default):
     """Construct an index of the appropriate type from some data."""
     if len(data) == 0:
@@ -251,6 +267,70 @@ def validate_range_arg(arg, arg_name: Literal["start", "stop", "step"]) -> int:
             f"{arg_name} must be an integer, not {type(arg).__name__}"
         )
     return int(arg)
+
+
+@cupy.fuse()
+def _range_positions(target, first, last, step, origin, stride, bits):
+    if target.dtype.kind == "f":
+        # Check bounds before casting, then subtract in integer arithmetic
+        # so a large start cannot round away a small difference.
+        if first.dtype.kind == "u":
+            in_bounds = (target >= 0) & (target < 2.0**64)
+        else:
+            in_bounds = (target >= -(2.0**63)) & (target < 2.0**63)
+        integral = in_bounds & (target == cupy.trunc(target))
+        if target.dtype == cupy.float32:
+            # Float32 comparisons may flush subnormals to zero. Accept only
+            # a true signed zero when matching the zero label.
+            integral = integral & ((target != 0) | ((bits & 0x7FFFFFFF) == 0))
+        target = cupy.where(integral, target, 0).astype(first.dtype)
+    else:
+        integral = True
+    # Unsigned offsets span the full int64 domain without rounding.
+    offsets = target.astype(cupy.uint64) - first.astype(cupy.uint64)
+    valid = (target >= first) & (target <= last) & (offsets % step == 0)
+    positions = origin + stride * (offsets // step).astype(cupy.int64)
+    return cupy.where(valid & integral, positions, -1)
+
+
+def _range_indexer(values, labels, dtype):
+    # Clip to representable labels before converting Python ints.
+    ascending = labels.step > 0
+    bounds = labels if ascending else labels[::-1]
+    start, stop, step = bounds.start, bounds.stop, bounds.step
+    limits = np.iinfo(dtype)
+    skipped = max(0, (limits.min - start + step - 1) // step)
+    first = start + skipped * step
+    last = min(stop - 1, limits.max)
+    if first > last:
+        return cupy.full(len(values), -1, dtype=np.int64)
+    if first + step > last:
+        # A singleton's step may not fit in uint64.
+        last, step = first, 1
+    return _range_positions(
+        values,
+        dtype.type(first),
+        dtype.type(last),
+        np.uint64(step),
+        np.int64((first - labels.start) // labels.step),
+        np.int64(1 if ascending else -1),
+        values.view(cupy.uint32) if values.dtype == cupy.float32 else None,
+    )
+
+
+def _accept_legacy_range_indexer_args(func):
+    @wraps(func)
+    def wrapper(self, target, *args, **kwargs):
+        # Keep positional callers of the old public (limit, method)
+        # signature working while matching pandas' (method, limit) order.
+        if args and (args[0] is None or is_integer(args[0])):
+            if len(args) > 1 and (args[1] is None or isinstance(args[1], str)):
+                args = (args[1], args[0], *args[2:])
+            elif len(args) == 1 and "limit" not in kwargs:
+                args = (kwargs.pop("method", None), args[0])
+        return func(self, target, *args, **kwargs)
+
+    return wrapper
 
 
 class Index(SingleColumnFrame):
@@ -3007,8 +3087,28 @@ class RangeIndex(Index):
         )
 
     @_performance_tracking
-    def get_indexer(self, target, limit=None, method=None, tolerance=None):
+    @_accept_legacy_range_indexer_args
+    def get_indexer(self, target, method=None, limit=None, tolerance=None):
+        target, wide = _normalize_range_index_target(target)
+        if wide:
+            try:
+                target = pa.array(target, type=pa.uint64(), from_pandas=True)
+            except OverflowError:
+                if method is not None:
+                    raise
+                # No single Arrow integer type fits these host labels.
+                return cupy.asarray(
+                    [
+                        self._range.index(int(key))
+                        if is_integer(key) and int(key) in self._range
+                        else -1
+                        for key in target
+                    ],
+                    dtype=np.int64,
+                )
         target_col = as_column(target)
+        if method is None and target_col.dtype.kind == "b":
+            return cupy.full(len(target_col), -1, dtype=np.int64)
         if method is not None or not is_dtype_obj_numeric(
             target_col.dtype, include_decimal=False
         ):
@@ -3018,22 +3118,36 @@ class RangeIndex(Index):
                 target=target, limit=limit, method=method, tolerance=tolerance
             )
 
-        if self.step > 0:
-            start, stop, step = self.start, self.stop, self.step
-        else:
-            # Reversed
-            reverse = self._range[::-1]
-            start, stop, step = reverse.start, reverse.stop, reverse.step
+        if not self._range or not len(target_col):
+            return cupy.full(len(target_col), -1, dtype=np.int64)
+        # All positions in a range of length 2**63 fit in int64, even
+        # though len(range(...)) overflows for that length.
+        if self._range[2**63 :]:
+            raise OverflowError("RangeIndex positions exceed int64")
 
-        target_array = target_col.values
-        locs = target_array - start
-        valid = (locs % step == 0) & (locs >= 0) & (target_array < stop)
-        locs[~valid] = -1
-        locs[valid] = locs[valid] / step
+        # Internal access bypasses the reclamation in mark_exposed. Make
+        # room for the result even when the target is already on the GPU.
+        if isinstance(target_col.data, SpillableBuffer):
+            from cudf.core.buffer.spill_manager import get_global_manager
 
-        if step != self.step:
-            # Reversed
-            locs[valid] = len(self) - 1 - locs[valid]
+            if (manager := get_global_manager()) is not None:
+                manager.spill_to_device_limit()
+
+        with _range_index_view(target_col) as values:
+            dtype = values.dtype
+            check_signed = False
+            if dtype.kind == "f":
+                low, high = sorted((self.start, self._range[-1]))
+                dtype = np.dtype("uint64" if high >= 2**63 else "int64")
+                check_signed = low < 0 and dtype.kind == "u"
+            locs = _range_indexer(values, self._range, dtype)
+            if check_signed:
+                # A range spanning negative labels and labels above int64
+                # needs both domains to cover all exact floating probes.
+                signed = _range_indexer(values, self._range, np.dtype("int64"))
+                cupy.maximum(locs, signed, out=locs)
+        if target_col.has_nulls():
+            locs[target_col.isnull().values] = -1
         return locs
 
     @copy_docstring(Index.take)

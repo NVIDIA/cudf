@@ -2281,6 +2281,14 @@ def _(
     if isinstance(inner.dtype.polars_type, pl.Array):
         raise NotImplementedError("Casting from Array is not supported")
 
+    if (
+        node.options == 2
+        and inner.dtype.id() == plc.TypeId.STRING
+        and plc.traits.is_integral_not_bool(dtype.plc_type)
+    ):
+        # Polars doesn't wrap strings: values that don't fit become null.
+        strict = False
+
     if plc.traits.is_floating_point(inner.dtype.plc_type) and plc.traits.is_fixed_point(
         dtype.plc_type
     ):

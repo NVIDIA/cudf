@@ -3482,17 +3482,30 @@ class RangeIndex(Index):
             offset = max(min(len(ri), offset), 0)
             return offset if ascending else len(ri) - offset
 
-        if is_integer(value) or isinstance(value, (bool, np.bool_)):
-            return integer_position(value)
-        if is_float(value):
-            if np.isnan(value):
+        def float_position(key):
+            if np.isnan(key):
                 # Match a null search key in either sort order.
                 return 0 if na_position == "first" else len(ri)
             # Compare in NumPy's common dtype so rounded labels tie as in pandas.
             search = bisect_left if left else bisect_right
-            cast = np.promote_types(np.int64, type(value)).type
-            offset = search(ri, value, key=cast)
+            cast = np.promote_types(np.int64, type(key)).type
+            offset = search(ri, key, key=cast)
             return offset if ascending else len(ri) - offset
+
+        if (
+            isinstance(value, (np.ndarray, cupy.ndarray))
+            and value.ndim == 0
+            and value.dtype.kind in "biuf"
+        ):
+            if isinstance(value, np.ma.MaskedArray) and np.ma.is_masked(value):
+                raise NotImplementedError(
+                    "Masked scalar operands are unsupported"
+                )
+            value = value.item()
+        if is_integer(value) or isinstance(value, (bool, np.bool_)):
+            return integer_position(value)
+        if is_float(value):
+            return float_position(value)
         if isinstance(value, (range, pd.RangeIndex, RangeIndex)):
             # Build int64 keys directly on device, bypassing the configured
             # integer width. Wider labels need Python integer arithmetic.
@@ -3532,6 +3545,20 @@ class RangeIndex(Index):
                         0 if na_position == "first" else len(ri)
                     )
                 return positions
+            if (
+                value.dtype.kind == "f"
+                and len(ri) > np.iinfo(SIZE_TYPE_DTYPE).max
+            ):
+                # libcudf cannot materialize a range this long. Bisect the
+                # Python range for each key, including rounded ties and NaNs.
+                keys = value.to_arrow().to_numpy(zero_copy_only=False)
+                return cupy.asarray(
+                    np.fromiter(
+                        map(float_position, keys),
+                        dtype=np.int64,
+                        count=len(keys),
+                    )
+                )
         return super().searchsorted(
             value,
             side=side,

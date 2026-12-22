@@ -170,13 +170,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_lowerStrings(JNIEnv* env,
   JNI_CATCH(env, 0);
 }
 
-JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_replaceNullsScalar(JNIEnv* env,
-                                                                          jclass,
-                                                                          jlong j_col,
-                                                                          jlong j_scalar,
-                                                                          jlong j_stream,
-                                                                          jlong j_output_mr,
-                                                                          jlong j_temp_mr)
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_replaceNullsScalar(
+  JNIEnv* env, jclass, jlong j_col, jlong j_scalar, jlong j_stream, jobject j_mr)
 {
   JNI_NULL_CHECK(env, j_col, "column is null", 0);
   JNI_NULL_CHECK(env, j_scalar, "scalar is null", 0);
@@ -184,7 +179,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_replaceNullsScalar(JNIEnv
   {
     cudf::jni::auto_set_device(env);
     auto const stream     = cudf::jni::get_stream(j_stream);
-    auto const mr         = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr         = cudf::jni::get_memory_resources(env, j_mr);
     cudf::column_view col = *reinterpret_cast<cudf::column_view*>(j_col);
     auto val              = reinterpret_cast<cudf::scalar*>(j_scalar);
     return release_as_jlong(cudf::replace_nulls(col, *val, stream, mr));
@@ -192,13 +187,8 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_replaceNullsScalar(JNIEnv
   JNI_CATCH(env, 0);
 }
 
-JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_replaceNullsColumn(JNIEnv* env,
-                                                                          jclass,
-                                                                          jlong j_col,
-                                                                          jlong j_replace_col,
-                                                                          jlong j_stream,
-                                                                          jlong j_output_mr,
-                                                                          jlong j_temp_mr)
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_replaceNullsColumn(
+  JNIEnv* env, jclass, jlong j_col, jlong j_replace_col, jlong j_stream, jobject j_mr)
 {
   JNI_NULL_CHECK(env, j_col, "column is null", 0);
   JNI_NULL_CHECK(env, j_replace_col, "replacement column is null", 0);
@@ -206,7 +196,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_replaceNullsColumn(JNIEnv
   {
     cudf::jni::auto_set_device(env);
     auto const stream = cudf::jni::get_stream(j_stream);
-    auto const mr     = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr     = cudf::jni::get_memory_resources(env, j_mr);
     auto col          = reinterpret_cast<cudf::column_view*>(j_col);
     auto replacements = reinterpret_cast<cudf::column_view*>(j_replace_col);
     return release_as_jlong(cudf::replace_nulls(*col, *replacements, stream, mr));
@@ -214,20 +204,15 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_replaceNullsColumn(JNIEnv
   JNI_CATCH(env, 0);
 }
 
-JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_replaceNullsPolicy(JNIEnv* env,
-                                                                          jclass,
-                                                                          jlong j_col,
-                                                                          jboolean is_preceding,
-                                                                          jlong j_stream,
-                                                                          jlong j_output_mr,
-                                                                          jlong j_temp_mr)
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_replaceNullsPolicy(
+  JNIEnv* env, jclass, jlong j_col, jboolean is_preceding, jlong j_stream, jobject j_mr)
 {
   JNI_NULL_CHECK(env, j_col, "column is null", 0);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
     auto const stream     = cudf::jni::get_stream(j_stream);
-    auto const mr         = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr         = cudf::jni::get_memory_resources(env, j_mr);
     cudf::column_view col = *reinterpret_cast<cudf::column_view*>(j_col);
     return release_as_jlong(cudf::replace_nulls(
       col,
@@ -263,8 +248,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseVV(JNIEnv* env,
                                                                 jlong j_true_vec,
                                                                 jlong j_false_vec,
                                                                 jlong j_stream,
-                                                                jlong j_output_mr,
-                                                                jlong j_temp_mr)
+                                                                jobject j_mr)
 {
   JNI_NULL_CHECK(env, j_pred_vec, "predicate column is null", 0);
   JNI_NULL_CHECK(env, j_true_vec, "true column is null", 0);
@@ -273,7 +257,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseVV(JNIEnv* env,
   {
     cudf::jni::auto_set_device(env);
     auto const stream = cudf::jni::get_stream(j_stream);
-    auto const mr     = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr     = cudf::jni::get_memory_resources(env, j_mr);
     auto pred_vec     = reinterpret_cast<cudf::column_view*>(j_pred_vec);
     auto true_vec     = reinterpret_cast<cudf::column_view*>(j_true_vec);
     auto false_vec    = reinterpret_cast<cudf::column_view*>(j_false_vec);
@@ -288,8 +272,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseVS(JNIEnv* env,
                                                                 jlong j_true_vec,
                                                                 jlong j_false_scalar,
                                                                 jlong j_stream,
-                                                                jlong j_output_mr,
-                                                                jlong j_temp_mr)
+                                                                jobject j_mr)
 {
   JNI_NULL_CHECK(env, j_pred_vec, "predicate column is null", 0);
   JNI_NULL_CHECK(env, j_true_vec, "true column is null", 0);
@@ -298,7 +281,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseVS(JNIEnv* env,
   {
     cudf::jni::auto_set_device(env);
     auto const stream = cudf::jni::get_stream(j_stream);
-    auto const mr     = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr     = cudf::jni::get_memory_resources(env, j_mr);
     auto pred_vec     = reinterpret_cast<cudf::column_view*>(j_pred_vec);
     auto true_vec     = reinterpret_cast<cudf::column_view*>(j_true_vec);
     auto false_scalar = reinterpret_cast<cudf::scalar*>(j_false_scalar);
@@ -313,8 +296,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseSV(JNIEnv* env,
                                                                 jlong j_true_scalar,
                                                                 jlong j_false_vec,
                                                                 jlong j_stream,
-                                                                jlong j_output_mr,
-                                                                jlong j_temp_mr)
+                                                                jobject j_mr)
 {
   JNI_NULL_CHECK(env, j_pred_vec, "predicate column is null", 0);
   JNI_NULL_CHECK(env, j_true_scalar, "true scalar is null", 0);
@@ -323,7 +305,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseSV(JNIEnv* env,
   {
     cudf::jni::auto_set_device(env);
     auto const stream = cudf::jni::get_stream(j_stream);
-    auto const mr     = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr     = cudf::jni::get_memory_resources(env, j_mr);
     auto pred_vec     = reinterpret_cast<cudf::column_view*>(j_pred_vec);
     auto true_scalar  = reinterpret_cast<cudf::scalar*>(j_true_scalar);
     auto false_vec    = reinterpret_cast<cudf::column_view*>(j_false_vec);
@@ -338,8 +320,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseSS(JNIEnv* env,
                                                                 jlong j_true_scalar,
                                                                 jlong j_false_scalar,
                                                                 jlong j_stream,
-                                                                jlong j_output_mr,
-                                                                jlong j_temp_mr)
+                                                                jobject j_mr)
 {
   JNI_NULL_CHECK(env, j_pred_vec, "predicate column is null", 0);
   JNI_NULL_CHECK(env, j_true_scalar, "true scalar is null", 0);
@@ -348,7 +329,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_ifElseSS(JNIEnv* env,
   {
     cudf::jni::auto_set_device(env);
     auto const stream = cudf::jni::get_stream(j_stream);
-    auto const mr     = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr     = cudf::jni::get_memory_resources(env, j_mr);
     auto pred_vec     = reinterpret_cast<cudf::column_view*>(j_pred_vec);
     auto true_scalar  = reinterpret_cast<cudf::scalar*>(j_true_scalar);
     auto false_scalar = reinterpret_cast<cudf::scalar*>(j_false_scalar);
@@ -1132,14 +1113,14 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_findAndReplaceAll(
 }
 
 JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_isNullNative(
-  JNIEnv* env, jclass, jlong handle, jlong j_stream, jlong j_output_mr, jlong j_temp_mr)
+  JNIEnv* env, jclass, jlong handle, jlong j_stream, jobject j_mr)
 {
   JNI_NULL_CHECK(env, handle, "input column is null", 0);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
     auto const stream              = cudf::jni::get_stream(j_stream);
-    auto const mr                  = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr                  = cudf::jni::get_memory_resources(env, j_mr);
     cudf::column_view const* input = reinterpret_cast<cudf::column_view*>(handle);
     return release_as_jlong(cudf::is_null(*input, stream, mr));
   }
@@ -1147,14 +1128,14 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_isNullNative(
 }
 
 JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_isNotNullNative(
-  JNIEnv* env, jclass, jlong handle, jlong j_stream, jlong j_output_mr, jlong j_temp_mr)
+  JNIEnv* env, jclass, jlong handle, jlong j_stream, jobject j_mr)
 {
   JNI_NULL_CHECK(env, handle, "input column is null", 0);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
     auto const stream              = cudf::jni::get_stream(j_stream);
-    auto const mr                  = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr                  = cudf::jni::get_memory_resources(env, j_mr);
     cudf::column_view const* input = reinterpret_cast<cudf::column_view*>(handle);
     return release_as_jlong(cudf::is_valid(*input, stream, mr));
   }
@@ -1162,14 +1143,14 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_isNotNullNative(
 }
 
 JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_isNanNative(
-  JNIEnv* env, jclass, jlong handle, jlong j_stream, jlong j_output_mr, jlong j_temp_mr)
+  JNIEnv* env, jclass, jlong handle, jlong j_stream, jobject j_mr)
 {
   JNI_NULL_CHECK(env, handle, "input column is null", 0);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
     auto const stream              = cudf::jni::get_stream(j_stream);
-    auto const mr                  = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr                  = cudf::jni::get_memory_resources(env, j_mr);
     cudf::column_view const* input = reinterpret_cast<cudf::column_view*>(handle);
     return release_as_jlong(cudf::is_nan(*input, stream, mr));
   }
@@ -1177,34 +1158,29 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_isNanNative(
 }
 
 JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_isNotNanNative(
-  JNIEnv* env, jclass, jlong handle, jlong j_stream, jlong j_output_mr, jlong j_temp_mr)
+  JNIEnv* env, jclass, jlong handle, jlong j_stream, jobject j_mr)
 {
   JNI_NULL_CHECK(env, handle, "input column is null", 0);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
     auto const stream              = cudf::jni::get_stream(j_stream);
-    auto const mr                  = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr                  = cudf::jni::get_memory_resources(env, j_mr);
     cudf::column_view const* input = reinterpret_cast<cudf::column_view*>(handle);
     return release_as_jlong(cudf::is_not_nan(*input, stream, mr));
   }
   JNI_CATCH(env, 0);
 }
 
-JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_unaryOperation(JNIEnv* env,
-                                                                      jclass,
-                                                                      jlong input_ptr,
-                                                                      jint int_op,
-                                                                      jlong j_stream,
-                                                                      jlong j_output_mr,
-                                                                      jlong j_temp_mr)
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_unaryOperation(
+  JNIEnv* env, jclass, jlong input_ptr, jint int_op, jlong j_stream, jobject j_mr)
 {
   JNI_NULL_CHECK(env, input_ptr, "input is null", 0);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
     auto const stream        = cudf::jni::get_stream(j_stream);
-    auto const mr            = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr            = cudf::jni::get_memory_resources(env, j_mr);
     cudf::column_view* input = reinterpret_cast<cudf::column_view*>(input_ptr);
     cudf::unary_operator op  = static_cast<cudf::unary_operator>(int_op);
     return release_as_jlong(cudf::unary_operation(*input, op, stream, mr));
@@ -1393,21 +1369,15 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_dateTimeRound(JNIEnv* env
   JNI_CATCH(env, 0);
 }
 
-JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_castTo(JNIEnv* env,
-                                                              jclass,
-                                                              jlong handle,
-                                                              jint type,
-                                                              jint scale,
-                                                              jlong j_stream,
-                                                              jlong j_output_mr,
-                                                              jlong j_temp_mr)
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_castTo(
+  JNIEnv* env, jclass, jlong handle, jint type, jint scale, jlong j_stream, jobject j_mr)
 {
   JNI_NULL_CHECK(env, handle, "native handle is null", 0);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
     auto const stream           = cudf::jni::get_stream(j_stream);
-    auto const mr               = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr               = cudf::jni::get_memory_resources(env, j_mr);
     cudf::column_view* column   = reinterpret_cast<cudf::column_view*>(handle);
     cudf::data_type n_data_type = cudf::jni::make_data_type(type, scale);
     if (n_data_type == column->type()) {
@@ -1847,8 +1817,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_binaryOpVV(JNIEnv* env,
                                                                   jint out_dtype,
                                                                   jint scale,
                                                                   jlong j_stream,
-                                                                  jlong j_output_mr,
-                                                                  jlong j_temp_mr)
+                                                                  jobject j_mr)
 {
   JNI_NULL_CHECK(env, lhs_view, "lhs is null", 0);
   JNI_NULL_CHECK(env, rhs_view, "rhs is null", 0);
@@ -1856,7 +1825,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_binaryOpVV(JNIEnv* env,
   {
     cudf::jni::auto_set_device(env);
     auto const stream           = cudf::jni::get_stream(j_stream);
-    auto const mr               = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr               = cudf::jni::get_memory_resources(env, j_mr);
     auto lhs                    = reinterpret_cast<cudf::column_view*>(lhs_view);
     auto rhs                    = reinterpret_cast<cudf::column_view*>(rhs_view);
     cudf::data_type n_data_type = cudf::jni::make_data_type(out_dtype, scale);
@@ -1904,8 +1873,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_binaryOpVS(JNIEnv* env,
                                                                   jint out_dtype,
                                                                   jint scale,
                                                                   jlong j_stream,
-                                                                  jlong j_output_mr,
-                                                                  jlong j_temp_mr)
+                                                                  jobject j_mr)
 {
   JNI_NULL_CHECK(env, lhs_view, "lhs is null", 0);
   JNI_NULL_CHECK(env, rhs_ptr, "rhs is null", 0);
@@ -1913,7 +1881,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_binaryOpVS(JNIEnv* env,
   {
     cudf::jni::auto_set_device(env);
     auto const stream           = cudf::jni::get_stream(j_stream);
-    auto const mr               = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr               = cudf::jni::get_memory_resources(env, j_mr);
     auto lhs                    = reinterpret_cast<cudf::column_view*>(lhs_view);
     cudf::scalar* rhs           = reinterpret_cast<cudf::scalar*>(rhs_ptr);
     cudf::data_type n_data_type = cudf::jni::make_data_type(out_dtype, scale);
@@ -3121,14 +3089,14 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_applyRetentionMask(
 }
 
 JNIEXPORT jboolean JNICALL Java_ai_rapids_cudf_ColumnView_hasNonEmptyNulls(
-  JNIEnv* env, jclass, jlong column_view_handle, jlong j_stream, jlong j_temp_mr)
+  JNIEnv* env, jclass, jlong column_view_handle, jlong j_stream, jobject j_mr)
 {
   JNI_NULL_CHECK(env, column_view_handle, "column_view handle is null", 0);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
     auto const* cv = reinterpret_cast<cudf::column_view const*>(column_view_handle);
-    auto const mr  = cudf::jni::get_memory_resources(j_temp_mr, j_temp_mr);
+    auto const mr  = cudf::jni::get_temporary_memory_resources(env, j_mr);
     return cudf::has_nonempty_nulls(*cv, cudf::jni::get_stream(j_stream), mr);
   }
   JNI_CATCH(env, 0);

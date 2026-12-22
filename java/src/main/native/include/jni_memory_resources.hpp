@@ -5,17 +5,24 @@
 
 #pragma once
 
-#include "jni_cccl_any_resource.hpp"
-
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <jni.h>
 
 namespace cudf::jni {
+
+/**
+ * @brief Cache class, field, and method IDs for `ai.rapids.cudf.MemoryResources`.
+ */
+bool cache_memory_resources_jni(JNIEnv* env);
+
+/**
+ * @brief Release cached global references for `ai.rapids.cudf.MemoryResources`.
+ */
+void release_memory_resources_jni(JNIEnv* env);
 
 /**
  * @brief Convert the handle returned by `Cuda.Stream.getStream()` to a stream.
@@ -26,18 +33,17 @@ inline cuda::stream_ref get_stream(jlong stream_handle)
 }
 
 /**
- * @brief Build the memory resources described by a Java `MemoryResources`.
+ * @brief Build the memory resources described by a Java `MemoryResources` object.
  *
- * Each handle is an `RmmDeviceMemoryResource` handle, or 0 for the current device resource.
+ * A null field resolves to the current device resource; a closed resource throws
+ * `IllegalStateException`.
  */
-inline cudf::memory_resources get_memory_resources(jlong output_handle, jlong temporary_handle)
-{
-  auto const resource_or_current = [](jlong handle) -> cuda::mr::device_resource_ref {
-    if (handle == 0) { return cudf::get_current_device_resource_ref(); }
-    return get_resource(handle);
-  };
-  return cudf::memory_resources{resource_or_current(output_handle),
-                                resource_or_current(temporary_handle)};
-}
+cudf::memory_resources get_memory_resources(JNIEnv* env, jobject j_mr);
+
+/**
+ * @brief Build a temporary-only `cudf::memory_resources` using the temporary slot of a Java
+ * `MemoryResources` object for both output and temporary allocations.
+ */
+cudf::memory_resources get_temporary_memory_resources(JNIEnv* env, jobject j_mr);
 
 }  // namespace cudf::jni

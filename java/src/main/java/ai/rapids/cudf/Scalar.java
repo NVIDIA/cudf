@@ -698,11 +698,11 @@ public final class Scalar implements AutoCloseable, BinaryOperable {
       Cuda.Stream stream, MemoryResources mr) {
     return binaryOpSV(lhs.getScalarHandle(), rhs.getNativeView(),
         op.nativeId, outputType.typeId.getNativeId(), outputType.getScale(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle());
+        stream.getStream(), mr);
   }
 
   private static native long binaryOpSV(long lhs, long rhs, int op, int dtype, int scale,
-      long stream, long outputMr, long temporaryMr);
+      long stream, MemoryResources mr);
 
   @Override
   public boolean equals(Object o) {

@@ -55,23 +55,4 @@ public final class MemoryResources {
   public RmmDeviceMemoryResource getTemporary() {
     return temporary;
   }
-
-  long getOutputHandle() {
-    return getHandle(output);
-  }
-
-  long getTemporaryHandle() {
-    return getHandle(temporary);
-  }
-
-  private static long getHandle(RmmDeviceMemoryResource resource) {
-    if (resource == null) {
-      return 0;
-    }
-    long handle = resource.getHandle();
-    if (handle == 0) {
-      throw new IllegalStateException("memory resource " + resource + " is closed");
-    }
-    return handle;
-  }
 }

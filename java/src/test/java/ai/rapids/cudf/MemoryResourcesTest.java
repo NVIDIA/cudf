@@ -91,24 +91,40 @@ public class MemoryResourcesTest extends CudfTestBase {
   void testDefaults() {
     assertNull(MemoryResources.CURRENT.getOutput());
     assertNull(MemoryResources.CURRENT.getTemporary());
-    assertEquals(0, MemoryResources.CURRENT.getOutputHandle());
-    assertEquals(0, MemoryResources.CURRENT.getTemporaryHandle());
     MemoryResources outputOnly = new MemoryResources(output);
     assertSame(output, outputOnly.getOutput());
     assertNull(outputOnly.getTemporary());
-    assertEquals(output.getHandle(), outputOnly.getOutputHandle());
-    assertEquals(0, outputOnly.getTemporaryHandle());
     assertSame(temporary, mr.getTemporary());
-    assertEquals(temporary.getHandle(), mr.getTemporaryHandle());
+  }
+
+  @Test
+  void testNullMemoryResources() {
+    try (ColumnVector cv = ColumnVector.fromInts(1, 2, 3);
+         ColumnVector strings = ColumnVector.fromStrings("a", null, "b")) {
+      assertThrows(NullPointerException.class, () -> cv.isNull(stream, null));
+      assertThrows(NullPointerException.class, () -> strings.hasNonEmptyNulls(stream, null));
+    }
   }
 
   @Test
   void testClosedResource() {
     RmmCudaMemoryResource closed = new RmmCudaMemoryResource();
     closed.close();
-    MemoryResources closedMr = new MemoryResources(closed);
-    try (ColumnVector cv = ColumnVector.fromInts(1, 2, 3)) {
-      assertThrows(IllegalStateException.class, () -> cv.isNull(stream, closedMr));
+    MemoryResources closedOutput = new MemoryResources(closed);
+    MemoryResources closedTemp = new MemoryResources(output, closed);
+    try (ColumnVector cv = ColumnVector.fromInts(1, 2, 3);
+         ColumnVector strings = ColumnVector.fromStrings("a", null, "b")) {
+      assertThrows(IllegalStateException.class, () -> cv.isNull(stream, closedOutput));
+      assertThrows(IllegalStateException.class, () -> cv.isNull(stream, closedTemp));
+      assertThrows(IllegalStateException.class, () -> strings.hasNonEmptyNulls(stream, closedTemp));
+    }
+  }
+
+  @Test
+  void testSameOutputAndTemporary() {
+    MemoryResources sameMr = new MemoryResources(output, output);
+    try (ColumnVector cv = ColumnVector.fromBoxedInts(1, null, 3)) {
+      checkColumn(cv::isNull, () -> cv.isNull(stream, sameMr));
     }
   }
 

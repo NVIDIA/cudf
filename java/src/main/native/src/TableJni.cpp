@@ -1257,8 +1257,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Table_sortOrder(JNIEnv* env,
                                                             jbooleanArray j_is_descending,
                                                             jbooleanArray j_are_nulls_smallest,
                                                             jlong j_stream,
-                                                            jlong j_output_mr,
-                                                            jlong j_temp_mr)
+                                                            jobject j_mr)
 {
   // input validations & verifications
   JNI_NULL_CHECK(env, j_input_table, "input table is null", 0);
@@ -1270,7 +1269,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Table_sortOrder(JNIEnv* env,
   {
     cudf::jni::auto_set_device(env);
     auto const stream = cudf::jni::get_stream(j_stream);
-    auto const mr     = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr     = cudf::jni::get_memory_resources(env, j_mr);
     cudf::jni::native_jpointerArray<cudf::column_view> n_sort_keys_columns(env,
                                                                            j_sort_keys_columns);
     jsize num_columns = n_sort_keys_columns.size();
@@ -1318,8 +1317,7 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_orderBy(JNIEnv* env,
                                                                jbooleanArray j_is_descending,
                                                                jbooleanArray j_are_nulls_smallest,
                                                                jlong j_stream,
-                                                               jlong j_output_mr,
-                                                               jlong j_temp_mr)
+                                                               jobject j_mr)
 {
   // input validations & verifications
   JNI_NULL_CHECK(env, j_input_table, "input table is null", NULL);
@@ -1331,7 +1329,7 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_orderBy(JNIEnv* env,
   {
     cudf::jni::auto_set_device(env);
     auto const stream = cudf::jni::get_stream(j_stream);
-    auto const mr     = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr     = cudf::jni::get_memory_resources(env, j_mr);
     cudf::jni::native_jpointerArray<cudf::column_view> n_sort_keys_columns(env,
                                                                            j_sort_keys_columns);
     jsize num_columns = n_sort_keys_columns.size();
@@ -4050,14 +4048,14 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Table_interleaveColumns(JNIEnv* env,
 }
 
 JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_concatenate(
-  JNIEnv* env, jclass, jlongArray table_handles, jlong j_stream, jlong j_output_mr, jlong j_temp_mr)
+  JNIEnv* env, jclass, jlongArray table_handles, jlong j_stream, jobject j_mr)
 {
   JNI_NULL_CHECK(env, table_handles, "input tables are null", NULL);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
     auto const stream = cudf::jni::get_stream(j_stream);
-    auto const mr     = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr     = cudf::jni::get_memory_resources(env, j_mr);
     cudf::jni::native_jpointerArray<cudf::table_view> tables(env, table_handles);
     std::vector<cudf::table_view> const to_concat = tables.get_dereferenced();
     return convert_table_with_row_count_for_return(env, cudf::concatenate(to_concat, stream, mr));
@@ -4423,13 +4421,8 @@ Java_ai_rapids_cudf_Table_groupByReplaceNulls(JNIEnv* env,
   JNI_CATCH(env, NULL);
 }
 
-JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_filter(JNIEnv* env,
-                                                              jclass,
-                                                              jlong input_jtable,
-                                                              jlong mask_jcol,
-                                                              jlong j_stream,
-                                                              jlong j_output_mr,
-                                                              jlong j_temp_mr)
+JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_filter(
+  JNIEnv* env, jclass, jlong input_jtable, jlong mask_jcol, jlong j_stream, jobject j_mr)
 {
   JNI_NULL_CHECK(env, input_jtable, "input table is null", 0);
   JNI_NULL_CHECK(env, mask_jcol, "mask column is null", 0);
@@ -4437,7 +4430,7 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_filter(JNIEnv* env,
   {
     cudf::jni::auto_set_device(env);
     auto const stream = cudf::jni::get_stream(j_stream);
-    auto const mr     = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr     = cudf::jni::get_memory_resources(env, j_mr);
     auto const input  = reinterpret_cast<cudf::table_view const*>(input_jtable);
     auto const mask   = reinterpret_cast<cudf::column_view const*>(mask_jcol);
     return convert_table_with_row_count_for_return(
@@ -4510,8 +4503,7 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_gather(JNIEnv* env,
                                                               jlong j_map,
                                                               jboolean check_bounds,
                                                               jlong j_stream,
-                                                              jlong j_output_mr,
-                                                              jlong j_temp_mr)
+                                                              jobject j_mr)
 {
   JNI_NULL_CHECK(env, j_input, "input table is null", 0);
   JNI_NULL_CHECK(env, j_map, "map column is null", 0);
@@ -4519,7 +4511,7 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_gather(JNIEnv* env,
   {
     cudf::jni::auto_set_device(env);
     auto const stream = cudf::jni::get_stream(j_stream);
-    auto const mr     = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr     = cudf::jni::get_memory_resources(env, j_mr);
     auto const input  = reinterpret_cast<cudf::table_view const*>(j_input);
     auto const map    = reinterpret_cast<cudf::column_view const*>(j_map);
     auto bounds_policy =
@@ -4530,14 +4522,8 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_gather(JNIEnv* env,
   JNI_CATCH(env, 0);
 }
 
-JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_scatterTable(JNIEnv* env,
-                                                                    jclass,
-                                                                    jlong j_input,
-                                                                    jlong j_map,
-                                                                    jlong j_target,
-                                                                    jlong j_stream,
-                                                                    jlong j_output_mr,
-                                                                    jlong j_temp_mr)
+JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_scatterTable(
+  JNIEnv* env, jclass, jlong j_input, jlong j_map, jlong j_target, jlong j_stream, jobject j_mr)
 {
   JNI_NULL_CHECK(env, j_input, "input table is null", 0);
   JNI_NULL_CHECK(env, j_map, "map column is null", 0);
@@ -4546,7 +4532,7 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_scatterTable(JNIEnv* env,
   {
     cudf::jni::auto_set_device(env);
     auto const stream = cudf::jni::get_stream(j_stream);
-    auto const mr     = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr     = cudf::jni::get_memory_resources(env, j_mr);
     auto const input  = reinterpret_cast<cudf::table_view const*>(j_input);
     auto const map    = reinterpret_cast<cudf::column_view const*>(j_map);
     auto const target = reinterpret_cast<cudf::table_view const*>(j_target);
@@ -4562,8 +4548,7 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_scatterScalars(JNIEnv* en
                                                                       jlong j_map,
                                                                       jlong j_target,
                                                                       jlong j_stream,
-                                                                      jlong j_output_mr,
-                                                                      jlong j_temp_mr)
+                                                                      jobject j_mr)
 {
   JNI_NULL_CHECK(env, j_input, "input scalars array is null", 0);
   JNI_NULL_CHECK(env, j_map, "map column is null", 0);
@@ -4572,7 +4557,7 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_scatterScalars(JNIEnv* en
   {
     cudf::jni::auto_set_device(env);
     auto const stream        = cudf::jni::get_stream(j_stream);
-    auto const mr            = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr            = cudf::jni::get_memory_resources(env, j_mr);
     auto const scalars_array = cudf::jni::native_jpointerArray<cudf::scalar>(env, j_input);
     std::vector<std::reference_wrapper<cudf::scalar const>> input;
     std::transform(

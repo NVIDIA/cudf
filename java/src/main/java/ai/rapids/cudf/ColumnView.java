@@ -458,7 +458,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    */
   public final ColumnVector isNotNull(Cuda.Stream stream, MemoryResources mr) {
     return new ColumnVector(isNotNullNative(getNativeView(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
@@ -481,7 +481,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    */
   public final ColumnVector isNull(Cuda.Stream stream, MemoryResources mr) {
     return new ColumnVector(isNullNative(getNativeView(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
@@ -580,7 +580,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    */
   public final ColumnVector isNan(Cuda.Stream stream, MemoryResources mr) {
     return new ColumnVector(isNanNative(getNativeView(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
@@ -601,7 +601,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    */
   public final ColumnVector isNotNan(Cuda.Stream stream, MemoryResources mr) {
     return new ColumnVector(isNotNanNative(getNativeView(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+        stream.getStream(), mr), stream, mr);
   }
 
   /////////////////////////////////////////////////////////////////////////////
@@ -655,7 +655,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    */
   public final ColumnVector replaceNulls(Scalar scalar, Cuda.Stream stream, MemoryResources mr) {
     return new ColumnVector(replaceNullsScalar(getNativeView(), scalar.getScalarHandle(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
@@ -683,7 +683,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   public final ColumnVector replaceNulls(ColumnView replacements,
       Cuda.Stream stream, MemoryResources mr) {
     return new ColumnVector(replaceNullsColumn(getNativeView(), replacements.getNativeView(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+        stream.getStream(), mr), stream, mr);
   }
 
   public final ColumnVector replaceNulls(ReplacePolicy policy) {
@@ -693,7 +693,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   public final ColumnVector replaceNulls(ReplacePolicy policy,
       Cuda.Stream stream, MemoryResources mr) {
     return new ColumnVector(replaceNullsPolicy(getNativeView(), policy.isPreceding,
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
@@ -730,7 +730,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       throw new IllegalArgumentException("Cannot select with a predicate vector of type " + type);
     }
     long result = ifElseVV(getNativeView(), trueValues.getNativeView(), falseValues.getNativeView(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle());
+        stream.getStream(), mr);
     return new ColumnVector(result, stream, mr);
   }
 
@@ -770,7 +770,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       throw new IllegalArgumentException("Cannot select with a predicate vector of type " + type);
     }
     long result = ifElseVS(getNativeView(), trueValues.getNativeView(), falseValue.getScalarHandle(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle());
+        stream.getStream(), mr);
     return new ColumnVector(result, stream, mr);
   }
 
@@ -810,7 +810,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       throw new IllegalArgumentException("Cannot select with a predicate vector of type " + type);
     }
     long result = ifElseSV(getNativeView(), trueValue.getScalarHandle(), falseValues.getNativeView(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle());
+        stream.getStream(), mr);
     return new ColumnVector(result, stream, mr);
   }
 
@@ -846,7 +846,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       throw new IllegalArgumentException("Cannot select with a predicate vector of type " + type);
     }
     long result = ifElseSS(getNativeView(), trueValue.getScalarHandle(), falseValue.getScalarHandle(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle());
+        stream.getStream(), mr);
     return new ColumnVector(result, stream, mr);
   }
 
@@ -1439,7 +1439,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    */
   public final ColumnVector unaryOp(UnaryOp op, Cuda.Stream stream, MemoryResources mr) {
     return new ColumnVector(unaryOperation(getNativeView(), op.nativeId,
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
@@ -1899,14 +1899,14 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       Cuda.Stream stream, MemoryResources mr) {
     return binaryOpVV(lhs.getNativeView(), rhs.getNativeView(),
         op.nativeId, outputType.typeId.getNativeId(), outputType.getScale(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle());
+        stream.getStream(), mr);
   }
 
   static long binaryOp(ColumnView lhs, Scalar rhs, BinaryOp op, DType outputType,
       Cuda.Stream stream, MemoryResources mr) {
     return binaryOpVS(lhs.getNativeView(), rhs.getScalarHandle(),
         op.nativeId, outputType.typeId.getNativeId(), outputType.getScale(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle());
+        stream.getStream(), mr);
   }
 
   /////////////////////////////////////////////////////////////////////////////
@@ -2920,7 +2920,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    */
   public ColumnVector castTo(DType type, Cuda.Stream stream, MemoryResources mr) {
     return new ColumnVector(castTo(getNativeView(), type.typeId.getNativeId(), type.getScale(),
-        stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+        stream.getStream(), mr), stream, mr);
   }
 
   /**
@@ -5597,10 +5597,10 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   private static native long pad(long nativeHandle, int width, int side, String fillChar);
 
   private static native long binaryOpVS(long lhs, long rhs, int op, int dtype, int scale,
-      long stream, long outputMr, long temporaryMr);
+      long stream, MemoryResources mr);
 
   private static native long binaryOpVV(long lhs, long rhs, int op, int dtype, int scale,
-      long stream, long outputMr, long temporaryMr);
+      long stream, MemoryResources mr);
 
   private static native long countElements(long viewHandle);
 
@@ -5674,7 +5674,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   private static native long getElement(long nativeView, int index);
 
   private static native long castTo(long nativeHandle, int type, int scale,
-      long stream, long outputMr, long temporaryMr);
+      long stream, MemoryResources mr);
 
   private static native long bitCastTo(long nativeHandle, int type, int scale);
 
@@ -5734,25 +5734,25 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   private static native long charLengths(long viewHandle) throws CudfException;
 
   private static native long replaceNullsScalar(long viewHandle, long scalarHandle,
-      long stream, long outputMr, long temporaryMr) throws CudfException;
+      long stream, MemoryResources mr) throws CudfException;
 
   private static native long replaceNullsColumn(long viewHandle, long replaceViewHandle,
-      long stream, long outputMr, long temporaryMr) throws CudfException;
+      long stream, MemoryResources mr) throws CudfException;
 
   private static native long replaceNullsPolicy(long nativeView, boolean isPreceding,
-      long stream, long outputMr, long temporaryMr) throws CudfException;
+      long stream, MemoryResources mr) throws CudfException;
 
   private static native long ifElseVV(long predVec, long trueVec, long falseVec,
-      long stream, long outputMr, long temporaryMr) throws CudfException;
+      long stream, MemoryResources mr) throws CudfException;
 
   private static native long ifElseVS(long predVec, long trueVec, long falseScalar,
-      long stream, long outputMr, long temporaryMr) throws CudfException;
+      long stream, MemoryResources mr) throws CudfException;
 
   private static native long ifElseSV(long predVec, long trueScalar, long falseVec,
-      long stream, long outputMr, long temporaryMr) throws CudfException;
+      long stream, MemoryResources mr) throws CudfException;
 
   private static native long ifElseSS(long predVec, long trueScalar, long falseScalar,
-      long stream, long outputMr, long temporaryMr) throws CudfException;
+      long stream, MemoryResources mr) throws CudfException;
 
   private static native long reduce(long viewHandle, long aggregation, int dtype, int scale) throws CudfException;
 
@@ -5763,10 +5763,10 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       boolean isNullifyOutBounds) throws CudfException;
 
   private static native long isNullNative(long viewHandle,
-      long stream, long outputMr, long temporaryMr);
+      long stream, MemoryResources mr);
 
   private static native long isNanNative(long viewHandle,
-      long stream, long outputMr, long temporaryMr);
+      long stream, MemoryResources mr);
 
   private static native long isFloat(long viewHandle);
 
@@ -5775,13 +5775,13 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   private static native long isIntegerWithType(long viewHandle, int typeId, int typeScale);
 
   private static native long isNotNanNative(long viewHandle,
-      long stream, long outputMr, long temporaryMr);
+      long stream, MemoryResources mr);
 
   private static native long isNotNullNative(long viewHandle,
-      long stream, long outputMr, long temporaryMr);
+      long stream, MemoryResources mr);
 
   private static native long unaryOperation(long viewHandle, int op,
-      long stream, long outputMr, long temporaryMr);
+      long stream, MemoryResources mr);
 
   private static native long extractDateTimeComponent(long viewHandle, int component);
 
@@ -5897,7 +5897,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   static native long applyRetentionMask(long arrayColumnView, long retentionMaskHandle)
       throws CudfException;
 
-  static native boolean hasNonEmptyNulls(long handle, long stream, long temporaryMr)
+  static native boolean hasNonEmptyNulls(long handle, long stream, MemoryResources mr)
       throws CudfException;
 
   static native long purgeNonEmptyNulls(long handle) throws CudfException;
@@ -6485,7 +6485,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @return Whether the column or its descendants have non-empty null rows
    */
   public boolean hasNonEmptyNulls(Cuda.Stream stream, MemoryResources mr) {
-    return hasNonEmptyNulls(viewHandle, stream.getStream(), mr.getTemporaryHandle());
+    return hasNonEmptyNulls(viewHandle, stream.getStream(), mr);
   }
 
   /**

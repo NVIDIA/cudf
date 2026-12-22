@@ -637,11 +637,10 @@ public final class Table implements AutoCloseable {
       boolean ignoreNullKeys) throws CudfException;
 
   private static native long sortOrder(long inputTable, long[] sortKeys, boolean[] isDescending,
-      boolean[] areNullsSmallest, long stream, long outputMr, long temporaryMr) throws CudfException;
+      boolean[] areNullsSmallest, long stream, MemoryResources mr) throws CudfException;
 
   private static native long[] orderBy(long inputTable, long[] sortKeys, boolean[] isDescending,
-                                       boolean[] areNullsSmallest, long stream, long outputMr,
-                                       long temporaryMr) throws CudfException;
+                                       boolean[] areNullsSmallest, long stream, MemoryResources mr) throws CudfException;
 
   private static native long[] merge(long[] tableHandles, int[] sortKeyIndexes,
                                      boolean[] isDescending, boolean[] areNullsSmallest) throws CudfException;
@@ -796,26 +795,26 @@ public final class Table implements AutoCloseable {
   private static native long[] crossJoin(long leftTable, long rightTable) throws CudfException;
 
   private static native long[] concatenate(long[] cudfTablePointers,
-      long stream, long outputMr, long temporaryMr) throws CudfException;
+      long stream, MemoryResources mr) throws CudfException;
 
   private static native long interleaveColumns(long input);
 
   private static native long[] filter(long input, long mask,
-      long stream, long outputMr, long temporaryMr);
+      long stream, MemoryResources mr);
 
   private static native long[] dropDuplicates(long nativeHandle, int[] keyColumns,
                                               int keepValue, boolean nullsEqual) throws CudfException;
 
   private static native long[] gather(long tableHandle, long gatherView, boolean checkBounds,
-      long stream, long outputMr, long temporaryMr);
+      long stream, MemoryResources mr);
 
   private static native long[] scatterTable(long srcTableHandle, long scatterView,
                                             long targetTableHandle,
-                                                  long stream, long outputMr, long temporaryMr)
+                                                  long stream, MemoryResources mr)
                                             throws CudfException;
   private static native long[] scatterScalars(long[] srcScalarHandles, long scatterView,
                                              long targetTableHandle,
-                                                   long stream, long outputMr, long temporaryMr)
+                                                   long stream, MemoryResources mr)
                                              throws CudfException;
 
   private static native long[] repeatStaticCount(long tableHandle, int count);
@@ -2152,7 +2151,7 @@ public final class Table implements AutoCloseable {
     }
     try {
       return fromRowCountAndColumns(concatenate(tableHandles,
-          stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+          stream.getStream(), mr), stream, mr);
     } finally {
       reachabilityFence(tables);
       reachabilityFence(stream);
@@ -2426,7 +2425,7 @@ public final class Table implements AutoCloseable {
 
     try {
       return new ColumnVector(sortOrder(nativeHandle, sortKeys, isDescending, areNullsSmallest,
-          stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+          stream.getStream(), mr), stream, mr);
     } finally {
       reachabilityFence(this);
       reachabilityFence(stream);
@@ -2473,7 +2472,7 @@ public final class Table implements AutoCloseable {
 
     try {
       return fromRowCountAndColumns(orderBy(nativeHandle, sortKeys, isDescending, areNullsSmallest,
-          stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+          stream.getStream(), mr), stream, mr);
     } finally {
       reachabilityFence(this);
       reachabilityFence(stream);
@@ -2645,7 +2644,7 @@ public final class Table implements AutoCloseable {
     assert getRowCount() == 0 || getRowCount() == mask.getRowCount() : "Mask column has incorrect size";
     try {
       return fromRowCountAndColumns(filter(nativeHandle, mask.getNativeView(),
-          stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+          stream.getStream(), mr), stream, mr);
     } finally {
       reachabilityFence(this);
       reachabilityFence(mask);
@@ -3079,7 +3078,7 @@ public final class Table implements AutoCloseable {
     boolean checkBounds = outOfBoundsPolicy == OutOfBoundsPolicy.NULLIFY;
     try {
       return fromRowCountAndColumns(gather(nativeHandle, gatherMap.getNativeView(), checkBounds,
-          stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+          stream.getStream(), mr), stream, mr);
     } finally {
       reachabilityFence(this);
       reachabilityFence(gatherMap);
@@ -3136,7 +3135,7 @@ public final class Table implements AutoCloseable {
       Cuda.Stream stream, MemoryResources mr) {
     try {
       return fromRowCountAndColumns(scatterTable(nativeHandle, scatterMap.getNativeView(), target.getNativeView(),
-          stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+          stream.getStream(), mr), stream, mr);
     } finally {
       reachabilityFence(this);
       reachabilityFence(scatterMap);
@@ -3202,7 +3201,7 @@ public final class Table implements AutoCloseable {
     try {
       return fromRowCountAndColumns(scatterScalars(srcScalarHandles, scatterMap.getNativeView(),
           target.getNativeView(),
-          stream.getStream(), mr.getOutputHandle(), mr.getTemporaryHandle()), stream, mr);
+          stream.getStream(), mr), stream, mr);
     } finally {
       reachabilityFence(source);
       reachabilityFence(scatterMap);

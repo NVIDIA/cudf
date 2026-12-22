@@ -566,8 +566,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_binaryOpSV(JNIEnv* env,
                                                               jint out_dtype,
                                                               jint scale,
                                                               jlong j_stream,
-                                                              jlong j_output_mr,
-                                                              jlong j_temp_mr)
+                                                              jobject j_mr)
 {
   JNI_NULL_CHECK(env, lhs_ptr, "lhs is null", 0);
   JNI_NULL_CHECK(env, rhs_view, "rhs is null", 0);
@@ -575,7 +574,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Scalar_binaryOpSV(JNIEnv* env,
   {
     cudf::jni::auto_set_device(env);
     auto const stream           = cudf::jni::get_stream(j_stream);
-    auto const mr               = cudf::jni::get_memory_resources(j_output_mr, j_temp_mr);
+    auto const mr               = cudf::jni::get_memory_resources(env, j_mr);
     cudf::scalar* lhs           = reinterpret_cast<cudf::scalar*>(lhs_ptr);
     auto rhs                    = reinterpret_cast<cudf::column_view*>(rhs_view);
     cudf::data_type n_data_type = cudf::jni::make_data_type(out_dtype, scale);

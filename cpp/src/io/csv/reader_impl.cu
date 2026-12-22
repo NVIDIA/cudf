@@ -994,6 +994,9 @@ table_with_metadata read_csv(cudf::io::datasource* source,
                  "Specify names of all columns in the file, or names of all selected columns");
 
     for (auto const index : unique_use_cols_indexes) {
+      CUDF_EXPECTS(index >= 0 and std::cmp_less(index, column_flags.size()),
+                   "Column index out of range",
+                   std::out_of_range);
       column_flags[index] = column_parse::enabled | column_parse::inferred;
       if (are_opts_col_names_used) {
         column_names[index] = reader_opts.get_names()[num_active_columns];
@@ -1019,6 +1022,9 @@ table_with_metadata read_csv(cudf::io::datasource* source,
   if (!reader_opts.get_parse_dates_indexes().empty() ||
       !reader_opts.get_parse_dates_names().empty()) {
     for (auto const index : reader_opts.get_parse_dates_indexes()) {
+      CUDF_EXPECTS(index >= 0 and std::cmp_less(index, column_flags.size()),
+                   "Column index out of range",
+                   std::out_of_range);
       column_flags[index] |= column_parse::as_datetime;
     }
 
@@ -1033,6 +1039,9 @@ table_with_metadata read_csv(cudf::io::datasource* source,
   // User can specify which columns should be parsed as hexadecimal
   if (!reader_opts.get_parse_hex_indexes().empty() || !reader_opts.get_parse_hex_names().empty()) {
     for (auto const index : reader_opts.get_parse_hex_indexes()) {
+      CUDF_EXPECTS(index >= 0 and std::cmp_less(index, column_flags.size()),
+                   "Column index out of range",
+                   std::out_of_range);
       column_flags[index] |= column_parse::as_hexadecimal;
     }
 

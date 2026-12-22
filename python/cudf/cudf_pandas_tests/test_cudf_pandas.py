@@ -31,6 +31,7 @@ from numba import (
 
 from rmm import RMMError
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.errors import MixedTypeError
 from cudf.pandas import LOADED, Profiler
 from cudf.pandas.fast_slow_proxy import (
@@ -2345,3 +2346,16 @@ def test_numpy_random_permutation_string(storage, na_value, box):
             data, dtype=xpd.StringDtype(storage=storage, na_value=na_value)
         ),
     )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 constructor axis isolation"
+)
+def test_shared_constructor_axes_have_independent_names(monkeypatch):
+    labels = xpd.Index(["a", "b"])
+    with monkeypatch.context() as patch:
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = xpd.DataFrame([[1, 2], [3, 4]], index=labels, columns=labels)
+    result.index.name = "rows"
+    assert result.columns.name is None
+    assert labels.name is None

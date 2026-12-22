@@ -264,12 +264,25 @@ def test_serialize_groupby_df():
 def test_serialize_groupby_apply_selection(key, columns):
     gdf = cudf.DataFrame({"key": [0, 0, 1], "x": [1, 2, 3]})
     grouped = gdf.groupby("key")[key]
+    _check_serialized_groupby_selection(grouped, columns)
+
+
+def test_serialize_groupby_tuple_selection():
+    key, value = ("a", "key"), ("b", "x")
+    gdf = cudf.DataFrame({key: [0, 0, 1], value: [1, 2, 3]})
+    columns = [value, key]
+    grouped = gdf.groupby(key, group_keys=False)[columns]
+    _check_serialized_groupby_selection(grouped, columns)
+
+
+def _check_serialized_groupby_selection(grouped, columns):
     header, frames = grouped.device_serialize()
     header = msgpack.loads(msgpack.dumps(header), use_list=False)
     restored = type(grouped).device_deserialize(header, frames)
-    for groupby in (grouped, restored):
-        result = groupby.apply(lambda g: g, include_groups=False)
-        assert list(result.columns) == columns
+    expected = grouped.apply(lambda g: g, include_groups=False)
+    assert list(expected.columns) == columns
+    actual = restored.apply(lambda g: g, include_groups=False)
+    assert_eq(actual, expected)
 
 
 def test_serialize_groupby_external():

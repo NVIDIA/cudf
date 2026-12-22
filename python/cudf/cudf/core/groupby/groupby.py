@@ -1559,6 +1559,13 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         return result
 
+    def _as_indexed(self):
+        if self._as_index:
+            return self
+        gb = copy.copy(self)
+        gb._as_index = True
+        return gb
+
     def _select_numeric_columns(self):
         raise NotImplementedError(
             f"numeric_only is not implemented for {type(self)}"
@@ -1613,47 +1620,33 @@ class GroupBy(Serializable, Reducible, Scannable):
             # returned even when it is null, matching pandas.
             agg_op = _FirstLastAggSpec(op, skipna=False)
 
-        result = self.agg(agg_op)
-        if op in _NULL_PROPAGATING_REDUCTIONS and not skipna:
-            # libcudf reductions always drop nulls. With ``skipna=False`` a
-            # group containing any null in a column yields a null result for
-            # that (group, column), matching pandas. A (group, column) is
-            # all-non-null when its non-null count equals the group size
-            # (``size()`` is used instead of the ``size`` aggregation because
-            # the latter is unsupported for string columns).
+        propagate_nulls = op in _NULL_PROPAGATING_REDUCTIONS and not skipna
+        check_min_count = min_count and min_count > 0
+        if not propagate_nulls and not check_min_count:
+            return self.agg(agg_op)
+
+        # Keep keys in the index until masking is complete. Otherwise a key
+        # named "size" collides with the internal group sizes on reset_index.
+        gb = self._as_indexed()
+        result = gb.agg(agg_op)
+        # Unsorted aggregations can return the same groups in different orders.
+        counts = gb.agg("count")._align_to_index(result.index, how="right")
+        if propagate_nulls:
+            # libcudf drops nulls. A group has no nulls in a column when its
+            # non-null count matches the group size.
             from cudf.core.dataframe import DataFrame
 
-            non_null_counts = self.agg("count")
-            group_sizes = self.size()
-            if isinstance(group_sizes, DataFrame):
-                # With ``as_index=False`` the per-group counts are returned as
-                # the "size" column of a DataFrame; reduce it to a Series so it
-                # aligns with each value column below.
-                group_sizes = group_sizes["size"]
+            group_sizes = gb.size()._align_to_index(result.index, how="right")
             if isinstance(result, DataFrame):
-                # ``as_index=False`` keeps the grouping keys as columns of
-                # ``result``; they must never be nulled out, so mask only the
-                # value columns.
-                nkeys = 0 if self._as_index else len(self.grouping.names)
-                for name in result._column_names[nkeys:]:
+                for name in result._column_names:
                     result[name] = result[name].where(
-                        non_null_counts[name] == group_sizes, None
+                        counts[name] == group_sizes, None
                     )
             else:
-                result = result.where(non_null_counts == group_sizes, None)
-        if min_count and min_count > 0:
-            counts = self.agg("count")
-            if self._as_index:
-                result = result.where(counts >= min_count, None)
-            else:
-                # reset_index prepends the grouping keys and may rename
-                # unnamed levels, so identify the values by position.
-                nkeys = len(self.grouping.names)
-                for name in result._column_names[nkeys:]:
-                    result[name] = result[name].where(
-                        counts[name] >= min_count, None
-                    )
-        return result
+                result = result.where(counts == group_sizes, None)
+        if check_min_count:
+            result = result.where(counts >= min_count, None)
+        return result if self._as_index else result.reset_index()
 
     def _scan(self, op: str, *args, **kwargs):
         """{op_name} for each group."""
@@ -2961,13 +2954,8 @@ class GroupBy(Serializable, Reducible, Scannable):
             raise TypeError(
                 "Aggregation must be a named aggregation or a callable"
             )
-        gb = self
-        if not self._as_index:
-            # as_index has no effect on transform in pandas (GH#49834):
-            # the key-column reset that agg/size apply for as_index=False
-            # must not leak into the broadcast result.
-            gb = copy.copy(self)
-            gb._as_index = True
+        # as_index has no effect on transform in pandas (GH#49834).
+        gb = self._as_indexed()
         if func == "size":
             # size counts group rows rather than aggregating each value
             # column, so pandas broadcasts GroupBy.size() as a single
@@ -3999,7 +3987,7 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
     def __getitem__(self, key):
         selected, column_selection = self.obj._getitem_with_selection(key)
         new = selected.groupby(
-            by=self.grouping._selection_keys,
+            by=self.grouping.keys,
             dropna=self._dropna,
             sort=self._sort,
             group_keys=self._group_keys,
@@ -4557,15 +4545,6 @@ class Grouper:
 
 
 class _Grouping(Serializable):
-    _masked_sizes: Series | None = None
-
-    @property
-    def _selection_keys(self):
-        return self.keys
-
-    def _complete_reduction(self, result, func, *, min_count=0):
-        return result
-
     def __init__(
         self,
         obj,

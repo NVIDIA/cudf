@@ -1567,3 +1567,14 @@ def test_min_count_with_unnamed_external_grouper_and_value(numeric_only):
     )
     expected = pdf.groupby(keys, sort=True).sum(min_count=2).reset_index()
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("key", ["key", "size"])
+@pytest.mark.parametrize("sort", [False, True])
+def test_groupby_numeric_sum_skipna_false(key, sort):
+    pdf = pd.DataFrame({key: [2, 2, 1, 1], "x": [2.0, 3.0, None, 4.0]})
+    gdf = cudf.from_pandas(pdf)
+    kwargs = {"numeric_only": True, "skipna": False}
+    expected = pdf.groupby(key, as_index=False).sum(**kwargs)
+    actual = gdf.groupby(key, as_index=False, sort=sort).sum(**kwargs)
+    assert_groupby_results_equal(expected, actual, as_index=False, by=key)

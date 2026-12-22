@@ -151,6 +151,8 @@ SQLALCHEMY_SQLITE_URI_WARNING="ignore:Query string argument(s) 'cache', 'mode' a
 if [[ "${ENGINE}" == "both" || "${ENGINE}" == "in-memory" ]]; then
     configure_fallback_report in-memory
     echo "Run polars tests with injected in-memory GPU engine"
+    # --capture=sys leaves file descriptor 2 alone, so C++ messages printed before a
+    # native abort reach the log instead of a capture file that dies with the process.
     python "${TIMEOUT_TOOL_PATH}" --enable-python "${test_timeout}" \
        python -m pytest \
            --import-mode=importlib \
@@ -160,6 +162,7 @@ if [[ "${ENGINE}" == "both" || "${ENGINE}" == "in-memory" ]]; then
            -n 4 \
            --dist=worksteal \
            --tb=native \
+           --capture=sys \
            --durations=50 \
            --durations-min=1 \
            -W "${SQLALCHEMY_SQLITE_URI_WARNING}" \
@@ -188,6 +191,7 @@ if [[ "${ENGINE}" == "both" || "${ENGINE}" == "spmd" ]]; then
            -n 4 \
            --dist=worksteal \
            --tb=native \
+           --capture=sys \
            --durations=50 \
            --durations-min=1 \
            -W "${SQLALCHEMY_SQLITE_URI_WARNING}" \

@@ -15,7 +15,9 @@ fi
 
 cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../python/cudf_polars/
 
+# --capture=sys leaves file descriptor 2 alone, so C++ messages printed before a
+# native abort reach the log instead of a capture file that dies with the process.
 python "${TIMEOUT_TOOL_PATH}" --enable-python "${test_timeout}" \
-       python -m pytest --cache-clear -p no:benchmark "$@" tests \
+       python -m pytest --cache-clear -p no:benchmark --capture=sys "$@" tests \
            --ignore=tests/streaming/test_tpch.py \
            --ignore=tests/streaming/test_tpcds.py

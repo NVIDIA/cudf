@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -279,6 +279,9 @@ class CudfReadParquetPyarrowFS(ReadParquetPyarrowFS):
             kwargs.get("schema", None),
         )
 
+        index = _convert_to_list(self.operand("index"))
+        if index and len(index) == 1 and index[0] in meta_cudf.columns:
+            meta_cudf.index = meta_cudf.pop(index[0])
         dataset_info["base_meta"] = meta_cudf
         self.operands[type(self)._parameters.index("_dataset_info_cache")] = (
             dataset_info
@@ -291,13 +294,13 @@ class CudfReadParquetPyarrowFS(ReadParquetPyarrowFS):
             df = table
         else:
             df = cudf.DataFrame.from_arrow(table)
-            if index_name is not None:
-                return df.set_index(index_name)
+        if index_name is not None and index_name in df.columns:
+            df.index = df.pop(index_name)
         return df
 
     @staticmethod
     def _fragments_to_cudf_dataframe(
-        fragment_wrappers,
+        fragment_wrapper,
         filters,
         columns,
         schema,
@@ -306,8 +309,7 @@ class CudfReadParquetPyarrowFS(ReadParquetPyarrowFS):
 
         from cudf.io.parquet import _apply_post_filters, _normalize_filters
 
-        if not isinstance(fragment_wrappers, list):
-            fragment_wrappers = [fragment_wrappers]
+        fragment_wrappers = _convert_to_list(fragment_wrapper)
 
         filesystem = None
         paths, row_groups = [], []
@@ -376,12 +378,8 @@ class CudfReadParquetPyarrowFS(ReadParquetPyarrowFS):
     def _filtered_task(self, name, index: int):
         columns = self.columns.copy()
         index_name = self.index.name
-        if self.index is not None:
-            index_name = self.index.name
         schema = self._dataset_info["schema"].remove_metadata()
-        if index_name:
-            if columns is None:
-                columns = list(schema.names)
+        if index_name is not None and index_name not in columns:
             columns.append(index_name)
 
         frag_to_table = self._fragment_to_table

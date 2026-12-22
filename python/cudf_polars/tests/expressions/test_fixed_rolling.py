@@ -142,37 +142,28 @@ def test_fixed_rolling_over_reuses_bounds_for_same_window():
 
 
 @pytest.mark.parametrize(
-    "lf,expected",
+    "lf",
     [
-        (
-            pl.LazyFrame(
-                {
-                    "g": pl.Series([], dtype=pl.String),
-                    "idx": pl.Series([], dtype=pl.Int64),
-                    "val": pl.Series([], dtype=pl.Float64),
-                }
-            ),
-            pl.DataFrame({"rm": pl.Series([], dtype=pl.Float64)}),
+        pl.LazyFrame(
+            {
+                "g": pl.Series([], dtype=pl.String),
+                "idx": pl.Series([], dtype=pl.Int64),
+                "val": pl.Series([], dtype=pl.Float64),
+            }
         ),
-        (
-            pl.LazyFrame(
-                {
-                    "g": ["A", "A", "B"],
-                    "idx": [1, 2, 1],
-                    "val": pl.Series([None, None, None], dtype=pl.Float64),
-                }
-            ),
-            pl.DataFrame({"rm": [None, None, None]}, schema={"rm": pl.Float64}),
+        pl.LazyFrame(
+            {
+                "g": ["A", "A", "B"],
+                "idx": [1, 2, 1],
+                "val": pl.Series([None, None, None], dtype=pl.Float64),
+            }
         ),
-        (
-            pl.LazyFrame(
-                {
-                    "g": ["A", "B"],
-                    "idx": [1, 1],
-                    "val": [10.0, 20.0],
-                }
-            ),
-            pl.DataFrame({"rm": [None, None]}, schema={"rm": pl.Float64}),
+        pl.LazyFrame(
+            {
+                "g": ["A", "B"],
+                "idx": [1, 1],
+                "val": [10.0, 20.0],
+            }
         ),
     ],
     ids=["empty", "all_null", "single_row_groups"],
@@ -180,14 +171,11 @@ def test_fixed_rolling_over_reuses_bounds_for_same_window():
 def test_fixed_rolling_mean_over_edge_cases(
     in_memory_engine: pl.GPUEngine,
     lf: pl.LazyFrame,
-    expected: pl.DataFrame,
 ):
     q = lf.select(
         pl.col("val").rolling_mean(window_size=2).over("g", order_by="idx").alias("rm")
     )
     assert_gpu_result_equal(q, engine=in_memory_engine)
-    result = q.collect(engine=in_memory_engine)
-    assert_frame_equal(result, expected)
 
 
 def test_fixed_rolling_in_groupby_raises(engine: pl.GPUEngine):

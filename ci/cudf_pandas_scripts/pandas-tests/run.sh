@@ -55,13 +55,18 @@ RAPIDS_TESTS_DIR=${RAPIDS_TESTS_DIR:-"${RESULTS_DIR}/test-results"}/
 mkdir -p "${RAPIDS_TESTS_DIR}"
 
 test_timeout=90m
-if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request && -n ${NUM_SHARDS} ]]; then
+if [[ -n ${NUM_SHARDS} ]]; then
     test_timeout=30m
+    if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request ]]; then
+        test_timeout=15m
+    fi
 fi
 
 if [[ ${PANDAS_TESTS_BRANCH} == pr ]]; then
     # Nightly tests exercise the default allocator for larger-than-memory workloads.
     export CUDF_PANDAS_RMM_MODE=async
+    # Cold CUB kernel compilation costs more than it saves for these PR tests.
+    export CUPY_ACCELERATORS=""
 fi
 
 timeout "${test_timeout}" bash python/cudf/cudf/pandas/scripts/run-pandas-tests.sh \

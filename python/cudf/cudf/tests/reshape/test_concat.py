@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.dtypes import Decimal32Dtype, Decimal64Dtype, Decimal128Dtype
 from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal
@@ -2980,3 +2981,46 @@ def test_concat_iterator_inputs(wrapper, ignore_index):
         lfunc_args_and_kwargs=([], {"objs": wrapper([])}),
         rfunc_args_and_kwargs=([], {"objs": wrapper([])}),
     )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31,
+    reason="pandas 3.1 mixes NaT and zoned timestamps as objects",
+)
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("ignore_index", [False, True])
+def test_concat_zoned_and_all_null_naive(reverse, compatible, ignore_index):
+    when = pd.Timestamp("2024-05-13 12:00:00", tz="America/New_York")
+    parts = [pd.Series([when]), pd.Series([pd.NaT])]
+    target_dtype = parts[0].dtype
+    if reverse:
+        parts.reverse()
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        result = cudf.concat(
+            [cudf.from_pandas(part) for part in parts],
+            ignore_index=ignore_index,
+        )
+    expected = pd.concat(parts, ignore_index=ignore_index)
+    assert_eq(result, expected.astype(target_dtype))
+    assert result.min() == expected.min() == when
+    assert result.max() == expected.max() == when
+
+
+def test_concat_same_timezone():
+    parts = [
+        pd.Series([stamp])
+        for stamp in pd.date_range("2024", periods=2, tz="UTC")
+    ]
+    result = cudf.concat(
+        [cudf.from_pandas(part) for part in parts], ignore_index=True
+    )
+    assert_eq(result, pd.concat(parts, ignore_index=True))
+
+
+def test_concat_zoned_and_all_null_categorical():
+    zoned = pd.Series([pd.Timestamp("2024-05-13", tz="UTC")])
+    missing = pd.Series([None], dtype="category")
+    actual = cudf.concat([cudf.from_pandas(zoned), cudf.from_pandas(missing)])
+    expected = pd.concat([zoned, missing]).astype(zoned.dtype)
+    assert_eq(actual, expected)

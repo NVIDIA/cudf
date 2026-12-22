@@ -3869,9 +3869,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 value = value.reindex(self.index)
             value = dict(value.items())
         elif isinstance(value, Mapping):
-            # Align value.indexes to self.index
+            # Pass the aligned column so DatetimeTZColumn.fillna uses
+            # Series warning rules. A Series signals a DataFrame fill.
             value = {
-                key: value.reindex(self.index)
+                key: value.reindex(self.index)._column
                 if isinstance(value, Series)
                 else value
                 for key, value in value.items()

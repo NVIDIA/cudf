@@ -8,6 +8,7 @@ import datetime
 import itertools
 import operator
 import warnings
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Hashable, Iterator, MutableMapping
 from functools import cache, cached_property, wraps
@@ -148,6 +149,81 @@ def _join_label(
     if tag in overlap_index:
         return key_labels[overlap_index[tag]]
     return f"__{side}_{pos}"
+
+
+def _accept_legacy_range_searchsorted_args(func):
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
+        # RangeIndex accepted ascending immediately after side, without sorter.
+        if len(args) > 2 and isinstance(args[2], (bool, np.bool_)):
+            args = (*args[:2], kwargs.pop("sorter", None), *args[2:])
+        return func(self, *args, **kwargs)
+
+    return wrapper
+
+
+# Bisect implicit labels on device. Integer arithmetic must precede the
+# float64 conversion so adjacent labels that round to a tie stay together.
+_searchsorted_float = cupy.ElementwiseKernel(
+    "T key, int64 start, uint64 step, int64 n, bool left, "
+    "bool ascending, int64 missing",
+    "int64 position",
+    """
+    if (isnan(key)) {
+        position = missing;
+    } else {
+        double probe = key;
+        // Conversion may flush float32 subnormals to zero. Any nonzero
+        // fraction of the same sign compares identically to integer labels.
+        if (sizeof(T) == 4) {
+            const unsigned bits = __float_as_uint(static_cast<float>(key));
+            const unsigned magnitude = bits & 0x7fffffffU;
+            if (magnitude && magnitude < 0x00800000U) {
+                probe = (bits >> 31) ? -0.5 : 0.5;
+            }
+        }
+        long long lo = 0, hi = n;
+        while (lo < hi) {
+            const long long mid = lo + (hi - lo) / 2;
+            // Unsigned offsets can span the full signed 64-bit domain.
+            const long long label = static_cast<long long>(start + mid * step);
+            const double value = __ll2double_rn(label);
+            if (value < probe || (!left && value == probe)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        position = ascending ? lo : n - lo;
+    }
+    """,
+    "cudf_range_searchsorted_float",
+)
+
+
+def _searchsorted_integer(
+    ri: range, keys: ColumnBase, left: bool
+) -> cupy.ndarray:
+    # Count labels <= key, shifting them by one for a left insertion.
+    # Flipping the sign bit maps signed keys into uint64 in sorted order.
+    # Shift the range by the same amount without materializing its labels.
+    signed = keys.dtype.kind == "i"
+    shift = int(left) + (2**63 if signed else 0)
+    lo = bisect_left(ri, -shift)
+    hi = bisect_left(ri, 2**64 - shift)
+    if lo == hi:
+        return cupy.full(len(keys), lo, dtype=np.int64)
+
+    keys = keys.astype(np.dtype("uint64"))
+    if signed:
+        keys = keys ^ np.uint64(2**63)
+    first = np.uint64(ri[lo] + shift)
+    last = np.uint64(ri[hi - 1] + shift)
+    # Clip before subtracting to avoid unsigned wraparound.
+    delta = keys.clip(first, last) - first
+    step = np.uint64(ri.step if hi - lo > 1 else 1)
+    counts = (delta // step) + (keys >= first).astype(np.dtype("uint64"))
+    return counts.fillna(0).astype(np.dtype("int64")).values + lo
 
 
 def _lexsorted_equal_range(
@@ -3510,29 +3586,136 @@ class RangeIndex(Index):
             return cupy.arange(len(self))
 
     @_performance_tracking
+    @_accept_legacy_range_searchsorted_args
     def searchsorted(
         self,
-        value: int,
+        value=no_default,
         side: Literal["left", "right"] = "left",
+        sorter=None,
         ascending: bool = True,
         na_position: Literal["first", "last"] = "last",
+        *,
+        values=no_default,
     ):
+        if (value is no_default) == (values is no_default):
+            raise TypeError("Specify exactly one of 'value' or 'values'")
+        if value is no_default:
+            value = values
+        if sorter is not None:
+            raise NotImplementedError("sorter is currently not supported.")
         assert (len(self) <= 1) or (ascending == (self.step > 0)), (
             "Invalid ascending flag"
         )
         if side not in {"left", "right"}:
             raise ValueError("side must be 'left' or 'right'")
-        ri = self._range
-        if flip := (ri.step < 0):
-            ri = ri[::-1]
-            shift = int(side == "right")
-        else:
-            shift = int(side == "left")
+        if na_position not in {"first", "last"}:
+            raise ValueError(f"invalid na_position: {na_position}")
 
-        offset = (value - ri.start - shift) // ri.step + 1
-        if flip:
-            offset = len(ri) - offset
-        return max(min(len(ri), offset), 0)
+        ri = self._range if self.step > 0 else self._range[::-1]
+        left = (side == "left") == ascending
+
+        def integer_position(key):
+            offset = (int(key) - ri.start - int(left)) // ri.step + 1
+            offset = max(min(len(ri), offset), 0)
+            return offset if ascending else len(ri) - offset
+
+        def float_position(key):
+            if np.isnan(key):
+                # Match a null search key in either sort order.
+                return 0 if na_position == "first" else len(ri)
+            # Compare in NumPy's common dtype so rounded labels tie as in pandas.
+            search = bisect_left if left else bisect_right
+            cast = np.promote_types(np.int64, type(key)).type
+            offset = search(ri, key, key=cast)
+            return offset if ascending else len(ri) - offset
+
+        if (
+            isinstance(value, (np.ndarray, cupy.ndarray))
+            and value.ndim == 0
+            and value.dtype.kind in "biuf"
+        ):
+            if isinstance(value, np.ma.MaskedArray) and np.ma.is_masked(value):
+                raise NotImplementedError(
+                    "Masked scalar operands are unsupported"
+                )
+            value = value.item()
+        if is_integer(value) or isinstance(value, (bool, np.bool_)):
+            return integer_position(value)
+        if is_float(value):
+            return float_position(value)
+        if isinstance(value, (range, pd.RangeIndex, RangeIndex)):
+            # Build int64 keys directly on device, bypassing the configured
+            # integer width. Wider labels need Python integer arithmetic.
+            value = range(value.start, value.stop, value.step)
+            limits = np.iinfo(np.int64)
+            wide = not value or not all(
+                limits.min <= n <= limits.max
+                for n in (value.start, value[-1], value.step)
+            )
+            if not wide:
+                value = ColumnBase.from_range(value)
+        else:
+            value, wide = _normalize_range_index_target(value)
+        if wide:
+            # Comparing a uint64 array with the signed range via a common
+            # dtype would round distinct integers above 2**53.
+            null_position = 0 if na_position == "first" else len(ri)
+            return cupy.asarray(
+                [
+                    integer_position(key) if is_integer(key) else null_position
+                    for key in value
+                ],
+                dtype=np.int64,
+            )
+        if isinstance(value, cudf.DataFrame):
+            if value._num_columns != 1:
+                raise ValueError("Mismatch number of columns to search for.")
+            value = value._columns[0]
+        if not is_scalar(value):
+            if (
+                isinstance(value, (np.ndarray, cupy.ndarray))
+                and value.dtype == np.float16
+            ):
+                value = value.astype(np.float32)
+            value = as_column(value)
+            if value.dtype.kind in "biuf":
+                if not len(value) or not ri:
+                    return cupy.zeros(len(value), dtype=np.int64)
+                missing = 0 if na_position == "first" else len(ri)
+                if value.dtype.kind != "f":
+                    positions = _searchsorted_integer(ri, value, left)
+                    if not ascending:
+                        positions = len(ri) - positions
+                elif -(2**63) <= ri.start and ri[-1] < 2**63:
+                    with _range_index_view(value) as keys:
+                        positions = _searchsorted_float(
+                            keys,
+                            ri.start,
+                            ri.step if len(ri) > 1 else 1,
+                            len(ri),
+                            left,
+                            ascending,
+                            missing,
+                        )
+                else:
+                    # These labels exceed the signed range of the kernel.
+                    keys = value.to_arrow().to_numpy(zero_copy_only=False)
+                    return cupy.asarray(
+                        np.fromiter(
+                            map(float_position, keys),
+                            dtype=np.int64,
+                            count=len(keys),
+                        )
+                    )
+                if value.has_nulls():
+                    positions[value.isnull().values] = missing
+                return positions
+        return super().searchsorted(
+            value,
+            side=side,
+            ascending=ascending,
+            na_position=na_position,
+        )
 
     @_performance_tracking
     def _factorize(

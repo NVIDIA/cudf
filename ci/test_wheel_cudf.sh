@@ -42,11 +42,11 @@ PY
   fi
 }
 
-pylibcudf_timeout=30m
-cudf_timeout=30m
+pylibcudf_timeout=10m
+cudf_timeout=20m
 if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request ]]; then
-  pylibcudf_timeout=10m
-  cudf_timeout=20m
+  pylibcudf_timeout=5m
+  cudf_timeout=15m
 fi
 
 # Download the wheel artifacts built in the previous steps.
@@ -95,6 +95,8 @@ if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" ]]; th
       --cache-clear \
       --numprocesses=8 \
       --dist=worksteal \
+      --durations=50 \
+      --durations-min=1 \
       .
     popd
 
@@ -126,6 +128,8 @@ if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" ]]; th
         --cache-clear \
         --numprocesses=8 \
         --dist=worksteal \
+        --durations=50 \
+        --durations-min=1 \
         .
       popd
     fi
@@ -137,6 +141,8 @@ if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" ]]; th
       --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf.xml" \
       --numprocesses=8 \
       --dist=worksteal \
+      --durations=50 \
+      --durations-min=1 \
       .
     popd
   fi
@@ -179,10 +185,12 @@ if [[ "${RUN_CUDF_STREAMING_TESTS}" == "true" ]]; then
   rapids-logger "pytest cudf_streaming"
   pushd python/cudf_streaming/cudf_streaming/tests
   EXITCODE=0
-  timeout 30m python -m pytest \
+  timeout 5m python -m pytest \
     --cache-clear \
     --numprocesses=8 \
     --dist=worksteal \
+    --durations=50 \
+    --durations-min=1 \
     . || EXITCODE=$?
 
   # Exit code 5 means no tests were collected (all skipped); acceptable when

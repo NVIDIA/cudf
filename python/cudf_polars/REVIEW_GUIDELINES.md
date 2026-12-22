@@ -770,6 +770,37 @@ assert_gpu_result_equal(q, engine=engine)
 assert got["a"].flags["SORTED_ASC"]
 ```
 
+#### Compare query results with `assert_gpu_result_equal`
+
+When a test runs a Polars query on a GPU engine and compares the result to
+CPU Polars, use `assert_gpu_result_equal`. Do not collect the query twice
+and call `assert_frame_equal`. Do not compare to a hardcoded frame that CPU
+Polars can compute. `assert_gpu_result_equal` runs the query on both
+engines. In multi-rank SPMD, it gathers the result from every rank.
+
+Use `assert_frame_equal` only when there is no CPU Polars query to compare
+with, for example:
+
+- Container round trips, such as `DataFrame.from_polars(df).to_polars()`.
+- Direct evaluation of IR nodes or expressions.
+- Comparisons between two GPU configurations.
+- Results that differ from CPU Polars by design, such as hashes or
+  expected frames built for each rank.
+- Tests that need the GPU result for other checks, or need the GPU query to
+  run before the CPU query.
+
+```python
+# Bad
+result = q.collect(engine=engine)
+assert_frame_equal(result, q.collect())
+
+# Bad: CPU Polars can compute the expected result
+assert_frame_equal(q.collect(engine=engine), pl.DataFrame({"a": [3, 4, 5]}))
+
+# Good
+assert_gpu_result_equal(q, engine=engine)
+```
+
 #### Use the shared engine fixtures
 
 - Use `engine` for supported behavior, `streaming_engine` for

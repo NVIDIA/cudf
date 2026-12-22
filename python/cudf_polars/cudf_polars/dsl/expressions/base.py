@@ -14,7 +14,6 @@ import pylibcudf as plc
 
 from cudf_polars.containers import Column
 from cudf_polars.dsl.nodebase import Node
-from cudf_polars.dsl.traversal import traversal
 
 if TYPE_CHECKING:
     from typing import Self
@@ -37,7 +36,14 @@ class ExecutionContext(IntEnum):
 class Expr(Node["Expr"]):
     """An abstract expression object."""
 
-    __slots__ = ("dtype", "is_pointwise")
+    __slots__ = (
+        "_all_pointwise",
+        "_has_only_literal_leaves",
+        "dtype",
+        "is_pointwise",
+    )
+    _all_pointwise: bool
+    _has_only_literal_leaves: bool
     dtype: DataType
     """Data type of the expression."""
     is_pointwise: bool
@@ -112,7 +118,23 @@ class Expr(Node["Expr"]):
 
     def all_pointwise(self) -> bool:
         """Return True when this expression and all descendants are pointwise."""
-        return all(e.is_pointwise for e in traversal([self]))
+        try:
+            return self._all_pointwise
+        except AttributeError:
+            self._all_pointwise = self.is_pointwise and all(
+                child.all_pointwise() for child in self.children
+            )
+            return self._all_pointwise
+
+    def has_only_literal_leaves(self) -> bool:
+        """Return True when every leaf of this expression is a scalar Literal."""
+        try:
+            return self._has_only_literal_leaves
+        except AttributeError:
+            self._has_only_literal_leaves = bool(self.children) and all(
+                child.has_only_literal_leaves() for child in self.children
+            )
+            return self._has_only_literal_leaves
 
     @property
     def agg_request(self) -> plc.aggregation.Aggregation:

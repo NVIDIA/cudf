@@ -501,6 +501,83 @@ Every Polars IR node and expression that the translator accepts must
 produce the same result on the GPU as on CPU Polars. For example, a GroupBy
 `sum()` aggregation that handles nulls incorrectly gives wrong results.
 
+### Expression Tree Traversal
+
+#### Do not walk a subtree once per node
+
+A `traversal` call visits every node of the tree it is given. Flag a
+`traversal` call, or a helper that calls it (such as a `_contains_*`
+check), inside a function that runs once for each node of a recursion,
+such as `Translator.translate_expr` or `decompose_single_agg`. Each call
+walks the whole subtree again, so the cost grows with the square of the
+expression depth. Long `pl.when(...).then(...)` chains and generated
+expressions are deep enough for this to dominate translation time. Also
+flag a `traversal` call inside another `traversal` loop.
+
+Instead, compute the answer for a node from the answers for its children:
+
+- **Cache the check with `CachingVisitor`.** Write the check as "the
+  node's own condition, or the cached answer of any child", and keep the
+  visitor on an object that lives for the whole pass, such as the
+  `Translator`. Each node is then computed once. A condition that depends
+  on the parent, such as a passthrough that only one parent type allows,
+  goes in the loop over the children.
+- **Store the property on the node.** A property that depends only on the
+  subtree can be computed lazily and kept in a slot, as
+  `Expr.all_pointwise()` and `Expr.has_only_literal_leaves()` do. Every
+  later caller, including lowering, then gets it in O(1). Do not store
+  anything that depends on the state of a pass.
+- **Check where the node is built.** A handler that creates a node can
+  check that node and its direct children. Rely on the children's own
+  checks only when every node in the subtree went through the same check.
+
+```python
+# Bad: translate_expr runs once per node, and each call walks the subtree
+def translate_expr(self, *, n, schema):
+    translated = _translate_expr(...)
+    if any(_is_null_col(node) for node in traversal([translated])):
+        ...
+
+
+# Good: children are already in the cache, so only the new node is computed
+def _has_null_column_input(node, rec):
+    return _is_null_col(node) or any(rec(child) for child in node.children)
+
+
+self._has_null_column_input = CachingVisitor(_has_null_column_input, state=None)
+...
+if self._has_null_column_input(translated):
+    ...
+```
+
+#### Ask several questions about the same tree in one walk
+
+Flag back-to-back `traversal` calls over the same expressions, including
+calls hidden in helpers such as `_contains_*` and `_has_*`, and walks of a
+subtree that an earlier walk already covered. Combine them into one walk
+that checks every condition, or materialize the walk once with
+`nodes = tuple(traversal(...))` and run each check on `nodes`. Use an
+existing cached property such as `all_pointwise()` instead of a new walk.
+
+```python
+# Bad: two walks of the same expressions
+if not any(isinstance(e, Col) for e in traversal(exprs)):
+    ...
+has_non_pointwise = not all(e.is_pointwise for e in traversal(exprs))
+
+# Good: one walk, and a cached property
+if not any(isinstance(e, Col) for e in traversal(exprs)):
+    ...
+has_non_pointwise = not all(e.all_pointwise() for e in exprs)
+```
+
+To find that an expression is supported, which is the usual result, a
+check must visit every node. So materializing the walk once costs about the same as a fused loop,
+and much less than walking again. The generator form helps only when a
+check can stop early. When combining checks, keep the order in which
+errors are raised: a check that runs before a node is built, such as before
+a `Cast` that can raise, must still run before it.
+
 ### Lowering and IR Structure
 
 #### Keep row alignment in streaming decomposition

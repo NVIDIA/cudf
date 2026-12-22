@@ -506,9 +506,7 @@ def _(
         return new_node, partition_info
 
     # Check for non-pointwise expressions (e.g., aggregations)
-    has_non_pointwise = not all(
-        expr.is_pointwise for expr in traversal([e.value for e in ir.exprs])
-    )
+    has_non_pointwise = not all(e.value.all_pointwise() for e in ir.exprs)
 
     # Decompose non-pointwise expressions
     if has_non_pointwise:

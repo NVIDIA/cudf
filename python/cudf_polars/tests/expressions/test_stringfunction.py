@@ -1368,6 +1368,19 @@ def test_format_unsupported_float_conversion(in_memory_engine: pl.GPUEngine, ser
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
+def test_format_unsupported_cast_before_float_raises_cast_error(
+    in_memory_engine: pl.GPUEngine,
+):
+    q = pl.LazyFrame({"date": pl.Series([0], dtype=pl.Date), "float": [1.5]}).select(
+        pl.format("{} {}", pl.col("date"), pl.col("float"))
+    )
+    translator = Translator(q._ldf.visit(), in_memory_engine)
+    translator.translate_ir()
+    assert [str(e) for e in translator.errors] == [
+        "Can't cast TIMESTAMP_DAYS to STRING"
+    ]
+
+
 def test_split_regex_not_supported(engine: pl.GPUEngine):
     lf = pl.LazyFrame({"a": ["foo1bar", "baz456boo", "abc321"]})
 

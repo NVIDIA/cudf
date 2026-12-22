@@ -66,6 +66,9 @@ include(cmake/thirdparty/get_cudf.cmake)
 include(cmake/thirdparty/get_rapidsmpf.cmake)
 cudf_streaming_configure_optional_communication()
 include(../cmake/thirdparty/get_cucollections.cmake)
+# The Arrow conversions of table_chunk use nanoarrow, linked privately like in libcudf.
+set(CUDF_EXCLUDE_DEPS_FROM_ALL ON)
+include(../cmake/thirdparty/get_nanoarrow.cmake)
 
 # ##################################################################################################
 # * library target --------------------------------------------------------------------------------
@@ -113,7 +116,7 @@ target_compile_options(
 target_link_libraries(
   cudf_streaming
   PUBLIC rapidsmpf::rapidsmpf cudf::cudf
-  PRIVATE cuco::cuco
+  PRIVATE cuco::cuco ${CUDF_nanoarrow_TARGET}
 )
 
 # Add Conda library, and include paths if specified

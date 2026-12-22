@@ -60,6 +60,7 @@ target_compile_options(
 target_link_libraries(
   libcudf_streaming_test_sources
   PRIVATE cudf_streaming rapidsmpf::rapidsmpf cudf::cudftestutil cudf::cudftestutil_impl cuco::cuco
+          nanoarrow::nanoarrow
   PUBLIC GTest::gmock GTest::gtest
 )
 # cudf::cudftestutil_impl injects cudf test-utility .cu sources (via INTERFACE_SOURCES) that are

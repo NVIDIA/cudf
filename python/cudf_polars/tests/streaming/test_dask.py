@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 from rapidsmpf.bootstrap import is_running_with_rrun
 
@@ -148,6 +150,88 @@ def test_from_options_creates_engine(dask_client: distributed.Client) -> None:
 def test_run(dask_engine: DaskEngine) -> None:
     result = dask_engine._run(os.getpid)
     assert len(set(result)) == dask_engine.nranks
+
+
+@pytest.fixture(scope="module")
+def two_rank_engine() -> Iterator[DaskEngine]:
+    """Engine on two workers sharing a GPU, for failures on one rank."""
+    # https://github.com/NVIDIA/cudf/issues/21960
+    with (
+        distributed.LocalCluster(
+            n_workers=2,
+            threads_per_worker=1,
+            dashboard_address=None,
+            silence_logs=logging.WARNING,
+        ) as cluster,
+        distributed.Client(cluster) as client,
+        DaskEngine.from_options(
+            StreamingOptions(raise_on_fail=True, allow_gpu_sharing=True),
+            dask_client=client,
+        ) as engine,
+    ):
+        yield engine
+
+
+def _abort_on_one_worker(engine: DaskEngine) -> None:
+    """Abort the communicator on one worker, as a failed operation does."""
+
+    def abort(*, uid: str, dask_worker: distributed.Worker) -> None:
+        getattr(dask_worker, f"_cudf_polars_mp_context_{uid}").comm.abort("failure")
+
+    client = engine._dask_ctx.client
+    worker = next(iter(client.scheduler_info(n_workers=-1)["workers"]))
+    client.run(
+        functools.partial(abort, uid=engine._dask_ctx.rapidsmpf_id), workers=[worker]
+    )
+
+
+_QUERY = pl.LazyFrame({"a": [1, 2, 1, 3], "b": [1, 2, 3, 4]}).group_by("a").sum()
+
+
+def test_query_after_aborted_communicator(two_rank_engine: DaskEngine) -> None:
+    """A query that fails on an aborted communicator must not fail the next ones."""
+    _abort_on_one_worker(two_rank_engine)
+    with pytest.raises(Exception, match="communicator aborted"):
+        _QUERY.collect(engine=two_rank_engine)
+    assert_gpu_result_equal(_QUERY, engine=two_rank_engine, check_row_order=False)
+
+
+def test_query_after_failure_during_evaluation(two_rank_engine: DaskEngine) -> None:
+    """A rank that raises mid-query must not leave the other ranks waiting for it."""
+
+    def inject_failure(*, dask_worker: distributed.Worker) -> None:
+        import cudf_polars.engine.core as core
+
+        def collect_statistics(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("injected failure")
+
+        dask_worker._collect_statistics = core.collect_statistics
+        core.collect_statistics = collect_statistics
+
+    def restore(*, dask_worker: distributed.Worker) -> None:
+        import cudf_polars.engine.core as core
+
+        core.collect_statistics = dask_worker._collect_statistics
+
+    client = two_rank_engine._dask_ctx.client
+    # Only rank 0 collects statistics; rank 1 waits for them in an allgather.
+    client.run(inject_failure)
+    try:
+        with pytest.raises(Exception, match="injected failure"):
+            _QUERY.collect(engine=two_rank_engine)
+    finally:
+        client.run(restore)
+    assert_gpu_result_equal(_QUERY, engine=two_rank_engine, check_row_order=False)
+
+
+def test_persisted_result_survives_recovery(two_rank_engine: DaskEngine) -> None:
+    """Replacing the communicator keeps the ranks, and so the persisted results."""
+    lf = pl.LazyFrame({"a": [1, 2, 3, 4]})
+    result = two_rank_engine.execute(lf)
+    _abort_on_one_worker(two_rank_engine)
+    with pytest.raises(Exception, match="communicator aborted"):
+        _QUERY.collect(engine=two_rank_engine)
+    assert_frame_equal(result.lazy().collect(engine=two_rank_engine), lf.collect())
 
 
 @pytest.fixture(scope="module")

@@ -197,7 +197,8 @@ class _PersistedLoader:
             raise RuntimeError(
                 "The persisted query result's store no longer exists, so it "
                 "cannot be collected. This happens when the engine has been "
-                "reset or shut down since engine.execute() produced the result. "
+                "reset or shut down since engine.execute() produced the result, "
+                "or when recovering from a failed query changed its ranks. "
                 "Call engine.execute() again for a fresh result."
             ) from None
         return store.pop(h.query_id, h.rank)

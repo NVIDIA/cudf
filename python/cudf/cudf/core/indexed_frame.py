@@ -734,9 +734,9 @@ class IndexedFrame(Frame):
         results = []
         for col in self._columns:
             if skipna:
-                result_col = col.nans_to_nulls()
+                result_col = col._prepare_for_null_handling()
             else:
-                if col.has_nulls(include_nan=True):
+                if col.has_nulls(include_nan=col._nan_is_null):
                     first_index = col.isnull().find_first_value(True)
                     result_col = col.copy()
                     result_col[first_index:] = None
@@ -4734,7 +4734,7 @@ class IndexedFrame(Frame):
                 thresh = len(df)
 
         for name, col in df._column_labels_and_values:
-            check_col = col.nans_to_nulls()
+            check_col = col._prepare_for_null_handling()
             no_threshold_valid_count = check_col.valid_count < thresh
             if no_threshold_valid_count:
                 continue
@@ -4762,7 +4762,9 @@ class IndexedFrame(Frame):
         if len(subset) == 0:
             return self.copy(deep=True)
 
-        data_columns = [col.nans_to_nulls() for col in self._columns]
+        data_columns = [
+            col._prepare_for_null_handling() for col in self._columns
+        ]
         columns = [*self.index._columns, *data_columns]
         original_dtypes = [col.dtype for col in columns]
         keys = self._positions_from_column_names(subset)

@@ -1590,8 +1590,9 @@ class Index(SingleColumnFrame):
         if not self.hasnans:
             return self.copy(deep=False)
 
-        # Convert nans to nulls to be consistent with IndexedFrame.dropna
-        data_columns = [col.nans_to_nulls() for col in self._columns]
+        data_columns = [
+            col._prepare_for_null_handling() for col in self._columns
+        ]
         original_dtypes = [col.dtype for col in self._columns]
         result_columns = self._drop_nulls_columns(
             data_columns,
@@ -2140,10 +2141,18 @@ class Index(SingleColumnFrame):
 
     notnull = notna
 
-    @cached_property
+    @property
     @_performance_tracking
     def hasnans(self) -> bool:
-        return self._column.has_nulls(include_nan=True)
+        """
+        Return True if any values are missing.
+
+        With pandas 3.1 or later, Arrow floating-point values use the
+        validity mask to identify missing values. The same applies to
+        pandas nullable floats in pandas-compatible mode. In these cases,
+        a valid NaN does not count as missing.
+        """
+        return self._column.has_nulls(include_nan=self._column._nan_is_null)
 
     @_performance_tracking
     def argsort(

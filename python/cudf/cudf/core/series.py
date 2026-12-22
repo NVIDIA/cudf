@@ -774,13 +774,17 @@ class Series(SingleColumnFrame, IndexedFrame):
     @_performance_tracking
     def hasnans(self) -> bool:
         """
-        Return True if there are any NaNs or nulls.
+        Return True if any values are missing.
+
+        With pandas 3.1 or later, Arrow floating-point values use the
+        validity mask to identify missing values. The same applies to
+        pandas nullable floats in pandas-compatible mode. In these cases,
+        a valid NaN does not count as missing.
 
         Returns
         -------
-        out : bool
-            If Series has at least one NaN or null value, return True,
-            if not return False.
+        bool
+            Whether the Series contains a missing value.
 
         Examples
         --------
@@ -810,7 +814,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         >>> series.hasnans
         True
         """
-        return self._column.has_nulls(include_nan=True)
+        return self._column.has_nulls(include_nan=self._column._nan_is_null)
 
     @_performance_tracking
     def drop(

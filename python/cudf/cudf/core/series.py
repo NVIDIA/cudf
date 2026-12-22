@@ -344,7 +344,8 @@ class _SeriesLocIndexer(_FrameIndexer):
                 and not isinstance(self._frame.index, cudf.MultiIndex)
                 and is_scalar(value)
             ):
-                self.append_new_row(key, value, column=True)
+                if not self._try_staged_loc_append(key, value):
+                    self.append_new_row(key, value)
                 return
             else:
                 raise e
@@ -360,6 +361,24 @@ class _SeriesLocIndexer(_FrameIndexer):
             arg = arg[0]
         if _is_scalar_or_zero_d_array(arg):
             index_dtype = self._frame.index.dtype
+            if index_dtype.kind in "iu" and is_pandas_nullable_numpy_dtype(
+                index_dtype
+            ):
+                index_dtype = index_dtype.numpy_dtype
+            if (
+                (is_integer(arg) or isinstance(arg, (float, np.floating)))
+                and not isinstance(self._frame.index, RangeIndex)
+                and isinstance(index_dtype, np.dtype)
+                and index_dtype.kind in "iu"
+            ):
+                if (
+                    isinstance(arg, (float, np.floating))
+                    and not arg.is_integer()
+                ):
+                    raise KeyError(arg)
+                limits = np.iinfo(index_dtype)
+                if not limits.min <= int(arg) <= limits.max:
+                    raise KeyError(arg)
             if isinstance(index_dtype, cudf.IntervalDtype) and not isinstance(
                 arg, pd.Interval
             ):

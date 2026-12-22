@@ -25,7 +25,7 @@ from collections.abc import (
     Sized,
 )
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Literal, Self, assert_never
+from typing import TYPE_CHECKING, Any, Literal, Self, assert_never, cast
 
 import cupy
 import numpy as np
@@ -59,6 +59,7 @@ from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
     ColumnBase,
+    TimeDeltaColumn,
     access_columns,
     as_column,
     column_empty,
@@ -7303,8 +7304,26 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 return res
 
         def _apply_reduction(col, op, kwargs):
+            if (
+                not PANDAS_GE_31
+                and reduction_axis == 0
+                and op == "sum"
+                and col.dtype.kind == "m"
+            ):
+                return col.sum(_array_result=True, **kwargs)
             return getattr(col, op)(**kwargs)
 
+        if (
+            reduction_axis == 2
+            and op == "sum"
+            and source._num_columns
+            and all(
+                isinstance(col, TimeDeltaColumn) for col in source._columns
+            )
+        ):
+            return TimeDeltaColumn._sum_columns(
+                cast("tuple[TimeDeltaColumn, ...]", source._columns), **kwargs
+            )
         if (
             reduction_axis == 2
             and op in {"kurtosis", "skew"}
@@ -7320,6 +7339,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 try:
                     axis_0_results.append(_apply_reduction(col, op, kwargs))
                 except (AttributeError, ValueError) as err:
+                    if isinstance(err, pd.errors.OutOfBoundsTimedelta):
+                        raise
                     if numeric_only:
                         raise NotImplementedError(
                             f"Column {col_label} with type {col.dtype} does not support {op}"

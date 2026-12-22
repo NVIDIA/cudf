@@ -31,8 +31,9 @@ from numba import (
 
 from rmm import RMMError
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.errors import MixedTypeError
-from cudf.pandas import LOADED, Profiler
+from cudf.pandas import LOADED, Profiler, _logger
 from cudf.pandas.fast_slow_proxy import (
     AttributeFallbackError,
     FallbackError,
@@ -1313,6 +1314,31 @@ def test_intermediates_are_proxied():
     assert isinstance(grouper, xpd.core.groupby.generic.DataFrameGroupBy)
 
 
+@pytest.mark.skipif(
+    not PANDAS_GE_31,
+    reason="pandas 3.1 validates every MultiIndex tuple width",
+)
+@pytest.mark.parametrize("keyword", [False, True])
+def test_multiindex_isin_invalid_tuple_fallback_log(keyword, monkeypatch):
+    actual = xpd.MultiIndex.from_product([["private index"], ["A"]])
+    keys = [("private key", "B"), ("bad",)]
+    messages = []
+    monkeypatch.setattr(_logger.logger, "info", messages.append)
+    monkeypatch.setenv("LOG_FAST_FALLBACK", "1")
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+    with pytest.raises(
+        ValueError, match="an element of length 1 at position 1"
+    ):
+        if keyword:
+            actual.isin(values=keys)
+        else:
+            actual.isin(keys)
+    log = str(messages[-1])
+    assert "MultiIndex.isin" in log
+    assert "private index" not in log
+    assert "private key" not in log
+
+
 def test_multiindex_values_returns_1d_tuples():
     mi = xpd.MultiIndex.from_tuples([(1, 2), (3, 4)])
     result = mi.values
@@ -2345,3 +2371,16 @@ def test_numpy_random_permutation_string(storage, na_value, box):
             data, dtype=xpd.StringDtype(storage=storage, na_value=na_value)
         ),
     )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 constructor axis isolation"
+)
+def test_shared_constructor_axes_have_independent_names(monkeypatch):
+    labels = xpd.Index(["a", "b"])
+    with monkeypatch.context() as patch:
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = xpd.DataFrame([[1, 2], [3, 4]], index=labels, columns=labels)
+    result.index.name = "rows"
+    assert result.columns.name is None
+    assert labels.name is None

@@ -14,6 +14,7 @@ from statistics import median
 
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -1663,8 +1664,12 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/multi/test_indexing.py::TestGetIndexer::test_get_indexer_three_or_more_levels": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_duplicates2": "TODO: Add a reason for failure",
-    "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_past_lexsort_depth[False]": "assert 0 == slice(0, 1, None)",
-    "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_past_lexsort_depth[True]": "assert 0 == slice(0, 1, None)",
+    "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_past_lexsort_depth[False]": "assert 0 == slice(0, 1, None)"
+    if not PANDAS_GE_31
+    else None,
+    "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_past_lexsort_depth[True]": "assert 0 == slice(0, 1, None)"
+    if not PANDAS_GE_31
+    else None,
     "tests/indexes/multi/test_indexing.py::test_get_indexer_for_multiindex_with_nans[Decimal]": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_indexing.py::test_get_indexer_for_multiindex_with_nans[NAType]": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_indexing.py::test_get_indexer_for_multiindex_with_nans[NaTType]": "TODO: Add a reason for failure",
@@ -1701,7 +1706,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/numeric/test_indexing.py::TestGetIndexer::test_get_indexer_nearest_decreasing[nearest-expected2]": "AssertionError: numpy array are different",
     "tests/indexes/numeric/test_indexing.py::TestGetIndexer::test_get_indexer_nearest_decreasing[pad-expected0]": "AssertionError: numpy array are different",
     "tests/indexes/numeric/test_indexing.py::TestGetIndexer::test_get_indexer_nearest_error": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/indexes/numeric/test_indexing.py::TestGetIndexer::test_get_indexer_numeric_index_boolean_target[get_indexer-range]": "TODO: Add a reason for failure",
     "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_equals_numeric": "TODO: Add a reason for failure",
     "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_type_coercion_fail[int16]": "TODO: Add a reason for failure",
     "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_type_coercion_fail[int32]": "TODO: Add a reason for failure",
@@ -1731,10 +1735,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/ranges/test_range.py::test_getitem_boolmask_returns_rangeindex": "AssertionError: Index are different",
     "tests/indexes/ranges/test_range.py::test_getitem_empty_return_rangeindex": "AssertionError: Index are different",
     "tests/indexes/ranges/test_range.py::test_getitem_integers_return_rangeindex": "AssertionError: Index are different",
-    "tests/indexes/ranges/test_range.py::test_take_1_value_returns_rangeindex[rng0-exp_rng0]": "AssertionError: Index are different",
-    "tests/indexes/ranges/test_range.py::test_take_1_value_returns_rangeindex[rng1-exp_rng1]": "AssertionError: Index are different",
-    "tests/indexes/ranges/test_range.py::test_take_1_value_returns_rangeindex[rng2-exp_rng2]": "AssertionError: Index are different",
-    "tests/indexes/ranges/test_range.py::test_take_return_rangeindex": "AssertionError: Index are different",
     "tests/indexes/ranges/test_setops.py::TestRangeIndexSetOps::test_intersection[None]": "AssertionError: Index are different",
     "tests/indexes/test_any_index.py::TestConversion::test_to_series_with_arguments[bool-dtype]": "TODO: Add a reason for failure",
     "tests/indexes/test_any_index.py::TestConversion::test_to_series_with_arguments[bool-object]": "TODO: Add a reason for failure",

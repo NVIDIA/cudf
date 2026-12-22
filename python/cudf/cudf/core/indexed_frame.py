@@ -5371,6 +5371,13 @@ class IndexedFrame(Frame):
         -------
         DataFrame/Series
 
+        .. pandas-compat::
+            :meth:`pandas.Series.astype`, :meth:`pandas.DataFrame.astype`
+
+            Native cuDF parses duration strings directly into Arrow seconds.
+            For example, ``"106752 days 00:00:01"`` fits in seconds but exceeds
+            the nanosecond range used by pandas during parsing.
+
         Examples
         --------
         **DataFrame**

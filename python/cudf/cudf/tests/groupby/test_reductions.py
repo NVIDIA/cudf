@@ -1569,6 +1569,25 @@ def test_min_count_with_unnamed_external_grouper_and_value(numeric_only):
     assert_eq(actual, expected)
 
 
+def test_groupby_selected_none_label_min_count():
+    df = cudf.DataFrame({0: [1, 1], None: [2, 3]})
+    actual = df.groupby(0, as_index=False)[None].sum(min_count=1)
+    assert actual._column_names == (0, None)
+    assert_eq(actual[None], cudf.Series([5]))
+
+
+def test_groupby_numeric_sum_boolean_column():
+    pdf = pd.DataFrame({True: [2, 3, 4]})
+    keys = pd.Index([0, 0, 1], name=True)
+    expected = pdf.groupby(keys).sum(numeric_only=True)
+    actual = (
+        cudf.from_pandas(pdf)
+        .groupby(cudf.from_pandas(keys), sort=True)
+        .sum(numeric_only=True)
+    )
+    assert_eq(actual, expected)
+
+
 @pytest.mark.parametrize("key", ["key", "size"])
 @pytest.mark.parametrize("sort", [False, True])
 def test_groupby_numeric_sum_skipna_false(key, sort):

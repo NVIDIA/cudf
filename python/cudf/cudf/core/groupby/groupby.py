@@ -1572,11 +1572,12 @@ class GroupBy(Serializable, Reducible, Scannable):
     def _reset_group_index(result):
         # A reselected grouping key is a value column. Keep its aggregate
         # and insert only the other grouping keys, as pandas does.
+        if result.ndim == 1:
+            # Preserve a selected None label instead of defaulting to 0.
+            result = result.to_frame(name=result.name)
         keys = list(result.index._columns_for_reset_index(None))
         if not any(name in result._data for name, _ in keys):
             return result.reset_index()
-        if result.ndim == 1:
-            result = result.to_frame()
         for name, col in reversed(keys):
             if name not in result._data:
                 result._insert(0, name, col, ignore_index=True)
@@ -1585,7 +1586,10 @@ class GroupBy(Serializable, Reducible, Scannable):
     def _as_indexed(self):
         if self._as_index:
             return self
-        gb = copy.copy(self)
+        # Only the output layout changes. copy.copy would use Serializable's
+        # pickle protocol and copy all columns through host memory.
+        gb = object.__new__(type(self))
+        gb.__dict__ = self.__dict__.copy()
         gb._as_index = True
         return gb
 
@@ -4005,18 +4009,21 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
     _PROTECTED_KEYS = frozenset(("obj",))
 
     def _select_numeric_columns(self):
-        columns = list(
-            name
-            for name, dtype in self.obj._dtypes
-            if (
-                is_dtype_obj_numeric(dtype)
-                and name not in self.grouping._named_columns
-            )
+        # Boolean column labels would be interpreted as a row mask by [].
+        positions = [
+            i
+            for i, (name, dtype) in enumerate(self.obj._dtypes)
+            if is_dtype_obj_numeric(dtype)
+            and name not in self.grouping._named_columns
+        ]
+        return self._groupby_selection(
+            self.obj.iloc[:, positions], column_selection=True
         )
-        return self[columns]
 
     def __getitem__(self, key):
-        selected, column_selection = self.obj._getitem_with_selection(key)
+        return self._groupby_selection(*self.obj._getitem_with_selection(key))
+
+    def _groupby_selection(self, selected, column_selection):
         new = selected.groupby(
             by=self.grouping.keys,
             dropna=self._dropna,

@@ -80,7 +80,13 @@ async def cartesian_join_actor(
                 # Keep sharded rows on their original ranks and avoid sampling
                 # collectives when the complete build is already available.
                 build = 1 if metadatas[1].duplicated else 0
-                buffers = [ChunkStore(context) for _ in chs_in]
+                store_context = ir_context.maybe_reservation_context(
+                    ReservationSite.CHUNK_STORE_INSERT
+                )
+                buffers = [
+                    ChunkStore(context, reservation_context=store_context)
+                    for _ in chs_in
+                ]
             else:
                 samples = await sample_inputs(
                     context,

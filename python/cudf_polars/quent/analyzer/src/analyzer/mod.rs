@@ -6,12 +6,12 @@ mod entities;
 mod query_bundle;
 mod timeline;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use quent_analyzer::{AnalyzerError, AnalyzerResult, Entity};
+use quent_analyzer::{AnalyzerError, AnalyzerResult};
 use quent_dynamic_attributes::DynamicAttribute;
 use quent_events::Event;
-use quent_query_engine_analyzer::{QueryEngineModel, ui::UiAnalyzer};
+use quent_query_engine_analyzer::{OperatorEntity, QueryEngineModel, ui::UiAnalyzer};
 use quent_query_engine_ui::{
     DataFlowTimelineBinned, EntityListResponse, OperatorFilter, QueryBundle, QueryFilter,
 };
@@ -29,21 +29,20 @@ use crate::{
     actor::ActorSpan,
     evaluate::EvaluateSpan,
     generated::CudfPolarsEvent,
-    model::CudfPolarsModel,
+    model::{CudfPolarsModel, DroppedEventCounts},
     resource::{DeclaredResource, DeclaredResourceGroup},
+    spill::SpillSpan,
 };
 
-fn add_dropped_reservation_event_count(
+fn add_dropped_event_counts(
     attributes: &mut Vec<DynamicAttribute>,
-    counts: impl Iterator<Item = u64>,
+    counts: impl Iterator<Item = DroppedEventCounts>,
 ) {
-    let count = counts.fold(0_u64, u64::saturating_add);
-    if count != 0 {
-        attributes.push(DynamicAttribute::u64(
-            "dropped_reservation_event_count",
-            count,
-        ));
-    }
+    let total = counts.fold(DroppedEventCounts::default(), |mut total, counts| {
+        total.add(counts);
+        total
+    });
+    attributes.extend(total.attributes());
 }
 
 /// Query-engine UI adapter for the schema-generated cudf-polars event model.
@@ -55,18 +54,19 @@ pub struct CudfPolarsUiAnalyzer {
     pub(super) evaluate_indices: HashMap<Uuid, usize>,
     pub(super) occupancies: Vec<crate::reservation::OccupancySpan>,
     pub(super) occupancy_indices: HashMap<Uuid, usize>,
+    pub(super) spills: Vec<SpillSpan>,
+    pub(super) spill_indices: HashMap<Uuid, usize>,
     pub(super) resources: HashMap<Uuid, DeclaredResource>,
     pub(super) resource_groups: HashMap<Uuid, DeclaredResourceGroup>,
 }
 
 impl CudfPolarsUiAnalyzer {
-    pub(super) fn query_operator_ids(&self, query_id: Uuid) -> AnalyzerResult<HashSet<Uuid>> {
-        Ok(self
-            .model
-            .query_view(query_id)?
-            .operators()
-            .map(|operator| operator.id())
-            .collect())
+    fn operator_name_for_actor(&self, actor_id: Uuid) -> Option<&str> {
+        let operator_id = *self.actor_operator_ids.get(&actor_id)?;
+        let operator = self.model.operator(operator_id).ok()?;
+        operator
+            .instance_name()
+            .or_else(|| operator.operator_type_name())
     }
 
     pub(super) fn evaluate_operator_id(&self, evaluate: &EvaluateSpan) -> Option<Uuid> {
@@ -85,6 +85,12 @@ impl CudfPolarsUiAnalyzer {
         self.occupancy_indices
             .get(&id)
             .and_then(|&index| self.occupancies.get(index))
+    }
+
+    pub(super) fn spill(&self, id: Uuid) -> Option<&SpillSpan> {
+        self.spill_indices
+            .get(&id)
+            .and_then(|&index| self.spills.get(index))
     }
 
     pub(super) fn is_known_resource_group(&self, group_id: Uuid, engine_id: Uuid) -> bool {

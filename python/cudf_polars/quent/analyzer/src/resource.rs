@@ -4,6 +4,8 @@
 use quent_analyzer::resource::{CapacityDecl, ResourceTypeDecl};
 use uuid::Uuid;
 
+use crate::spill::SPILL_ENTITY_TYPE;
+
 pub(crate) const PROCESSOR_RESOURCE_TYPE: &str = "processor";
 pub(crate) const DEVICE_MEMORY_RESOURCE_TYPE: &str = "device_memory";
 pub(crate) const DATA_CHANNEL_RESOURCE_TYPE: &str = "data_channel";
@@ -44,6 +46,11 @@ pub(crate) fn resource_type(name: &str) -> ResourceTypeDecl {
         resource_type
             .used_by
             .push(EVALUATE_ENTITY_TYPE.parse().expect("valid schema path"));
+    }
+    if name == DATA_CHANNEL_RESOURCE_TYPE {
+        resource_type
+            .used_by
+            .push(SPILL_ENTITY_TYPE.parse().expect("valid schema path"));
     }
     resource_type
 }

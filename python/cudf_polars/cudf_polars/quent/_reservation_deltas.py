@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
     import cudf_polars_quent as quent_bindings
 
-    from rapidsmpf.memory.buffer_resource import MemoryEventBatch
+    from rapidsmpf.memory.buffer_resource import ReservationEventBatch
     from rapidsmpf.memory.reservation_events import ReservationContext
 
     from cudf_polars.quent._context import (
@@ -105,7 +105,7 @@ class ReservationDeltaIngestor:
         self._dropped_event_count = 0
 
     def ingest(
-        self, batch: MemoryEventBatch, resolve: ReservationContextResolver
+        self, batch: ReservationEventBatch, resolve: ReservationContextResolver
     ) -> None:
         """Ingest a batch's reservation events; malformed telemetry is non-fatal."""
         self._dropped_event_count += batch.dropped_reservation_event_count

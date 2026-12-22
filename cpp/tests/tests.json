@@ -281,6 +281,8 @@
       "srcs": [
         "join/asof_join_tests.cpp",
         "join/join_tests.cpp",
+        "join/hash_join_probe_selected_tests.cpp",
+        "join/hash_join_chain_tests.cpp",
         "join/conditional_join_tests.cu",
         "join/cross_join_tests.cpp",
         "join/semi_anti_join_tests.cpp",
@@ -568,6 +570,12 @@
         "search/search_list_test.cpp",
         "search/search_struct_test.cpp",
         "search/search_test.cpp"
+      ]
+    },
+    "SELECTION_TEST": {
+      "srcs": [
+        "selection/row_selection_tests.cpp",
+        "selection/compose_tests.cpp"
       ]
     },
     "SORT_TEST": {

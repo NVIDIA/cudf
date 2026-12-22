@@ -8,6 +8,7 @@
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/replace.hpp>
+#include <cudf/selection.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/export.hpp>
@@ -182,6 +183,7 @@ class groupby {
     std::span<aggregation_request const> requests,
     cuda::stream_ref stream   = cudf::get_default_stream(),
     cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
   /**
    * @brief Performs grouped scans on the specified values.
    *

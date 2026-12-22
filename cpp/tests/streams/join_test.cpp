@@ -126,6 +126,20 @@ TEST_F(JoinTest, HashJoinPartitionedJoin)
   std::ignore = obj.partitioned_left_join(context, stream);
 }
 
+TEST_F(JoinTest, HashJoinProbeSelected)
+{
+  auto const stream = cudf::test::get_default_stream();
+  cudf::test::fixed_width_column_wrapper<int32_t> right_keys{{1, 2, 3}};
+  cudf::test::fixed_width_column_wrapper<int32_t> left_keys{{2, 4}};
+  cudf::table_view const right{{right_keys}};
+  cudf::table_view const left{{left_keys}};
+
+  cudf::hash_join joiner(right, cudf::null_equality::EQUAL, stream);
+  cudf::selection selection{left.num_rows()};
+  auto result = joiner.probe_selected(left, selection.view(), stream);
+  EXPECT_EQ(result.first->size(), std::size_t{1});
+}
+
 TEST_F(JoinTest, LeftJoin)
 {
   cudf::left_join(table0, table1, cudf::null_equality::EQUAL, cudf::test::get_default_stream());

@@ -584,6 +584,37 @@ def test_parquet_read_row_groups(tmp_path, pdf, row_group_size):
     assert_eq(pdf.reset_index(drop=True), gdf.reset_index(drop=True))
 
 
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("step", [2, -2])
+def test_parquet_row_groups_inferred_range(tmp_path, low_memory, step):
+    rows = np.arange(20_000)
+    table = cudf.DataFrame({"k": 100 + step * rows, "x": rows}).set_index("k")
+    path = tmp_path / "range.parquet"
+    table.to_parquet(path, row_group_size_rows=10_000)
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(path, row_groups=[1])
+    assert_eq(table.iloc[10_000:], result)
+
+
+@pytest.mark.parametrize("operation", ["direct", "concat", "extend"])
+def test_parquet_inferred_range_filters(tmp_path, operation):
+    keys = np.array([100, 102, 104], dtype="int32")
+    table = cudf.DataFrame({"k": keys, "x": [0, 1, 2]}).set_index("k")
+    if operation == "concat":
+        table = cudf.concat([table.iloc[:2], table.iloc[2:]])
+    elif operation == "extend":
+        table = table.iloc[:2]
+        table.loc[104] = 2
+    assert table.index.dtype == keys.dtype
+    path = tmp_path / "filtered.parquet"
+    table.to_parquet(path)
+    result = cudf.read_parquet(
+        path, filters=[("x", ">", 0)], categorical_partitions=None
+    )
+    expected = pd.DataFrame({"x": [1, 2]}, index=pd.Index(keys[1:], name="k"))
+    assert_eq(expected, result)
+
+
 @pytest.mark.parametrize("row_group_size", [1, 5])
 def test_parquet_read_row_groups_non_contiguous(tmp_path, pdf, row_group_size):
     fname = tmp_path / "row_group.parquet"

@@ -356,7 +356,7 @@ def read_csv(
     if index_col is not None and index_col is not False:
         if isinstance(index_col, int):
             index_col_name = df._data.get_labels_by_index(index_col)[0]
-            df = df.set_index(index_col_name)
+            df._set_index(index_col_name, infer_range=False, inplace=True)
             if (
                 isinstance(index_col_name, str)
                 and names is None
@@ -369,7 +369,7 @@ def read_csv(
             elif names is None:
                 df.index.name = index_col
         else:
-            df = df.set_index(index_col)
+            df._set_index(index_col, infer_range=False, inplace=True)
 
     if dtype is None or isinstance(dtype, Mapping):
         # There exists some dtypes in the result columns that is inferred.

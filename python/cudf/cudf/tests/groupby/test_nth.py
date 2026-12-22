@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 import cudf
-from cudf.testing import assert_groupby_results_equal
+from cudf.testing import assert_eq, assert_groupby_results_equal
 
 
 @pytest.mark.parametrize("n", [0, 2, 10])
@@ -89,7 +89,7 @@ def test_nth_selector_indexing(arg):
     gdf = cudf.from_pandas(pdf)
 
     assert_groupby_results_equal(
-        pdf.groupby("a").nth(arg),
+        pdf.groupby("a").nth[arg],
         gdf.groupby("a").nth[arg],
     )
     if not isinstance(arg, slice):
@@ -107,3 +107,23 @@ def test_nth_invalid_args():
         gb.nth(slice(None, None, -1))
     with pytest.raises(NotImplementedError):
         gb.nth(0, dropna="any")
+
+
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize("key", [0, -1, [0, 1], slice(None, 2)])
+def test_groupby_nth_indexer_deprecation(series, key, call_with_warnings):
+    frame = pd.DataFrame({"a": [1, 1, 2], "b": [1, 2, 3]})
+    expected_group = frame.groupby("a")
+    actual_group = cudf.from_pandas(frame).groupby("a")
+    if series:
+        expected_group = expected_group["b"]
+        actual_group = actual_group["b"]
+    expected, expected_warnings = call_with_warnings(
+        lambda: expected_group.nth[key]
+    )
+    actual, actual_warnings = call_with_warnings(lambda: actual_group.nth[key])
+    assert actual_warnings == expected_warnings
+    assert_eq(actual, expected)
+    called, called_warnings = call_with_warnings(lambda: actual_group.nth(key))
+    assert not called_warnings
+    assert_eq(called, expected)

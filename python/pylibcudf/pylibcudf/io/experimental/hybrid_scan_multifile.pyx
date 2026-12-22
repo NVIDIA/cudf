@@ -17,6 +17,7 @@ from pylibcudf.column cimport Column
 from pylibcudf.io.experimental.hybrid_scan cimport (
     HybridScanMetadata,
     _byte_spans,
+    _chunk_mr,
     _get_device_span,
 )
 from pylibcudf.io.parquet cimport ParquetReaderOptions
@@ -42,7 +43,9 @@ from pylibcudf.libcudf.io.text cimport byte_range_info
 from pylibcudf.libcudf.io.types cimport table_with_metadata
 from pylibcudf.libcudf.types cimport size_type
 from pylibcudf.libcudf.utilities.span cimport device_span, host_span
-from pylibcudf.utils cimport _get_memory_resource, _get_stream
+from pylibcudf.utils cimport _get_memory_resource, _get_memory_resources, _get_stream
+from pylibcudf.utils cimport _as_memory_resources
+from pylibcudf.memory_resources cimport MemoryResources
 
 from typing import TYPE_CHECKING
 
@@ -120,6 +123,9 @@ cdef class HybridScanMultiFile:
     ...     metadatas, options)
     >>> row_groups = reader.all_row_groups(options)
     """
+
+    def __cinit__(self):
+        self._setup_mrs = []
 
     def __init__(self):
         raise ValueError(
@@ -465,7 +471,7 @@ cdef class HybridScanMultiFile:
                     row_group_indices.c_obj.size()
                 ),
                 _stream.view().get(),
-                mr.get_mr()
+                _get_memory_resources(mr)
             )
         return Column.from_libcudf(move(c_result), _stream, mr)
 
@@ -505,7 +511,7 @@ cdef class HybridScanMultiFile:
                 ),
                 options.c_obj,
                 _stream.view().get(),
-                mr.get_mr()
+                _get_memory_resources(mr)
             )
         return Column.from_libcudf(move(c_result), _stream, mr)
 
@@ -578,6 +584,8 @@ cdef class HybridScanMultiFile:
         for span in column_chunk_data:
             spans_vec.push_back(_get_device_span(span))
         cdef table_with_metadata c_result
+        cdef MemoryResources setup_mr = _as_memory_resources(mr)
+        self._setup_mrs.append(setup_mr)
         with nogil:
             c_result = self.c_obj.get()[0].materialize_all_columns(
                 host_span[const_vector_size_type](
@@ -590,8 +598,10 @@ cdef class HybridScanMultiFile:
                 ),
                 options.c_obj,
                 _stream.view().get(),
-                mr.get_mr()
+                _get_memory_resources(setup_mr)
             )
+        self.mr = setup_mr
+        self._setup_mrs.clear()
         return TableWithMetadata.from_libcudf(c_result, _stream, mr)
 
     def payload_pages_byte_ranges(
@@ -689,7 +699,10 @@ cdef class HybridScanMultiFile:
                 spans_vec.push_back(_get_device_span(page))
 
         self._stream = _get_stream(stream)
-        self.mr = _get_memory_resource(mr)
+        # Kept on self so an exception after partial native allocation retains
+        # setup_mr alongside self.mr until a later call succeeds and clears it.
+        cdef MemoryResources setup_mr = _as_memory_resources(_get_memory_resource(mr))
+        self._setup_mrs.append(setup_mr)
         # keep reference to avoid use-after-free of device spans
         self._payload_page_data = page_data
 
@@ -709,8 +722,10 @@ cdef class HybridScanMultiFile:
                 ),
                 options.c_obj,
                 self._stream.view().get(),
-                self.mr.get_mr()
+                _get_memory_resources(setup_mr)
             )
+        self.mr = setup_mr
+        self._setup_mrs.clear()
 
     def materialize_payload_columns_chunk(
         self,
@@ -738,7 +753,9 @@ cdef class HybridScanMultiFile:
             more_chunks = self.c_obj.get()[0].has_next_table_chunk()
         if not more_chunks:
             self._payload_page_data = None
-        return TableWithMetadata.from_libcudf(c_result, self._stream, self.mr)
+        return TableWithMetadata.from_libcudf(
+            c_result, self._stream, _chunk_mr(self.mr, self._setup_mrs)
+        )
 
     def construct_row_group_passes(
         self,

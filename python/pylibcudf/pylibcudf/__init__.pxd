@@ -20,6 +20,7 @@ from . cimport (
     json,
     labeling,
     lists,
+    memory_resources,
     merge,
     null_mask,
     nvtext,
@@ -45,6 +46,7 @@ from . cimport (
 )
 from .column cimport Column
 from .gpumemoryview cimport gpumemoryview
+from .memory_resources cimport MemoryResources
 from .scalar cimport Scalar
 from .table cimport Table
 # TODO: cimport type_id once
@@ -54,6 +56,7 @@ from .types cimport DataType, type_id
 __all__ = [
     "Column",
     "DataType",
+    "MemoryResources",
     "Scalar",
     "Table",
     "aggregation",
@@ -73,6 +76,7 @@ __all__ = [
     "join",
     "json",
     "lists",
+    "memory_resources",
     "merge",
     "null_mask",
     "prefetch",

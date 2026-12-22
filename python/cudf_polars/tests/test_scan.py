@@ -485,6 +485,15 @@ def test_scan_csv_slice_end_none(engine: pl.GPUEngine, tmp_path):
     assert_gpu_result_equal(q, engine=engine)
 
 
+def test_scan_csv_quoted_header_empty_slice(engine: pl.GPUEngine, tmp_path):
+    path = tmp_path / "test.csv"
+    pl.DataFrame({"c0": ["a"], "c1": [1]}).write_csv(path, quote_style="always")
+
+    q = pl.scan_csv(path).slice(1, 1)
+
+    assert_gpu_result_equal(q, engine=engine)
+
+
 @pytest.mark.parametrize(
     "schema",
     [

@@ -634,7 +634,7 @@ class GroupBy(Serializable, Reducible, Scannable):
         self._dropna = dropna
         self._group_keys = group_keys
         self._selection = None
-        self._group_ordering: tuple[list[int], ColumnBase | None] | None = None
+        self._group_ordering: tuple[list[int], ColumnBase | None] | None = None  # type: ignore[annotation-unchecked]
 
         if isinstance(self._by, _Grouping):
             self._by._obj = self.obj
@@ -1446,7 +1446,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             and self.obj.ndim == 2
             and self.obj._data.level_names != (None,)
         ):
-            mi_kwargs: dict[str, Any] = {}
+            mi_kwargs: dict[str, Any] = {}  # type: ignore[annotation-unchecked]
             if self.obj._data.multiindex and all(
                 isinstance(label, tuple)
                 and len(label) == self.obj._data.nlevels

@@ -29,7 +29,12 @@ from cudf_polars.testing.asserts import (
 )
 @pytest.mark.parametrize(
     "operation",
-    ["bitwise_count_ones", "bitwise_count_zeros", "bitwise_leading_ones"],
+    [
+        "bitwise_count_ones",
+        "bitwise_count_zeros",
+        "bitwise_leading_ones",
+        "bitwise_leading_zeros",
+    ],
 )
 def test_bitwise_count_integer(
     engine: pl.GPUEngine, dtype: pl.DataType, bits: int, operation: str
@@ -47,11 +52,16 @@ def test_bitwise_count_integer(
     leading_ones = tuple(
         ((1 << count) - 1) << (bits - count) for count in range(bits + 1)
     )
+    leading_zeros = tuple((1 << count) - 1 for count in range(bits + 1))
     masked = tuple(
-        pattern & ((1 << bits) - 1) for pattern in (*patterns, *leading_ones)
+        pattern & ((1 << bits) - 1)
+        for pattern in (*patterns, *leading_ones, *leading_zeros)
     )
     values = tuple(value - (1 << bits) if value > hi else value for value in masked)
-    if operation == "bitwise_leading_ones" and dtype == pl.Int64:
+    if (
+        operation in {"bitwise_leading_ones", "bitwise_leading_zeros"}
+        and dtype == pl.Int64
+    ):
         values = (*values, 7, -7, 5)
     lf = pl.LazyFrame({"a": pl.Series([0, 1, 6, lo, hi, *values, None], dtype=dtype)})
     q = lf.select(getattr(pl.col("a"), operation)())
@@ -60,7 +70,12 @@ def test_bitwise_count_integer(
 
 @pytest.mark.parametrize(
     "operation",
-    ["bitwise_count_ones", "bitwise_count_zeros", "bitwise_leading_ones"],
+    [
+        "bitwise_count_ones",
+        "bitwise_count_zeros",
+        "bitwise_leading_ones",
+        "bitwise_leading_zeros",
+    ],
 )
 def test_bitwise_count_boolean(engine: pl.GPUEngine, operation: str) -> None:
     lf = pl.LazyFrame({"a": [True, False, None]})
@@ -70,7 +85,12 @@ def test_bitwise_count_boolean(engine: pl.GPUEngine, operation: str) -> None:
 
 @pytest.mark.parametrize(
     "operation",
-    ["bitwise_count_ones", "bitwise_count_zeros", "bitwise_leading_ones"],
+    [
+        "bitwise_count_ones",
+        "bitwise_count_zeros",
+        "bitwise_leading_ones",
+        "bitwise_leading_zeros",
+    ],
 )
 def test_bitwise_count_all_null(engine: pl.GPUEngine, operation: str) -> None:
     lf = pl.LazyFrame({"a": pl.Series([None, None], dtype=pl.UInt64)})
@@ -80,7 +100,12 @@ def test_bitwise_count_all_null(engine: pl.GPUEngine, operation: str) -> None:
 
 @pytest.mark.parametrize(
     "operation",
-    ["bitwise_count_ones", "bitwise_count_zeros", "bitwise_leading_ones"],
+    [
+        "bitwise_count_ones",
+        "bitwise_count_zeros",
+        "bitwise_leading_ones",
+        "bitwise_leading_zeros",
+    ],
 )
 def test_bitwise_count_literal(engine: pl.GPUEngine, operation: str) -> None:
     lf = pl.LazyFrame({"a": [1, 2, 3]})
@@ -90,7 +115,12 @@ def test_bitwise_count_literal(engine: pl.GPUEngine, operation: str) -> None:
 
 @pytest.mark.parametrize(
     "operation",
-    ["bitwise_count_ones", "bitwise_count_zeros", "bitwise_leading_ones"],
+    [
+        "bitwise_count_ones",
+        "bitwise_count_zeros",
+        "bitwise_leading_ones",
+        "bitwise_leading_zeros",
+    ],
 )
 def test_bitwise_count_all_scalar(engine: pl.GPUEngine, operation: str) -> None:
     lf = pl.LazyFrame({"a": [1, 2, 3]})
@@ -100,7 +130,12 @@ def test_bitwise_count_all_scalar(engine: pl.GPUEngine, operation: str) -> None:
 
 @pytest.mark.parametrize(
     "operation",
-    ["bitwise_count_ones", "bitwise_count_zeros", "bitwise_leading_ones"],
+    [
+        "bitwise_count_ones",
+        "bitwise_count_zeros",
+        "bitwise_leading_ones",
+        "bitwise_leading_zeros",
+    ],
 )
 def test_bitwise_count_empty(engine: pl.GPUEngine, operation: str) -> None:
     lf = pl.LazyFrame({"a": pl.Series([], dtype=pl.Int32)})
@@ -117,7 +152,6 @@ def test_bitwise_count_ones_sql(engine: pl.GPUEngine) -> None:
 @pytest.mark.parametrize(
     "func",
     [
-        "bitwise_leading_zeros",
         "bitwise_trailing_ones",
         "bitwise_trailing_zeros",
         "bitwise_and",
@@ -139,6 +173,7 @@ def test_bitwise_function_not_supported(
         expr.BitwiseFunction.Name.CountOnes,
         expr.BitwiseFunction.Name.CountZeros,
         expr.BitwiseFunction.Name.LeadingOnes,
+        expr.BitwiseFunction.Name.LeadingZeros,
     ],
 )
 def test_bitwise_count_dtype_not_supported(name: expr.BitwiseFunction.Name) -> None:

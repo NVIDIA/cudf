@@ -4,6 +4,7 @@
  */
 
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/strings.hpp>
 #include <cudf/udf.hpp>
 #include <cudf/utilities/error.hpp>
 
@@ -11,6 +12,7 @@
 
 #include <cudf_cuda_embed.hpp>
 #include <jit/cache.hpp>
+#include <jit/helpers.hpp>
 #include <rtcx/rtcx.hpp>
 #include <runtime/context.hpp>
 
@@ -18,6 +20,7 @@
 #include <unistd.h>
 #include <xxhash.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +30,8 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <ranges>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -38,41 +43,58 @@ namespace CUDF_EXPORT cudf {
 
 namespace {
 
-void hash(XXH3_state_t* ctx, std::span<char const> input)
-{
-  XXH3_128bits_update(ctx, input.data(), input.size());
-}
-
-void hash(XXH3_state_t* ctx, std::span<char const* const> inputs)
-{
-  for (auto const* input : inputs) {
-    XXH3_128bits_update(ctx, input, std::strlen(input));
-    XXH3_128bits_update(ctx, "\0", 1);  // null terminator
+struct xxhash_builder {
+  xxhash_builder()
+  {
+    XXH3_INITSTATE(&_state);
+    XXH3_128bits_reset(&_state);
   }
-}
 
-void hash(XXH3_state_t* ctx, std::span<rtcx::file_fragment const> file_fragments)
-{
-  for (auto const& fragment : file_fragments) {
-    XXH3_128bits_update(ctx, fragment.path, std::strlen(fragment.path));
-    XXH3_128bits_update(ctx, "\0", 1);  // null terminator
+  void add(std::span<char const> input)
+  {
+    XXH3_128bits_update(&_state, input.data(), input.size());
   }
-}
 
-void hash(XXH3_state_t* ctx, std::span<rtcx::memory_fragment const> memory_fragments)
-{
-  for (auto const& fragment : memory_fragments) {
-    if (fragment.name != nullptr) {
-      XXH3_128bits_update(ctx, fragment.name, std::strlen(fragment.name));
-      XXH3_128bits_update(ctx, "\0", 1);  // null terminator
-    } else {
-      // The bytes are linked as the given type, so both identify an unnamed fragment.
-      XXH3_128bits_update(ctx, &fragment.type, sizeof(fragment.type));
-      XXH3_128bits_update(ctx, fragment.data.data(), fragment.data.size());
-      XXH3_128bits_update(ctx, "\0", 1);  // null terminator
+  void add(std::span<char const* const> inputs)
+  {
+    for (auto const* input : inputs) {
+      XXH3_128bits_update(&_state, input, std::strlen(input));
+      XXH3_128bits_update(&_state, "\0", 1);  // null terminator
     }
   }
-}
+
+  void add(std::span<rtcx::file_fragment const> file_fragments)
+  {
+    for (auto const& fragment : file_fragments) {
+      XXH3_128bits_update(&_state, fragment.path, std::strlen(fragment.path));
+      XXH3_128bits_update(&_state, "\0", 1);  // null terminator
+    }
+  }
+
+  void add(std::span<rtcx::memory_fragment const> memory_fragments)
+  {
+    for (auto const& fragment : memory_fragments) {
+      if (fragment.name != nullptr) {
+        XXH3_128bits_update(&_state, fragment.name, std::strlen(fragment.name));
+        XXH3_128bits_update(&_state, "\0", 1);  // null terminator
+      } else {
+        // The bytes are linked as the given type, so both identify an unnamed fragment.
+        XXH3_128bits_update(&_state, &fragment.type, sizeof(fragment.type));
+        XXH3_128bits_update(&_state, fragment.data.data(), fragment.data.size());
+        XXH3_128bits_update(&_state, "\0", 1);  // null terminator
+      }
+    }
+  }
+
+  [[nodiscard]] rtcx::hash128 digest() const
+  {
+    auto const result = XXH3_128bits_digest(&_state);
+    return {result.high64, result.low64};
+  }
+
+ private:
+  XXH3_state_t _state;
+};
 
 void install_file_set(std::string_view target_dir,
                       std::span<uint8_t const> compressed_binary,
@@ -306,79 +328,6 @@ void append_cccl_options(std::vector<std::string>& options)
   options.emplace_back("-D_CCCL_META_UNROLL_LIMIT=1");
 }
 
-std::tuple<rtcx::library, rtcx::blob> compile_library(
-  char const* name,
-  char const* cuda_code,
-  std::span<char const* const> extra_header_include_names,
-  std::span<char const* const> extra_headers,
-  std::span<char const* const> name_expressions)
-{
-  CUDF_FUNC_RANGE();
-
-  auto& ctx               = cudf::get_context();
-  auto& cfg               = ctx.config();
-  auto& bundle            = ctx.jit_bundle();
-  auto& device_properties = ctx.get_device_properties();
-  auto sm                 = device_properties.compute_capability;
-  auto nvrtc_version      = ctx.nvrtc_version().value();
-
-  auto include_dirs = bundle.get_include_directories();
-  auto use_minimal  = nvrtc_version >= MIN_NVRTC_VERSION_MINIMAL;
-
-  std::vector<std::string> options;
-
-  for (auto const& include_dir : include_dirs) {
-    options.emplace_back(std::format("-I{}", include_dir));
-  }
-
-  options.emplace_back(std::format("--gpu-architecture=sm_{}", sm));
-
-  options.emplace_back("--diag-suppress=47");
-  options.emplace_back("--device-int128");
-
-  if (sm >= 100) { options.emplace_back("--device-float128"); }
-
-  options.emplace_back("-std=c++20");
-  append_cccl_options(options);
-  options.emplace_back("--device-as-default-execution-space");
-  options.emplace_back("--generate-line-info");
-  options.emplace_back("--dopt=on");
-
-  if (use_minimal) { options.emplace_back("--minimal"); }
-
-  // suppress warnings if not in verbose mode
-  if (!cfg.jit_verbose) { options.emplace_back("--disable-warnings"); }
-
-  append_pch_options(options, nvrtc_version);
-
-  if (cfg.disable_cuda_cache) { options.emplace_back("--no-cache"); }
-
-  if (cfg.dump_jit_trace) { options.emplace_back("--time=-"); }
-
-  if (cfg.dump_jit_time_profile) {
-    options.emplace_back(std::format("--fdevice-time-trace=cudf_kernel_{}_trace", name));
-  }
-
-  std::vector<char const*> options_cstr;
-  for (auto const& option : options) {
-    options_cstr.emplace_back(option.c_str());
-  }
-
-  auto params = rtcx::compile_params{.name                 = name,
-                                     .source               = cuda_code,
-                                     .header_include_names = extra_header_include_names,
-                                     .headers              = extra_headers,
-                                     .options              = options_cstr,
-                                     .name_expressions     = name_expressions,
-                                     .target_type          = rtcx::binary_type::CUBIN};
-
-  auto cubin   = rtcx::compile(params);
-  auto library = rtcx::load_library(cubin);
-  auto blob    = rtcx::blob_t::from_buffer(std::move(cubin));
-
-  return std::make_tuple(library, std::make_shared<rtcx::blob_t>(std::move(blob)));
-}
-
 std::vector<std::string> make_lto_compile_options(char const* name,
                                                   std::span<char const* const> include_paths,
                                                   bool use_pch)
@@ -485,6 +434,15 @@ rtcx::blob compile_user_fragment(char const* name,
 
 }  // namespace
 
+void kernel_ref::launch(rtcx::cuda_dim3 grid_dim,
+                        rtcx::cuda_dim3 block_dim,
+                        uint32_t shared_mem_bytes,
+                        cuda::stream_ref stream,
+                        void** kernel_params) const
+{
+  _kernel.launch(grid_dim, block_dim, shared_mem_bytes, stream.get(), kernel_params);
+}
+
 lto_fragment compiled_fragment::view() const noexcept
 {
   return lto_fragment{.type = lto_binary_type::LTO_IR, .data = blob_->view()};
@@ -518,22 +476,19 @@ rtcx::blob get_user_fragment(char const* name,
     ctx.jit_bundle().get_hash(),
     use_pch);
 
-  XXH3_state_t state;
-  XXH3_INITSTATE(&state);
-  XXH3_128bits_reset(&state);
-  hash(&state, spec);
-  hash(&state, "include_names: ");
-  hash(&state, header_include_names);
-  hash(&state, "includes: ");
-  hash(&state, headers);
-  hash(&state, "include_paths: ");
-  hash(&state, include_paths);
+  xxhash_builder builder;
+  builder.add(spec);
+  builder.add("include_names: ");
+  builder.add(header_include_names);
+  builder.add("includes: ");
+  builder.add(headers);
+  builder.add("include_paths: ");
+  builder.add(include_paths);
 
-  hash(&state, "source: ");
-  hash(&state, std::string_view{source_code});
+  builder.add("source: ");
+  builder.add(std::string_view{source_code});
 
-  auto const digest = XXH3_128bits_digest(&state);
-  auto const key    = rtcx::hash128{digest.high64, digest.low64};
+  auto key = builder.digest();
 
   auto compile = [&] {
     return compile_user_fragment(
@@ -560,78 +515,51 @@ compiled_fragment compile_cuda_to_lto_ir(char const* source_code,
     "cudf_user_fragment.cu", source_code, include_names, includes, include_paths, use_pch));
 }
 
-rtcx::binary_type as_rtcx_binary_type(lto_binary_type type)
+rtcx::blob get_udf_adapter(std::string_view symbol,
+                           std::string_view target_symbol,
+                           std::span<std::string const> parameters)
 {
-  switch (type) {
-    case lto_binary_type::LTO_IR: return rtcx::binary_type::LTO_IR;
-    case lto_binary_type::FATBIN: return rtcx::binary_type::FATBIN;
-    case lto_binary_type::PTX: return rtcx::binary_type::PTX;
-    default:
-      CUDF_FAIL(
-        std::format("Unrecognized LTO binary type {} for LTO transform", static_cast<int>(type)),
-        std::invalid_argument);
-  }
+  udf_adapter const callback{symbol, target_symbol, parameters};
+  return get_udf_adapter({&callback, 1});
 }
 
-kernel get_kernel(std::string const& name,
-                  std::string const& source_file_id,
-                  std::span<char const* const> header_include_names,
-                  std::span<char const* const> headers,
-                  std::string const& kernel_instance)
+rtcx::blob get_udf_adapter(std::span<udf_adapter const> callbacks)
 {
-  CUDF_FUNC_RANGE();
+  if (std::ranges::all_of(callbacks, [](auto const& callback) {
+        return callback.symbol == callback.target_symbol;
+      })) {
+    return {};
+  }
 
-  auto& ctx               = cudf::get_context();
-  auto& cache             = ctx.rtcx_cache();
-  auto& bundle            = ctx.jit_bundle();
-  auto& device_properties = ctx.get_device_properties();
-  auto sm                 = device_properties.compute_capability;
-  auto runtime            = device_properties.runtime_version;
-  auto driver             = device_properties.driver_version;
-  auto bundle_hash        = bundle.get_hash();
+  std::string source = R"CUDA(
+#include <jit/udf_abi.cuh>
+#pragma nv_hdrstop
 
-  auto source_file = std::format("{}/{}", bundle.get_directory(), source_file_id);
+)CUDA";
+  for (auto const& callback : callbacks) {
+    if (callback.symbol == callback.target_symbol) { continue; }
 
-  auto spec = std::format(R"***(cuLibrary
-name={}
-binary_type=CUBIN
-cuda_runtime={}
-cuda_driver={}
-arch={}
-bundle={}
-source_file={}
-kernel_instance={}
-)***",
-                          name,
-                          runtime,
-                          driver,
-                          sm,
-                          bundle_hash,
-                          source_file,
-                          kernel_instance);
+    auto indices      = std::views::iota(size_t{0}, callback.parameters.size());
+    auto parameter    = [&](auto i) { return std::format("{} arg_{}", callback.parameters[i], i); };
+    auto declarations = detail::string_join(indices, parameter, ", ");
+    auto arguments =
+      detail::string_join(indices, [](auto i) { return std::format("arg_{}", i); }, ", ");
 
-  XXH3_state_t state;
-  XXH3_INITSTATE(&state);
-  XXH3_128bits_reset(&state);
-  hash(&state, spec);
-  hash(&state, "header_include_names: ");
-  hash(&state, header_include_names);
-  hash(&state, "headers: ");
-  hash(&state, headers);
+    source += std::format(R"CUDA(
+namespace cudf::jit::abi::adapted {{
+extern "C" __device__ cudf::errc {0}({1});
+}}
 
-  auto digest = XXH3_128bits_digest(&state);
-  auto key    = rtcx::hash128{digest.high64, digest.low64};
-
-  auto compile = [&] {
-    auto bundle_dir = cudf::get_context().jit_bundle().get_directory();
-    auto source     = read_file_string(source_file.c_str());
-    return compile_library(name.c_str(), source.c_str(), header_include_names, headers, {});
-  };
-
-  auto fut = cache.get_or_add_library(key, rtcx::library_compile_func::from_functor(compile));
-
-  auto lib = fut.get();
-  return kernel{lib, lib->get_kernel("cudf_kernel_entry")};
+namespace cudf::jit::abi {{
+extern "C" __device__ cudf::errc {3}({1}) {{ return ::cudf::jit::abi::adapted::{0}({2}); }}
+}}
+)CUDA",
+                          callback.symbol,
+                          declarations,
+                          arguments,
+                          callback.target_symbol);
+  }
+  return get_user_fragment("cudf_udf_adapter.cu", source.c_str(), {}, {}, {}, true);
 }
 
 rtcx::blob get_kernel_fragment(std::string const& name,
@@ -670,17 +598,14 @@ kernel_instance={}
                           source_file,
                           kernel_instance);
 
-  XXH3_state_t state;
-  XXH3_INITSTATE(&state);
-  XXH3_128bits_reset(&state);
-  hash(&state, spec);
-  hash(&state, "header_include_names: ");
-  hash(&state, header_include_names);
-  hash(&state, "headers: ");
-  hash(&state, headers);
+  xxhash_builder builder;
+  builder.add(spec);
+  builder.add("header_include_names: ");
+  builder.add(header_include_names);
+  builder.add("headers: ");
+  builder.add(headers);
 
-  auto digest = XXH3_128bits_digest(&state);
-  auto key    = rtcx::hash128{digest.high64, digest.low64};
+  auto key = builder.digest();
 
   auto compile = [&] {
     auto bundle_dir = cudf::get_context().jit_bundle().get_directory();
@@ -708,6 +633,8 @@ std::tuple<rtcx::library, rtcx::blob> link_library_uncached(
   std::vector<std::string> options;
 
   options.emplace_back("-lto");
+  options.emplace_back(std::format("-kernels-used={}", jit::kernel_entry_point));
+  options.emplace_back("-optimize-unused-variables");
   options.emplace_back(std::format("-arch=sm_{}", sm));
 
   if (cfg.disable_cuda_cache) { options.emplace_back("--no-cache"); }
@@ -722,10 +649,23 @@ std::tuple<rtcx::library, rtcx::blob> link_library_uncached(
     options_cstr.emplace_back(option.c_str());
   }
 
+  std::vector<rtcx::memory_fragment> link_fragments(memory_fragments.begin(),
+                                                    memory_fragments.end());
+  std::vector<std::vector<uint8_t>> ptx_buffers;
+  for (auto& fragment : link_fragments) {
+    // nvJitLink requires null-terminated PTX strings
+    if (fragment.type == rtcx::binary_type::PTX &&
+        (fragment.data.empty() || fragment.data.back() != 0)) {
+      auto& ptx = ptx_buffers.emplace_back(fragment.data.begin(), fragment.data.end());
+      ptx.push_back(0);
+      fragment.data = ptx;
+    }
+  }
+
   auto params = rtcx::link_params{.name             = name,
                                   .output_type      = rtcx::binary_type::CUBIN,
                                   .file_fragments   = file_fragments,
-                                  .memory_fragments = memory_fragments,
+                                  .memory_fragments = link_fragments,
                                   .link_options     = options_cstr};
 
   auto cubin   = rtcx::link_library(params);
@@ -764,17 +704,14 @@ bundle={}
                           sm,
                           bundle_hash);
 
-  XXH3_state_t state;
-  XXH3_INITSTATE(&state);
-  XXH3_128bits_reset(&state);
-  hash(&state, spec);
-  hash(&state, "file_fragments: ");
-  hash(&state, file_fragments);
-  hash(&state, "memory_fragments: ");
-  hash(&state, memory_fragments);
+  xxhash_builder builder;
+  builder.add(spec);
+  builder.add("file_fragments: ");
+  builder.add(file_fragments);
+  builder.add("memory_fragments: ");
+  builder.add(memory_fragments);
 
-  auto digest = XXH3_128bits_digest(&state);
-  auto key    = rtcx::hash128{digest.high64, digest.low64};
+  auto key = builder.digest();
 
   auto compile = [&] {
     return link_library_uncached(name.c_str(), file_fragments, memory_fragments);
@@ -783,7 +720,7 @@ bundle={}
   auto fut = cache.get_or_add_library(key, rtcx::library_compile_func::from_functor(compile));
 
   auto lib = fut.get();
-  return kernel{lib, lib->get_kernel("cudf_kernel_entry")};
+  return kernel{lib, lib->get_kernel(jit::kernel_entry_point.data())};
 }
 
 }  // namespace CUDF_EXPORT cudf

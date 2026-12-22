@@ -3,8 +3,10 @@
 
 from bisect import bisect_left, bisect_right
 
+import cupy as cp
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -109,4 +111,31 @@ def test_searchsorted_wide_python_integers(side, ascending, extra):
             ascending=ascending,
             na_position="first",
         ),
+    )
+
+
+@pytest.mark.parametrize("value", [True, np.bool_(False), [False, True]])
+def test_searchsorted_boolean(value):
+    expected = pd.RangeIndex(3).searchsorted(value)
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert_eq(expected, cudf.RangeIndex(3).searchsorted(value))
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize("array", [np.asarray, cp.asarray, pa.array])
+def test_searchsorted_uint64(side, ascending, array):
+    start = 2**53
+    index = cudf.RangeIndex(start, start + 3)
+    if not ascending:
+        index = index[::-1]
+    keys = np.array([start, start + 1, 2**64 - 1], dtype="uint64")
+    expected = np.array(
+        [0, 1, 3] if (side == "left") == ascending else [1, 2, 3]
+    )
+    if not ascending:
+        expected = len(index) - expected
+    assert_eq(
+        expected,
+        index.searchsorted(array(keys), side=side, ascending=ascending),
     )

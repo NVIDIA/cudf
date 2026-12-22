@@ -155,6 +155,27 @@ def _accept_legacy_range_searchsorted_args(func):
     return wrapper
 
 
+def _searchsorted_uint64(
+    ri: range, keys: ColumnBase, left: bool
+) -> cupy.ndarray:
+    # Count labels <= key, shifting them by one for a left insertion.
+    # Negative labels always count, labels above uint64 never count.
+    shift = int(left)
+    lo = bisect_left(ri, -shift)
+    hi = bisect_left(ri, 2**64 - shift)
+    if lo == hi:
+        return cupy.full(len(keys), lo, dtype=np.int64)
+
+    keys = keys.astype(np.dtype("uint64"))
+    first = np.uint64(ri[lo] + shift)
+    last = np.uint64(ri[hi - 1] + shift)
+    # Clip before subtracting to avoid unsigned wraparound.
+    delta = keys.clip(first, last) - first
+    step = np.uint64(ri.step if hi - lo > 1 else 1)
+    counts = (delta // step) + (keys >= first).astype(np.dtype("uint64"))
+    return counts.fillna(0).astype(np.dtype("int64")).values + lo
+
+
 def _lexsorted_equal_range(
     idx: Index | MultiIndex,
     keys: list[ColumnBase],
@@ -3358,7 +3379,7 @@ class RangeIndex(Index):
             offset = max(min(len(ri), offset), 0)
             return offset if ascending else len(ri) - offset
 
-        if is_integer(value):
+        if is_integer(value) or isinstance(value, (bool, np.bool_)):
             return integer_position(value)
         if is_float(value):
             if np.isnan(value):
@@ -3381,6 +3402,19 @@ class RangeIndex(Index):
                 ],
                 dtype=np.int64,
             )
+        if not is_scalar(value) and not isinstance(value, cudf.DataFrame):
+            value = as_column(value)
+            if value.dtype.kind == "b":
+                value = value.astype(self.dtype)
+            elif value.dtype.kind == "u" and value.dtype.itemsize == 8:
+                positions = _searchsorted_uint64(ri, value, left)
+                if not ascending:
+                    positions = len(ri) - positions
+                if value.has_nulls():
+                    positions[value.isnull().values] = (
+                        0 if na_position == "first" else len(ri)
+                    )
+                return positions
         return super().searchsorted(
             value,
             side=side,

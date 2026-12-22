@@ -2211,6 +2211,36 @@ public class ColumnVectorTest extends CudfTestBase {
   }
 
   @Test
+  void testGetDataOfSlicedFixedWidthView() {
+    try (ColumnVector column = ColumnVector.fromLongs(10, 20, 30);
+         BaseDeviceMemoryBuffer columnData = column.getData();
+         CloseableArray<ColumnView> slices = CloseableArray.wrap(column.splitAsViews(1));
+         BaseDeviceMemoryBuffer restData = slices.get(1).getData();
+         HostMemoryBuffer hostData = HostMemoryBuffer.allocate(restData.getLength())) {
+      assertEquals(Long.BYTES, restData.getAddress() - columnData.getAddress());
+      assertEquals(2 * Long.BYTES, restData.getLength());
+      hostData.copyFromDeviceBuffer(restData);
+      assertEquals(20, hostData.getLong(0));
+      assertEquals(30, hostData.getLong(Long.BYTES));
+    }
+  }
+
+  @Test
+  void testGetDataOfEmptyTypeColumn() {
+    try (ColumnVector column = new ColumnVector(DType.EMPTY, 3, Optional.of(3L), null, null, null)) {
+      assertNull(column.getData());
+    }
+  }
+
+  @Test
+  void testGetDataOfSlicedEmptyTypeView() {
+    try (ColumnVector column = new ColumnVector(DType.EMPTY, 3, Optional.of(3L), null, null, null);
+         CloseableArray<ColumnView> slices = CloseableArray.wrap(column.splitAsViews(1))) {
+      assertNull(slices.get(1).getData());
+    }
+  }
+
+  @Test
   void testWithOddSlices() {
     try (ColumnVector cv = ColumnVector.fromBoxedInts(10, 12, null, null, 18, 20, 22, 24, 26, 28)) {
       assertThrows(CudfException.class, () -> cv.slice(1, 3, 5, 9, 2, 4, 8));

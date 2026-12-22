@@ -1570,10 +1570,14 @@ def test_min_count_with_unnamed_external_grouper_and_value(numeric_only):
 
 
 def test_groupby_selected_none_label_min_count():
-    df = cudf.DataFrame({0: [1, 1], None: [2, 3]})
-    actual = df.groupby(0, as_index=False)[None].sum(min_count=1)
-    assert actual._column_names == (0, None)
-    assert_eq(actual[None], cudf.Series([5]))
+    pdf = pd.DataFrame(
+        [[1, 2], [1, 3], [2, 4]], columns=pd.Index([0, None], dtype=object)
+    )
+    # Scalar selection in pandas renames None to 0 and drops the key.
+    expected = pdf.groupby(0, as_index=False)[[None]].sum(min_count=1)
+    gdf = cudf.from_pandas(pdf)
+    actual = gdf.groupby(0, as_index=False, sort=True)[None].sum(min_count=1)
+    assert_eq(actual, expected)
 
 
 def test_groupby_numeric_sum_boolean_column():

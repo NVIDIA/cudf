@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 import pytest
@@ -293,10 +294,116 @@ def test_hash_seed_sensitivity(engine: pl.GPUEngine) -> None:
     assert not result["same_a"].equals(result["diff_seed"])
 
 
-def test_atan2_unsupported(engine: pl.GPUEngine) -> None:
-    df = pl.LazyFrame({"y": [1.0, 2.0, 3.0], "x": [4.0, 5.0, 6.0]})
+def test_arctan2(engine: pl.GPUEngine) -> None:
+    inf, nan = float("inf"), float("nan")
+    df = pl.LazyFrame(
+        {
+            "y": pl.Series(
+                [1.0, 1.0, -1.0, -1.0, 0.0, -0.0, inf, -inf, nan, None],
+                dtype=pl.Float64,
+            ),
+            "x": pl.Series(
+                [1.0, -1.0, -1.0, 1.0, -0.0, -0.0, -inf, inf, 1.0, 2.0],
+                dtype=pl.Float64,
+            ),
+        }
+    )
+    q = df.select(
+        cc=pl.arctan2("y", "x"),
+        cl=pl.arctan2("y", pl.lit(-1.0)),
+        lc=pl.arctan2(pl.lit(1.0), "x"),
+        ny=pl.arctan2(pl.lit(None), "x"),
+        nx=pl.arctan2("y", pl.lit(None)),
+    )
+    assert_gpu_result_equal(q, engine=engine, check_exact=False)
+    assert_gpu_result_equal(
+        df.select(pl.arctan2(pl.lit(1.0), pl.lit(-2.0))),
+        engine=engine,
+        check_exact=False,
+    )
+
+
+def test_arctan2_dtypes_and_narrowing(engine: pl.GPUEngine) -> None:
+    # y=Float32 narrows x=Float64 to Float32 before atan2 (1e39 -> +inf -> 0.0)
+    f32_df = pl.LazyFrame(
+        {
+            "g": [1, 1, 2],
+            "y": pl.Series([1e38, -1.0, None], dtype=pl.Float32),
+            "x": pl.Series([1e39, 1.0, 2.0], dtype=pl.Float64),
+        }
+    )
+    assert_gpu_result_equal(
+        f32_df.select(pl.arctan2("y", "x")),
+        engine=engine,
+        check_exact=False,
+    )
+    # Narrowing a Float64 literal via Literal.astype keeps it a Literal in groupby
+    assert_gpu_result_equal(
+        f32_df.group_by("g").agg(pl.arctan2("y", pl.lit(1e39)).first()),
+        engine=engine,
+        check_row_order=False,
+        check_exact=False,
+    )
+
+    mixed_df = pl.LazyFrame(
+        {
+            "i64": pl.Series([-1, 0, 2, None], dtype=pl.Int64),
+            "u64": pl.Series([1, 0, 3, 4], dtype=pl.UInt64),
+            "b1": pl.Series([True, False, True, None], dtype=pl.Boolean),
+            "b2": pl.Series([False, True, True, False], dtype=pl.Boolean),
+            "dec1": pl.Series(
+                [Decimal("1.50"), Decimal("-1.50"), Decimal("0.00"), None],
+                dtype=pl.Decimal(10, 2),
+            ),
+            "dec2": pl.Series(
+                [Decimal("1.50"), Decimal("0.00"), Decimal("-1.00"), Decimal("2.00")],
+                dtype=pl.Decimal(10, 2),
+            ),
+            "dt": pl.Series(
+                [date(2020, 1, 1), date(2020, 1, 2), date(2020, 1, 3), None]
+            ),
+            "dur": pl.Series(
+                [
+                    timedelta(seconds=1),
+                    timedelta(seconds=2),
+                    timedelta(seconds=3),
+                    None,
+                ],
+                dtype=pl.Duration("us"),
+            ),
+        }
+    )
+    q = mixed_df.select(
+        i64_u64=pl.arctan2("i64", "u64"),
+        bools=pl.arctan2("b1", "b2"),
+        decs=pl.arctan2("dec1", "dec2"),
+        dates=pl.arctan2("dt", "i64"),
+        durs=pl.arctan2("dur", "i64"),
+    )
+    assert_gpu_result_equal(q, engine=engine, check_exact=False)
+
+
+def test_arctan2_empty(engine: pl.GPUEngine) -> None:
+    empty = pl.LazyFrame(schema={"y": pl.Float64, "x": pl.Float64})
+    q = empty.select(
+        cc=pl.arctan2("y", "x"),
+        cl=pl.arctan2("y", pl.lit(1.0)),
+        lc=pl.arctan2(pl.lit(1.0), "x"),
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_arctan2_unsupported_dtype(
+    in_memory_engine: pl.GPUEngine,
+    *,
+    swap: bool,
+) -> None:
+    bad = pl.Series(["1.0", "e"], dtype=pl.String)
+    good = pl.Series([1.0, 2.0], dtype=pl.Float64)
+    df = pl.LazyFrame({"y": good if swap else bad, "x": bad if swap else good})
     q = df.select(pl.arctan2("y", "x"))
-    assert_ir_translation_raises(q, engine, NotImplementedError)
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
 @pytest.mark.parametrize("op", ["sqrt", "cbrt", "sin", "degrees", "pct_change"])

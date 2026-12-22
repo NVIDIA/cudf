@@ -38,7 +38,9 @@ rm -f "${output_dir}/.coverage.local" \
 local_status=0
 COVERAGE_FILE="${output_dir}/.coverage.local" \
     "${repo_root}/ci/run_cudf_polars_pytests.sh" \
-    "${pytest_args[@]}" || local_status=$?
+    "${pytest_args[@]}" \
+    --durations=50 \
+    --durations-min=1 || local_status=$?
 
 # Keep engine data separate so later analysis can distinguish configuration
 # gaps from missing upstream assertions, even when test node IDs are identical.

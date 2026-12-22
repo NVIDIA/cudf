@@ -19,5 +19,6 @@ mod generated_python {
 #[pymodule]
 fn cudf_polars_quent(module: &Bound<'_, PyModule>) -> PyResult<()> {
     generated_python::register(module)?;
+    module.add("QUENT_REVISION", env!("CUDF_POLARS_QUENT_REVISION"))?;
     Ok(())
 }

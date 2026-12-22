@@ -353,7 +353,7 @@ struct orc_table_view {
 
 namespace {
 struct string_length_functor {
-  __device__ inline size_type operator()(int const i) const
+  __device__ inline int64_t operator()(int const i) const
   {
     // we translate from 0 -> num_chunks * 2 because each statistic has a min and max
     // string and we need to calculate lengths for both.
@@ -375,7 +375,7 @@ struct string_length_functor {
 };
 
 CUDF_KERNEL void copy_string_data(char* string_pool,
-                                  size_type* offsets,
+                                  int64_t* offsets,
                                   statistics_chunk* chunks,
                                   statistics_merge_group const* groups)
 {
@@ -420,7 +420,7 @@ void persisted_statistics::persist(uint64_t num_table_rows,
     // persist the strings in the chunks into a string pool and update pointers
     auto const num_chunks = static_cast<int>(intermediate_stats.stripe_stat_chunks.size());
     // min offset and max offset + 1 for total size
-    cuda::device_buffer<size_type> offsets(
+    cuda::device_buffer<int64_t> offsets(
       stream, mr.get_temporary_mr(), (num_chunks * 2) + 1, cuda::no_init);
 
     auto iter = cudf::detail::make_counting_transform_iterator(
@@ -432,7 +432,7 @@ void persisted_statistics::persist(uint64_t num_table_rows,
       cudf::detail::exec_policy_nosync(stream, mr), iter, iter + offsets.size(), offsets.begin());
 
     // pull size back to host
-    size_type total_string_pool_size;
+    int64_t total_string_pool_size;
     CUDF_CUDA_TRY(cudf::detail::memcpy_async(&total_string_pool_size,
                                              offsets.data() + num_chunks * 2,
                                              sizeof(total_string_pool_size),

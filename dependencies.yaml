@@ -344,17 +344,6 @@ files:
       - depends_on_cuda_bindings
       - depends_on_libcudf
       - depends_on_rmm
-  py_run_pylibcudf_numpy:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/pylibcudf
-    extras:
-      table: project.optional-dependencies
-      key: numpy
-    includes:
-      - numpy_run
   py_run_pylibcudf_pyarrow:
     output: pyproject
     matrix:

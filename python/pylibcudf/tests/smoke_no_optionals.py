@@ -9,8 +9,7 @@ import pylibcudf as plc
 
 
 def main() -> None:
-    # rmm currently pulls numpy in transitively, so assert pyarrow (the primary
-    # optional interop dependency) is absent in a bare pylibcudf wheel install.
+    # Verify pylibcudf's optional pyarrow dependency is absent in a bare install.
     assert importlib.util.find_spec("pyarrow") is None, (
         "Unexpected optional dependency installed: pyarrow"
     )

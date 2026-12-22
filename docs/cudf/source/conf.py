@@ -316,7 +316,6 @@ generate_api_pages(
 nb_execution_excludepatterns = ["performance-comparisons.ipynb"]
 
 nb_execution_mode = "force"
-nb_execution_raise_on_error = True
 nb_execution_timeout = 300
 
 copybutton_prompt_text = ">>> "

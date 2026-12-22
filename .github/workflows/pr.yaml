@@ -83,6 +83,7 @@ jobs:
           - 'ci/build_docs.sh'
           - 'java/doxygen/**'
           - 'java/src/main/java/**'
+          - 'notebooks/**'
           - 'python/**'
         test_cpp_common:
           - 'conda/recipes/libcudf/**'

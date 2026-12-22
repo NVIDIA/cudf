@@ -28,7 +28,7 @@ struct dispatch_create_indices {
     CUDF_EXPECTS(
       cudf::is_signed<IndexType>(), "indices must be a signed type", std::invalid_argument);
     column_view indices_view{
-      indices.type(), indices.size(), indices.data<IndexType>(), nullptr, 0, indices.offset()};
+      indices.type(), indices.size(), indices.head<IndexType>(), nullptr, 0, indices.offset()};
     return std::make_unique<column>(indices_view, stream, mr);
   }
   template <typename IndexType>

@@ -8,8 +8,10 @@
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/type_lists.hpp>
 
+#include <cudf/copying.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/dictionary/dictionary_factories.hpp>
+#include <cudf/dictionary/encode.hpp>
 #include <cudf/null_mask.hpp>
 
 #include <cuda/iterator>
@@ -155,6 +157,32 @@ TEST_F(DictionaryFactoriesTest, EmptyKeys)
   EXPECT_EQ(empty->size(), 0);
   ASSERT_EQ(empty->num_children(), 2);
   EXPECT_EQ(cudf::dictionary_column_view(empty->view()).keys().type().id(), cudf::type_id::STRING);
+}
+
+TEST_F(DictionaryFactoriesTest, SlicedIndices)
+{
+  cudf::test::strings_column_wrapper keys({"A", "B", "C", "D"});
+  cudf::test::fixed_width_column_wrapper<int32_t> indices({0, 1, 2, 3, 0, 1},
+                                                          {true, true, false, true, true, true});
+  auto const sliced = cudf::slice(indices, {1, 3, 3, 6});
+
+  // Rows [1, 3) hold a null
+  auto const middle = cudf::make_dictionary_column(keys, sliced[0]);
+  cudf::dictionary_column_view middle_view(middle->view());
+  EXPECT_EQ(middle_view.null_count(), 1);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(middle_view.indices(),
+                                 cudf::test::fixed_width_column_wrapper<int32_t>{1, 2});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::dictionary::decode(middle_view)->view(),
+                                 cudf::test::strings_column_wrapper({"B", ""}, {true, false}));
+
+  // Rows [3, 6) end at the last row and hold no nulls
+  auto const tail = cudf::make_dictionary_column(keys, sliced[1]);
+  cudf::dictionary_column_view tail_view(tail->view());
+  EXPECT_EQ(tail_view.null_count(), 0);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(tail_view.indices(),
+                                 cudf::test::fixed_width_column_wrapper<int32_t>{3, 0, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::dictionary::decode(tail_view)->view(),
+                                 cudf::test::strings_column_wrapper({"D", "A", "B"}));
 }
 
 template <typename T>

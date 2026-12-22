@@ -1579,7 +1579,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             result = result.to_frame()
         for name, col in reversed(keys):
             if name not in result._data:
-                result.insert(0, name, col)
+                result._insert(0, name, col, ignore_index=True)
         return result.reset_index(drop=True)
 
     def _as_indexed(self):

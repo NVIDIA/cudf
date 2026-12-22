@@ -52,13 +52,17 @@ value_accessor<T> reduction_context::accessor() const
 }
 
 /// Maps a grouped position to the value of the input row at that position, substituting
-/// `null_value` for null rows and optionally squaring the value.
-template <typename Source, typename Target, bool Square>
+/// `null_value` for null rows. When `SupportSquare` is true (enabled for all `DeviceSum`
+/// reductions so SUM, MEAN, and SUM_OF_SQUARES share the same kernel instantiations whenever
+/// `Result` matches), `square` squares each value at runtime instead of compiling a second set of
+/// reduction kernels for SUM_OF_SQUARES.
+template <typename Source, typename Target, bool SupportSquare>
 struct grouped_value_fn {
   size_type const* grouped_rows;
   value_accessor<Source> value;
   Target null_value;
   bool has_nulls;
+  bool square;
 
   __device__ bool col_is_null(size_type row) const
   {
@@ -68,7 +72,9 @@ struct grouped_value_fn {
   __device__ Target compute(size_type row) const
   {
     auto const result = static_cast<Target>(value(row));
-    if constexpr (Square) { return result * result; }
+    if constexpr (SupportSquare) {
+      if (square) { return result * result; }
+    }
     return result;
   }
 
@@ -98,9 +104,9 @@ struct valid_value_op {
 
 /// Maps a grouped position to the value of the input row at that position and its validity; null
 /// rows contribute the identity.
-template <typename Source, typename Target, bool Square>
+template <typename Source, typename Target, bool SupportSquare = false>
 struct grouped_valid_value_fn {
-  grouped_value_fn<Source, Target, Square> value;
+  grouped_value_fn<Source, Target, SupportSquare> value;
 
   __device__ valid_value<Target> operator()(size_type position) const
   {
@@ -177,9 +183,10 @@ struct grouped_reduction_fn {
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr) const
   {
-    using Source = rep_type_t<T>;
-    using Result = rep_type_t<cudf::detail::target_type_t<T, K>>;
-    using Op     = cudf::detail::corresponding_operator_t<K>;
+    using Source                  = rep_type_t<T>;
+    using Result                  = rep_type_t<cudf::detail::target_type_t<T, K>>;
+    using Op                      = cudf::detail::corresponding_operator_t<K>;
+    constexpr bool support_square = cuda::std::is_same_v<Op, cudf::DeviceSum>;
 
     auto result = make_fixed_width_column(cudf::detail::target_type(ctx.values_type, K),
                                           ctx.num_groups,
@@ -188,11 +195,14 @@ struct grouped_reduction_fn {
                                           mr.get_output_mr());
     if (ctx.num_groups == 0) { return result; }
 
-    using value_fn      = grouped_value_fn<Source, Result, K == aggregation::SUM_OF_SQUARES>;
+    using value_fn      = grouped_value_fn<Source, Result, support_square>;
     auto const identity = Op::template identity<Result>();
-    auto const value =
-      value_fn{ctx.grouped.rows.data(), ctx.accessor<Source>(), identity, ctx.values.has_nulls()};
-    auto const output = result->mutable_view().begin<Result>();
+    auto const value    = value_fn{ctx.grouped.rows.data(),
+                                ctx.accessor<Source>(),
+                                identity,
+                                ctx.values.has_nulls(),
+                                K == aggregation::SUM_OF_SQUARES};
+    auto const output   = result->mutable_view().begin<Result>();
     if (!ctx.nullable) {
       reduce_groups(ctx.grouped,
                     cudf::detail::make_counting_transform_iterator(0, value),
@@ -208,7 +218,7 @@ struct grouped_reduction_fn {
     cuda::device_buffer<bool> group_valid(
       stream, mr.get_temporary_mr(), ctx.num_groups, cuda::no_init);
     auto const values = cudf::detail::make_counting_transform_iterator(
-      0, grouped_valid_value_fn < Source, Result, K == aggregation::SUM_OF_SQUARES > {value});
+      0, grouped_valid_value_fn<Source, Result, support_square>{value});
     auto const outputs = cuda::transform_output_iterator{
       cuda::make_zip_iterator(output, group_valid.data()), split_valid_value_fn<Result>{}};
     reduce_groups(ctx.grouped,
@@ -314,14 +324,15 @@ struct grouped_reductions_fn {
                                                   cuda::stream_ref stream,
                                                   cudf::memory_resources mr) const
   {
-    using Source           = rep_type_t<T>;
-    using Result           = rep_type_t<cudf::detail::target_type_t<T, K>>;
-    using Op               = cudf::detail::corresponding_operator_t<K>;
-    using value_fn         = grouped_value_fn<Source, Result, K == aggregation::SUM_OF_SQUARES>;
-    auto const& first      = contexts.front();
-    auto const num_columns = static_cast<size_type>(contexts.size());
-    auto const temp_mr     = mr.get_temporary_mr();
-    auto const identity    = Op::template identity<Result>();
+    using Source                  = rep_type_t<T>;
+    using Result                  = rep_type_t<cudf::detail::target_type_t<T, K>>;
+    using Op                      = cudf::detail::corresponding_operator_t<K>;
+    constexpr bool support_square = cuda::std::is_same_v<Op, cudf::DeviceSum>;
+    using value_fn                = grouped_value_fn<Source, Result, support_square>;
+    auto const& first             = contexts.front();
+    auto const num_columns        = static_cast<size_type>(contexts.size());
+    auto const temp_mr            = mr.get_temporary_mr();
+    auto const identity           = Op::template identity<Result>();
     std::vector<std::unique_ptr<column>> results;
     results.reserve(num_columns);
     for (size_type i = 0; i < num_columns; ++i) {
@@ -336,10 +347,8 @@ struct grouped_reductions_fn {
 
     auto const reduce = [&]<bool Nullable>() {
       using Value   = cuda::std::conditional_t<Nullable, valid_value<Result>, Result>;
-      using ValueFn = cuda::std::conditional_t<
-        Nullable,
-        grouped_valid_value_fn<Source, Result, K == aggregation::SUM_OF_SQUARES>,
-        value_fn>;
+      using ValueFn = cuda::std::
+        conditional_t<Nullable, grouped_valid_value_fn<Source, Result, support_square>, value_fn>;
       using ValueIterator =
         decltype(cudf::detail::make_counting_transform_iterator(0, std::declval<ValueFn>()));
       auto const make_output = [](Result* data, bool* validity) {
@@ -360,9 +369,12 @@ struct grouped_reductions_fn {
         Nullable ? static_cast<std::size_t>(num_columns) * first.num_groups : 0,
         cuda::no_init);
       for (size_type i = 0; i < num_columns; ++i) {
-        auto const& ctx  = contexts[i];
-        auto const value = value_fn{
-          ctx.grouped.rows.data(), ctx.accessor<Source>(), identity, ctx.values.has_nulls()};
+        auto const& ctx   = contexts[i];
+        auto const value  = value_fn{ctx.grouped.rows.data(),
+                                    ctx.accessor<Source>(),
+                                    identity,
+                                    ctx.values.has_nulls(),
+                                    K == aggregation::SUM_OF_SQUARES};
         auto const values = [&] {
           if constexpr (Nullable) {
             return cudf::detail::make_counting_transform_iterator(0, ValueFn{value});

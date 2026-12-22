@@ -14,6 +14,7 @@ from statistics import median
 
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -1663,8 +1664,12 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/multi/test_indexing.py::TestGetIndexer::test_get_indexer_three_or_more_levels": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_duplicates2": "TODO: Add a reason for failure",
-    "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_past_lexsort_depth[False]": "assert 0 == slice(0, 1, None)",
-    "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_past_lexsort_depth[True]": "assert 0 == slice(0, 1, None)",
+    "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_past_lexsort_depth[False]": "assert 0 == slice(0, 1, None)"
+    if not PANDAS_GE_31
+    else None,
+    "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_past_lexsort_depth[True]": "assert 0 == slice(0, 1, None)"
+    if not PANDAS_GE_31
+    else None,
     "tests/indexes/multi/test_indexing.py::test_get_indexer_for_multiindex_with_nans[Decimal]": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_indexing.py::test_get_indexer_for_multiindex_with_nans[NAType]": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_indexing.py::test_get_indexer_for_multiindex_with_nans[NaTType]": "TODO: Add a reason for failure",

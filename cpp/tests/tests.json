@@ -723,6 +723,7 @@
         "utilities_tests/memory_resource_tests.cpp",
         "utilities_tests/parse_size_tests.cpp",
         "utilities_tests/pinned_memory_tests.cpp",
+        "utilities_tests/prefetch_tests.cpp",
         "utilities_tests/stream_pool_tests.cpp",
         "utilities_tests/type_check_tests.cpp",
         "utilities_tests/type_list_tests.cpp"

@@ -14,6 +14,7 @@ from statistics import median
 
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -1921,7 +1922,9 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series[object-datetime64[ns]-series]": "AssertionError: Series are different",
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series[object-timedelta64[us]-series]": "AssertionError: Series are different",
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series[timedelta64-datetime64[ns]-series]": "AssertionError: Series are different",
-    "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_datetime[series-datetime64[ns]-datetime64[ns, US/Eastern]]": "AssertionError: Series are different",
+    "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_datetime[series-datetime64[ns]-datetime64[ns, US/Eastern]]": "AssertionError: Series are different"
+    if not PANDAS_GE_31
+    else None,
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_tz[series-datetime64[ns, US/Eastern]-float64]": "AssertionError: Series are different",
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_tz[series-datetime64[ns, US/Eastern]-int64]": "AssertionError: Series are different",
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_tz[series-datetime64[ns, US/Eastern]-object]": "AssertionError: Series are different",

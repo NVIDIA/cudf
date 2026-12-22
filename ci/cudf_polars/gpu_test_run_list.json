@@ -17546,7 +17546,7 @@
           "report_sha256": "1d1dc029d21ce263312f1a2dc512e909d7ceb60ca967f7d17f3d88a31ca92953",
           "run": "cuda12_aarch64_py312_job157401357781.cudf-polars-fallback-50984817035-1-spmd-5645b9e0960d4f32a1b18dcf60d521e3.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda12_aarch64_py312_job157401357781.cudf-polars-fallback-50984817035-1-spmd-5645b9e0960d4f32a1b18dcf60d521e3.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda12_aarch64_py312_job157401357781.cudf-polars-fallback-50984817035-1-spmd-5645b9e0960d4f32a1b18dcf60d521e3.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17560,7 +17560,7 @@
           "report_sha256": "3fd9020dee801519e7627a5ee22ed28b94a71cf8c09211b4500e37dfedebf239",
           "run": "cuda12_aarch64_py312_job157401357815.cudf-polars-fallback-50984817035-1-spmd-6d4dda6bf56f4758b2c1dc4649f6975d.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda12_aarch64_py312_job157401357815.cudf-polars-fallback-50984817035-1-spmd-6d4dda6bf56f4758b2c1dc4649f6975d.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda12_aarch64_py312_job157401357815.cudf-polars-fallback-50984817035-1-spmd-6d4dda6bf56f4758b2c1dc4649f6975d.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17574,7 +17574,7 @@
           "report_sha256": "8c66ea605df9fced0709feeb03979d08ca07bced65e0d60115165fc411d1bb6a",
           "run": "cuda12_aarch64_py312_job157401363890.cudf-polars-fallback-50984817035-1-spmd-9dcb46f2dbe14e2287555893f01c5f57.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda12_aarch64_py312_job157401363890.cudf-polars-fallback-50984817035-1-spmd-9dcb46f2dbe14e2287555893f01c5f57.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda12_aarch64_py312_job157401363890.cudf-polars-fallback-50984817035-1-spmd-9dcb46f2dbe14e2287555893f01c5f57.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17588,7 +17588,7 @@
           "report_sha256": "1b0509dbe78edcc9b03a6d98e73f67b827c3ae9f46069d2fc3f8d5f674e7a729",
           "run": "cuda12_aarch64_py312_job157401363957.cudf-polars-fallback-50984817035-1-spmd-b62b2089f6bd4741899504227f4bf609.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda12_aarch64_py312_job157401363957.cudf-polars-fallback-50984817035-1-spmd-b62b2089f6bd4741899504227f4bf609.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda12_aarch64_py312_job157401363957.cudf-polars-fallback-50984817035-1-spmd-b62b2089f6bd4741899504227f4bf609.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17602,7 +17602,7 @@
           "report_sha256": "5323625183e0e707c92c16db50481c37feb50ce8c5a728f136d39161460f34d4",
           "run": "cuda12_x86_64_py312_job157401357818.cudf-polars-fallback-50984817035-1-spmd-b7769b4e961642e58b5e9b37aff690ab.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda12_x86_64_py312_job157401357818.cudf-polars-fallback-50984817035-1-spmd-b7769b4e961642e58b5e9b37aff690ab.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda12_x86_64_py312_job157401357818.cudf-polars-fallback-50984817035-1-spmd-b7769b4e961642e58b5e9b37aff690ab.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17616,7 +17616,7 @@
           "report_sha256": "1acc58798f21129e4eb2880a6e5160a6f2a6ddfaa376904f8067da38ae3a1715",
           "run": "cuda12_x86_64_py312_job157401357840.cudf-polars-fallback-50984817035-1-spmd-6e5e1fdd1eda47e5941ea0d2a498a934.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda12_x86_64_py312_job157401357840.cudf-polars-fallback-50984817035-1-spmd-6e5e1fdd1eda47e5941ea0d2a498a934.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda12_x86_64_py312_job157401357840.cudf-polars-fallback-50984817035-1-spmd-6e5e1fdd1eda47e5941ea0d2a498a934.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17630,7 +17630,7 @@
           "report_sha256": "61cdcce354bf20c9583f71d352463493c87f9d088fa49ad3a6c0c4acb3c32b92",
           "run": "cuda12_x86_64_py312_job157401357851.cudf-polars-fallback-50984817035-1-spmd-f58e735bd3644131ad49fd4f1567186d.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda12_x86_64_py312_job157401357851.cudf-polars-fallback-50984817035-1-spmd-f58e735bd3644131ad49fd4f1567186d.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda12_x86_64_py312_job157401357851.cudf-polars-fallback-50984817035-1-spmd-f58e735bd3644131ad49fd4f1567186d.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17644,7 +17644,7 @@
           "report_sha256": "6fe6380099c2377970363b247eaf7a8c0e5ffcb58b57b0dd79273019e9730222",
           "run": "cuda12_x86_64_py312_job157401357875.cudf-polars-fallback-50984817035-1-spmd-83300c69772e4894b6351ebd766c302d.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda12_x86_64_py312_job157401357875.cudf-polars-fallback-50984817035-1-spmd-83300c69772e4894b6351ebd766c302d.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda12_x86_64_py312_job157401357875.cudf-polars-fallback-50984817035-1-spmd-83300c69772e4894b6351ebd766c302d.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17658,7 +17658,7 @@
           "report_sha256": "71c47e8febfb08b98d4749fecc66c79065cff542604bea6106745ab9c2b8bae5",
           "run": "cuda12_x86_64_py312_job157401363793.cudf-polars-fallback-50984817035-1-spmd-9ae57c55744247fd8003248798f92824.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda12_x86_64_py312_job157401363793.cudf-polars-fallback-50984817035-1-spmd-9ae57c55744247fd8003248798f92824.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda12_x86_64_py312_job157401363793.cudf-polars-fallback-50984817035-1-spmd-9ae57c55744247fd8003248798f92824.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17672,7 +17672,7 @@
           "report_sha256": "da5c02174f257ebe21e24616f4f3136d9722461f6d51dbf8df080950d5f7cacd",
           "run": "cuda12_x86_64_py312_job157401363882.cudf-polars-fallback-50984817035-1-spmd-b45bb5d4ed9d4eff846c67d4211d4000.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda12_x86_64_py312_job157401363882.cudf-polars-fallback-50984817035-1-spmd-b45bb5d4ed9d4eff846c67d4211d4000.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda12_x86_64_py312_job157401363882.cudf-polars-fallback-50984817035-1-spmd-b45bb5d4ed9d4eff846c67d4211d4000.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17686,7 +17686,7 @@
           "report_sha256": "42994a447d3d05239b7969657e4df01a2c1cd74bfde82fb56681f22da7207a6c",
           "run": "cuda12_x86_64_py312_job157401363883.cudf-polars-fallback-50984817035-1-spmd-f8a98e87d4554cf79e1a787035af9c86.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda12_x86_64_py312_job157401363883.cudf-polars-fallback-50984817035-1-spmd-f8a98e87d4554cf79e1a787035af9c86.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda12_x86_64_py312_job157401363883.cudf-polars-fallback-50984817035-1-spmd-f8a98e87d4554cf79e1a787035af9c86.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17700,7 +17700,7 @@
           "report_sha256": "d04931569471eef99fcc8629dd10857a72a0516ce9e360193bd94e1d9fe81489",
           "run": "cuda12_x86_64_py312_job157401363919.cudf-polars-fallback-50984817035-1-spmd-a112cb8a2762424d9ab0fb2f38060b8e.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda12_x86_64_py312_job157401363919.cudf-polars-fallback-50984817035-1-spmd-a112cb8a2762424d9ab0fb2f38060b8e.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda12_x86_64_py312_job157401363919.cudf-polars-fallback-50984817035-1-spmd-a112cb8a2762424d9ab0fb2f38060b8e.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17714,7 +17714,7 @@
           "report_sha256": "224d1292295866b3bef0d68c28be8551392372435adb78bc0e3e1d9697ae1251",
           "run": "cuda13_aarch64_py312_job157401357953.cudf-polars-fallback-50984817035-1-spmd-bd48541e31244e34aa30f49b759f74ee.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda13_aarch64_py312_job157401357953.cudf-polars-fallback-50984817035-1-spmd-bd48541e31244e34aa30f49b759f74ee.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda13_aarch64_py312_job157401357953.cudf-polars-fallback-50984817035-1-spmd-bd48541e31244e34aa30f49b759f74ee.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17728,7 +17728,7 @@
           "report_sha256": "19767eacec45a6f55d6a291b7bd7052008b9c7deff208e0b5d1c05d22de82cec",
           "run": "cuda13_aarch64_py312_job157401363879.cudf-polars-fallback-50984817035-1-spmd-a68759e2d658466098b5442c25cdecce.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda13_aarch64_py312_job157401363879.cudf-polars-fallback-50984817035-1-spmd-a68759e2d658466098b5442c25cdecce.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda13_aarch64_py312_job157401363879.cudf-polars-fallback-50984817035-1-spmd-a68759e2d658466098b5442c25cdecce.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17742,7 +17742,7 @@
           "report_sha256": "4fc7a66a16117b60947bba642232dc11aaefdfda101eff4706aa5388fd0df007",
           "run": "cuda13_x86_64_py312_job157401357829.cudf-polars-fallback-50984817035-1-spmd-6c92b2b6c8eb4584a299bbaee7a18ad9.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda13_x86_64_py312_job157401357829.cudf-polars-fallback-50984817035-1-spmd-6c92b2b6c8eb4584a299bbaee7a18ad9.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda13_x86_64_py312_job157401357829.cudf-polars-fallback-50984817035-1-spmd-6c92b2b6c8eb4584a299bbaee7a18ad9.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17756,7 +17756,7 @@
           "report_sha256": "390040f71a3160e9be03aac72cfc514fd6e880a140c16fb600b91063dafa781f",
           "run": "cuda13_x86_64_py312_job157401363884.cudf-polars-fallback-50984817035-1-spmd-cbee1a2639fd4842ba8634862893d3c9.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda13_x86_64_py312_job157401363884.cudf-polars-fallback-50984817035-1-spmd-cbee1a2639fd4842ba8634862893d3c9.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda13_x86_64_py312_job157401363884.cudf-polars-fallback-50984817035-1-spmd-cbee1a2639fd4842ba8634862893d3c9.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17770,7 +17770,7 @@
           "report_sha256": "895fd4fc22ee05eda2fb71c34574e05b82d72304560a33243a240c01f611db34",
           "run": "cuda13_x86_64_py313_job157401357861.cudf-polars-fallback-50984817035-1-spmd-780043e19768416fa258791db84bb526.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda13_x86_64_py313_job157401357861.cudf-polars-fallback-50984817035-1-spmd-780043e19768416fa258791db84bb526.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda13_x86_64_py313_job157401357861.cudf-polars-fallback-50984817035-1-spmd-780043e19768416fa258791db84bb526.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17784,7 +17784,7 @@
           "report_sha256": "22f575734e2bc56645fd458baac1069924f4bb4248ea880b3bf4ae853bd43830",
           "run": "cuda13_x86_64_py313_job157401363888.cudf-polars-fallback-50984817035-1-spmd-eff51be8707c473eb21f219fe4ece3df.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda13_x86_64_py313_job157401363888.cudf-polars-fallback-50984817035-1-spmd-eff51be8707c473eb21f219fe4ece3df.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda13_x86_64_py313_job157401363888.cudf-polars-fallback-50984817035-1-spmd-eff51be8707c473eb21f219fe4ece3df.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17798,7 +17798,7 @@
           "report_sha256": "593f3c3a0b6a9ab634999d78dcea92c74f656709a9179c4762e7e0d19e71f526",
           "run": "cuda13_x86_64_py314_job157401357989.cudf-polars-fallback-50984817035-1-spmd-0734c938cd344a08ba474e9db72c613c.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda13_x86_64_py314_job157401357989.cudf-polars-fallback-50984817035-1-spmd-0734c938cd344a08ba474e9db72c613c.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda13_x86_64_py314_job157401357989.cudf-polars-fallback-50984817035-1-spmd-0734c938cd344a08ba474e9db72c613c.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         },
@@ -17812,7 +17812,7 @@
           "report_sha256": "1bcc7e5bc2aca37ba34f8a15782efb6557a502b7413258a29100c1baa335c865",
           "run": "cuda13_x86_64_py314_job157401363861.cudf-polars-fallback-50984817035-1-spmd-f9e044daa55143a6b3524e702395d53f.json",
           "run_attempt": "1",
-          "source_artifact": "/tmp/tmp.sQk5J8vyyr/cuda13_x86_64_py314_job157401363861.cudf-polars-fallback-50984817035-1-spmd-f9e044daa55143a6b3524e702395d53f.json",
+          "source_artifact": "/tmp/tmp.LUKfRCzA3a/cuda13_x86_64_py314_job157401363861.cudf-polars-fallback-50984817035-1-spmd-f9e044daa55143a6b3524e702395d53f.json",
           "upstream_sha": "08b2814ce6386c0efe0fea512912353f42a8b7b6",
           "workflow_run": "https://github.com/NVIDIA/cudf/actions/runs/50984817035"
         }

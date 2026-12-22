@@ -117,10 +117,10 @@ std::unique_ptr<column> replace_with_backrefs(strings_column_view const& input,
   auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   using BackRefIterator        = decltype(backrefs.begin());
-  auto [offsets_column, chars] = make_strings_children(
+  auto [offsets_column, chars] = make_strings_children_copy_unmatched(
     backrefs_fn<BackRefIterator>{*d_strings, d_repl_template, backrefs.begin(), backrefs.end()},
     *d_prog,
-    input.size(),
+    input,
     stream,
     mr);
 

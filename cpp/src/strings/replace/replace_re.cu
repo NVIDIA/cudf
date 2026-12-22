@@ -35,14 +35,20 @@ struct replace_regex_fn {
   string_view const d_repl;
   size_type const maxrepl;
   size_type* d_sizes{};
+  bool* d_matched{};  ///< set by the sizing pass when a row has at least one match
   char* d_chars{};
   cudf::detail::input_offsetalator d_offsets;
 
   template <typename ProgDevice>
   __device__ void operator()(size_type const idx, ProgDevice const prog, int32_t const prog_idx)
   {
+    // the write pass skips rows without a match since they are copied separately
+    if (d_chars && !d_matched[idx]) { return; }
     if (d_strings.is_null(idx)) {
-      if (!d_chars) { d_sizes[idx] = 0; }
+      if (!d_chars) {
+        d_sizes[idx]   = 0;
+        d_matched[idx] = false;
+      }
       return;
     }
 
@@ -55,11 +61,13 @@ struct replace_regex_fn {
                             : nullptr;
     auto itr      = d_str.begin();
     auto last_pos = itr;
+    bool matched  = false;
 
     // copy input to output replacing strings as we go
     while (mxn-- > 0 && itr.position() <= nchars) {
       auto const match = prog.find(prog_idx, d_str, itr);
       if (!match) { break; }  // no more matches
+      matched = true;
 
       auto const [start_pos, end_pos] = match_positions_to_bytes(*match, d_str, last_pos);
       nbytes += d_repl.size_bytes() - (end_pos - start_pos);  // add new size
@@ -83,7 +91,8 @@ struct replace_regex_fn {
                      d_str.size_bytes() - last_pos.byte_offset(),  //             ^   ^
                      out_ptr);
     } else {
-      d_sizes[idx] = nbytes;
+      d_sizes[idx]   = nbytes;
+      d_matched[idx] = matched;
     }
   }
 };
@@ -111,18 +120,16 @@ std::unique_ptr<column> replace_re(strings_column_view const& input,
   }
 
   auto const d_repl    = string_view(replacement.data(), replacement.size());
-  auto const d_prog    = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
   auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
+  auto const fn        = replace_regex_fn{*d_strings, d_repl, maxrepl};
 
   auto [offsets_column, chars] = [&] {
     if (regex_device_builder::glushkov_fast_path_supported(prog)) {
       auto d_prog = regex_device_builder::create_gkprog_device(prog, stream, mr.as_temporary());
-      return make_strings_children(
-        replace_regex_fn{*d_strings, d_repl, maxrepl}, *d_prog, input.size(), stream, mr);
+      return make_strings_children_copy_unmatched(fn, *d_prog, input, stream, mr);
     } else {
       auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
-      return make_strings_children(
-        replace_regex_fn{*d_strings, d_repl, maxrepl}, *d_prog, input.size(), stream, mr);
+      return make_strings_children_copy_unmatched(fn, *d_prog, input, stream, mr);
     }
   }();
 

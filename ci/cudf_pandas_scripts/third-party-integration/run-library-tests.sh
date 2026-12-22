@@ -27,7 +27,8 @@ runtest() {
     -v \
     --continue-on-collection-errors \
     --cache-clear \
-    --durations=50 --durations-min=1 \
+    --durations=50 \
+    --durations-min=1 \
     --numprocesses="${workers}" \
     --dist=worksteal \
     "$@"

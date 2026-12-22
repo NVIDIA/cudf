@@ -35,25 +35,39 @@ from cudf_polars.streaming.actor_graph.collectives import (
 from cudf_polars.streaming.actor_graph.collectives.shuffle import ShuffleManager
 from cudf_polars.streaming.actor_graph.core import evaluate_logical_plan
 from cudf_polars.testing.asserts import assert_gpu_result_equal
-from cudf_polars.testing.engine_utils import warns_on_spmd
+from cudf_polars.testing.engine_utils import (
+    MEDIUM_MAX_ROWS_PER_PARTITION,
+    warns_on_spmd,
+)
 from cudf_polars.utils.config import Cluster, ConfigOptions
+
+
+def _groupby_frame(n_rows: int) -> pl.LazyFrame:
+    rows = range(n_rows)
+    return pl.LazyFrame(
+        {
+            "key": [i % 50 for i in rows],
+            "key2": [i % 10 for i in rows],
+            "value": rows,
+            "value2": [float(i % 5 + 1) for i in rows],
+            "x": rows,
+            "xx": [i % 75 for i in rows],
+            "y": [i % 3 + 1 for i in rows],
+            "z": [float(i % 5 + 1) for i in rows],
+        }
+    )
 
 
 @pytest.fixture(scope="module")
 def df() -> pl.LazyFrame:
-    """Create a test DataFrame for groupby."""
-    return pl.LazyFrame(
-        {
-            "key": list(range(50)) * 3,  # 50 unique keys
-            "key2": list(range(10)) * 15,  # 10 unique keys
-            "value": range(150),
-            "value2": [1.0, 2.0, 3.0, 4.0, 5.0] * 30,
-            "x": range(150),
-            "xx": list(range(75)) * 2,
-            "y": [1, 2, 3] * 50,
-            "z": [1.0, 2.0, 3.0, 4.0, 5.0] * 30,
-        }
-    )
+    return _groupby_frame(150)
+
+
+@pytest.fixture(scope="module")
+def compact_groupby_frame() -> pl.LazyFrame:
+    # Keep all group keys and multiple partitions in both default SPMD modes.
+    # The larger frame remains available for tests with strategy thresholds.
+    return _groupby_frame(max(50, MEDIUM_MAX_ROWS_PER_PARTITION) + 1)
 
 
 @pytest.fixture
@@ -148,11 +162,12 @@ def test_groupby_preserves_truncated_row_order_with_maintain_order(
             raise_on_fail=True,
         )
     )
+    # Offset the timestamps to keep bucket and chunk boundaries misaligned.
     df = pl.LazyFrame(
         {
-            "DateTime": [(i + 2) * 250 for i in range(128)],
-            "RIC": ["a", "b", "a", "b"] * 32,
-            "value": range(128),
+            "DateTime": [(i + 2) * 250 for i in range(40)],
+            "RIC": ["a", "b"] * 20,
+            "value": range(40),
         }
     )
     q = (
@@ -202,11 +217,12 @@ def test_groupby_ordered_prefix_without_maintain_order(
             raise_on_fail=True,
         )
     )
+    # Twelve rows per bucket exceed the eight-row partition limit.
     df = pl.LazyFrame(
         {
-            "DateTime": [i * 250 for i in range(256)],
-            "RIC": ["a", "b", "a", "b"] * 64,
-            "value": range(256),
+            "DateTime": [i * 250 for i in range(56)],
+            "RIC": ["a", "b"] * 28,
+            "value": range(56),
         }
     )
     q = (
@@ -279,7 +295,7 @@ def test_groupby_repeated_boundaries_avoid_raw_strictification(
         "_strictify_chunkwise_groupby",
         side_effect=AssertionError("repeated boundaries must not strictify raw input"),
     ):
-        assert_frame_equal(q.collect(engine=engine), q.collect())
+        assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.engine_params(["ray"])
@@ -358,10 +374,10 @@ def test_groupby_dynamic_preserves_index_ordering(spmd_engine_factory) -> None:
 
 @pytest.mark.parametrize("keys", [("key",), ("key", "key2")])
 @pytest.mark.parametrize("agg", ["sum", "mean", "len", "min", "max"])
-def test_dynamic_groupby_basic(df, streaming_engine, keys, agg):
+def test_dynamic_groupby_basic(compact_groupby_frame, streaming_engine, keys, agg):
     """Test dynamic groupby with various key and agg combinations."""
     expr = getattr(pl.col("value"), agg)()
-    q = df.group_by(*keys).agg(expr)
+    q = compact_groupby_frame.group_by(*keys).agg(expr)
     assert_gpu_result_equal(q, engine=streaming_engine, check_row_order=False)
 
 
@@ -442,8 +458,8 @@ def test_dynamic_groupby_single_row(streaming_engine):
 
 @pytest.mark.parametrize("op", ["sum", "mean", "len"])
 @pytest.mark.parametrize("keys", [("y",), ("y", "z")])
-def test_groupby(df, streaming_engine, op, keys):
-    q = getattr(df.group_by(*keys), op)()
+def test_groupby(compact_groupby_frame, streaming_engine, op, keys):
+    q = getattr(compact_groupby_frame.group_by(*keys), op)()
     assert_gpu_result_equal(q, engine=streaming_engine, check_row_order=False)
 
 
@@ -461,9 +477,9 @@ def test_groupby_single_partitions(df, streaming_engine_factory, op, keys):
     "op", ["sum", "mean", "len", "count", "min", "max", "n_unique", "std", "var"]
 )
 @pytest.mark.parametrize("keys", [("y",), ("y", "z")])
-def test_groupby_agg(df, streaming_engine, op, keys):
+def test_groupby_agg(compact_groupby_frame, streaming_engine, op, keys):
     agg = getattr(pl.col("x"), op)()
-    q = df.group_by(*keys).agg(agg)
+    q = compact_groupby_frame.group_by(*keys).agg(agg)
     assert_gpu_result_equal(
         q,
         engine=streaming_engine,

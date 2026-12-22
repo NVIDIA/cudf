@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pandas as pd
@@ -11,6 +11,11 @@ from cudf.testing import assert_eq
 @pytest.mark.parametrize(
     "idx1, idx2",
     [
+        (pd.RangeIndex(0, 6, 2), pd.RangeIndex(1, 7, 2)),
+        (pd.RangeIndex(2, 8, 2), pd.RangeIndex(0, 6, 2)),
+        (pd.RangeIndex(0, 12, 4), pd.RangeIndex(1, 13, 4)),
+        (pd.RangeIndex(6, 0, -2), pd.RangeIndex(4, -2, -2)),
+        (pd.RangeIndex(0, 4, 2), pd.RangeIndex(6, -2, -2)),
         (pd.RangeIndex(0, 10), pd.RangeIndex(3, 7)),
         (pd.RangeIndex(0, 10), pd.RangeIndex(10, 20)),
         (pd.RangeIndex(0, 10, 2), pd.RangeIndex(1, 5, 3)),
@@ -71,3 +76,60 @@ def test_union_unsigned_vs_signed(
     with cudf.option_context("mode.pandas_compatible", True):
         with pytest.raises(cudf.errors.MixedTypeError):
             idx1.union(idx2)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "temporal",
+    [
+        pd.date_range("2024-01-01", periods=3),
+        pd.date_range("2024-01-01", periods=3, tz="UTC"),
+        pd.timedelta_range("1 day", periods=3),
+    ],
+)
+def test_union_temporal_with_categorical(temporal, reverse):
+    idx = cudf.from_pandas(temporal)
+    strings = cudf.CategoricalIndex(["a", "b"])
+    left, right = (strings, idx) if reverse else (idx, strings)
+    with pytest.raises(cudf.errors.MixedTypeError):
+        left.union(right)
+
+    matching = pd.CategoricalIndex(temporal[1:])
+    temporal = temporal[:2]
+    lhs, rhs = (matching, temporal) if reverse else (temporal, matching)
+    assert_eq(
+        lhs.union(rhs),
+        cudf.from_pandas(lhs).union(cudf.from_pandas(rhs)),
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("both_categorical", [False, True])
+def test_union_categorical_datetime_mismatched_awareness(
+    reverse, both_categorical
+):
+    naive = pd.date_range("2024-01-01", periods=2)
+    categorical = cudf.from_pandas(pd.CategoricalIndex(naive))
+    aware = naive.tz_localize("UTC")
+    if both_categorical:
+        aware = pd.CategoricalIndex(aware)
+    aware = cudf.from_pandas(aware)
+    left, right = (categorical, aware) if reverse else (aware, categorical)
+    with pytest.raises(cudf.errors.MixedTypeError):
+        left.union(right)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "breaks",
+    [
+        pd.date_range("2024-01-01", periods=3),
+        pd.timedelta_range("1D", periods=3),
+    ],
+)
+def test_union_interval_with_temporal_endpoints(breaks, reverse):
+    intervals = cudf.from_pandas(pd.IntervalIndex.from_breaks(breaks))
+    empty = cudf.from_pandas(breaks[:0])
+    left, right = (empty, intervals) if reverse else (intervals, empty)
+    with pytest.raises(cudf.errors.MixedTypeError):
+        left.union(right, sort=False)

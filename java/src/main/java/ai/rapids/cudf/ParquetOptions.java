@@ -8,6 +8,7 @@
 package ai.rapids.cudf;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 
@@ -41,11 +42,14 @@ public class ParquetOptions extends ColumnFilterOptions {
   private final DType unit;
   private final OverflowPolicy overflowPolicy;
   private final boolean[] readBinaryAsString;
+  private final String[] dict32EncodedColumns;
 
   private ParquetOptions(Builder builder) {
     super(builder);
     unit = builder.unit;
     overflowPolicy = builder.overflowPolicy;
+    dict32EncodedColumns = builder.dict32EncodedColumns == null ? null :
+        builder.dict32EncodedColumns.toArray(new String[0]);
     readBinaryAsString = new boolean[builder.binaryAsStringColumns.size()];
     for (int i = 0 ; i < builder.binaryAsStringColumns.size() ; i++) {
       readBinaryAsString[i] = builder.binaryAsStringColumns.get(i);
@@ -64,6 +68,14 @@ public class ParquetOptions extends ColumnFilterOptions {
     return readBinaryAsString;
   }
 
+  /**
+   * Names of the top-level STRING columns to return as DICTIONARY32: null for none, empty for all.
+   * @see Builder#withDict32EncodedColumns(String...)
+   */
+  String[] getDict32EncodedColumns() {
+    return dict32EncodedColumns;
+  }
+
   public static ParquetOptions.Builder builder() {
     return new Builder();
   }
@@ -72,6 +84,7 @@ public class ParquetOptions extends ColumnFilterOptions {
     private DType unit = DType.EMPTY;
     private OverflowPolicy overflowPolicy = OverflowPolicy.WRAP;
     final List<Boolean> binaryAsStringColumns = new ArrayList<>();
+    private List<String> dict32EncodedColumns = null;
 
     /**
      * Specify the time unit to use when returning timestamps.
@@ -103,6 +116,50 @@ public class ParquetOptions extends ColumnFilterOptions {
         throw new IllegalArgumentException("Overflow policy must not be null");
       }
       this.overflowPolicy = policy;
+      return this;
+    }
+
+    /**
+     * Specify which top-level STRING columns to return as DICTIONARY32 columns, with INT32
+     * indices and STRING keys, instead of STRING. With no names, every top-level STRING column
+     * is returned as DICTIONARY32. Strings nested inside LIST or STRUCT columns are always
+     * returned as STRING. By default no column is returned as DICTIONARY32.
+     *
+     * <p>Names are matched case-sensitively against the columns being read. A name that matches
+     * no column being read is ignored, so a misspelled name silently leaves its column as
+     * STRING. A name that matches a column other than a STRING column makes the read throw a
+     * {@link CudfException}. Each call replaces the names given by any earlier call.
+     * {@link HybridScanReader} does not support this option and throws if it is set.
+     *
+     * @param names names of the top-level STRING columns to return as DICTIONARY32, or none for
+     *              all of them
+     * @return builder for chaining
+     * @throws IllegalArgumentException if {@code names} or any name in it is null
+     */
+    public Builder withDict32EncodedColumns(String... names) {
+      if (names == null) {
+        throw new IllegalArgumentException("Column names must not be null");
+      }
+      return withDict32EncodedColumns(Arrays.asList(names));
+    }
+
+    /**
+     * Specify which top-level STRING columns to return as DICTIONARY32 columns. An empty
+     * collection selects every top-level STRING column.
+     * @see #withDict32EncodedColumns(String...)
+     * @param names names of the top-level STRING columns to return as DICTIONARY32
+     * @return builder for chaining
+     * @throws IllegalArgumentException if {@code names} or any name in it is null
+     */
+    public Builder withDict32EncodedColumns(Collection<String> names) {
+      if (names == null) {
+        throw new IllegalArgumentException("Column names must not be null");
+      }
+      List<String> copy = new ArrayList<>(names);
+      if (copy.contains(null)) {
+        throw new IllegalArgumentException("Column names must not be null");
+      }
+      this.dict32EncodedColumns = copy;
       return this;
     }
 

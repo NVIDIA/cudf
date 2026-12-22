@@ -71,6 +71,7 @@ public final class ParquetTableWriter extends TableWriter {
 
   @Override
   public void write(Table table) {
+    TableWriter.rejectDictionaryColumns(table, "Parquet");
     try {
       write(table.getNativeView(), table.getDeviceMemorySize());
     } finally {

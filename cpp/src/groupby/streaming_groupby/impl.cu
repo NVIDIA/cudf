@@ -20,6 +20,7 @@
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/device_operators.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
@@ -38,6 +39,7 @@
 #include <cuda/iterator>
 #include <cuda/memory_resource>
 #include <cuda/stream>
+#include <thrust/fill.h>
 #include <thrust/for_each.h>
 #include <thrust/tabulate.h>
 
@@ -45,6 +47,7 @@
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -176,10 +179,6 @@ void validate_requests(host_span<streaming_aggregation_request const> requests)
                  "Unsupported aggregation kind for streaming groupby. "
                  "ARGMIN/ARGMAX are not supported because row indices are batch-local.",
                  std::invalid_argument);
-    CUDF_EXPECTS(
-      cudf::detail::get_nan_semantics(*req.aggregation) != nan_semantics::TOTALLY_ORDERED,
-      "Streaming groupby does not yet support nan_semantics::TOTALLY_ORDERED.",
-      std::invalid_argument);
   }
 }
 
@@ -259,6 +258,11 @@ void streaming_groupby::impl::initialize(table_view const& data,
       agg_requests, stream, detail::hash::aggregation_mode::STREAMING_ATOMIC);
 
   _agg_kinds.assign(agg_kinds_hv.begin(), agg_kinds_hv.end());
+  // Replace, not append: a failed earlier initialization may have filled this
+  _agg_semantics.resize(agg_objects.size());
+  std::ranges::transform(agg_objects, _agg_semantics.begin(), [](auto const& agg) {
+    return cudf::detail::get_nan_semantics(*agg);
+  });
   _agg_objects         = std::move(agg_objects);
   _is_agg_intermediate = std::move(is_intermediate);
   _has_compound_aggs   = has_compound;
@@ -290,6 +294,8 @@ void streaming_groupby::impl::initialize(table_view const& data,
     std::invalid_argument);
 
   // Keep only type metadata, never a view or owner of the caller's value buffers.
+  // Clear first: a failed earlier initialization may have filled this and the vectors below.
+  _aggregate_input_types.clear();
   _aggregate_input_types.reserve(values_view.num_columns());
   for (auto const& values : values_view) {
     _aggregate_input_types.push_back(cudf::is_dictionary(values.type())
@@ -300,8 +306,11 @@ void streaming_groupby::impl::initialize(table_view const& data,
 
   _d_agg_kinds = std::make_unique<cuda::device_buffer<aggregation::Kind>>(
     cudf::detail::make_device_buffer_async(_agg_kinds, stream, mr));
+  _d_agg_semantics = std::make_unique<cuda::device_buffer<nan_semantics>>(
+    cudf::detail::make_device_buffer_async(_agg_semantics, stream, mr));
 
   // Map each column in `values_view` back to its index in `data`.
+  _value_col_indices.clear();
   _value_col_indices.reserve(values_view.num_columns());
   for (size_type i = 0; i < values_view.num_columns(); ++i) {
     auto const& col = values_view.column(i);
@@ -317,7 +326,9 @@ void streaming_groupby::impl::initialize(table_view const& data,
   }
 
   // For each user streaming request, locate the offset in the dedup'd `_agg_kinds`
-  // where its first decomposed simple agg lives (matched by kind + column identity).
+  // where its first decomposed simple agg lives (matched by kind, NaN semantics, and column
+  // identity).
+  _request_first_agg_offset.clear();
   _request_first_agg_offset.reserve(_requests_clone.size());
   for (auto const& req : _requests_clone) {
     auto const& target_col = data.column(req.column_index);
@@ -325,9 +336,10 @@ void streaming_groupby::impl::initialize(table_view const& data,
       detail::hash::get_simple_aggregations(
         *req.aggregation, target_col.type(), detail::hash::aggregation_mode::STREAMING_ATOMIC)
         .front();
-    bool found = false;
+    auto const semantics = cudf::detail::get_nan_semantics(*req.aggregation);
+    bool found           = false;
     for (size_type k = 0; k < static_cast<size_type>(_agg_kinds.size()); ++k) {
-      if (_agg_kinds[k] == first_kind &&
+      if (_agg_kinds[k] == first_kind && _agg_semantics[k] == semantics &&
           cudf::detail::is_shallow_equivalent(values_view.column(k), target_col)) {
         _request_first_agg_offset.push_back(k);
         found = true;
@@ -364,6 +376,27 @@ std::unique_ptr<table> streaming_groupby::impl::make_aggregate_results(
   auto const schema = table{std::move(schema_columns)};
   auto results =
     detail::hash::create_results_table(capacity, schema.view(), kinds, intermediates, stream, mr);
+  // A TOTALLY_ORDERED MIN starts from NaN, its identity, instead of the +infinity identity that
+  // create_results_table uses. Only the values are written, so the null mask is unchanged.
+  auto const semantics =
+    std::span<nan_semantics const>{_agg_semantics}.subspan(first_column, num_columns);
+  for (size_type i = 0; i < results->num_columns(); ++i) {
+    if (kinds[i] != aggregation::MIN || semantics[i] != nan_semantics::TOTALLY_ORDERED) {
+      continue;
+    }
+    auto result = results->get_column(i).mutable_view();
+    if (result.type().id() == type_id::FLOAT32) {
+      thrust::fill_n(cudf::detail::exec_policy_nosync(stream, mr),
+                     result.begin<float>(),
+                     result.size(),
+                     cudf::DeviceMinTotallyOrdered::identity<float>());
+    } else if (result.type().id() == type_id::FLOAT64) {
+      thrust::fill_n(cudf::detail::exec_policy_nosync(stream, mr),
+                     result.begin<double>(),
+                     result.size(),
+                     cudf::DeviceMinTotallyOrdered::identity<double>());
+    }
+  }
   // Future batches may introduce all-null groups even when the first values were valid.
   for (size_type i = 0; i < results->num_columns(); ++i) {
     auto& result = results->get_column(i);
@@ -425,6 +458,7 @@ void streaming_groupby::impl::ensure_aggregate_capacity(size_type required,
                                                old_groups,
                                                _partials_per_group,
                                                _d_agg_kinds->data() + i,
+                                               _d_agg_semantics->data() + i,
                                                *source,
                                                *target});
     }
@@ -470,18 +504,25 @@ std::unique_ptr<table> streaming_groupby::impl::gather_agg_results(cuda::stream_
     auto result = make_aggregate_results(size, 0, _agg_kinds.size(), stream, mr);
     if (size == 0) { return result; }
     auto const kinds = cudf::detail::make_device_buffer(_agg_kinds, stream, mr.as_temporary());
+    auto const semantics =
+      cudf::detail::make_device_buffer(_agg_semantics, stream, mr.as_temporary());
     for (size_type i = 0; i < static_cast<size_type>(_growing_agg_columns.size()); ++i) {
       auto const source = table_device_view::create(
         table_view{{_growing_agg_columns[i]->view()}}, stream, mr.get_temporary_mr());
       auto const target = mutable_table_device_view::create(
         mutable_table_view{{result->get_column(i).mutable_view()}}, stream, mr.get_temporary_mr());
       auto const partials = i < _num_grown_agg_columns ? 1 : _partials_per_group;
-      thrust::for_each_n(
-        cudf::detail::exec_policy_nosync(stream, mr),
-        cuda::counting_iterator<int64_t>{0},
-        static_cast<int64_t>(size) * partials,
-        merge_partial_aggs_fn{
-          nullptr, _aggregate_capacity, size, partials, kinds.data() + i, *source, *target});
+      thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
+                         cuda::counting_iterator<int64_t>{0},
+                         static_cast<int64_t>(size) * partials,
+                         merge_partial_aggs_fn{nullptr,
+                                               _aggregate_capacity,
+                                               size,
+                                               partials,
+                                               kinds.data() + i,
+                                               semantics.data() + i,
+                                               *source,
+                                               *target});
     }
     return result;
   }
@@ -500,12 +541,19 @@ std::unique_ptr<table> streaming_groupby::impl::gather_agg_results(cuda::stream_
   // Own this kernel's kinds on the snapshot stream so its lifetime follows the queued read.
   // Finish the host copy as well: destructive finalization also retires the host vector.
   auto const kinds = cudf::detail::make_device_buffer(_agg_kinds, stream, mr.as_temporary());
-  thrust::for_each_n(
-    cudf::detail::exec_policy_nosync(stream, mr),
-    cuda::counting_iterator<int64_t>{0},
-    static_cast<int64_t>(size) * _partials_per_group * _agg_kinds.size(),
-    merge_partial_aggs_fn{
-      nullptr, _aggregate_capacity, size, _partials_per_group, kinds.data(), *source, *target});
+  auto const semantics =
+    cudf::detail::make_device_buffer(_agg_semantics, stream, mr.as_temporary());
+  thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
+                     cuda::counting_iterator<int64_t>{0},
+                     static_cast<int64_t>(size) * _partials_per_group * _agg_kinds.size(),
+                     merge_partial_aggs_fn{nullptr,
+                                           _aggregate_capacity,
+                                           size,
+                                           _partials_per_group,
+                                           kinds.data(),
+                                           semantics.data(),
+                                           *source,
+                                           *target});
   return result;
 }
 

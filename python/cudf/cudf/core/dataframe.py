@@ -5438,15 +5438,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         df = self.merge(
             other,
-            left_index=True,
-            right_index=True,
+            left_index=how != "cross",
+            right_index=how != "cross",
             how=how,
             suffixes=(lsuffix, rsuffix),
             sort=sort,
         )
-        df.index.name = (
-            None if self.index.name != other.index.name else self.index.name
-        )
+        if how != "cross":
+            df.index.name = (
+                None
+                if self.index.name != other.index.name
+                else self.index.name
+            )
 
         # Preserve a CategoricalIndex columns axis when both inputs share the
         # same categorical dtype on their column labels (matches pandas).

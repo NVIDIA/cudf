@@ -105,6 +105,12 @@ def test_get_indexer_rangeindex(rng, method, tolerance):
             [-1.0, 0.0, float(2**63), np.inf],
             [1, -1, 0, -1],
         ),
+        (
+            (-(2**62), 2**62, 1),
+            [-(2**62), 0, 2**62 - 1],
+            [0, 2**62, 2**63 - 1],
+        ),
+        ((2**62 - 1, -(2**62) - 1, -1), [0.0], [2**62 - 1]),
         ((3, 3, 1), [3], [-1]),
         ((5, 100, 100), [5, 6, 99, 100], [0, -1, -1, -1]),
         ((5, -100, -200), [5, 6, 99, 100], [0, -1, -1, -1]),
@@ -128,6 +134,11 @@ def test_get_indexer_extreme_and_sparse_ranges(bounds, target, expected):
     index = cudf.RangeIndex(*bounds)
     actual = index.get_indexer(target)
     assert_eq(np.array(expected, dtype="int64"), actual)
+
+
+def test_get_indexer_position_overflow():
+    with pytest.raises(OverflowError, match="positions exceed int64"):
+        cudf.RangeIndex(2**63 + 1).get_indexer([2**63])
 
 
 @pytest.mark.parametrize("method", ["pad", "backfill", "nearest"])

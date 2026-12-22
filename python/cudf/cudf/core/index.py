@@ -312,7 +312,7 @@ def _range_indexer(values, labels, dtype):
         dtype.type(first),
         dtype.type(last),
         np.uint64(step),
-        np.int64(skipped if ascending else len(labels) - 1 - skipped),
+        np.int64((first - labels.start) // labels.step),
         np.int64(1 if ascending else -1),
         values.view(cupy.uint32) if values.dtype == cupy.float32 else None,
     )
@@ -3118,8 +3118,12 @@ class RangeIndex(Index):
                 target=target, limit=limit, method=method, tolerance=tolerance
             )
 
-        if not len(self) or not len(target_col):
+        if not self._range or not len(target_col):
             return cupy.full(len(target_col), -1, dtype=np.int64)
+        # All positions in a range of length 2**63 fit in int64, even
+        # though len(range(...)) overflows for that length.
+        if self._range[2**63 :]:
+            raise OverflowError("RangeIndex positions exceed int64")
 
         # Internal access bypasses the reclamation in mark_exposed. Make
         # room for the result even when the target is already on the GPU.
@@ -3131,14 +3135,13 @@ class RangeIndex(Index):
 
         with _range_index_view(target_col) as values:
             dtype = values.dtype
+            check_signed = False
             if dtype.kind == "f":
-                dtype = np.dtype("uint64" if self.max() >= 2**63 else "int64")
+                low, high = sorted((self.start, self._range[-1]))
+                dtype = np.dtype("uint64" if high >= 2**63 else "int64")
+                check_signed = low < 0 and dtype.kind == "u"
             locs = _range_indexer(values, self._range, dtype)
-            if (
-                values.dtype.kind == "f"
-                and dtype.kind == "u"
-                and self.min() < 0
-            ):
+            if check_signed:
                 # A range spanning negative labels and labels above int64
                 # needs both domains to cover all exact floating probes.
                 signed = _range_indexer(values, self._range, np.dtype("int64"))

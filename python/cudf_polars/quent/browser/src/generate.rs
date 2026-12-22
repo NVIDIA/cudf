@@ -89,7 +89,7 @@ mod tests {
             decoded.metadata.analyzer_revision,
             option_env!("QUENT_SOURCE_COMMIT").unwrap_or(env!("CARGO_PKG_VERSION"))
         );
-        let quent = quent_events::build_info::quent();
+        let quent = quent_build_info::quent();
         assert_eq!(
             decoded.metadata.quent_revision,
             quent.commit.unwrap_or(quent.version)

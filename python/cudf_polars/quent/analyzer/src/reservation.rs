@@ -110,13 +110,7 @@ pub(crate) fn build_occupancies(
     store
         .entities()
         .map_err(|error| AnalyzerError::Validation(error.to_string()))?
-        .map(|id| {
-            let entity = store
-                .entity(id)
-                .map_err(|error| AnalyzerError::Validation(error.to_string()))?
-                .expect("ID came from this store");
-            build_occupancy(entity, trace_end)
-        })
+        .map(|entity| build_occupancy(entity, trace_end))
         .collect()
 }
 

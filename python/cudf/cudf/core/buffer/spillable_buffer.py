@@ -258,9 +258,11 @@ class SpillableBufferOwner(BufferOwner):
                     color=_get_color_for_nvtx("SpillHtoD"),
                     domain="cudf_python-spill",
                 ):
+                    # Keep the host copy available if allocation fails.
                     dev_mem = rmm.DeviceBuffer.to_device(
-                        self._ptr_desc.pop("memoryview")
+                        self._ptr_desc["memoryview"]
                     )
+                del self._ptr_desc["memoryview"]
                 self._ptr = dev_mem.ptr
                 self._owner = dev_mem
                 assert self._size == dev_mem.size

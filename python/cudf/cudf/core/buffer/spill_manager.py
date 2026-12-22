@@ -335,6 +335,9 @@ class SpillManager:
         int
             Number of actually bytes spilled.
         """
+        if nbytes <= 0:
+            return 0
+
         spilled = 0
         for buf in self.buffers(order_by_access_time=True):
             if buf.lock.acquire(blocking=False):

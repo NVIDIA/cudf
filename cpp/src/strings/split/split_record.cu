@@ -379,19 +379,6 @@ std::unique_ptr<column> split_record_fn(strings_column_view const& input,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
 {
-  if (input.is_empty()) {
-    return cudf::lists::detail::make_empty_lists_column(data_type{type_id::STRING});
-  }
-  if (input.size() == input.null_count()) {
-    auto offsets = std::make_unique<column>(input.offsets(), stream, mr);
-    auto results = make_empty_column(type_id::STRING);
-    return make_lists_column(input.size(),
-                             std::move(offsets),
-                             std::move(results),
-                             input.null_count(),
-                             cudf::detail::copy_bitmask(input.parent(), stream, mr));
-  }
-
   using delimiter_type   = std::remove_cvref_t<DelimiterFn>;
   auto [offsets, tokens] = split_helper(input, tokenizer, delimiter_type{delimiter_fn}, stream, mr);
   CUDF_EXPECTS(tokens.size() < static_cast<std::size_t>(std::numeric_limits<size_type>::max()),
@@ -414,19 +401,6 @@ std::unique_ptr<column> split_record_per_row_fn(strings_column_view const& input
                                                 cuda::stream_ref stream,
                                                 cudf::memory_resources mr)
 {
-  if (input.is_empty()) {
-    return cudf::lists::detail::make_empty_lists_column(data_type{type_id::STRING});
-  }
-  if (input.size() == input.null_count()) {
-    auto offsets = std::make_unique<column>(input.offsets(), stream, mr);
-    auto results = make_empty_column(type_id::STRING);
-    return make_lists_column(input.size(),
-                             std::move(offsets),
-                             std::move(results),
-                             input.null_count(),
-                             cudf::detail::copy_bitmask(input.parent(), stream, mr));
-  }
-
   auto d_strings         = column_device_view::create(input.parent(), stream, mr.as_temporary());
   auto [offsets, tokens] = split_per_row<Forward>(*d_strings, d_delimiter, max_tokens, stream, mr);
   CUDF_EXPECTS(tokens.size() < static_cast<std::size_t>(std::numeric_limits<size_type>::max()),
@@ -448,19 +422,6 @@ std::unique_ptr<column> split_record_ws_per_row_fn(strings_column_view const& in
                                                    cuda::stream_ref stream,
                                                    cudf::memory_resources mr)
 {
-  if (input.is_empty()) {
-    return cudf::lists::detail::make_empty_lists_column(data_type{type_id::STRING});
-  }
-  if (input.size() == input.null_count()) {
-    auto offsets = std::make_unique<column>(input.offsets(), stream, mr);
-    auto results = make_empty_column(type_id::STRING);
-    return make_lists_column(input.size(),
-                             std::move(offsets),
-                             std::move(results),
-                             input.null_count(),
-                             cudf::detail::copy_bitmask(input.parent(), stream, mr));
-  }
-
   auto d_strings         = column_device_view::create(input.parent(), stream, mr.as_temporary());
   auto [offsets, tokens] = split_ws_per_row<Forward>(*d_strings, max_tokens, stream, mr);
   CUDF_EXPECTS(tokens.size() < static_cast<std::size_t>(std::numeric_limits<size_type>::max()),
@@ -484,13 +445,20 @@ std::unique_ptr<column> split_record_impl(strings_column_view const& input,
 {
   CUDF_EXPECTS(delimiter.is_valid(stream), "Parameter delimiter must be valid");
 
+  if (input.is_empty()) {
+    return cudf::lists::detail::make_empty_lists_column(data_type{type_id::STRING});
+  }
+  auto const non_null_count = input.size() - input.null_count();
+  if (non_null_count == 0) {
+    return cudf::lists::detail::make_all_nulls_lists_column(
+      input.size(), data_type{type_id::STRING}, stream, mr);
+  }
+
   // makes consistent with Pandas
   size_type const max_tokens = maxsplit > 0 ? maxsplit + 1 : std::numeric_limits<size_type>::max();
 
-  auto const non_null_count = input.size() - input.null_count();
   if (delimiter.size() == 0) {
-    if (non_null_count == 0 ||
-        (input.chars_size(stream) / non_null_count) < AVG_CHAR_BYTES_THRESHOLD) {
+    if ((input.chars_size(stream) / non_null_count) < AVG_CHAR_BYTES_THRESHOLD) {
       return split_record_ws_per_row_fn<Forward>(input, max_tokens, stream, mr);
     }
     auto d_strings    = column_device_view::create(input.parent(), stream, mr.as_temporary());
@@ -500,8 +468,7 @@ std::unique_ptr<column> split_record_impl(strings_column_view const& input,
     return split_record_fn(input, tokenizer, delimiter_fn, stream, mr);
   }
 
-  if (non_null_count == 0 ||
-      (input.chars_size(stream) / non_null_count) < AVG_CHAR_BYTES_THRESHOLD) {
+  if ((input.chars_size(stream) / non_null_count) < AVG_CHAR_BYTES_THRESHOLD) {
     return split_record_per_row_fn<Forward>(input, delimiter.value(stream), max_tokens, stream, mr);
   }
 

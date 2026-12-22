@@ -768,11 +768,11 @@ class MultiIndex(Index):
                 for position, value in enumerate(values):
                     # cuDF's is_list_like rejects Series and accepts 0-D arrays.
                     if pd.api.types.is_list_like(value):  # noqa: TID251
-                        entry = tuple(value)
-                        if len(entry) == self.nlevels:
-                            tuples.append(entry)
+                        width = len(value)
+                        if width == self.nlevels:
+                            tuples.append(tuple(value))
                             continue
-                        problem = f"an element of length {len(entry)}"
+                        problem = f"an element of length {width}"
                     else:
                         problem = f"a scalar ({type(value).__name__})"
                     raise ValueError(
@@ -780,6 +780,15 @@ class MultiIndex(Index):
                         f"length {self.nlevels} (the number of levels); got "
                         f"{problem} at position {position}. To match on a "
                         "single level, pass the level= argument."
+                    )
+                if (
+                    tuples
+                    and isinstance(values, np.ndarray)
+                    and values.ndim > 1
+                ):
+                    raise ValueError(
+                        "Buffer has wrong number of dimensions "
+                        f"(expected 1, got {values.ndim})"
                     )
                 values = tuples
             if isinstance(values, cudf.MultiIndex):

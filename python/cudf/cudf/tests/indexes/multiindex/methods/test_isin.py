@@ -100,6 +100,7 @@ def test_isin_multiindex(data, values, level, err):
         [("foo", "one", "B"), ("bar",)],
         UserList([("foo", "one", "B"), ("bar",)]),
         np.array([("foo", "one", "B"), ("bar",)], dtype=object),
+        np.array([("foo", "one", "B")], dtype=object),
         [("foo", "one")],
         [("foo", "one", "B"), ("bar", "two", "A", "x")],
     ],
@@ -138,3 +139,15 @@ def test_multiindex_isin_accepts_series_entry():
     source = pd.MultiIndex.from_tuples([(1, 2), (3, 4)])
     values = [(3, 4), pd.Series([1, 2])]
     assert_eq(cudf.from_pandas(source).isin(values), source.isin(values))
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 validates membership entries"
+)
+def test_isin_does_not_consume_nested_iterator():
+    source = pd.MultiIndex.from_tuples([(1, 2)])
+    for index in (source, cudf.from_pandas(source)):
+        entry = iter([1, 2])
+        with pytest.raises(TypeError, match="has no len"):
+            index.isin(UserList([entry]))
+        assert list(entry) == [1, 2]

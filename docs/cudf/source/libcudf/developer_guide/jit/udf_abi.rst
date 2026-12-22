@@ -19,24 +19,22 @@ The cuDF's UDF ABI is specified as:
 
 .. code-block:: cpp
 
-   // Non-indexed form
    cudf::errc udf(Output*... outputs, Input... inputs);
-
-   // Indexed form
-   cudf::errc udf(cudf::size_type... indices, Output*... outputs, Input... inputs);
 
 It has the following properties:
 
 - The `Output` parameters represent the type of the output values for the UDF.
 - The `Input` parameters represent the type of the input values for the UDF.
 - The return type is ``cudf::errc``, represented by a signed 32-bit integer.
-- Indexed UDFs have logical row indices before the output pointers. e.g. one transform row index or two left/right join row indices.
+- Index pseudo-inputs supply non-nullable ``cudf::size_type`` values at their requested input positions.
 - The output pointers come before the input values in the parameter list.
 - User-data inputs are represented as raw ``void*`` values.
 - Null-aware UDFs have ``cuda::std::optional<T>`` inputs and output pointers.
 
 
-An indexed UDF can also pass user-data inputs through ``user_data`` parameters.
+Transforms and reductions accept ``cudf::row_index{}`` to request the current logical row.
+Join predicates accept only ``cudf::left_row_index{}`` and ``cudf::right_row_index{}`` as index
+pseudo-inputs; ``cudf::row_index{}`` is not supported for joins.
 
 UDF Type Mappings
 -----------------
@@ -144,7 +142,7 @@ When compiled for two ``float32`` inputs and a ``float32`` result, its lowered s
 
    int32_t numba_magnitude(float* result, float x, float y);
 
-This has the same parameter shape as a non-indexed, non-null-aware cuDF UDF. The integer return carries status, while the magnitude is written through ``result``. See `numba-cuda's device ABI examples <https://nvidia.github.io/numba-cuda/user/cuda_compilation.html#c-and-numba-abi-examples>`__.
+This has the same parameter shape as a non-null-aware cuDF UDF. The integer return carries status, while the magnitude is written through ``result``. See `numba-cuda's device ABI examples <https://nvidia.github.io/numba-cuda/user/cuda_compilation.html#c-and-numba-abi-examples>`__.
 
 .. list-table::
    :header-rows: 1
@@ -205,7 +203,6 @@ matching cuDF's UDF ABI. Returning zero reports ``cudf::errc::SUCCESS``:
        "magnitude",
        (fragment,),
        is_null_aware=False,
-       indexed=False,
    )
 
    result = plc.transform.transform(

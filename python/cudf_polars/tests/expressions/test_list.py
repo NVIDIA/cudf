@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
@@ -20,7 +21,9 @@ from cudf_polars.utils.versions import POLARS_VERSION_LT_21
 
 @pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
 def test_as_list_columns_and_scalars(engine: pl.GPUEngine) -> None:
-    lf = pl.LazyFrame({"a": [7, -7, 5, 10, 11], "b": [2, 2, -3, 4, -6]})
+    a = [7, -7, 5, 10, 11]
+    b = [2, 2, -3, 4, -6]
+    lf = pl.LazyFrame({"a": a, "b": b})
     query = lf.select(
         pl.list("a", "b").alias("columns"),
         pl.list("a").alias("single_input"),
@@ -29,7 +32,18 @@ def test_as_list_columns_and_scalars(engine: pl.GPUEngine) -> None:
         pl.list("b", pl.col("a").sum()).alias("trailing_reduction"),
         pl.list(pl.col("a").sum(), "b").alias("leading_reduction"),
     )
-    assert_gpu_result_equal(query, engine=engine)
+    # Polars 2.1's CPU engines cannot reliably broadcast a leading scalar in pl.list.
+    expected = pl.DataFrame(
+        {
+            "columns": [[x, y] for x, y in zip(a, b, strict=True)],
+            "single_input": [[x] for x in a],
+            "trailing_literal": [[x, 9] for x in a],
+            "leading_literal": [[9, x] for x in a],
+            "trailing_reduction": [[y, sum(a)] for y in b],
+            "leading_reduction": [[sum(a), y] for y in b],
+        }
+    )
+    assert_frame_equal(query.collect(engine=engine), expected)
 
 
 @pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")

@@ -129,3 +129,30 @@ def test_groupby_cumsum_numpy_dtype_promotes():
     result = gdf.groupby("a").cumsum()
 
     assert_eq(expected, result)
+
+
+@pytest.mark.parametrize("method", ["cummin", "cummax"])
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"numeric_only": False},
+        {"skipna": True},
+        {"dtype": None},
+        {"axis": 0},
+        {"extra": 1},
+    ],
+)
+def test_groupby_cumulative_extra_keyword_warning(
+    method, series, kwargs, call_with_warnings
+):
+    def calculate(module):
+        frame = module.DataFrame({"a": [1, 1, 2], "b": [1.0, 2.0, 3.0]})
+        obj = frame.b if series else frame[["b"]]
+        return getattr(obj.groupby(frame.a), method)(**kwargs)
+
+    expected, expected_warnings = call_with_warnings(lambda: calculate(pd))
+    actual, actual_warnings = call_with_warnings(lambda: calculate(cudf))
+    assert actual_warnings == expected_warnings
+    assert_eq(actual, expected)

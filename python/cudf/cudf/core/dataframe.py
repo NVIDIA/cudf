@@ -22,6 +22,7 @@ from collections.abc import (
     Mapping,
     MutableMapping,
     Sequence,
+    Sized,
 )
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal, Self, assert_never
@@ -108,6 +109,7 @@ from cudf.core.udf.mlir_backend.row_function import DataFrameApplyKernel
 from cudf.errors import MixedTypeError
 from cudf.options import get_option
 from cudf.utils import docutils, ioutils, queryutils
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
@@ -139,6 +141,7 @@ if TYPE_CHECKING:
         Axis,
         ColumnLike,
         Dtype,
+        DtypeObj,
         NoDefault,
         ScalarLike,
     )
@@ -848,6 +851,19 @@ def _listlike_to_column_accessor(
     else:
         if index is None:
             index = cudf.RangeIndex(len(data))
+        if (
+            PANDAS_GE_31
+            and not isinstance(first_element, pd.Series)
+            and all(isinstance(row, Sized) for row in data)
+            and len({len(row) for row in data}) > 1
+        ):
+            _warn_pandas_31_deprecation(
+                "Constructing a DataFrame from a list of sequences with "
+                "mismatched lengths is deprecated and will raise in a future "
+                "version. The shorter sequences are currently padded with "
+                "NaN; make all sequences the same length before constructing "
+                "instead."
+            )
         data = list(itertools.zip_longest(*data))
         if columns is None:
             if isinstance(first_element, tuple) and hasattr(
@@ -874,6 +890,8 @@ def _array_to_column_accessor(
     data: np.ndarray | cupy.ndarray,
     columns: pd.Index | None,
     nan_as_null: bool,
+    *,
+    dtype: DtypeObj | None = None,
 ) -> ColumnAccessor:
     """Convert a 1D or 2D numpy or cupy array to a ColumnAccessor for DataFrame.__init__"""
     if data.ndim not in {1, 2}:
@@ -894,7 +912,11 @@ def _array_to_column_accessor(
         columns_labels = pd.RangeIndex(data.shape[1])
     ca = ColumnAccessor(
         {
-            column_label: as_column(data[:, i], nan_as_null=nan_as_null)
+            column_label: as_column(
+                data[:, i],
+                nan_as_null=nan_as_null,
+                dtype=dtype,
+            )
             for column_label, i in zip(
                 columns_labels, range(data.shape[1]), strict=True
             )
@@ -1100,8 +1122,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
     Build DataFrame via list of rows as tuples:
 
     >>> df = cudf.DataFrame([
-    ...     (5, "cats", "jump", np.nan),
-    ...     (2, "dogs", "dig", 7.5),
+    ...     (5, "cats", "jump", np.nan, None),
+    ...     (2, "dogs", "dig", 7.5, None),
     ...     (3, "cows", "moo", -2.1, "occasionally"),
     ... ])
     >>> df
@@ -1153,6 +1175,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if nan_as_null is no_default:
             nan_as_null = not get_option("mode.pandas_compatible")
 
+        if (
+            PANDAS_GE_31
+            and index is columns
+            and isinstance(index, (Index, pd.Index))
+        ):
+            index = index.copy(deep=False)
+            columns = columns.copy(deep=False)
+
         if columns is not None:
             if isinstance(columns, (Index, Series, cupy.ndarray)):
                 columns = ensure_index(columns).to_pandas()
@@ -1173,6 +1203,29 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         if isinstance(data, Iterator) and not is_scalar(data):
             data = list(data)
+
+        if (
+            PANDAS_GE_31
+            and dtype is not None
+            and isinstance(data, np.ndarray)
+            and data.dtype.names
+            and any(
+                field.kind == "m" and np.datetime_data(field)[0] in {"M", "Y"}
+                for field, *_ in data.dtype.fields.values()
+            )
+        ):
+            # The mapping path checks the requested unit before converting
+            # calendar fields. from_records would cast them only afterwards.
+            if index is None:
+                index = cudf.RangeIndex(len(data))
+            # pandas fills absent fields on empty records, but looks them
+            # up (and raises) when there is at least one record.
+            names = (
+                data.dtype.names
+                if columns is None or not len(data)
+                else columns
+            )
+            data = {name: data[name] for name in names}
 
         second_index = None
         second_columns = None
@@ -1310,8 +1363,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         elif hasattr(data, "__array_interface__"):
             arr_interface = data.__array_interface__
             if len(arr_interface["descr"]) == 1:
+                array = np.asarray(data, order="F")
+                # Check the requested resolution while converting calendar
+                # offsets, before a later cast could wrap the seconds.
+                column_dtype = None
+                if (
+                    dtype is not None
+                    and PANDAS_GE_31
+                    and array.dtype.kind == "m"
+                    and np.datetime_data(array.dtype)[0] in {"M", "Y"}
+                ):
+                    column_dtype, dtype = cudf.dtype(dtype), None
                 col_accessor = _array_to_column_accessor(
-                    np.asarray(data, order="F"), columns, nan_as_null
+                    array, columns, nan_as_null, dtype=column_dtype
                 )
                 if index is None:
                     index = cudf.RangeIndex(arr_interface["shape"][0])
@@ -2776,10 +2840,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
 
         orient = orient.lower()
+        use_native_index = orient == "index" and isinstance(
+            next(iter(data.values()), None), (Series, cupy.ndarray)
+        )
+        if not isinstance(data, dict) and (
+            orient != "index" or use_native_index
+        ):
+            _warn_pandas_31_deprecation(
+                f"Passing a {type(data).__name__} to DataFrame.from_dict is "
+                "deprecated. Use the DataFrame constructor instead."
+            )
         if orient == "index":
-            if isinstance(
-                next(iter(data.values()), None), (Series, cupy.ndarray)
-            ):
+            if use_native_index:
                 result = cls(data).T
                 result.columns = (
                     columns
@@ -2803,6 +2875,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 raise ValueError(
                     "Cannot use columns parameter with orient='columns'"
                 )
+            if isinstance(data, Mapping) and not isinstance(data, dict):
+                # pandas treats non-dict mappings as iterables of keys.
+                data = list(data)
             return cls(data, columns=None, dtype=dtype)
         elif orient == "tight":
             if columns is not None:
@@ -3835,9 +3910,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 value = value.reindex(self.index)
             value = dict(value.items())
         elif isinstance(value, Mapping):
-            # Align value.indexes to self.index
+            # Pass the aligned column so DatetimeTZColumn.fillna uses
+            # Series warning rules. A Series signals a DataFrame fill.
             value = {
-                key: value.reindex(self.index)
+                key: value.reindex(self.index)._column
                 if isinstance(value, Series)
                 else value
                 for key, value in value.items()

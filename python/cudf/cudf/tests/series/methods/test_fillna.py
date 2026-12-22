@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import decimal
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -474,3 +475,45 @@ def test_fillna_nan_and_null():
     result = ser.fillna(2.2)
     expected = cudf.Series([2.2, 2.2, 1.1])
     assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("tz", ["Etc/UTC", "Europe/Berlin"])
+@pytest.mark.parametrize("missing", [True, False])
+@pytest.mark.parametrize("millis", [[1000, 2000], [1234, 2000], [1000, 2345]])
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+@pytest.mark.parametrize("kind", ["series", "frame", "mapping"])
+def test_fillna_timezone_resolution(
+    tz, missing, millis, pandas_compatible, kind
+):
+    source = (
+        pd.Series(
+            pd.to_datetime([None if missing else 1, 2], unit="s", utc=True)
+        )
+        .dt.as_unit("s")
+        .dt.tz_convert(tz)
+    )
+    fill = (
+        pd.Series(pd.to_datetime(millis, unit="ms", utc=True))
+        .dt.as_unit("ms")
+        .dt.tz_convert(tz)
+    )
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        gs, gf = cudf.from_pandas(source), cudf.from_pandas(fill)
+        results = []
+        for original, replacement in ((source, fill), (gs, gf)):
+            if kind == "frame":
+                original, replacement = (
+                    original.to_frame(),
+                    replacement.to_frame(),
+                )
+            elif kind == "mapping":
+                original, replacement = original.to_frame(), {0: replacement}
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                result = original.fillna(replacement)
+            results.append(
+                (result, [(w.category, str(w.message)) for w in caught])
+            )
+    (expected, pwarnings), (actual, gwarnings) = results
+    assert_eq(expected, actual)
+    assert pwarnings == gwarnings

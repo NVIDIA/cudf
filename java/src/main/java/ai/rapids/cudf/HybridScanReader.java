@@ -251,6 +251,8 @@ public class HybridScanReader implements AutoCloseable {
    * and must close it themselves — this method replaces this reader's strong reference only.
    *
    * @param filter the new filter expression, or {@code null} to clear
+   * @throws CudfException if {@code filter} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public void setFilter(CompiledExpression filter) {
     assertNotClosed();

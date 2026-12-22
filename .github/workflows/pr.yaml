@@ -28,12 +28,10 @@ jobs:
       - java-test
       - docs-build
       - docs-build-matrix
-      - publish-api-docs
       - wheel-build
       - wheel-tests-cudf
       - wheel-tests-cudf-polars
       - cudf-polars-polars-tests
-      - cudf-polars-test-summary
       - wheel-tests-dask-cudf
       - devcontainer
       - unit-tests-cudf-pandas
@@ -623,6 +621,8 @@ jobs:
       # https://github.com/NVIDIA/cudf/pull/22381/changes#r3196736965
       container-options: "--cap-add CAP_SYS_PTRACE --shm-size=8g --ulimit=nofile=1000000:1000000"
       script: "ci/test_python_cudf_polars_integrations.sh"
+      # Optional non-blocking integration test: run only the newest amd64 CUDA/Python entry on PRs.
+      matrix_filter: map(select(.ARCH == "amd64")) | sort_by([(.CUDA_VER|split(".")|map(tonumber)), (.PY_VER|split(".")|map(tonumber))]) | .[-1:]
       matrix_type: pull-request
   conda-python-other-tests:
     # Tests for dask_cudf and cudf_streaming run separately from cudf_polars.
@@ -715,6 +715,8 @@ jobs:
       script: "ci/test_packaged_java.sh"
       matrix_filter: 'map(.GPU = (if .ARCH == "amd64" then "rtxpro6000" else "l4" end))'
   docs-build-matrix:
+    needs: [changed-files]
+    if: fromJSON(needs.changed-files.outputs.changed_file_groups).build_docs || fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all
     permissions:
       contents: read
     uses: rapidsai/shared-workflows/.github/workflows/compute-matrix.yaml@main
@@ -751,26 +753,6 @@ jobs:
       docs-project: cudf
       docs-preview-urls: ${{ needs.docs-build.outputs.docs-preview-urls }}
       sha: ${{ github.sha }}
-  publish-api-docs:
-    needs: [docs-build]
-    permissions:
-      contents: read
-      id-token: write
-    secrets:
-      akamai-access-token: ${{ secrets.NVIDIA_DOCS_AKAMAI_ACCESS_TOKEN }}
-      akamai-client-token: ${{ secrets.NVIDIA_DOCS_AKAMAI_CLIENT_TOKEN }}
-      akamai-client-secret: ${{ secrets.NVIDIA_DOCS_AKAMAI_CLIENT_SECRET }}
-      akamai-emails-to-notify: ${{ secrets.NVIDIA_DOCS_AKAMAI_EMAILS_TO_NOTIFY }}
-      akamai-host: ${{ secrets.NVIDIA_DOCS_AKAMAI_HOST }}
-      target-aws-access-key-id: ${{ secrets.NVIDIA_DOCS_AWS_ACCESS_KEY_ID }}
-      target-aws-region: ${{ secrets.NVIDIA_DOCS_AWS_REGION }}
-      target-aws-secret-access-key: ${{ secrets.NVIDIA_DOCS_AWS_SECRET_ACCESS_KEY }}
-      target-archive-s3-bucket: ${{ secrets.NVIDIA_DOCS_ARCHIVE_S3_BUCKET }}
-      target-s3-bucket: ${{ secrets.NVIDIA_DOCS_S3_BUCKET }}
-    uses: rapidsai/shared-workflows/.github/workflows/publish-api-docs.yaml@main
-    with:
-      docs-projects: cudf,dask-cudf,libcudf
-      dry-run: true
   wheel-build:
     needs: [build-details, checks, changed-files]
     permissions:
@@ -940,26 +922,6 @@ jobs:
         env CUDF_POLARS_GPU_RUN_LIST=ci/cudf_polars/gpu_test_run_list.json
         ci/test_cudf_polars_polars_tests.sh --engine spmd
         --inject-gpu-engine-blocksize default
-  cudf-polars-test-summary:
-    needs: cudf-polars-polars-tests
-    if: ${{ !cancelled() && needs.cudf-polars-polars-tests.result != 'skipped' }}
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-      packages: read
-      pull-requests: read
-    uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
-    with:
-      build_type: pull-request
-      branch: ${{ inputs.branch }}
-      date: ${{ inputs.date }}
-      sha: ${{ inputs.sha }}
-      node_type: cpu8
-      container_image: rapidsai/citestwheel:27.02-latest
-      # Diagnostics must not replace the upstream jobs' pass/fail signal.
-      continue-on-error: true
-      script: ci/run_cudf_polars_fallback_diagnostics.sh
       file_to_upload: cudf-polars-fallback-diagnostics
       artifact-name: cudf-polars-fallback-diagnostics
   wheel-tests-dask-cudf:

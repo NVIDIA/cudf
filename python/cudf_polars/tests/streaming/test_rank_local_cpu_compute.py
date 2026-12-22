@@ -95,7 +95,7 @@ def filter_oom(monkeypatch):
 
 @pytest.fixture
 def cpu_calls(monkeypatch):
-    calls: collections.Counter[str] = collections.Counter()
+    calls: collections.Counter[str] = collections.Counter()  # type: ignore[annotation-unchecked]
     lock = threading.Lock()
     original = cpu_evaluate_module.cpu_evaluate
 
@@ -142,7 +142,7 @@ def _expression_names(node) -> set[str]:
 @pytest.fixture
 def cpu_exprs(monkeypatch, cpu_calls):
     """Record the expressions of the nodes evaluated on the CPU."""
-    exprs: set[str] = set()
+    exprs: set[str] = set()  # type: ignore[annotation-unchecked]
     counting = cpu_evaluate_module.cpu_evaluate
 
     def recording(node, *dfs, context):

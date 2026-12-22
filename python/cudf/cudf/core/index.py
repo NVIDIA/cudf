@@ -3083,6 +3083,18 @@ class RangeIndex(Index):
         if not len(self) or not len(target_col):
             return cupy.full(len(target_col), -1, dtype=np.int64)
 
+        # Internal access bypasses the memory reclamation normally done by
+        # mark_exposed. Make room before bringing a spilled target back.
+        data = target_col.data
+        if (
+            isinstance(data, SpillableBuffer)
+            and data.memory_info()[2] == "cpu"
+        ):
+            from cudf.core.buffer.spill_manager import get_global_manager
+
+            if (manager := get_global_manager()) is not None:
+                manager.spill_to_device_limit()
+
         with _range_index_view(target_col) as values:
             dtype = values.dtype
             if dtype.kind == "f":

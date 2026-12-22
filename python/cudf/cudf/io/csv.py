@@ -193,6 +193,8 @@ def read_csv(
     storage_options=None,
     bytes_per_thread: int | None = None,
     filesystem=None,
+    *,
+    _infer_category_labels: bool = True,
 ) -> DataFrame:
     """{docstring}"""
 
@@ -438,6 +440,7 @@ def read_csv(
         col = df._data[name]
         if (
             not PANDAS_GE_31
+            or not _infer_category_labels
             or not get_option("mode.pandas_compatible")
             or cat_dtype._categories is not None
         ):

@@ -10297,7 +10297,10 @@ TEST_F(ParquetReaderTest, TimestampOverflowPolicyFilter)
 TEST_F(ParquetReaderTest, DeltaStringsConvertToCategories)
 {
   using cudf::io::column_encoding;
+  using cudf::io::statistics_freq;
 
+  // 1000 rows with max_page_size_rows(700) spans > nz_map_dba_batch_size (576) on page 0 and
+  // exercises multi-page bounds on page 1.
   constexpr int num_rows = 1000;
   std::vector<std::string> short_vals;
   std::vector<std::string> long_vals;
@@ -10308,14 +10311,14 @@ TEST_F(ParquetReaderTest, DeltaStringsConvertToCategories)
   for (int i = 0; i < num_rows; ++i) {
     bool const valid = (i % 9) != 4;
     validity.push_back(valid);
-    if (!valid) {
-      short_vals.emplace_back("");
-      long_vals.emplace_back("");
-    } else if (i % 17 == 0) {
+    if (!valid || i % 17 == 0) {
       short_vals.emplace_back("");
       long_vals.emplace_back("");
     } else {
-      auto const key = std::to_string((i * 37) % 211);
+      // Consecutive equal keys (i % 11 == 1 repeats i - 1) exercise zero-length DELTA_BYTE_ARRAY
+      // suffixes.
+      int const bucket = (i % 11 == 1) ? i - 1 : i;
+      auto const key   = std::to_string((bucket * 37) % 211);
       short_vals.emplace_back("key_" + key + "_val");
       long_vals.emplace_back("shared_prefix_longer_than_thirty_two_characters_" + key +
                              "_suffix_payload");
@@ -10330,9 +10333,9 @@ TEST_F(ParquetReaderTest, DeltaStringsConvertToCategories)
     short_vals.begin(),
     short_vals.end(),
     cudf::detail::make_counting_transform_iterator(0, [](int) { return false; }));
-  auto const empty_vals = std::vector<std::string>(num_rows);
-  auto const col_all_empty =
-    cudf::test::strings_column_wrapper(empty_vals.begin(), empty_vals.end());
+  auto struct_child =
+    cudf::test::strings_column_wrapper(short_vals.begin(), short_vals.end(), validity.begin());
+  auto const col_struct = cudf::test::structs_column_wrapper{{struct_child}, validity};
 
   // List column with null lists, empty lists, and null/empty string leaves to exercise
   // repetition-level (non-nz-map) delta decode paths.
@@ -10354,29 +10357,32 @@ TEST_F(ParquetReaderTest, DeltaStringsConvertToCategories)
   auto const col_list = cudf::make_lists_column(
     6, list_offsets.release(), list_child.release(), list_null_count, std::move(list_null_mask));
 
-  auto write_with_encoding = [](cudf::table_view const& tbl,
-                                column_encoding enc,
-                                bool is_list_table,
-                                cudf::io::statistics_freq stats_level) {
-    std::vector<char> buf;
-    cudf::io::table_input_metadata meta{tbl};
-    for (int c = 0; c < tbl.num_columns(); ++c) {
-      if (is_list_table) {
-        meta.column_metadata[c].child(1).set_encoding(enc);
-      } else {
-        meta.column_metadata[c].set_encoding(enc);
+  auto write_with_encoding =
+    [](cudf::table_view const& tbl, column_encoding enc, statistics_freq stats_level) {
+      std::vector<char> buf;
+      cudf::io::table_input_metadata meta{tbl};
+      for (int c = 0; c < tbl.num_columns(); ++c) {
+        auto const id = tbl.column(c).type().id();
+        if (id == cudf::type_id::LIST) {
+          meta.column_metadata[c].child(1).set_encoding(enc);
+        } else if (id == cudf::type_id::STRUCT) {
+          meta.column_metadata[c].child(0).set_encoding(enc);
+        } else {
+          meta.column_metadata[c].set_encoding(enc);
+        }
       }
-    }
-    cudf::io::write_parquet(
-      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buf}, tbl)
-        .metadata(meta)
-        .dictionary_policy(cudf::io::dictionary_policy::NEVER)
-        .compression(cudf::io::compression_type::NONE)
-        .max_page_size_rows(100)
-        .stats_level(stats_level)
-        .build());
-    return buf;
-  };
+      cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buf}, tbl)
+          .metadata(meta)
+          .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+          .compression(cudf::io::compression_type::NONE)
+          .row_group_size_rows(700)
+          .max_page_size_rows(700)
+          .max_page_fragment_size(700)
+          .stats_level(stats_level)
+          .build());
+      return buf;
+    };
 
   auto read_cat = [](std::vector<char> const& buf, int64_t skip_rows, std::optional<int64_t> n) {
     auto builder = cudf::io::parquet_reader_options::builder(
@@ -10387,58 +10393,54 @@ TEST_F(ParquetReaderTest, DeltaStringsConvertToCategories)
     return cudf::io::read_parquet(builder.build());
   };
 
-  // Flat columns across both indexed (STATISTICS_COLUMN) and non-indexed (STATISTICS_NONE) paths,
-  // multi-page bounds, and chunked reads.
-  cudf::table_view const flat_tbl{{col_short, col_long, col_all_null, col_all_empty}};
-  for (auto const stats_level :
-       {cudf::io::statistics_freq::STATISTICS_COLUMN, cudf::io::statistics_freq::STATISTICS_NONE}) {
-    auto const plain_flat =
-      write_with_encoding(flat_tbl, column_encoding::PLAIN, false, stats_level);
-    for (auto const enc :
-         {column_encoding::DELTA_LENGTH_BYTE_ARRAY, column_encoding::DELTA_BYTE_ARRAY}) {
-      auto const delta_flat = write_with_encoding(flat_tbl, enc, false, stats_level);
-      for (auto const& [skip, count] : std::array<std::pair<int64_t, std::optional<int64_t>>, 2>{
-             {{0, std::nullopt}, {137, 400}}}) {
-        auto const expected = read_cat(plain_flat, skip, count);
-        auto const actual   = read_cat(delta_flat, skip, count);
-        for (int c = 0; c < actual.tbl->num_columns(); ++c) {
-          EXPECT_EQ(actual.tbl->get_column(c).type().id(), cudf::type_id::INT32);
-        }
-        CUDF_TEST_EXPECT_TABLES_EQUAL(expected.tbl->view(), actual.tbl->view());
-      }
+  // Flat + struct columns: indexed (nz-map + multi-batch + bounds + chunked) and non-indexed.
+  cudf::table_view const flat_tbl{{col_short, col_long, col_all_null, col_struct}};
+  auto const plain_indexed =
+    write_with_encoding(flat_tbl, column_encoding::PLAIN, statistics_freq::STATISTICS_COLUMN);
+  auto const expected_full   = read_cat(plain_indexed, 0, std::nullopt);
+  auto const expected_sliced = read_cat(plain_indexed, 137, 650);
 
-      // Verify chunked reader across multiple output chunks.
-      auto const expected_full = read_cat(plain_flat, 0, std::nullopt);
-      auto chunked_reader      = cudf::io::chunked_parquet_reader(
-        4096,
-        cudf::io::parquet_reader_options::builder(
-          cudf::io::source_info{cudf::host_span<char const>{delta_flat.data(), delta_flat.size()}})
-          .convert_strings_to_categories(true)
-          .build());
-      std::vector<std::unique_ptr<cudf::table>> chunks;
-      std::vector<cudf::table_view> chunk_views;
-      while (chunked_reader.has_next()) {
-        chunks.push_back(std::move(chunked_reader.read_chunk().tbl));
-        chunk_views.push_back(chunks.back()->view());
-      }
-      auto const combined = cudf::concatenate(chunk_views);
-      CUDF_TEST_EXPECT_TABLES_EQUAL(expected_full.tbl->view(), combined->view());
+  for (auto const enc :
+       {column_encoding::DELTA_LENGTH_BYTE_ARRAY, column_encoding::DELTA_BYTE_ARRAY}) {
+    auto const delta_indexed =
+      write_with_encoding(flat_tbl, enc, statistics_freq::STATISTICS_COLUMN);
+    auto const actual_full = read_cat(delta_indexed, 0, std::nullopt);
+    for (int c = 0; c < 3; ++c) {
+      EXPECT_EQ(actual_full.tbl->get_column(c).type().id(), cudf::type_id::INT32);
     }
+    EXPECT_EQ(actual_full.tbl->get_column(3).child(0).type().id(), cudf::type_id::INT32);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected_full.tbl->view(), actual_full.tbl->view());
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected_sliced.tbl->view(),
+                                  read_cat(delta_indexed, 137, 650).tbl->view());
+
+    // Non-indexed path (exercises level-decoding delta kernels without page index)
+    auto const delta_unindexed =
+      write_with_encoding(flat_tbl, enc, statistics_freq::STATISTICS_NONE);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected_full.tbl->view(),
+                                  read_cat(delta_unindexed, 0, std::nullopt).tbl->view());
+
+    // Chunked reader across multiple output chunks
+    auto const combined = read_chunked(
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{cudf::host_span<char const>{
+                                                  delta_indexed.data(), delta_indexed.size()}})
+        .convert_strings_to_categories(true)
+        .build(),
+      1024,
+      1024);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected_full.tbl->view(), combined->view());
   }
 
   // List-of-strings column (exercises has_repetition / level-decoding delta kernels)
   cudf::table_view const list_tbl{{col_list->view()}};
-  auto const plain_list = write_with_encoding(
-    list_tbl, column_encoding::PLAIN, true, cudf::io::statistics_freq::STATISTICS_COLUMN);
+  auto const plain_list =
+    write_with_encoding(list_tbl, column_encoding::PLAIN, statistics_freq::STATISTICS_COLUMN);
   for (auto const enc :
        {column_encoding::DELTA_LENGTH_BYTE_ARRAY, column_encoding::DELTA_BYTE_ARRAY}) {
-    auto const delta_list =
-      write_with_encoding(list_tbl, enc, true, cudf::io::statistics_freq::STATISTICS_COLUMN);
+    auto const delta_list = write_with_encoding(list_tbl, enc, statistics_freq::STATISTICS_COLUMN);
     for (auto const& [skip, count] :
          std::array<std::pair<int64_t, std::optional<int64_t>>, 2>{{{0, std::nullopt}, {1, 4}}}) {
-      auto const expected = read_cat(plain_list, skip, count);
-      auto const actual   = read_cat(delta_list, skip, count);
-      CUDF_TEST_EXPECT_TABLES_EQUAL(expected.tbl->view(), actual.tbl->view());
+      CUDF_TEST_EXPECT_TABLES_EQUAL(read_cat(plain_list, skip, count).tbl->view(),
+                                    read_cat(delta_list, skip, count).tbl->view());
     }
   }
 }

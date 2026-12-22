@@ -1033,17 +1033,13 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
   }
 }
 
-// Computes the per-page temporary scratch bytes required for DELTA_BYTE_ARRAY decoding:
-// `page.temp_string_size` (skip scratch when `start_val > 0`) plus `page.str_bytes` when
-// reconstructing strings to hash for `convert_strings_to_categories` (which allocates no output
-// string buffer).
+// Per-page scratch for DELTA_BYTE_ARRAY: skip scratch plus `str_bytes` when hashing to categories.
 struct delta_page_temp_size {
   ColumnChunkDesc const* chunks;
 
   __device__ int64_t operator()(PageInfo const& page) const
   {
     auto const needs_cat_buf = page.kernel_mask == decode_kernel_mask::DELTA_BYTE_ARRAY and
-                               (page.flags & PAGEINFO_FLAGS_DICTIONARY) == 0 and
                                chunks[page.chunk_idx].is_strings_to_cat;
     return static_cast<int64_t>(page.temp_string_size) +
            (needs_cat_buf ? static_cast<int64_t>(page.str_bytes) : int64_t{0});
@@ -1057,7 +1053,7 @@ struct page_tform_functor {
   uint8_t* const data;
   delta_page_temp_size size_fn;
 
-  __device__ PageInfo operator()(PageInfo& page, int64_t offset) const
+  __device__ PageInfo operator()(PageInfo& page, int64_t offset)
   {
     if (size_fn(page) != 0) { page.temp_string_buf = data + offset; }
     return page;

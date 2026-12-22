@@ -61,7 +61,6 @@ __device__ void hash_strings_to_categories(auto const* const state,
 
   auto* const offptr = reinterpret_cast<size_type*>(ni.data_out);
   __shared__ size_type last_len;
-  // Ensure prior writes to `ni.data_out` and `strings_base` are visible across the block.
   __syncthreads();
   if (threadIdx.x == 0) { last_len = offptr[value_count - 1]; }
   __syncthreads();
@@ -81,10 +80,8 @@ __device__ void hash_strings_to_categories(auto const* const state,
       cudf::string_view const sv{chars + start, len};
       hash = cudf::hashing::detail::MurmurHash3_x86_32<cudf::string_view>{hash_seed}(sv);
     }
-    // Wait for all threads in the block to read `offptr[idx + 1]` before overwriting `hash_out`.
     __syncthreads();
     if (idx < value_count) { hash_out[idx] = hash; }
-    __syncthreads();
   }
 }
 
@@ -1044,9 +1041,8 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
                                                        static_cast<int>(block.thread_rank()));
   }
 
-  // For categorical strings, hash reconstructed strings into INT32 output. For large strings,
-  // update the initial string buffer offset to be used during large string column construction.
-  // Otherwise, convert string sizes to final offsets.
+  // Hash categorical strings into INT32 output; otherwise compute large-string offsets or
+  // small-string offsets.
   if (is_strings_to_cat) {
     hash_strings_to_categories<decode_block_size>(s, strings_base, has_repetition);
   } else if (s->setup.col.is_large_string_col) {
@@ -1552,9 +1548,8 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
                                                 static_cast<int>(block.thread_rank()));
   }
 
-  // For categorical strings, hash reconstructed strings into INT32 output. For large strings,
-  // update the initial string buffer offset to be used during large string column construction.
-  // Otherwise, convert string sizes to final offsets.
+  // Hash categorical strings into INT32 output; otherwise compute large-string offsets or
+  // small-string offsets.
   if (is_strings_to_cat) {
     hash_strings_to_categories<block_size>(s, strings_base, false);
   } else if (s->setup.col.is_large_string_col) {
@@ -1772,9 +1767,8 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
 
   auto const src = page_string_data + string_offset;
 
-  // For categorical strings, hash strings directly from the page payload into INT32 output. For
-  // large strings, update the initial string buffer offset to be used during large string column
-  // construction. Otherwise, convert string sizes to final offsets and copy string bytes.
+  // Hash categorical strings directly from the page payload; otherwise compute offsets and copy
+  // bytes.
   if (s->setup.col.is_strings_to_cat) {
     hash_strings_to_categories<decode_block_size>(s, src, has_repetition);
   } else if (s->setup.col.is_large_string_col) {

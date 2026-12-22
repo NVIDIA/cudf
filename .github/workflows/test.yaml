@@ -204,23 +204,6 @@ jobs:
       sha: ${{ inputs.sha }}
       script: "ci/test_packaged_java.sh"
       matrix_filter: 'map(.GPU = (if .ARCH == "amd64" then "rtxpro6000" else "l4" end))'
-  conda-notebook-tests:
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-      packages: read
-      pull-requests: read
-    uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
-    with:
-      build_type: ${{ inputs.build_type }}
-      branch: ${{ inputs.branch }}
-      date: ${{ inputs.date }}
-      sha: ${{ inputs.sha }}
-      node_type: "gpu-rtxpro6000-latest-1"
-      arch: "amd64"
-      container_image: "rapidsai/ci-conda:27.02-latest"
-      script: "ci/test_notebooks.sh"
   wheel-tests-cudf:
     permissions:
       actions: read

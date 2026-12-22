@@ -122,9 +122,9 @@ def test_bitwise_function_not_supported(
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
-def test_bitwise_count_dtype_not_supported() -> None:
+@pytest.mark.parametrize("name", expr.BitwiseFunction.Name)
+def test_bitwise_count_dtype_not_supported(name: expr.BitwiseFunction.Name) -> None:
+    # Polars rejects float input itself, so build the node directly.
     child = expr.Col(DataType(pl.Float64()), "a")
     with pytest.raises(NotImplementedError, match="Float64"):
-        expr.BitwiseFunction(
-            DataType(pl.UInt32()), expr.BitwiseFunction.Name.TrailingZeros, (), child
-        )
+        expr.BitwiseFunction(DataType(pl.UInt32()), name, (), child)

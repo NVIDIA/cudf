@@ -15,6 +15,8 @@
 #include <cuda/stream>
 
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace cudf {
 namespace strings {
@@ -27,6 +29,9 @@ namespace strings {
 struct regex_program::regex_program_impl {
   detail::reprog prog;
   std::unique_ptr<detail::gkprog> glushkov_prog;
+  /// Alternatives of a pattern made only of literals, such as `timeout|retry|cache`, when the
+  /// Glushkov program does not support it (see regex_device_builder::literal_alternatives)
+  std::vector<std::string> literals;
 
   regex_program_impl(detail::reprog const& p) : prog(p) {}
   regex_program_impl(detail::reprog&& p) : prog(std::move(p)) {}
@@ -39,6 +44,20 @@ struct regex_device_builder {
   static bool glushkov_fast_path_supported(regex_program const& p)
   {
     return p._impl->glushkov_prog.get() != nullptr;
+  }
+
+  /**
+   * @brief Returns the alternatives of a pattern made only of literals separated by `|`
+   *
+   * This is empty unless the pattern has at least two alternatives, none of them empty or
+   * containing a regex metacharacter, without IGNORECASE, and the Glushkov program does not
+   * support it (for example, more than 64 characters in total). Matching such a pattern is
+   * finding the leftmost position where any alternative matches and, at that position, the
+   * first alternative in pattern order that matches.
+   */
+  static std::vector<std::string> const& literal_alternatives(regex_program const& p)
+  {
+    return p._impl->literals;
   }
 
   static auto create_prog_device(regex_program const& p,

@@ -56,9 +56,16 @@ def test_select(df, engine):
 
 
 @pytest.mark.parametrize("fallback_mode", ["silent", "raise", "warn", "foo"])
-def test_select_reduce_fallback(df, spmd_engine_factory, fallback_mode):
+@pytest.mark.parametrize(
+    "max_rows_per_partition, expect_fallback", [(3, True), (100, False)]
+)
+def test_select_reduce_fallback(
+    df, spmd_engine_factory, fallback_mode, max_rows_per_partition, expect_fallback
+):
     engine = spmd_engine_factory(
-        StreamingOptions(max_rows_per_partition=3, fallback_mode=fallback_mode),
+        StreamingOptions(
+            max_rows_per_partition=max_rows_per_partition, fallback_mode=fallback_mode
+        ),
     )
     match = "This selection is not supported for multiple partitions."
 
@@ -68,18 +75,15 @@ def test_select_reduce_fallback(df, spmd_engine_factory, fallback_mode):
         (pl.col("a") * 2 + pl.col("b")).alias("d").median(),
     )
 
-    if fallback_mode == "silent":
-        ctx = contextlib.nullcontext()
-    elif fallback_mode == "raise":
-        ctx = pytest.raises(
-            NotImplementedError,
-            match=match,
-        )
-    elif fallback_mode == "foo":
+    if fallback_mode == "foo":
         ctx = pytest.raises(
             pl.exceptions.ComputeError,
             match="'foo' is not a valid StreamingFallbackMode",
         )
+    elif not expect_fallback or fallback_mode == "silent":
+        ctx = contextlib.nullcontext()
+    elif fallback_mode == "raise":
+        ctx = pytest.raises(NotImplementedError, match=match)
     else:
         ctx = pytest.warns(UserWarning, match=match)
     with ctx:
@@ -115,9 +119,15 @@ def test_select_fill_null_with_zero_limit_stays_streaming(
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_select_scan_fill_null_with_strategy_fallback(tmp_path, spmd_engine_factory):
+@pytest.mark.parametrize("target_partition_size", [1, 1_000_000])
+def test_select_scan_fill_null_with_strategy_fallback(
+    tmp_path, spmd_engine_factory, target_partition_size
+):
     engine = spmd_engine_factory(
-        StreamingOptions(target_partition_size=1, fallback_mode="warn"),
+        StreamingOptions(
+            target_partition_size=target_partition_size,
+            fallback_mode="warn" if target_partition_size == 1 else "raise",
+        ),
     )
     path = tmp_path / "data.parquet"
     pl.DataFrame({"a": [None, 1, None, 3]}).write_parquet(path)
@@ -127,6 +137,7 @@ def test_select_scan_fill_null_with_strategy_fallback(tmp_path, spmd_engine_fact
         engine,
         UserWarning,
         match="fill_null with strategy other than 'zero' or 'one' is not supported for multiple partitions",
+        when=target_partition_size == 1,
     ):
         assert_gpu_result_equal(q, engine=engine)
 
@@ -176,24 +187,26 @@ def test_select_n_unique_one_chunk_per_rank(spmd_engine_factory, empty_rank_zero
     assert query.collect(engine=engine).item() == 2
 
 
+@pytest.mark.spmd
 @pytest.mark.parametrize("sort", [False, True])
 def test_select_n_unique_compact_input(spmd_engine_factory, sort):
-    engine = spmd_engine_factory(StreamingOptions(max_rows_per_partition=100))
-    source = pl.LazyFrame({"x": [1, 2, 1]})
-    sort_ir = Translator(source.sort("x")._ldf.visit(), engine).translate_ir()
+    engine = spmd_engine_factory(
+        StreamingOptions(max_rows_per_partition=100, target_partition_size=1)
+    )
+    source = pl.LazyFrame({"x": [1, 2, 1], "y": [0, 1, 2]})
+    sort_ir = Translator(source.sort("y")._ldf.visit(), engine).translate_ir()
     assert isinstance(sort_ir, Sort)
     # Build these boundaries in the IR so Polars cannot fold or remove them.
-    child = Slice(sort_ir.schema, 0, 2, sort_ir.children[0])
+    child = Slice(sort_ir.schema, 0, 3, sort_ir.children[0])
     if sort:
         child = sort_ir.reconstruct([child])
     query = source.select(pl.col("x").n_unique())
     ir = Translator(query._ldf.visit(), engine).translate_ir().reconstruct([child])
-    lowering = lower_ir_graph(
-        ir, ConfigOptions.from_polars_engine(engine), StatsCollector()
-    )
-    assert (
-        any(isinstance(node, Shuffle) for node in traversal([lowering.lowered])) == sort
-    )
+    config_options = ConfigOptions.from_polars_engine(engine)
+    lowering = lower_ir_graph(ir, config_options, StatsCollector())
+    assert not any(isinstance(node, Shuffle) for node in traversal([lowering.lowered]))
+    result, _ = evaluate_logical_plan(ir, config_options)
+    assert result.item() == 2
 
 
 @pytest.mark.parametrize(

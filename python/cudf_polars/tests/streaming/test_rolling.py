@@ -387,12 +387,16 @@ def test_fixed_size_rolling_mean_after_drop_nulls(engine) -> None:
 @pytest.mark.parametrize(
     "within_expression", [False, True], ids=["select", "expression"]
 )
+@pytest.mark.parametrize("max_rows_per_partition", [2, 100])
 def test_fixed_size_rolling_mean_after_unaligned_siblings(
     spmd_engine_factory,
     within_expression,
+    max_rows_per_partition,
 ) -> None:
     engine = spmd_engine_factory(
-        StreamingOptions(max_rows_per_partition=2, fallback_mode="warn")
+        StreamingOptions(
+            max_rows_per_partition=max_rows_per_partition, fallback_mode="warn"
+        )
     )
     df = pl.LazyFrame(
         {

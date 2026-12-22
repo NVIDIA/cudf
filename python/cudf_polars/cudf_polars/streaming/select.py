@@ -29,6 +29,7 @@ from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.utils import (
     _contains_unsupported_fill_strategy,
     _lower_ir_fallback,
+    _lower_ir_pwise,
 )
 
 if TYPE_CHECKING:
@@ -90,9 +91,6 @@ def _(
             Select(ir.schema, expr_from_schema, True, ir.children[0]),  # noqa: FBT003
             rec,
         )
-
-    # Partition-wise default - Import here to avoid circular import
-    from cudf_polars.streaming.parallel import _lower_ir_pwise
 
     return _lower_ir_pwise(ir, rec, preserve_partitioning=True)
 

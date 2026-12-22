@@ -73,8 +73,10 @@ def test_parallel_dataframescan(
     count = info[ir].count
     if max_rows_per_partition < total_row_count:
         assert count > 1
+        assert not info[ir].compact
     else:
         assert count == 1
+        assert info[ir].compact
 
 
 def test_nullable_array_dataframescan(streaming_engine_factory):

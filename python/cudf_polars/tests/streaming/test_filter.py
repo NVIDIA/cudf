@@ -6,6 +6,7 @@ from __future__ import annotations
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.testing.asserts import assert_gpu_result_equal
@@ -43,6 +44,21 @@ def test_filter_non_pointwise(df, engine):
         match="This filter is not supported for multiple partitions.",
     ):
         assert_gpu_result_equal(query, engine=engine)
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize(
+    "mask", [pl.len().over("k") > 1, pl.col("v") > pl.col("v").mean()]
+)
+def test_filter_non_pointwise_one_chunk_per_rank(spmd_engine_factory, mask):
+    engine = spmd_engine_factory(
+        StreamingOptions(max_rows_per_partition=100, fallback_mode="silent")
+    )
+    local = pl.LazyFrame({"k": [0], "v": [engine.rank]})
+    global_input = pl.LazyFrame({"k": [0] * engine.nranks, "v": range(engine.nranks)})
+    assert_frame_equal(
+        local.filter(mask).collect(engine=engine), global_input.filter(mask).collect()
+    )
 
 
 @pytest.mark.parametrize("strategy", ["forward", "zero"])

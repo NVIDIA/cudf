@@ -30,14 +30,16 @@ if [[ "${RUN_DASK_CUDF_TESTS}" == "true" ]]; then
     --cov=dask_cudf \
     --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/dask-cudf-coverage.xml" \
     --cov-report=term \
-    --durations=50 --durations-min=1
+    --durations=50 \
+    --durations-min=1
 fi
 
 if [[ "${RUN_CUDF_STREAMING_TESTS}" == "true" ]]; then
   rapids-logger "pytest cudf_streaming"
   timeout 5m ./ci/run_cudf_streaming_pytests.sh \
     --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-streaming.xml" \
-    --durations=50 --durations-min=1
+    --durations=50 \
+    --durations-min=1
 fi
 
 rapids-logger "Test script exiting with value: $EXITCODE"

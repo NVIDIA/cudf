@@ -141,6 +141,7 @@ if TYPE_CHECKING:
         Axis,
         ColumnLike,
         Dtype,
+        DtypeObj,
         NoDefault,
         ScalarLike,
     )
@@ -889,6 +890,8 @@ def _array_to_column_accessor(
     data: np.ndarray | cupy.ndarray,
     columns: pd.Index | None,
     nan_as_null: bool,
+    *,
+    dtype: DtypeObj | None = None,
 ) -> ColumnAccessor:
     """Convert a 1D or 2D numpy or cupy array to a ColumnAccessor for DataFrame.__init__"""
     if data.ndim not in {1, 2}:
@@ -909,7 +912,11 @@ def _array_to_column_accessor(
         columns_labels = pd.RangeIndex(data.shape[1])
     ca = ColumnAccessor(
         {
-            column_label: as_column(data[:, i], nan_as_null=nan_as_null)
+            column_label: as_column(
+                data[:, i],
+                nan_as_null=nan_as_null,
+                dtype=dtype,
+            )
             for column_label, i in zip(
                 columns_labels, range(data.shape[1]), strict=True
             )
@@ -1197,6 +1204,29 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if isinstance(data, Iterator) and not is_scalar(data):
             data = list(data)
 
+        if (
+            PANDAS_GE_31
+            and dtype is not None
+            and isinstance(data, np.ndarray)
+            and data.dtype.names
+            and any(
+                field.kind == "m" and np.datetime_data(field)[0] in {"M", "Y"}
+                for field, *_ in data.dtype.fields.values()
+            )
+        ):
+            # The mapping path checks the requested unit before converting
+            # calendar fields. from_records would cast them only afterwards.
+            if index is None:
+                index = cudf.RangeIndex(len(data))
+            # pandas fills absent fields on empty records, but looks them
+            # up (and raises) when there is at least one record.
+            names = (
+                data.dtype.names
+                if columns is None or not len(data)
+                else columns
+            )
+            data = {name: data[name] for name in names}
+
         second_index = None
         second_columns = None
         attrs = None
@@ -1333,8 +1363,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         elif hasattr(data, "__array_interface__"):
             arr_interface = data.__array_interface__
             if len(arr_interface["descr"]) == 1:
+                array = np.asarray(data, order="F")
+                # Check the requested resolution while converting calendar
+                # offsets, before a later cast could wrap the seconds.
+                column_dtype = None
+                if (
+                    dtype is not None
+                    and PANDAS_GE_31
+                    and array.dtype.kind == "m"
+                    and np.datetime_data(array.dtype)[0] in {"M", "Y"}
+                ):
+                    column_dtype, dtype = cudf.dtype(dtype), None
                 col_accessor = _array_to_column_accessor(
-                    np.asarray(data, order="F"), columns, nan_as_null
+                    array, columns, nan_as_null, dtype=column_dtype
                 )
                 if index is None:
                     index = cudf.RangeIndex(arr_interface["shape"][0])

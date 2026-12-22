@@ -58,5 +58,16 @@ std::unique_ptr<column> contains(cudf::lists_column_view const& lists,
                                  cudf::column_view const& search_keys,
                                  cuda::stream_ref stream,
                                  cudf::memory_resources mr);
+
+/**
+ * @copydoc cudf::lists::contains(cudf::list_scalar const&,
+ *                                cudf::column_view const&,
+ *                                cuda::stream_ref stream,
+ *                                cudf::memory_resources)
+ */
+std::unique_ptr<column> contains(cudf::list_scalar const& list,
+                                 cudf::column_view const& search_keys,
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr);
 }  // namespace lists::detail
 }  // namespace cudf

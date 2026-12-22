@@ -55,3 +55,5 @@ foreach(target IN LISTS RAPIDS_CYTHON_CREATED_TARGETS)
   )
   install(TARGETS ${target} DESTINATION cudf_streaming)
 endforeach()
+
+add_subdirectory(cudf_streaming/experimental)

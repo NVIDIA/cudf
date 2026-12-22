@@ -14,6 +14,7 @@ from statistics import median
 
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -3193,6 +3194,17 @@ NODEIDS_PATHS_TO_SKIP: dict[str, str] = {
     "tests/window/test_cython_aggregations.py": "Tests private pandas APIs, for example pandas._libs.window.aggregations.roll_sum",
 }
 
+
+def _datetime_setitem_skips(*timezones):
+    return {
+        f"tests/indexing/test_indexing.py::TestDatetimelikeCoercion::test_setitem_dt64_string_values[{tz}-{method}-key{key}-{values}]": "Tests private pandas APIs, for example the _values attribute"
+        for tz in timezones
+        for method in ("iloc", "loc", "setitem")
+        for key in range(3)
+        for values in ("Categorical", "Index", "array0", "array1", "list")
+    }
+
+
 # Keep keys in alphabetical order.
 # Keys are node ids that are deselected;
 # --collect-skipped keeps them with skip markers instead.
@@ -6307,6 +6319,7 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/frame/test_reductions.py::TestDataFrameAnalytics::test_any_all_object_bool_only": "Tests private pandas APIs, for example the _get_bool_data attribute",
     "tests/frame/test_reductions.py::TestDataFrameAnalytics::test_sem": "Tests private pandas APIs, for example pandas.core.nanops.nansem",
     "tests/frame/test_reductions.py::TestDataFrameAnalytics::test_var_std": "Tests private pandas APIs, for example pandas.core.nanops.nanvar",
+    "tests/frame/test_reductions.py::TestDataFrameReductions::test_reduce_axis1_multiblock_exhaustive[*]": "Tests private pandas APIs, for example the _mgr.blocks attribute and multiblock layout",
     "tests/frame/test_stack_unstack.py::TestDataFrameReshape::test_unstack_not_consolidated": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/frame/test_stack_unstack.py::TestStackUnstackMultiLevel::test_unstack_with_missing_int_cast_to_float": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/frame/test_stack_unstack.py::test_unstack_non_slice_like_blocks": "Tests private pandas APIs, for example the _mgr attribute",
@@ -7136,6 +7149,7 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/indexes/test_setops.py::TestSetOps::test_symmetric_difference[multi]": "pandas xfails (reason: TODO: infer_string), but xpasses with cudf.pandas",
     "tests/indexes/test_setops.py::TestSetOps::test_symmetric_difference[object]": "pandas xfails, but xpasses with cudf.pandas",
     "tests/indexes/test_setops.py::TestSetOps::test_symmetric_difference[tuples]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/indexes/test_setops.py::test_union_different_types[*]": "Tests private pandas APIs, for example pandas.core.dtypes.cast.find_common_type",
     "tests/indexes/timedeltas/test_constructors.py::TestTimedeltaIndex::test_infer_from_tdi": "Tests private pandas APIs, for example the _cache attribute",
     "tests/indexes/timedeltas/test_constructors.py::TestTimedeltaIndex::test_int64_nocopy": "Tests private pandas APIs, for example the _data attribute",
     "tests/indexes/timedeltas/test_formats.py::TestTimedeltaIndexRendering::test_summary": "Tests private pandas APIs, for example the _summary attribute",
@@ -12259,6 +12273,181 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/window/test_ewm.py::test_ewm_getitem_attributes_retained[True-True-span]": "Tests private pandas APIs, for example the _attributes attribute",
 }
 
+# Keep generated parameter groups separate from the literal keys sorted
+# by sort_plugin_dictionaries.py.
+NODEIDS_TO_SKIP.update(
+    _datetime_setitem_skips(
+        "<DstTzInfo 'US/Pacific' LMT-1 day, 16:07:00 STD>",
+        "<UTC>0",
+        "<UTC>1",
+        "pytz.FixedOffset(-300)",
+        "pytz.FixedOffset(300)",
+    )
+)
+NODEIDS_TO_SKIP.update(
+    {
+        f"tests/io/sas/test_sas7bdat.py::test_string_fast_path_matches_object_path[{chunked}-{name}-{encoding}]": "Tests private pandas APIs, for example pandas.io.sas.sas7bdat.SAS7BDATReader"
+        for chunked in (False, True)
+        for name in (
+            "load_log",
+            "productsales",
+            "test1",
+            "test16",
+            "test2",
+            "test3",
+        )
+        for encoding in (
+            "ascii",
+            "cp037",
+            "cp1251",
+            "cp1252",
+            "cp437",
+            "latin-1",
+            "latin9",
+            "utf-8",
+        )
+    }
+)
+
+if not PANDAS_GE_31:
+    NODEIDS_TO_SKIP.update(
+        {
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[binary]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[bool]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[date32[day]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[date64[ms]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[decimal128(7, 3)]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[double]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[duration[ms]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[duration[ns]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[duration[s]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[duration[us]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[float]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[int16]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[int32]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[int64]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[int8]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[string]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[time32[ms]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[time32[s]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[time64[ns]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[time64[us]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[ms, tz=US/Eastern]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[ms, tz=US/Pacific]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[ms, tz=UTC]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[ms]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[ns, tz=US/Eastern]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[ns, tz=US/Pacific]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[ns, tz=UTC]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[ns]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[s, tz=US/Eastern]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[s, tz=US/Pacific]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[s, tz=UTC]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[s]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[us, tz=US/Eastern]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[us, tz=US/Pacific]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[us, tz=UTC]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[timestamp[us]]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[uint16]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[uint32]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[uint64]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[uint8]": "Tests private pandas APIs, for example the _pa_array attribute",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(?![0-9])-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(?!xyz)-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(?#(?=comment)-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(?<!\\\\d)-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(?<=123)-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(?=(?!nested))-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(?=.*[A-Z])-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(?=abc)-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(?=a|b)(?<=c)-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(?=test)*-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(?=test)+-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(?=test)?-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(abc)-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(abc)\\\\1-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[(test # (?=comment))-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[[(?=)]-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[\\\\\\\\(?=abc)-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[\\\\b(?P<word>\\\\w+)\\\\s+(?P=word)\\\\b-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[\\\\b(\\\\w+)\\\\s+\\\\1\\\\b-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[\\\\d+-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[^(?=test)$-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[a(?=)-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[a*-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[abc-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[abc|(?=test)-True]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[a|b-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/strings/test_strings.py::test_has_regex_unsupported_code[test\\\\(\\\\?\\\\=ing\\\\)-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
+            "tests/test_sorting.py::TestSafeSort::test_codes_out_of_bound": "Tests private pandas APIs, for example pandas.core.algorithms.safe_sort",
+            "tests/tseries/offsets/test_business_day.py::TestBusinessDay::test_apply_corner": "Tests private pandas APIs, for example pandas._libs.tslibs.offsets.ApplyTypeError",
+        }
+    )
+
+if PANDAS_GE_31:
+    NODEIDS_TO_SKIP.update(
+        {
+            "tests/arrays/floating/test_contains.py::test_hasnans_from_arrow[False]": "Tests private pandas APIs, for example the _data attribute",
+            "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__add__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
+            "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__floordiv__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
+            "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__mod__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
+            "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__pow__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
+            "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__radd__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
+            "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__rfloordiv__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
+            "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__rmod__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
+            "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__rpow__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
+            "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__rsub__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
+            "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__rtruediv__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
+            "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__sub__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
+            "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__truediv__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
+            "tests/indexes/multi/test_formats.py::test_repr_roundtrip_raises": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float32-float]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float32-float_dec]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float32-mixed]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float32-mixed_dec]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float64-float]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float64-float_dec]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float64-mixed]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float64-mixed_dec]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/ranges/test_range.py::TestRangeIndex::test_repr": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/ranges/test_range.py::TestRangeIndex::test_repr_roundtrip": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index0]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index10]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index11]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index12]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index13]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index1]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index2]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index3]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index4]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index5]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index6]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index7]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index8]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index9]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/scalar/timestamp/test_formats.py::TestTimestampRendering::test_repr_utcoffset": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/scalar/timestamp/test_formats.py::TestTimestampRendering::test_to_timestamp_repr_is_code": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+        }
+    )
+    NODEIDS_TO_SKIP.update(
+        {
+            f"tests/scalar/timestamp/test_formats.py::TestTimestampRendering::test_repr[{date}-{freq}-{tz}]": "Inspects the lazy pandas module __dict__ with vars(pandas)"
+            for date in (
+                "2014-01-01 00:00:00.000000001",
+                "2014-01-01 09:00",
+                "2014-03-07",
+            )
+            for freq in ("D", "M", "N", "S")
+            for tz in (
+                "Asia/Tokyo",
+                "US/Eastern",
+                "UTC",
+                "dateutil/America/Los_Angeles",
+            )
+        }
+    )
+
 #: Tests that only fail when the suite is split across shards. Sharding
 #: changes the order tests run in, and cudf.pandas has order-dependent
 #: behaviour these expose. They are applied ONLY to sharded runs so the
@@ -12567,13 +12756,21 @@ def _is_skipped_path(collection_path: Path, config: pytest.Config) -> bool:
     )
 
 
+def _nodeid_skip_reason(nodeid: str) -> str | None:
+    if reason := NODEIDS_TO_SKIP.get(nodeid):
+        return reason
+    # [*] matches every parametrization of one test function.
+    test, separator, _ = nodeid.partition("[")
+    return NODEIDS_TO_SKIP.get(f"{test}[*]") if separator else None
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(session, config, items):
     collect_skipped = config.getoption("collect_skipped")
     if not collect_skipped:
         kept, skipped_deselected = [], []
         for item in items:
-            if item.nodeid in NODEIDS_TO_SKIP:
+            if _nodeid_skip_reason(item.nodeid) is not None:
                 skipped_deselected.append(item)
             else:
                 kept.append(item)
@@ -12596,7 +12793,10 @@ def pytest_collection_modifyitems(session, config, items):
             substr in item.nodeid for substr in NODEIDS_TOLERANT_INDEX_COMPARE
         ):
             item.add_marker(pytest.mark.tolerant_index_compare)
-        if (reason := NODEIDS_TO_SKIP.get(item.nodeid, None)) is not None:
+        if (
+            collect_skipped
+            and (reason := _nodeid_skip_reason(item.nodeid)) is not None
+        ):
             item.add_marker(pytest.mark.skip(reason=reason))
         elif (
             sharded

@@ -131,7 +131,8 @@ struct row_group_stats_caster : public stats_caster_base {
             auto const ignore_inexact_min_max =
               (stats.is_min_value_exact == false or stats.is_max_value_exact == false) and
               min_value->has_value() and *min_value == *max_value;
-            if (ignore_int96_min_max or ignore_inexact_min_max) {
+            if (ignore_int96_min_max or ignore_inexact_min_max or
+                is_undefined_logical_type(source_metadata.schema[mapped_schema_idx])) {
               host_column<T>::set_min_max(
                 min, max, stats_idx, std::nullopt, std::nullopt, false, {});
             } else {

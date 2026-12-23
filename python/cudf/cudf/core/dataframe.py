@@ -22,6 +22,7 @@ from collections.abc import (
     Mapping,
     MutableMapping,
     Sequence,
+    Sized,
 )
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal, Self, assert_never
@@ -108,6 +109,7 @@ from cudf.core.udf.mlir_backend.row_function import DataFrameApplyKernel
 from cudf.errors import MixedTypeError
 from cudf.options import get_option
 from cudf.utils import docutils, ioutils, queryutils
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
@@ -139,6 +141,7 @@ if TYPE_CHECKING:
         Axis,
         ColumnLike,
         Dtype,
+        DtypeObj,
         NoDefault,
         ScalarLike,
     )
@@ -848,6 +851,19 @@ def _listlike_to_column_accessor(
     else:
         if index is None:
             index = cudf.RangeIndex(len(data))
+        if (
+            PANDAS_GE_31
+            and not isinstance(first_element, pd.Series)
+            and all(isinstance(row, Sized) for row in data)
+            and len({len(row) for row in data}) > 1
+        ):
+            _warn_pandas_31_deprecation(
+                "Constructing a DataFrame from a list of sequences with "
+                "mismatched lengths is deprecated and will raise in a future "
+                "version. The shorter sequences are currently padded with "
+                "NaN; make all sequences the same length before constructing "
+                "instead."
+            )
         data = list(itertools.zip_longest(*data))
         if columns is None:
             if isinstance(first_element, tuple) and hasattr(
@@ -874,6 +890,8 @@ def _array_to_column_accessor(
     data: np.ndarray | cupy.ndarray,
     columns: pd.Index | None,
     nan_as_null: bool,
+    *,
+    dtype: DtypeObj | None = None,
 ) -> ColumnAccessor:
     """Convert a 1D or 2D numpy or cupy array to a ColumnAccessor for DataFrame.__init__"""
     if data.ndim not in {1, 2}:
@@ -894,7 +912,11 @@ def _array_to_column_accessor(
         columns_labels = pd.RangeIndex(data.shape[1])
     ca = ColumnAccessor(
         {
-            column_label: as_column(data[:, i], nan_as_null=nan_as_null)
+            column_label: as_column(
+                data[:, i],
+                nan_as_null=nan_as_null,
+                dtype=dtype,
+            )
             for column_label, i in zip(
                 columns_labels, range(data.shape[1]), strict=True
             )
@@ -1100,8 +1122,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
     Build DataFrame via list of rows as tuples:
 
     >>> df = cudf.DataFrame([
-    ...     (5, "cats", "jump", np.nan),
-    ...     (2, "dogs", "dig", 7.5),
+    ...     (5, "cats", "jump", np.nan, None),
+    ...     (2, "dogs", "dig", 7.5, None),
     ...     (3, "cows", "moo", -2.1, "occasionally"),
     ... ])
     >>> df
@@ -1153,6 +1175,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if nan_as_null is no_default:
             nan_as_null = not get_option("mode.pandas_compatible")
 
+        if (
+            PANDAS_GE_31
+            and index is columns
+            and isinstance(index, (Index, pd.Index))
+        ):
+            index = index.copy(deep=False)
+            columns = columns.copy(deep=False)
+
         if columns is not None:
             if isinstance(columns, (Index, Series, cupy.ndarray)):
                 columns = ensure_index(columns).to_pandas()
@@ -1173,6 +1203,29 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         if isinstance(data, Iterator) and not is_scalar(data):
             data = list(data)
+
+        if (
+            PANDAS_GE_31
+            and dtype is not None
+            and isinstance(data, np.ndarray)
+            and data.dtype.names
+            and any(
+                field.kind == "m" and np.datetime_data(field)[0] in {"M", "Y"}
+                for field, *_ in data.dtype.fields.values()
+            )
+        ):
+            # The mapping path checks the requested unit before converting
+            # calendar fields. from_records would cast them only afterwards.
+            if index is None:
+                index = cudf.RangeIndex(len(data))
+            # pandas fills absent fields on empty records, but looks them
+            # up (and raises) when there is at least one record.
+            names = (
+                data.dtype.names
+                if columns is None or not len(data)
+                else columns
+            )
+            data = {name: data[name] for name in names}
 
         second_index = None
         second_columns = None
@@ -1310,8 +1363,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         elif hasattr(data, "__array_interface__"):
             arr_interface = data.__array_interface__
             if len(arr_interface["descr"]) == 1:
+                array = np.asarray(data, order="F")
+                # Check the requested resolution while converting calendar
+                # offsets, before a later cast could wrap the seconds.
+                column_dtype = None
+                if (
+                    dtype is not None
+                    and PANDAS_GE_31
+                    and array.dtype.kind == "m"
+                    and np.datetime_data(array.dtype)[0] in {"M", "Y"}
+                ):
+                    column_dtype, dtype = cudf.dtype(dtype), None
                 col_accessor = _array_to_column_accessor(
-                    np.asarray(data, order="F"), columns, nan_as_null
+                    array, columns, nan_as_null, dtype=column_dtype
                 )
                 if index is None:
                     index = cudf.RangeIndex(arr_interface["shape"][0])
@@ -1712,6 +1776,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         6  6  6  6
         8  8  8  8
         """
+        return self._getitem_with_selection(arg)[0]
+
+    def _getitem_with_selection(self, arg):
+        """Return the result and whether the key explicitly selected columns."""
         if _is_scalar_or_zero_d_array(arg) or isinstance(arg, tuple):
             if isinstance(arg, tuple) and any(
                 isinstance(k, slice) for k in arg
@@ -1749,10 +1817,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 out.index = self.index
                 out.name = arg
                 self._propagate_metadata(out)
-            return out
+            return out, True
 
         elif isinstance(arg, slice):
-            return self._slice(arg)
+            return self._slice(arg), False
 
         elif can_convert_to_column(arg):
             mask = arg
@@ -1760,11 +1828,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 dtype = None
                 mask = pd.Series(mask, dtype=dtype)
             if getattr(mask.dtype, "kind", None) == "b":
-                return self._apply_boolean_mask(BooleanMask(mask, len(self)))
+                return self._apply_boolean_mask(
+                    BooleanMask(mask, len(self))
+                ), False
             else:
-                return self._get_columns_by_label(mask)
+                return self._get_columns_by_label(mask), True
         elif isinstance(arg, DataFrame):
-            return self.where(arg)
+            return self.where(arg), False
         else:
             raise TypeError(
                 f"__getitem__ on type {type(arg)} is not supported"
@@ -2582,6 +2652,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             return attrs
 
         if _is_scalar_or_zero_d_array(other):
+            if self._num_columns:
+                # All columns share the scalar; copy it from the device once.
+                other = self._normalize_binop_scalar(other)
             rhs = {name: other for name in self._data}
             equal_columns = True
             ca_attributes = _fill_same_ca_attributes(ca_attributes, self._data)
@@ -2773,10 +2846,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
 
         orient = orient.lower()
+        use_native_index = orient == "index" and isinstance(
+            next(iter(data.values()), None), (Series, cupy.ndarray)
+        )
+        if not isinstance(data, dict) and (
+            orient != "index" or use_native_index
+        ):
+            _warn_pandas_31_deprecation(
+                f"Passing a {type(data).__name__} to DataFrame.from_dict is "
+                "deprecated. Use the DataFrame constructor instead."
+            )
         if orient == "index":
-            if isinstance(
-                next(iter(data.values()), None), (Series, cupy.ndarray)
-            ):
+            if use_native_index:
                 result = cls(data).T
                 result.columns = (
                     columns
@@ -2800,6 +2881,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 raise ValueError(
                     "Cannot use columns parameter with orient='columns'"
                 )
+            if isinstance(data, Mapping) and not isinstance(data, dict):
+                # pandas treats non-dict mappings as iterables of keys.
+                data = list(data)
             return cls(data, columns=None, dtype=dtype)
         elif orient == "tight":
             if columns is not None:
@@ -3675,6 +3759,24 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         if append:
             keys = [self.index, *keys]
+        elif len(keys) == 1 and isinstance(
+            keys[0], (RangeIndex, pd.RangeIndex)
+        ):
+            # A range is already unique and needs no materialized key column.
+            index = RangeIndex(keys[0])
+            # Materialization uses a signed start and step. The exclusive
+            # stop may be outside int64 even when all the labels fit.
+            limits = np.iinfo(np.int64)
+            if len(index) and not all(
+                limits.min <= value <= limits.max
+                for value in (index.start, index.step, index[-1])
+            ):
+                raise OverflowError(
+                    "RangeIndex cannot be represented as int64"
+                )
+            df = self if inplace else self.copy(deep=False)
+            df.index = index
+            return df if not inplace else None
 
         # Preliminary type check
         labels_not_found = []
@@ -3744,9 +3846,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if verify_integrity and not idx.is_unique:
             raise ValueError(f"Values in Index are not unique: {idx}")
 
-        if to_drop:
-            for name in to_drop:
-                df._drop_column(name)
+        for name in dict.fromkeys(to_drop):
+            df._drop_column(name)
 
         df.index = idx
         return df if not inplace else None
@@ -3815,9 +3916,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 value = value.reindex(self.index)
             value = dict(value.items())
         elif isinstance(value, Mapping):
-            # Align value.indexes to self.index
+            # Pass the aligned column so DatetimeTZColumn.fillna uses
+            # Series warning rules. A Series signals a DataFrame fill.
             value = {
-                key: value.reindex(self.index)
+                key: value.reindex(self.index)._column
                 if isinstance(value, Series)
                 else value
                 for key, value in value.items()
@@ -7659,6 +7761,36 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 or (common_dtype is not None and common_dtype.kind == "M")
                 else None
             )
+            if (
+                PANDAS_GE_31
+                and common_dtype is not None
+                and common_dtype.kind == "M"
+                and method in {"std", "nanstd"}
+            ):
+                # pandas checks finite NumPy results before casting. The
+                # float64 limit rounds up to 2**63, which casts to NaT.
+                limit = float(np.iinfo(np.int64).max)
+                if (
+                    isinstance(common_dtype, np.dtype)
+                    and ((result > limit) & cupy.isfinite(result)).any()
+                ):
+                    raise pd.errors.OutOfBoundsTimedelta(
+                        "overflow in timedelta operation"
+                    )
+                # Arrow and timezone-aware timestamps produce missing
+                # durations on overflow, as do infinite results for ddof.
+                cupy.copyto(result, cupy.nan, where=result >= limit)
+                if isinstance(common_dtype, pd.ArrowDtype):
+                    result_dtype = pd.ArrowDtype(
+                        pa.duration(common_dtype.pyarrow_dtype.unit)
+                    )
+                else:
+                    unit = (
+                        common_dtype.unit
+                        if isinstance(common_dtype, pd.DatetimeTZDtype)
+                        else np.datetime_data(common_dtype)[0]
+                    )
+                    result_dtype = np.dtype(f"timedelta64[{unit}]")
 
             if result_dtype is None and is_pandas_nullable_extension_dtype(
                 common_dtype
@@ -7698,8 +7830,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             result = as_column(result, dtype=result_dtype)
             if mask is not None:
-                mask_buff, null_count = mask._column.as_mask()
-                result = result.set_mask(mask_buff, null_count)
+                # Keep undefined durations null even for fully valid rows.
+                valid = mask._column
+                if result.dtype.kind == "m" and result.nullable:
+                    valid = valid & result._get_mask_as_column()
+                result = result.set_mask(*valid.as_mask())
             return Series._from_column(
                 result, index=self.index, attrs=self.attrs
             )
@@ -8624,6 +8759,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
 
         corr = cupy.corrcoef(values, rowvar=False)
+        if values.shape[0] and values.dtype.kind == "f":
+            # Centering rounded floating-point means can give an exactly
+            # constant column a nonzero variance.
+            constant = cupy.all(values == values[0], axis=0)
+            corr = cupy.where(
+                constant[:, None] | constant[None, :], cupy.nan, corr
+            )
         cols = self._data.to_pandas_index
         df = DataFrame(cupy.asfortranarray(corr), index=cols)
         df._set_columns_like(self._data)

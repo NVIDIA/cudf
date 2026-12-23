@@ -9,7 +9,6 @@ import pytest
 
 import polars as pl
 from polars import GPUEngine
-from polars.testing import assert_frame_equal
 
 from cudf_polars import Translator
 from cudf_polars.dsl.ir import Cache, Empty, GroupBy, HConcat, Join, Projection, Sink
@@ -76,34 +75,40 @@ def test_fallback_on_concat_zlice(spmd_engine_factory) -> None:
         assert_gpu_result_equal(q, engine=streaming_engine)
 
 
+@pytest.mark.parametrize("nranks", [1, 2])
 @pytest.mark.parametrize(
-    "kind, expected_unbounded",
+    "kind, single_rank_unbounded, multi_rank_unbounded",
     [
-        ("drained", False),
-        ("undrained", True),
-        ("shuffle", False),
-        ("groupby", False),
-        ("groupby_undrained", True),
-        ("rejoin", True),
-        ("nested", True),
-        ("duplicate", True),
+        ("drained", False, False),
+        ("undrained", True, True),
+        ("shuffle", False, True),
+        ("groupby", False, True),
+        ("groupby_after_drain", False, False),
+        ("groupby_undrained", True, True),
+        ("rejoin", True, True),
+        ("nested", True, True),
+        ("duplicate", True, True),
     ],
 )
-def test_fanout_requires_independent_drains(kind, expected_unbounded):
+def test_fanout_requires_independent_drains(
+    kind, single_rank_unbounded, multi_rank_unbounded, nranks
+):
     source = Empty({})
     shared = Projection(source.schema, source)
     peer = Projection({}, shared)
     left = Repartition({}, shared)
     flags = False, True, True
+    maintain_order = False
     if kind == "shuffle":
         peer = Shuffle({}, (), peer)
     if kind in {"groupby", "groupby_undrained"}:
-        maintain_order = False
         peer = GroupBy({}, (), (), maintain_order, None, peer)
     if kind == "nested":
         peer = HConcat({}, *flags, Repartition({}, peer), Shuffle({}, (), peer))
     if kind not in {"undrained", "groupby_undrained"}:
         peer = Repartition({}, peer)
+    if kind == "groupby_after_drain":
+        peer = GroupBy({}, (), (), maintain_order, None, peer)
     if kind == "rejoin":
         root = Repartition({}, HConcat({}, *flags, shared, peer))
     elif kind == "duplicate":
@@ -111,14 +116,16 @@ def test_fanout_requires_independent_drains(kind, expected_unbounded):
     else:
         root = HConcat({}, *flags, left, peer)
 
-    fanout = determine_fanout_nodes(root)
+    fanout = determine_fanout_nodes(root, nranks=nranks)
+    expected_unbounded = single_rank_unbounded if nranks == 1 else multi_rank_unbounded
     assert fanout[shared].unbounded == expected_unbounded
     assert fanout[shared].num_consumers == 2
     assert source not in fanout
 
 
+@pytest.mark.parametrize("nranks", [1, 2])
 @pytest.mark.parametrize("sink_on_left", [False, True])
-def test_fanout_streaming_sink_drains_independently(sink_on_left):
+def test_fanout_streaming_sink_drains_independently(sink_on_left, nranks):
     shared = Projection({}, Empty({}))
     sink = Sink(
         {},
@@ -136,7 +143,7 @@ def test_fanout_streaming_sink_drains_independently(sink_on_left):
     flags = False, True, True
     root = HConcat({}, *flags, *children)
 
-    fanout = determine_fanout_nodes(root)
+    fanout = determine_fanout_nodes(root, nranks=nranks)
     assert not fanout[shared].unbounded
     assert fanout[shared].num_consumers == 2
 
@@ -150,15 +157,14 @@ def test_evaluate_streaming(streaming_engine):
     df = pl.LazyFrame({"a": [1, 2, 3], "b": [3, 4, 5], "c": [5, 6, 7], "d": [7, 9, 8]})
     q = df.select(pl.col("a") - (pl.col("b") + pl.col("c") * 2), pl.col("d")).sort("d")
 
-    expected = q.collect(engine="in-memory")
     # Use the in-memory executor for the GPU comparison: a vanilla
     # ``pl.GPUEngine(raise_on_fail=True)`` defaults to ``executor="streaming"``,
     # which routes through ``DefaultSingletonEngine`` and would fail while the
     # session ``SPMDEngine`` from conftest is alive.
-    got_gpu = q.collect(engine=pl.GPUEngine(executor="in-memory", raise_on_fail=True))
-    got_streaming = q.collect(engine=streaming_engine)
-    assert_frame_equal(expected, got_gpu)
-    assert_frame_equal(expected, got_streaming)
+    assert_gpu_result_equal(
+        q, engine=pl.GPUEngine(executor="in-memory", raise_on_fail=True)
+    )
+    assert_gpu_result_equal(q, engine=streaming_engine)
 
 
 def test_lowering_rejects_shuffle() -> None:

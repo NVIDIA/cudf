@@ -12,7 +12,6 @@ import kvikio.defaults
 import pytest
 
 import polars as pl
-from polars.testing.asserts import assert_frame_equal
 
 import rmm
 from rmm._cuda import gpu
@@ -170,9 +169,11 @@ def clear_memory_resource_cache():
     not _is_concurrent_managed_access_supported(),
     reason="managed memory not supported",
 )
-@pytest.mark.parametrize("enable_managed_memory", ["1", "0"])
+@pytest.mark.parametrize(
+    "enable_managed_memory, runtime_version", [("1", 12090), ("1", 13000), ("0", None)]
+)
 def test_cudf_polars_enable_disable_managed_memory(
-    monkeypatch, enable_managed_memory, clear_memory_resource_cache
+    monkeypatch, enable_managed_memory, runtime_version, clear_memory_resource_cache
 ):
     q = pl.LazyFrame({"a": [1, 2, 3]})
 
@@ -180,26 +181,33 @@ def test_cudf_polars_enable_disable_managed_memory(
         monkeycontext.setenv(
             "POLARS_GPU_ENABLE_CUDA_MANAGED_MEMORY", enable_managed_memory
         )
-        result = q.collect(engine=pl.GPUEngine(executor="in-memory"))
+        if runtime_version == 13000 and gpu.runtimeGetVersion() < 13000:
+            monkeycontext.setattr(
+                rmm.mr.experimental,
+                "CudaAsyncManagedMemoryResource",
+                rmm.mr.ManagedMemoryResource,
+            )
+        if runtime_version is not None:
+            monkeycontext.setattr(gpu, "runtimeGetVersion", lambda: runtime_version)
+        assert_gpu_result_equal(q, engine=pl.GPUEngine(executor="in-memory"))
         mr = default_memory_resource(
             0,
             cuda_managed_memory=bool(enable_managed_memory == "1"),
             memory_resource_config=None,
         )
-        if enable_managed_memory == "1":
+        if enable_managed_memory == "0":
+            assert isinstance(mr, rmm.mr.CudaAsyncMemoryResource)
+        elif runtime_version == 13000:
+            assert isinstance(mr, rmm.mr.experimental.CudaAsyncManagedMemoryResource)
+        else:
             assert isinstance(mr, rmm.mr.PrefetchResourceAdaptor)
             assert isinstance(mr.upstream_mr, rmm.mr.PoolMemoryResource)
-        else:
-            assert isinstance(mr, rmm.mr.CudaAsyncMemoryResource)
         monkeycontext.delenv("POLARS_GPU_ENABLE_CUDA_MANAGED_MEMORY")
-    assert_frame_equal(q.collect(), result)
 
 
 def test_explicit_device_zero():
     q = pl.LazyFrame({"a": [1, 2, 3]})
-
-    result = q.collect(engine=pl.GPUEngine(executor="in-memory", device=0))
-    assert_frame_equal(q.collect(), result)
+    assert_gpu_result_equal(q, engine=pl.GPUEngine(executor="in-memory", device=0))
 
 
 def test_explicit_memory_resource():
@@ -214,8 +222,9 @@ def test_explicit_memory_resource():
     mr = rmm.mr.CallbackMemoryResource(allocate, upstream.deallocate)
 
     q = pl.LazyFrame({"a": [1, 2, 3]})
-    result = q.collect(engine=pl.GPUEngine(executor="in-memory", memory_resource=mr))
-    assert_frame_equal(q.collect(), result)
+    assert_gpu_result_equal(
+        q, engine=pl.GPUEngine(executor="in-memory", memory_resource=mr)
+    )
     assert n_allocations > 0
 
 

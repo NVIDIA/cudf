@@ -212,6 +212,20 @@ template <typename T>
 concept struct_view = cuda::std::same_as<cuda::std::remove_cv_t<T>, cudf::struct_view>;
 
 /**
+ * @brief Satisfied if `T` is the opaque user-data tag, `cudf::user_data`.
+ *
+ * @tparam T The type to verify
+ */
+template <typename T>
+concept user_data = cuda::std::same_as<cuda::std::remove_cv_t<T>, cudf::user_data>;
+
+/// @brief Satisfied by an index pseudo-input.
+template <typename T>
+concept index_input = cuda::std::same_as<cuda::std::remove_cvref_t<T>, cudf::row_index> ||
+                      cuda::std::same_as<cuda::std::remove_cvref_t<T>, cudf::left_row_index> ||
+                      cuda::std::same_as<cuda::std::remove_cvref_t<T>, cudf::right_row_index>;
+
+/**
  * @brief Satisfied if `T` is a nested type.
  *
  * "Nested" types can have an arbitrarily deep list of descendants of the same type. Strings are

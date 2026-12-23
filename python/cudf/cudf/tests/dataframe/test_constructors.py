@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import collections
+import warnings
 from contextlib import nullcontext as does_not_raise
 
 import cupy as cp
@@ -11,9 +12,92 @@ import pyarrow as pa
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column.column import as_column
 from cudf.testing import assert_eq
-from cudf.testing._utils import assert_exceptions_equal
+from cudf.testing._utils import assert_exceptions_equal, expect_warning_if
+
+
+def _expect_ragged_warning():
+    return expect_warning_if(
+        PANDAS_GE_31,
+        warning=pd.errors.Pandas4Warning,
+        match="Constructing a DataFrame from a list of sequences with mismatched lengths is deprecated",
+    )
+
+
+def _call_with_warnings(call):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = call()
+    return result, [(type(w.message), str(w.message)) for w in caught]
+
+
+@pytest.mark.parametrize("row_type", [list, tuple, np.array, pd.Series])
+@pytest.mark.parametrize("ragged", [False, True])
+@pytest.mark.parametrize("as_iterator", [False, True])
+def test_ragged_constructor_warning(row_type, ragged, as_iterator):
+    values = [[1, 2], [3] if ragged else [3, 4]]
+
+    def construct(module):
+        data = [row_type(row) for row in values]
+        return module.DataFrame(iter(data) if as_iterator else data)
+
+    expected, expected_warnings = _call_with_warnings(lambda: construct(pd))
+    actual, actual_warnings = _call_with_warnings(lambda: construct(cudf))
+    assert actual_warnings == expected_warnings
+    assert_eq(actual, expected, check_dtype=False)
+
+
+@pytest.mark.parametrize("box", [list, tuple, np.array, pd.DataFrame])
+def test_from_dict_non_dict_warning(box):
+    data = box([[1, 2], [3, 4]])
+    expected, expected_warnings = _call_with_warnings(
+        lambda: pd.DataFrame.from_dict(data)
+    )
+    actual, actual_warnings = _call_with_warnings(
+        lambda: cudf.DataFrame.from_dict(data)
+    )
+    assert actual_warnings == expected_warnings
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("orient", ["columns", "index", "tight"])
+@pytest.mark.parametrize("dict_type", [dict, collections.UserDict])
+def test_from_dict_mapping_warning(orient, dict_type):
+    if orient == "tight":
+        data = dict_type(
+            index=[0, 1],
+            columns=["a"],
+            data=[[1], [2]],
+            index_names=[None],
+            column_names=[None],
+        )
+    else:
+        data = dict_type(a=[1, 2])
+    expected, expected_warnings = _call_with_warnings(
+        lambda: pd.DataFrame.from_dict(data, orient=orient)
+    )
+    actual, actual_warnings = _call_with_warnings(
+        lambda: cudf.DataFrame.from_dict(data, orient=orient)
+    )
+    assert actual_warnings == expected_warnings
+    assert_eq(actual, expected)
+
+
+def test_from_dict_mapping_series_index_warning():
+    expected, expected_warnings = _call_with_warnings(
+        lambda: pd.DataFrame.from_dict(
+            collections.UserDict(a=pd.Series([1, 2])), orient="index"
+        )
+    )
+    actual, actual_warnings = _call_with_warnings(
+        lambda: cudf.DataFrame.from_dict(
+            collections.UserDict(a=cudf.Series([1, 2])), orient="index"
+        )
+    )
+    assert actual_warnings == expected_warnings
+    assert_eq(actual, expected)
 
 
 def test_init_via_list_of_tuples():
@@ -23,8 +107,10 @@ def test_init_via_list_of_tuples():
         (3, "cows", "moo", -2.1, "occasionally"),
     ]
 
-    pdf = pd.DataFrame(data)
-    gdf = cudf.DataFrame(data)
+    with _expect_ragged_warning():
+        pdf = pd.DataFrame(data)
+    with _expect_ragged_warning():
+        gdf = cudf.DataFrame(data)
 
     assert_eq(pdf, gdf)
 
@@ -292,6 +378,103 @@ def test_pandas_non_contiguious(order):
     df = pd.DataFrame(arr1)
     gdf = cudf.DataFrame(df)
     assert_eq(gdf.to_pandas(), df)
+
+
+@pytest.mark.parametrize("unit", ["M", "Y"])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        cudf.Decimal128Dtype(10, 2),
+        cudf.ListDtype("int64"),
+        cudf.StructDtype({"x": "int64"}),
+        cudf.IntervalDtype("int64"),
+    ],
+)
+def test_empty_calendar_units_cudf_dtype(unit, dtype):
+    values = np.empty(0, dtype=f"m8[{unit}]")
+    assert cudf.Series(values, dtype=dtype).dtype == dtype
+    assert cudf.DataFrame(values, dtype=dtype)[0].dtype == dtype
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 calendar-unit alignment"
+)
+@pytest.mark.parametrize("unit", ["M", "Y"])
+def test_timedelta_calendar_units_categorical(unit):
+    values = np.array([1, 2, -1, 0, "NaT"], dtype=f"m8[{unit}]")
+    assert_eq(
+        pd.DataFrame(values, dtype="category"),
+        cudf.DataFrame(values, dtype="category"),
+    )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 calendar-unit alignment"
+)
+@pytest.mark.parametrize("unit,value", [("Y", 1000), ("M", 12000)])
+def test_timedelta_calendar_units_validate_explicit_resolution(unit, value):
+    dtype = np.dtype("m8[ns]")
+    valid = np.array([1], dtype=f"m8[{unit}]")
+    invalid = np.array([value], dtype=valid.dtype)
+
+    def inputs(values):
+        yield values
+        yield {"x": values}
+        yield np.rec.fromarrays([values], names="x")
+        yield np.rec.fromarrays([values, [1]], names="x,y")
+
+    for data in inputs(valid):
+        assert_eq(
+            pd.DataFrame(data, dtype=dtype), cudf.DataFrame(data, dtype=dtype)
+        )
+    for mod in (pd, cudf):
+        for data in inputs(invalid):
+            with pytest.raises(pd.errors.OutOfBoundsTimedelta):
+                mod.DataFrame(data, dtype=dtype)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 calendar-unit alignment"
+)
+@pytest.mark.parametrize("dtype", [None, "m8[ns]"])
+def test_timedelta_calendar_mixed_fields(dtype):
+    records = np.rec.fromarrays(
+        [np.array([1, 2], dtype="m8[M]"), ["2 days", "3 days"]],
+        names="months,days",
+    )
+    assert_eq(
+        pd.DataFrame(records, dtype=dtype),
+        cudf.DataFrame(records, dtype=dtype),
+    )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 calendar-unit alignment"
+)
+def test_timedelta_calendar_fields_selection():
+    records = np.array(
+        [(1, 1000), (2, 1000)], dtype=[("x", "m8[Y]"), ("y", "m8[Y]")]
+    )
+    for columns in ([], ["x"]):
+        assert_eq(
+            pd.DataFrame(records, columns=columns, dtype="m8[ns]"),
+            cudf.DataFrame(records, columns=columns, dtype="m8[ns]"),
+        )
+    for mod in (pd, cudf):
+        with pytest.raises(ValueError, match="no field of name missing"):
+            mod.DataFrame(records, columns=["missing"], dtype="m8[s]")
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 calendar-unit alignment"
+)
+@pytest.mark.parametrize("columns", [["missing"], ["missing", "x"]])
+def test_timedelta_empty_calendar_fields_selection(columns):
+    records = np.empty(0, dtype=[("x", "m8[Y]"), ("y", "m8[M]")])
+    assert_eq(
+        pd.DataFrame(records, columns=columns, dtype="m8[s]"),
+        cudf.DataFrame(records, columns=columns, dtype="m8[s]"),
+    )
 
 
 def test_from_records(numeric_types_as_str):
@@ -699,16 +882,20 @@ def test_dataframe_constructor_from_namedtuple():
 
     data = [Point1(1, 2, 3), Point2(4, 5)]
     idx = ["a", "b"]
-    gdf = cudf.DataFrame(data, index=idx)
-    pdf = pd.DataFrame(data, index=idx)
+    with _expect_ragged_warning():
+        gdf = cudf.DataFrame(data, index=idx)
+    with _expect_ragged_warning():
+        pdf = pd.DataFrame(data, index=idx)
 
     assert_eq(gdf, pdf)
 
     data = [Point2(4, 5), Point1(1, 2, 3)]
-    with pytest.raises(ValueError):
-        cudf.DataFrame(data, index=idx)
-    with pytest.raises(ValueError):
-        pd.DataFrame(data, index=idx)
+    with _expect_ragged_warning():
+        with pytest.raises(ValueError):
+            cudf.DataFrame(data, index=idx)
+    with _expect_ragged_warning():
+        with pytest.raises(ValueError):
+            pd.DataFrame(data, index=idx)
 
 
 def test_series_data_no_name_with_columns():
@@ -1304,8 +1491,8 @@ def test_dataframe_from_dict_transposed(dtype):
         ),
         (
             {
-                "col_1": np.array([None, 2, 1, 0]),
-                "col_2": np.array([3, None, 1, 0]),
+                "col_1": np.array([np.nan, 2, 1, 0]),
+                "col_2": np.array([3, np.nan, 1, 0]),
             },
             {
                 "col_1": cp.array([np.nan, 2, 1, 0]),

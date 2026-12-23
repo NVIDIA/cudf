@@ -13,6 +13,7 @@
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/default_stream.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
@@ -28,6 +29,7 @@
 #include <thrust/scan.h>
 #include <thrust/transform.h>
 
+#include <limits>
 #include <memory>
 #include <type_traits>
 
@@ -234,7 +236,11 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
                             : detail::explode(input_table, explode_column_idx, stream, mr);
   }
 
-  auto gather_map_size = sliced_child.size() + null_or_empty_count;
+  CUDF_EXPECTS(static_cast<int64_t>(sliced_child.size()) + null_or_empty_count <=
+                 std::numeric_limits<size_type>::max(),
+               "Output size exceeds the column size limit",
+               std::overflow_error);
+  auto const gather_map_size = sliced_child.size() + null_or_empty_count;
 
   cuda::device_buffer<size_type> gather_map(
     stream, mr.get_temporary_mr(), gather_map_size, cuda::no_init);

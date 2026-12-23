@@ -143,6 +143,8 @@ std::unique_ptr<table> explode_position(
  * [null,        300],
  * ```
  *
+ * @throws std::overflow_error if the output size exceeds the column size limit
+ *
  * @param input_table Table to explode.
  * @param explode_column_idx Column index to explode inside the table.
  * @param stream CUDA stream used for device memory operations and kernel launches.
@@ -188,6 +190,8 @@ std::unique_ptr<table> explode_outer(
  * [0,  null,    200],
  * [0,  null,    300],
  * ```
+ *
+ * @throws std::overflow_error if the output size exceeds the column size limit
  *
  * @param input_table Table to explode.
  * @param explode_column_idx Column index to explode inside the table.

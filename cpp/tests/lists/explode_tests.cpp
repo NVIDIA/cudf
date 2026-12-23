@@ -14,6 +14,8 @@
 #include <cudf/lists/explode.hpp>
 #include <cudf/null_mask.hpp>
 
+#include <limits>
+
 using FCW = cudf::test::fixed_width_column_wrapper<int32_t>;
 using LCW = cudf::test::lists_column_wrapper<int32_t>;
 
@@ -1169,4 +1171,20 @@ TEST_F(ExplodeOuterTest, SlicedEmptyAndNullLists)
   cudf::table_view expected_with_positions{{expected_positions, expected_values, expected_ids}};
   CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::explode_outer_position(input, 0)->view(),
                                 expected_with_positions);
+}
+
+TEST_F(ExplodeOuterTest, OutputSizeOverflow)
+{
+  // A struct column with no children holds no device memory
+  auto const child_size = std::numeric_limits<cudf::size_type>::max();
+  auto const child =
+    cudf::column_view{cudf::data_type{cudf::type_id::STRUCT}, child_size, nullptr, nullptr, 0};
+  auto const offsets = FCW{0, child_size, child_size};
+  auto const list    = cudf::column_view{
+    cudf::data_type{cudf::type_id::LIST}, 2, nullptr, nullptr, 0, 0, {offsets, child}};
+  auto const ids   = FCW{1, 2};
+  auto const input = cudf::table_view{{ids, list}};
+
+  EXPECT_THROW(cudf::explode_outer(input, 1), std::overflow_error);
+  EXPECT_THROW(cudf::explode_outer_position(input, 1), std::overflow_error);
 }

@@ -51,12 +51,22 @@ def test_isin_numeric(data, values):
     assert_eq(got, expected)
 
 
-def test_isin_integer_against_temporal(temporal_types_as_str):
-    psr = pd.Series([1, 2])
-    values = pd.Series(np.array([1, 5, "NaT"], dtype=temporal_types_as_str))
+@pytest.mark.parametrize(
+    "data, values",
+    [
+        ([1, 2], [1, 5]),
+        ([1, None], [1, "NaT"]),
+        ([1, None], ["NaT"]),
+        ([None, None], [1, "NaT"]),
+    ],
+)
+def test_isin_integer_against_temporal(data, values, temporal_types_as_str):
+    values = pd.Series(np.array(values, dtype=temporal_types_as_str))
+    gsr = cudf.Series(data, dtype="int64")
 
-    got = cudf.from_pandas(psr).isin(cudf.from_pandas(values))
-    assert_eq(got, psr.isin(values))
+    got = gsr.isin(cudf.from_pandas(values))
+    expected = pd.Series(data, dtype="Int64").isin(values)
+    assert_eq(got, expected.astype(bool))
 
 
 @pytest.mark.parametrize(

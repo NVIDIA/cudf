@@ -3576,6 +3576,31 @@ TEST_F(ListReductionTest, ReductionMinMaxWithNulls)
   EXPECT_EQ(static_cast<ScalarType*>(argmax.get())->value(), 6);
 }
 
+TEST_F(ListReductionTest, ReductionMinMaxWithNullsSlicedInput)
+{
+  using INTS_CW  = cudf::test::fixed_width_column_wrapper<int>;
+  using LISTS_CW = cudf::test::lists_column_wrapper<int>;
+  using cudf::test::iterators::nulls_at;
+
+  auto const input_original = LISTS_CW{
+    {{0} /*don't care*/, {5}, {} /*null*/, {4}, {1}, {} /*null*/, {2}, {9}, {0}}, nulls_at({2, 5})};
+  auto const input = cudf::slice(input_original, {1, 8})[0];
+  this->reduction_test(
+    input, INTS_CW{1}, true, true, *cudf::make_min_aggregation<reduce_aggregation>());
+  this->reduction_test(
+    input, INTS_CW{9}, true, true, *cudf::make_max_aggregation<reduce_aggregation>());
+
+  using ScalarType  = cudf::scalar_type_t<int>;
+  auto const argmin = cudf::reduce(input,
+                                   *cudf::make_argmin_aggregation<reduce_aggregation>(),
+                                   cudf::data_type{cudf::type_id::INT32});
+  auto const argmax = cudf::reduce(input,
+                                   *cudf::make_argmax_aggregation<reduce_aggregation>(),
+                                   cudf::data_type{cudf::type_id::INT32});
+  EXPECT_EQ(static_cast<ScalarType*>(argmin.get())->value(), 3);
+  EXPECT_EQ(static_cast<ScalarType*>(argmax.get())->value(), 6);
+}
+
 struct StructReductionTest : public cudf::test::BaseFixture {
   using SCW = cudf::test::structs_column_wrapper;
 

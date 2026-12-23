@@ -433,8 +433,14 @@ static __device__ uint32_t IntegerRLE(
           s->u.intrle.literal_w    = bytecnt;
         } else {
           uint32_t range, w;
-          // Mode 2 base value cannot be bigger than max int64_t, i.e. the first bit has to be 0
-          if (vmin <= cuda::std::numeric_limits<int64_t>::max() and mode1_w > mode2_w and
+          // Patched base stores the base as sign-magnitude with the top bit as sign
+          bool base_representable;
+          if constexpr (is_signed) {
+            base_representable = vmin != cuda::std::numeric_limits<T>::min();
+          } else {
+            base_representable = (vmin >> (sizeof(T) * 8 - 1)) == 0;
+          }
+          if (base_representable and mode1_w > mode2_w and
               (literal_run - 1) * (mode1_w - mode2_w) > 4) {
             s->u.intrle.literal_mode = 2;
             w                        = mode2_w;
@@ -475,10 +481,17 @@ static __device__ uint32_t IntegerRLE(
       } else if (literal_mode == 2) {
         // Patched base mode
         if (!t) {
-          uint32_t bw, pw = 1, pll, pgw = 1, bv_scale = (is_signed) ? 0 : 1;
-          vmax = (is_signed) ? ((vmin < 0) ? -vmin : vmin) * 2 : vmin;
-          bw   = (sizeof(T) > 4) ? (8 - min(count_leading_bytes_64(vmax << bv_scale), 7))
-                                 : (4 - min(count_leading_bytes_32(vmax << bv_scale), 3));
+          uint32_t pw = 1, pll, pgw = 1;
+          using U = cuda::std::make_unsigned_t<T>;
+          U base  = static_cast<U>(vmin);
+          if constexpr (is_signed) {
+            if (vmin < 0) { base = U(0) - base; }  // |vmin| in the unsigned domain
+          }
+          uint32_t const bits =
+            (sizeof(T) > 4) ? 64u - static_cast<uint32_t>(__clzll(static_cast<long long>(base)))
+                            : 32u - static_cast<uint32_t>(__clz(static_cast<int>(base)));
+          // The top bit of the base field is always the sign bit, so reserve one extra bit.
+          uint32_t const bw = cuda::ceil_div(bits + 1u, 8u);
           if (zero_pll_war) {
             // Insert a dummy zero patch
             pll                                                    = 1;
@@ -493,11 +506,10 @@ static __device__ uint32_t IntegerRLE(
           dst[1] = (literal_run - 1) & 0xff;
           dst[2] = ((bw - 1) << 5) | kByteLengthToRLEv2_W[pw];
           dst[3] = ((pgw - 1) << 5) | pll;
-          if (is_signed) {
-            vmax >>= 1;
-            vmax |= vmin & ((T)1 << (bw * 8 - 1));
+          if constexpr (is_signed) {
+            if (vmin < 0) { base |= U(1) << (bw * 8 - 1); }
           }
-          store_bytes_big_endian(dst + 4, vmax, bw);
+          store_bytes_big_endian(dst + 4, base, bw);
           s->u.intrle.hdr_bytes = 4 + bw;
           s->u.intrle.pl_bytes  = (pll * (pw * 8 + pgw) + 7) >> 3;
         }

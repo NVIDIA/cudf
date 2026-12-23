@@ -40,6 +40,8 @@
 
 #include <algorithm>
 #include <array>
+#include <fstream>
+#include <limits>
 #include <numeric>
 #include <ranges>
 #include <type_traits>
@@ -1106,6 +1108,113 @@ TEST_F(OrcWriterTest, BoolColumnLongRLE)
   auto result = cudf::io::read_orc(in_opts);
 
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+}
+
+TEST_F(OrcWriterTest, IntegerPatchedBaseNearExtremes)
+{
+  // Values clustered near the signed extremes with a non-arithmetic progression. Extreme bases
+  // are not representable in the patched-base sign-magnitude field, so the encoder must fall back
+  // to direct encoding rather than corrupting them (and nearby/sparse values must round-trip too).
+  auto check_roundtrip = [&](std::string const& name, auto const& values) {
+    using T = typename std::decay_t<decltype(values)>::value_type;
+    SCOPED_TRACE(name);
+    auto col = column_wrapper<T>(values.begin(), values.end());
+    table_view tbl({col});
+
+    auto filepath = temp_env->get_temp_filepath(name + ".orc");
+    cudf::io::orc_writer_options out_opts =
+      cudf::io::orc_writer_options::builder(cudf::io::sink_info{filepath}, tbl);
+    cudf::io::write_orc(out_opts);
+
+    cudf::io::orc_reader_options in_opts =
+      cudf::io::orc_reader_options::builder(cudf::io::source_info{filepath});
+    auto result = cudf::io::read_orc(in_opts);
+
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(col, result.tbl->view().column(0));
+  };
+
+  auto make_values = [](auto min_val, std::initializer_list<int64_t> offsets) {
+    using T = decltype(min_val);
+    std::vector<T> values;
+    values.reserve(offsets.size());
+    for (auto offset : offsets) {
+      values.push_back(static_cast<T>(static_cast<T>(min_val) + static_cast<T>(offset)));
+    }
+    return values;
+  };
+
+  // INT32_MIN / INT64_MIN included
+  std::initializer_list<int64_t> const near_min_offsets = {0, 1, 3, 2, 5, 4, 7, 6};
+  // INT32_MIN+1 / INT64_MIN+1 vicinity, excluding the minimum itself
+  std::initializer_list<int64_t> const above_min_offsets = {1, 2, 4, 3, 6, 5, 8, 7};
+  // INT32_MAX / INT64_MAX vicinity (positive base whose doubled magnitude overflows signed range)
+  std::initializer_list<int64_t> const near_max_offsets = {0, -1, -3, -2, -5, -4, -7, -6};
+  // Near-min base with a sparse outlier value in the same literal run
+  std::initializer_list<int64_t> const sparse_patch_offsets = {
+    0, 1, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 65535, 14};
+
+  check_roundtrip("PatchedBaseInt32Min",
+                  make_values(std::numeric_limits<int32_t>::min(), near_min_offsets));
+  check_roundtrip("PatchedBaseInt64Min",
+                  make_values(std::numeric_limits<int64_t>::min(), near_min_offsets));
+  check_roundtrip("PatchedBaseInt32NearMin",
+                  make_values(std::numeric_limits<int32_t>::min(), above_min_offsets));
+  check_roundtrip("PatchedBaseInt64NearMin",
+                  make_values(std::numeric_limits<int64_t>::min(), above_min_offsets));
+  check_roundtrip("PatchedBaseInt32Max",
+                  make_values(std::numeric_limits<int32_t>::max(), near_max_offsets));
+  check_roundtrip("PatchedBaseInt64Max",
+                  make_values(std::numeric_limits<int64_t>::max(), near_max_offsets));
+  check_roundtrip("PatchedBaseInt32SparsePatch",
+                  make_values(std::numeric_limits<int32_t>::min(), sparse_patch_offsets));
+  check_roundtrip("PatchedBaseInt64SparsePatch",
+                  make_values(std::numeric_limits<int64_t>::min(), sparse_patch_offsets));
+}
+
+TEST_F(OrcWriterTest, UnsignedPatchedBaseReservesSignBit)
+{
+  // In RLEv2 patched-base runs the top bit of the base field is a sign bit for *every* stream, not
+  // just signed ones (Apache ORC writes findClosestNumBits(min) + 1 and its reader always applies
+  // the sign-magnitude rule). libcudf's own reader only honors that bit for signed types, so a
+  // roundtrip cannot catch a missing sign bit -- inspect the written bytes instead.
+  //
+  // String lengths of 32768 + {0,1,3,2,...} put the LENGTH stream's base at 0x8000 (16 significant
+  // bits) with a narrow range, which selects patched base. The base must therefore occupy 3 bytes;
+  // squeezing it into 2 would set the sign bit and make conformant readers decode it as 0.
+  std::vector<std::string> data;
+  for (int off : {0, 1, 3, 2, 5, 4, 7, 6}) {
+    data.emplace_back(std::string(32768 + off, 'a'));
+  }
+  str_col col(data.begin(), data.end());
+  table_view expected({col});
+
+  auto filepath = temp_env->get_temp_filepath("UnsignedPatchedBaseSignBit.orc");
+  cudf::io::orc_writer_options out_opts =
+    cudf::io::orc_writer_options::builder(cudf::io::sink_info{filepath}, expected)
+      .compression(cudf::io::compression_type::NONE);
+  cudf::io::write_orc(out_opts);
+
+  // Read the file back as raw bytes and find the DATA stream (the concatenated characters); the
+  // LENGTH stream for the same column follows immediately after it.
+  std::ifstream is(filepath, std::ios::binary);
+  std::vector<char> raw((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+  auto const total_chars = std::accumulate(
+    data.begin(), data.end(), size_t{0}, [](size_t a, auto const& s) { return a + s.size(); });
+  auto const data_end = std::search_n(raw.begin(), raw.end(), total_chars, 'a') + total_chars;
+  ASSERT_LT(data_end, raw.end());
+
+  auto const* hdr = reinterpret_cast<uint8_t const*>(&*data_end);
+  ASSERT_EQ(hdr[0] >> 6, 2) << "expected the LENGTH stream to use patched base (mode 2)";
+
+  auto const bw = 1 + (hdr[2] >> 5);  // base value width, 1 to 8 bytes
+  uint64_t base = 0;
+  for (int i = 0; i < bw; i++) {
+    base = (base << 8) | hdr[4 + i];
+  }
+  // Apache ORC decodes the base as sign and magnitude, unconditionally
+  auto const sign_bit = base >> (bw * 8 - 1);
+  EXPECT_EQ(sign_bit, 0u) << "unsigned base 0x8000 was written without reserving the sign bit";
+  EXPECT_EQ(base, 32768u);
 }
 
 TEST_F(OrcChunkedWriterTest, SingleTable)

@@ -39,6 +39,31 @@ struct check_nan {
     return false;
   }
 };
+
+template <typename Comparator>
+struct is_unique_fn {
+  bool count_nulls;
+  bool nan_is_null;
+  bool should_check_nan;
+  column_device_view device_view;
+  Comparator comp;
+
+  __device__ bool operator()(cudf::size_type i) const
+  {
+    auto const is_null = device_view.is_null(i);
+    auto const is_nan  = nan_is_null and should_check_nan and
+                        cudf::type_dispatcher(device_view.type(), check_nan{}, device_view, i);
+    if (not count_nulls and (is_null or (nan_is_null and is_nan))) { return false; }
+    if (i == 0) { return true; }
+    if (count_nulls and nan_is_null and (is_nan or is_null)) {
+      auto const prev_is_nan =
+        should_check_nan and
+        cudf::type_dispatcher(device_view.type(), check_nan{}, device_view, i - 1);
+      return not(prev_is_nan or device_view.is_null(i - 1));
+    }
+    return not comp(i, i - 1);
+  }
+};
 }  // namespace
 
 cudf::size_type unique_count(column_view const& input,
@@ -63,29 +88,26 @@ cudf::size_type unique_count(column_view const& input,
   auto input_table_view       = table_view{{input}};
   auto const comparator =
     cudf::detail::row::equality::self_comparator{input_table_view, stream, temp_mr};
-  auto const comp = comparator.equal_to<false>(
-    nullate::DYNAMIC{cudf::has_nulls(input_table_view)},
-    null_equality::EQUAL,
-    cudf::detail::row::equality::nan_equal_physical_equality_comparator{});
+  auto const has_nulls = nullate::DYNAMIC{cudf::has_nested_nulls(input_table_view)};
 
-  return thrust::count_if(
-    cudf::detail::exec_policy_nosync(stream, mr),
-    cuda::counting_iterator<cudf::size_type>{0},
-    cuda::counting_iterator<cudf::size_type>{num_rows},
-    [count_nulls, nan_is_null, should_check_nan, device_view, comp] __device__(cudf::size_type i) {
-      auto const is_null = device_view.is_null(i);
-      auto const is_nan  = nan_is_null and should_check_nan and
-                          cudf::type_dispatcher(device_view.type(), check_nan{}, device_view, i);
-      if (not count_nulls and (is_null or (nan_is_null and is_nan))) { return false; }
-      if (i == 0) { return true; }
-      if (count_nulls and nan_is_null and (is_nan or is_null)) {
-        auto const prev_is_nan =
-          should_check_nan and
-          cudf::type_dispatcher(device_view.type(), check_nan{}, device_view, i - 1);
-        return not(prev_is_nan or device_view.is_null(i - 1));
-      }
-      return not comp(i, i - 1);
-    });
+  auto const count_unique = [&](auto const comp) {
+    return thrust::count_if(
+      cudf::detail::exec_policy_nosync(stream, mr),
+      cuda::counting_iterator<cudf::size_type>{0},
+      cuda::counting_iterator<cudf::size_type>{num_rows},
+      is_unique_fn<decltype(comp)>{count_nulls, nan_is_null, should_check_nan, device_view, comp});
+  };
+
+  if (cudf::detail::has_nested_columns(input_table_view)) {
+    return count_unique(comparator.equal_to<true>(
+      has_nulls,
+      null_equality::EQUAL,
+      cudf::detail::row::equality::nan_equal_physical_equality_comparator{}));
+  }
+  return count_unique(comparator.equal_to<false>(
+    has_nulls,
+    null_equality::EQUAL,
+    cudf::detail::row::equality::nan_equal_physical_equality_comparator{}));
 }
 }  // namespace detail
 

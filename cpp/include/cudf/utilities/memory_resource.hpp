@@ -7,7 +7,6 @@
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda/memory_resource>
 

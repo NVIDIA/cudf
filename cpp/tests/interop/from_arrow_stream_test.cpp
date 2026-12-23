@@ -127,7 +127,6 @@ TEST_F(FromArrowStreamTest, FixedSizeListChunkedTest)
 
 TEST_F(FromArrowStreamTest, FixedSizeListChunkedNullsTest)
 {
-  constexpr cudf::size_type num_rows = 4;
   auto schema = make_struct_fixed_size_list_int64_schema(2, /*nullable=*/true);
 
   std::vector<nanoarrow::UniqueArray> arrays;
@@ -136,24 +135,18 @@ TEST_F(FromArrowStreamTest, FixedSizeListChunkedNullsTest)
   arrays.push_back(
     make_struct_fixed_size_list_int64_array(schema.get(), {5, 6, 7, 8}, 2, /*validity=*/{0, 1}));
 
-  auto child   = cudf::test::fixed_width_column_wrapper<int64_t>{1, 2, 3, 4, 5, 6, 7, 8}.release();
-  auto offsets = cudf::test::fixed_width_column_wrapper<int32_t>{0, 2, 4, 6, 8}.release();
+  // libcudf requires null lists to be empty, so the copy drops the child values 3, 4, 5 and 6.
   std::vector<uint8_t> validity{1, 0, 0, 1};
-  auto [null_mask, null_count] =
-    cudf::test::detail::make_null_mask(validity.begin(), validity.end());
-  auto expected = cudf::make_lists_column(
-    num_rows, std::move(offsets), std::move(child), null_count, std::move(null_mask));
+  auto expected =
+    cudf::test::lists_column_wrapper<int64_t>({{1, 2}, {}, {}, {7, 8}}, validity.begin());
 
   ArrowArrayStream stream;
   makeStreamFromArrays(std::move(arrays), std::move(schema), &stream);
 
-  auto result       = cudf::from_arrow_stream(&stream);
-  auto result_lists = cudf::lists_column_view{result->get_column(0)};
-  EXPECT_EQ(result_lists.null_count(), 2);
-
-  auto expected_logical = cudf::purge_nonempty_nulls(expected->view());
-  auto result_logical   = cudf::purge_nonempty_nulls(result_lists.parent());
-  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*expected_logical, *result_logical);
+  auto result    = cudf::from_arrow_stream(&stream);
+  auto const got = result->get_column(0).view();
+  EXPECT_FALSE(cudf::has_nonempty_nulls(got));
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, got);
 }
 
 TEST_F(FromArrowStreamTest, FixedSizeListSlicedTest)

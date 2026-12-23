@@ -267,11 +267,17 @@ struct column_scatterer_impl<struct_view> {
 
     structs_column_view const structs_src(source);
     structs_column_view const structs_target(target);
+    std::vector<column_view> sliced_src_children;
+    std::vector<column_view> sliced_target_children;
+    for (size_type i = 0; i < structs_src.num_children(); ++i) {
+      sliced_src_children.push_back(structs_src.get_sliced_child(i, stream));
+      sliced_target_children.push_back(structs_target.get_sliced_child(i, stream));
+    }
     std::vector<std::unique_ptr<column>> output_struct_members(structs_src.num_children());
 
-    std::transform(structs_src.child_begin(),
-                   structs_src.child_end(),
-                   structs_target.child_begin(),
+    std::transform(sliced_src_children.begin(),
+                   sliced_src_children.end(),
+                   sliced_target_children.begin(),
                    output_struct_members.begin(),
                    [&scatter_map_begin, &scatter_map_end, stream, mr](auto const& source_col,
                                                                       auto const& target_col) {
@@ -288,16 +294,12 @@ struct column_scatterer_impl<struct_view> {
     // We still need to call `gather_bitmask` even when the source's children are not nullable,
     // as if the target's children have null_masks, those null_masks need to be updated after
     // being scattered onto.
-    auto const child_nullable =
-      std::ranges::any_of(
-        structs_src.child_begin(), structs_src.child_end(), &column_view::nullable) or
-      std::ranges::any_of(
-        structs_target.child_begin(), structs_target.child_end(), &column_view::nullable);
+    auto const child_nullable = std::ranges::any_of(sliced_src_children, &column_view::nullable) or
+                                std::ranges::any_of(sliced_target_children, &column_view::nullable);
     if (child_nullable) {
       auto const gather_map = scatter_to_gather(
         scatter_map_begin, scatter_map_end, target.size(), stream, mr.as_temporary());
-      gather_bitmask(cudf::table_view{std::vector<cudf::column_view>{structs_src.child_begin(),
-                                                                     structs_src.child_end()}},
+      gather_bitmask(cudf::table_view{sliced_src_children},
                      gather_map.begin(),
                      output_struct_members,
                      gather_bitmask_op::PASSTHROUGH,

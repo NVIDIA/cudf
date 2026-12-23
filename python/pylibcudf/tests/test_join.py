@@ -6,9 +6,8 @@ import weakref
 import numpy as np
 import pyarrow as pa
 import pytest
-from utils import assert_table_eq
+from utils import _WeakReferenceableResource, assert_table_eq
 
-import rmm
 from rmm.pylibrmm.stream import Stream
 
 import pylibcudf as plc
@@ -224,11 +223,6 @@ def test_filtered_join(join_keys, compare_nulls, join_type):
         else set(range(left.num_rows())) - matched_left
     )
     assert sorted(result.to_pylist()) == sorted(expected)
-
-
-# A Python subclass supports weak references; rmm's resource types do not.
-class _WeakReferenceableResource(rmm.mr.CudaMemoryResource):
-    pass
 
 
 @pytest.mark.parametrize("join_class", ["HashJoin", "FilteredJoin"])

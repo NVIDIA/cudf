@@ -23,7 +23,11 @@ from pylibcudf.column cimport Column
 from pylibcudf.scalar cimport Scalar
 from pylibcudf.traits cimport is_fixed_point
 from pylibcudf.types cimport DataType
-from pylibcudf.utils cimport _get_stream, _get_memory_resource
+from pylibcudf.utils cimport (
+    _get_memory_resource,
+    _get_memory_resources,
+    _get_stream,
+)
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -135,7 +139,7 @@ cpdef Column divide_decimal(
             round_method,
             intermediate,
             _cs,
-            mr.get_mr()
+            _get_memory_resources(mr)
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)
@@ -219,7 +223,7 @@ cpdef Column divide_decimal_column_scalar(
             round_method,
             intermediate,
             _cs,
-            mr.get_mr()
+            _get_memory_resources(mr)
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)
@@ -303,7 +307,7 @@ cpdef Column divide_decimal_scalar_column(
             round_method,
             intermediate,
             _cs,
-            mr.get_mr()
+            _get_memory_resources(mr)
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)

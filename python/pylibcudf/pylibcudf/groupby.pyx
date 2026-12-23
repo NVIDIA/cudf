@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from cython cimport no_gc_clear
 from cython.operator cimport dereference
 from libcpp.functional cimport reference_wrapper
 from libcpp.memory cimport make_unique, unique_ptr
@@ -25,9 +26,11 @@ from rmm.pylibrmm.stream cimport Stream
 
 from .aggregation cimport Aggregation
 from .column cimport Column
+from .memory_resources cimport MemoryResources
 from .table cimport Table
 from .types cimport null_order, null_policy, order, sorted
-from .utils cimport _as_vector, _get_stream, _get_memory_resource
+from .utils cimport _as_vector, _get_stream, _get_memory_resource, _get_memory_resources
+from .utils cimport _as_memory_resources
 from cuda.bindings.cyruntime cimport cudaStream_t
 
 from typing import TYPE_CHECKING
@@ -95,6 +98,11 @@ cdef class GroupByRequest:
         return move(c_obj)
 
 
+@no_gc_clear
+cdef class _GroupByCache:
+    pass
+
+
 cdef class GroupBy:
     """Group values by keys and compute various aggregate quantities.
 
@@ -133,18 +141,33 @@ cdef class GroupBy:
             for o in null_precedence:
                 dereference(self._null_precedence).push_back(<null_order?>o)
 
-        self.c_obj.reset(
+        # keep a reference to the keys table so it doesn't get
+        # deallocated from under us:
+        self._keys = keys
+        self._null_handling = null_handling
+        self._keys_are_sorted = keys_are_sorted
+        self._cache = None
+
+    cdef _GroupByCache _get_cache(self, DeviceMemoryResource temporary):
+        # libcudf caches grouping metadata allocated from the temporary resource.
+        # Keep each cache and its allocator together across calls without the GIL.
+        cdef _GroupByCache cache = self._cache
+        if cache is not None and cache.temporary is temporary:
+            return cache
+
+        cache = _GroupByCache()
+        cache.temporary = temporary
+        cache.c_obj.reset(
             new groupby(
-                keys.view(),
-                null_handling,
-                keys_are_sorted,
+                self._keys.view(),
+                self._null_handling,
+                self._keys_are_sorted,
                 dereference(self._column_order.get()),
                 dereference(self._null_precedence.get()),
             )
         )
-        # keep a reference to the keys table so it doesn't get
-        # deallocated from under us:
-        self._keys = keys
+        self._cache = cache
+        return cache
 
     __hash__ = None
 
@@ -206,12 +229,14 @@ cdef class GroupBy:
         cdef Stream _stream = _get_stream(stream)
         cdef cudaStream_t _cs = _stream.view().get()
         mr = _get_memory_resource(mr)
+        cdef MemoryResources mrs = _as_memory_resources(mr)
+        cdef _GroupByCache cache = self._get_cache(mrs.temporary)
         # TODO: Need to capture C++ exceptions indicating that an invalid type was used.
         # We rely on libcudf to tell us this rather than checking the types beforehand
         # ourselves.
         with nogil:
-            c_res = dereference(self.c_obj).aggregate(
-                c_requests, _cs, mr.get_mr()
+            c_res = dereference(cache.c_obj).aggregate(
+                c_requests, _cs, _get_memory_resources(mrs)
             )
         return GroupBy._parse_outputs(move(c_res), _stream, mr)
 
@@ -250,11 +275,13 @@ cdef class GroupBy:
         cdef Stream _stream = _get_stream(stream)
         cdef cudaStream_t _cs = _stream.view().get()
         mr = _get_memory_resource(mr)
+        cdef MemoryResources mrs = _as_memory_resources(mr)
+        cdef _GroupByCache cache = self._get_cache(mrs.temporary)
         with nogil:
-            c_res = dereference(self.c_obj).scan(
+            c_res = dereference(cache.c_obj).scan(
                 c_requests,
                 _cs,
-                mr.get_mr(),
+                _get_memory_resources(mrs),
             )
         return GroupBy._parse_outputs(move(c_res), _stream, mr)
 
@@ -297,14 +324,16 @@ cdef class GroupBy:
         cdef Stream _stream = _get_stream(stream)
         cdef cudaStream_t _cs = _stream.view().get()
         mr = _get_memory_resource(mr)
+        cdef MemoryResources mrs = _as_memory_resources(mr)
+        cdef _GroupByCache cache = self._get_cache(mrs.temporary)
         c_values = values.view()
         with nogil:
-            c_res = dereference(self.c_obj).shift(
+            c_res = dereference(cache.c_obj).shift(
                 c_values,
                 c_offset,
                 c_fill_values,
                 _cs,
-                mr.get_mr()
+                _get_memory_resources(mrs)
             )
         return (
             Table.from_libcudf(move(c_res.first), _stream, mr),
@@ -342,13 +371,15 @@ cdef class GroupBy:
         cdef Stream _stream = _get_stream(stream)
         cdef cudaStream_t _cs = _stream.view().get()
         mr = _get_memory_resource(mr)
+        cdef MemoryResources mrs = _as_memory_resources(mr)
+        cdef _GroupByCache cache = self._get_cache(mrs.temporary)
         cdef table_view c_value = value.view()
         with nogil:
-            c_res = dereference(self.c_obj).replace_nulls(
+            c_res = dereference(cache.c_obj).replace_nulls(
                 c_value,
                 c_replace_policies,
                 _cs,
-                mr.get_mr()
+                _get_memory_resources(mrs)
             )
         return (
             Table.from_libcudf(move(c_res.first), _stream, mr),
@@ -383,9 +414,11 @@ cdef class GroupBy:
         cdef table_view empty_view
         cdef Stream _stream = _get_stream(stream)
         mr = _get_memory_resource(mr)
+        cdef MemoryResources mrs = _as_memory_resources(mr)
+        cdef _GroupByCache cache = self._get_cache(mrs.temporary)
         if values:
-            c_groups = dereference(self.c_obj).get_groups(
-                values.view(), _stream.view().get(), mr.get_mr()
+            c_groups = dereference(cache.c_obj).get_groups(
+                values.view(), _stream.view().get(), _get_memory_resources(mrs)
             )
             return (
                 c_groups.offsets,
@@ -394,8 +427,8 @@ cdef class GroupBy:
             )
         else:
             # c_groups.values is nullptr - call get_groups with empty table view
-            c_groups = dereference(self.c_obj).get_groups(
-                empty_view, _stream.view().get(), mr.get_mr()
+            c_groups = dereference(cache.c_obj).get_groups(
+                empty_view, _stream.view().get(), _get_memory_resources(mrs)
             )
             return (
                 c_groups.offsets,

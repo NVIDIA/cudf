@@ -7,7 +7,7 @@ from pylibcudf.libcudf.column.column cimport column
 from pylibcudf.libcudf.table.table_view cimport table_view
 
 from cuda.bindings.cyruntime cimport cudaStream_t
-from rmm.librmm.memory_resource cimport device_resource_ref
+from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
 
 
 cdef extern from "cudf/transpose.hpp" namespace "cudf" nogil:
@@ -17,5 +17,5 @@ cdef extern from "cudf/transpose.hpp" namespace "cudf" nogil:
     ] transpose(
         table_view input_table,
         cudaStream_t stream,
-        device_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler

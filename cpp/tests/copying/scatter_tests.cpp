@@ -8,6 +8,7 @@
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
+#include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/scalar/scalar.hpp>
@@ -42,6 +43,22 @@ TEST_F(ScatterUntypedTests, ScatterMapTooLong)
   auto const target_table = cudf::table_view({target, target});
 
   EXPECT_THROW(cudf::scatter(source_table, scatter_map, target_table), std::invalid_argument);
+}
+
+TEST_F(ScatterUntypedTests, LargeTarget)
+{
+  auto const n_rows = cudf::size_type{(1 << 30) + 1};
+  auto const target = cudf::make_column_from_scalar(cudf::numeric_scalar<int8_t>(0), n_rows);
+  cudf::test::fixed_width_column_wrapper<int8_t> source({1, 2});
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> scatter_map({n_rows - 1, -2});
+
+  auto const result =
+    cudf::scatter(cudf::table_view({source}), scatter_map, cudf::table_view({target->view()}));
+
+  auto const last        = cudf::get_element(result->get_column(0).view(), n_rows - 1);
+  auto const second_last = cudf::get_element(result->get_column(0).view(), n_rows - 2);
+  EXPECT_EQ(static_cast<cudf::numeric_scalar<int8_t>&>(*last).value(), 1);
+  EXPECT_EQ(static_cast<cudf::numeric_scalar<int8_t>&>(*second_last).value(), 2);
 }
 
 // Throw logic error if scatter map has nulls

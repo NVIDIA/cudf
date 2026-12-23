@@ -1,6 +1,8 @@
 name: velox-cudf
 
 on:
+  schedule:
+    - cron: '0 6 * * *'  # Daily at 06:00 UTC
   workflow_dispatch:
     inputs:
       cudf_repository: &cudf_repository
@@ -32,7 +34,6 @@ on:
 
 jobs:
   velox-cudf-build:
-    continue-on-error: true
     runs-on: linux-amd64-cpu8
     container:
       image: ghcr.io/velox-foundation/velox-dev:adapters
@@ -43,7 +44,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
-          repository: ${{ inputs.velox_repository }}
+          repository: ${{ inputs.velox_repository || 'velox-foundation/velox' }}
           ref: ${{ inputs.velox_commit }}
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:

@@ -5,10 +5,8 @@ from __future__ import annotations
 
 import contextlib
 import datetime
-import io
 import itertools
 import operator
-import tokenize
 import warnings
 from bisect import bisect_left, bisect_right
 from collections import Counter
@@ -118,6 +116,20 @@ def _get_result_name(
 @cupy.fuse()
 def _has_constant_step(left, middle, right):
     return cupy.all(right - middle == middle - left)
+
+
+def _categorical_index_repr(index: pd.CategoricalIndex) -> str:
+    if not index.hasnans:
+        return repr(index)
+
+    # pandas leaves quotes in labels and names unescaped, so a missing
+    # value cannot be distinguished from literal text after formatting.
+    class CategoricalIndex(pd.CategoricalIndex):
+        def _formatter_func(self, value):
+            text = super()._formatter_func(value)
+            return str(cudf.NA) if text == "nan" else text
+
+    return repr(CategoricalIndex(index))
 
 
 def _tag_levels(names: list[Hashable]) -> list[tuple[Hashable, int]]:
@@ -2244,7 +2256,7 @@ class Index(SingleColumnFrame):
         # related issue : https://github.com/pandas-dev/pandas/issues/35389
         if isinstance(preprocess, CategoricalIndex):
             if preprocess.categories.dtype.kind == "f":
-                output = repr(
+                output = _categorical_index_repr(
                     preprocess.astype(DEFAULT_STRING_DTYPE)
                     .to_pandas()
                     .astype(
@@ -2267,7 +2279,7 @@ class Index(SingleColumnFrame):
                 # pandas 3.1 can wrap categories and ordered metadata onto
                 # separate lines. Splicing their final line into a repr built
                 # from decoded values loses categorical types and ordering.
-                output = repr(preprocess.to_pandas())
+                output = _categorical_index_repr(preprocess.to_pandas())
             else:
                 # Too many non-unique categories will cause
                 # the output to take too long. In this case, we
@@ -2279,27 +2291,13 @@ class Index(SingleColumnFrame):
                     ordered=preprocess.dtype.ordered,
                 )
                 pd_preprocess = pd.CategoricalIndex(pd_cats)
-                data_repr = repr(pd_preprocess).split("\n")
+                data_repr = _categorical_index_repr(pd_preprocess).split("\n")
                 pd_preprocess.dtype._categories = (
                     preprocess.categories.to_pandas()
                 )
                 pd_preprocess.dtype._ordered = preprocess.dtype.ordered
-                cats_repr = repr(pd_preprocess).split("\n")
+                cats_repr = _categorical_index_repr(pd_preprocess).split("\n")
                 output = "\n".join(data_repr[:-1] + cats_repr[-1:])
-
-            if "nan" in output:
-                # Replace bare missing values only in the displayed data.
-                # Labels may contain "nan" and the name itself may be NaN.
-                tokens = list(
-                    tokenize.generate_tokens(io.StringIO(output).readline)
-                )
-                for i, token in enumerate(tokens):
-                    if token.type == tokenize.NAME:
-                        if token.string == "categories":
-                            break
-                        if token.string == "nan":
-                            tokens[i] = token._replace(string=str(cudf.NA))
-                output = tokenize.untokenize(tokens)
         elif preprocess._column.nullable:
             if is_dtype_obj_string(self.dtype):
                 output = repr(

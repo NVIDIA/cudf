@@ -63,15 +63,23 @@ def test_categorical_repr_preserves_nan_in_labels_and_name():
     assert "categories=['banana', 'nan']" in text
 
 
+def test_categorical_repr_preserves_quoted_nan():
+    source = pd.CategoricalIndex(["x', nan, 'y", "categories=", None])
+    expected = repr(source).replace(", nan]", ", <NA>]", 1)
+    assert repr(cudf.from_pandas(source)) == expected
+
+
 @pytest.mark.parametrize("closed", ["left", "right"])
-def test_interval_categories_with_null_repr(closed):
+@pytest.mark.parametrize("name", ["nan", "nan'("])
+def test_interval_categories_with_null_repr(closed, name):
     source = pd.CategoricalIndex(
-        [pd.Interval(0, 1, closed=closed), None], name="nan"
+        [pd.Interval(0, 1, closed=closed), None], name=name
     )
     result = repr(cudf.from_pandas(source))
     assert str(source.categories[0]) in result
     assert "<NA>" in result
-    assert "name='nan'" in result
+    expected_name = f"'{name}'" if PANDAS_GE_31 else repr(name)
+    assert f"name={expected_name}" in result
 
 
 @pytest.mark.parametrize(

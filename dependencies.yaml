@@ -155,14 +155,6 @@ files:
       - cuda_static
       - cuda_version
       - build_java
-  test_notebooks:
-    output: none
-    includes:
-      - cuda_version
-      - depends_on_cudf
-      - depends_on_libcudf
-      - notebooks
-      - py_version
   checks:
     output: none
     includes:

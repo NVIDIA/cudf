@@ -1111,7 +1111,12 @@ class NumericalColumn(NumericalBaseColumn):
                 return super()._process_values_for_isin(values.tolist())
             else:
                 raise
-        if lhs.dtype != rhs.dtype and not is_dtype_obj_string(rhs.dtype):
+        # Casting temporal values to int64 would match their raw tick counts.
+        if (
+            lhs.dtype != rhs.dtype
+            and rhs.dtype.kind not in "mM"
+            and not is_dtype_obj_string(rhs.dtype)
+        ):
             if rhs.can_cast_safely(lhs.dtype):
                 rhs = rhs.astype(lhs.dtype)
             elif lhs.can_cast_safely(rhs.dtype):

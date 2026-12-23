@@ -6,6 +6,7 @@ set -euo pipefail
 
 source rapids-init-pip
 source rapids-init-uv
+source ./ci/utils/cuda_mps.sh
 
 EXITCODE=0
 trap "EXITCODE=1" ERR
@@ -69,6 +70,8 @@ if [[ ${PANDAS_TESTS_BRANCH} == pr ]]; then
     export CUPY_ACCELERATORS=""
 fi
 
+start_cuda_mps
+
 timeout "${test_timeout}" bash python/cudf/cudf/pandas/scripts/run-pandas-tests.sh \
   --durations=50 \
   --durations-min=1 \
@@ -79,6 +82,8 @@ timeout "${test_timeout}" bash python/cudf/cudf/pandas/scripts/run-pandas-tests.
   --dist worksteal \
   ${SHARD_ARGS[@]+"${SHARD_ARGS[@]}"} \
   --report-log="${PANDAS_TESTS_BRANCH}.json" 2>&1
+
+stop_cuda_mps
 
 SUMMARY_FILE_NAME=${PANDAS_TESTS_BRANCH}-results.json
 # summarize the results and save them to artifacts:

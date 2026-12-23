@@ -10,6 +10,8 @@ set -euo pipefail
 # Support invoking test_cpp_debug.sh outside the script directory
 cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../
 
+source ./ci/utils/cuda_mps.sh
+
 rapids-logger "Create debug build conda environment"
 . /opt/conda/etc/profile.d/conda.sh
 
@@ -61,6 +63,7 @@ EXITCODE=0
 trap "EXITCODE=1" ERR
 set +e
 
+start_cuda_mps
 rapids-logger "Run libcudf gtests (Debug)"
 # Debug host code is unoptimized, so allow more time than ci/test_cpp.sh does.
 timeout 30m ctest --test-dir cpp/build --output-on-failure --no-tests=error -j20

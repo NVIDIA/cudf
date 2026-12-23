@@ -6,6 +6,7 @@ set -euo pipefail
 
 source rapids-init-pip
 source rapids-init-uv
+source ./ci/utils/cuda_mps.sh
 
 RAPIDS_PY_CUDA_SUFFIX="$(rapids-wheel-ctk-name-gen "${RAPIDS_CUDA_VERSION}")"
 RUN_PYLIBCUDF_TESTS="${RUN_PYLIBCUDF_TESTS:-true}"
@@ -54,6 +55,7 @@ LIBCUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_c
 PYLIBCUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python pylibcudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")
 
 if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" ]]; then
+  start_cuda_mps
   # Generate constraints (possibly pinning to oldest support versions of dependencies).
   rapids-generate-pip-constraints py_test_cudf "${PIP_CONSTRAINT}"
 
@@ -146,6 +148,7 @@ if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" ]]; th
       .
     popd
   fi
+  stop_cuda_mps
 fi
 
 if [[ "${RUN_CUDF_STREAMING_TESTS}" == "true" ]]; then

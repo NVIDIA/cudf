@@ -12,10 +12,12 @@ source rapids-init-pip
 
 # Common setup steps shared by Python test jobs
 source ./ci/test_python_common.sh test_python_narwhals
+source ./ci/utils/cuda_mps.sh
 
 rapids-logger "Check GPU usage"
 nvidia-smi
 rapids-print-env
+start_cuda_mps
 EXITCODE=0
 trap "EXITCODE=1" ERR
 set +e

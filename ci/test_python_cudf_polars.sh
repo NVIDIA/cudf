@@ -25,10 +25,12 @@ CUDF_POLARS_QUENT_CHANNEL=$(rapids-download-from-github "$(rapids-artifact-name 
 export CUDF_POLARS_QUENT_CHANNEL
 
 source ./ci/test_python_common.sh test_python_other test_cudf_polars_compat test_cudf_polars_quent
+source ./ci/utils/cuda_mps.sh
 
 rapids-logger "Check GPU usage"
 nvidia-smi
 rapids-print-env
+start_cuda_mps
 
 rapids-logger "pytest cudf-polars"
 ./ci/run_cudf_polars_pytests.sh \

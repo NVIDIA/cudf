@@ -27,6 +27,7 @@ from pylibcudf import expressions as plc_expr
 from cudf.api.types import is_list_like
 from cudf.core._compat import PYARROW_GE_26
 from cudf.core.column import (
+    CategoricalColumn,
     ColumnBase,
     access_columns,
     as_column,
@@ -44,6 +45,7 @@ from cudf.core.multiindex import MultiIndex
 from cudf.core.reshape import concat
 from cudf.options import get_option
 from cudf.utils import ioutils
+from cudf.utils.dtypes import cudf_dtype_to_pa_type
 from cudf.utils.performance_tracking import _performance_tracking
 
 if TYPE_CHECKING:
@@ -1870,37 +1872,54 @@ def _get_groups_and_offsets(
 
 
 def _parquet_index_type(dtype):
-    from cudf.utils.dtypes import cudf_dtype_to_pa_type
-
     # Converting Arrow timestamps through their NumPy dtype drops the zone.
     if isinstance(dtype, pd.ArrowDtype) and dtype.kind == "M":
         return dtype.pyarrow_dtype
     return cudf_dtype_to_pa_type(dtype)
 
 
-def _signed_index_dtype(idx, index=True):
-    # A later explicit range may exceed the default integer width.
-    if isinstance(idx, RangeIndex) and not getattr(idx, "_is_inferred", False):
-        if index is None and idx.name is None:
-            return None
-        return np.dtype("int64")
-    return idx.dtype if idx.dtype.kind == "i" else None
+def _materialize_parquet_index(table):
+    idx = table.index
+    if isinstance(idx, RangeIndex):
+        # Build int64 labels before grouping or checking a narrower schema.
+        labels = idx._range
+        limits = np.iinfo(np.int64)
+        if labels and not all(
+            limits.min <= x <= limits.max for x in (labels.start, labels[-1])
+        ):
+            raise OverflowError("Index values do not fit in int64")
+        if not labels or not limits.min <= labels.step <= limits.max:
+            # A step wider than int64 can span at most two valid labels.
+            col = as_column(np.fromiter(labels, dtype=np.int64))
+        else:
+            col = ColumnBase.from_range(labels)
+        index = Index._from_column(col, name=idx.name)
+    elif any(isinstance(c, CategoricalColumn) for c in idx._columns):
+        # Store labels, since each batch can have a different code dictionary.
+        columns = {}
+        for name, col in idx._data.items():
+            if isinstance(col, CategoricalColumn):
+                col = (
+                    column_empty(len(col), col.categories.dtype)
+                    if col.is_all_null
+                    else col._get_decategorized_column()
+                )
+            columns[name] = col
+        index = idx._from_data_like_self(columns)
+    else:
+        return table
+    return DataFrame._from_data(table._data, index=index)
 
 
 def _normalize_signed_index(table, dtype, partitions_info=None):
-    if dtype is None:
-        return table
     idx = table.index
+    if dtype is None or idx.dtype == dtype:
+        return table
     if idx.dtype.kind != "i":
         raise TypeError(
             f"Incompatible index dtype {idx.dtype}, expected {dtype}"
         )
     col = idx._column
-    if col.dtype == dtype:
-        if isinstance(idx, RangeIndex):
-            # The stored range is a physical index in the file schema.
-            return DataFrame._from_data(table._data, index=idx._as_int_index())
-        return table
 
     def fits(values):
         return values.null_count == len(values) or values.can_cast_safely(
@@ -1942,6 +1961,7 @@ class ParquetWriter:
         NumPy integer keys, even when the keys have no name. An unnamed
         explicit RangeIndex is omitted. Set ``index=False`` to exclude
         index labels regardless of the first table's index type.
+        Categorical index levels are stored as their labels.
     compression : {'snappy', 'ZSTD', 'LZ4', 'GZIP', None}, default 'snappy'
         Name of the compression to use. Use ``None`` for no compression.
     statistics : {'ROWGROUP', 'PAGE', 'COLUMN', 'NONE'}, default 'ROWGROUP'
@@ -2029,14 +2049,6 @@ class ParquetWriter:
 
     def write_table(self, table, partitions_info=None) -> None:
         """Writes a single table to the file"""
-        if self.index is not False:
-            if not self.initialized:
-                self._index_dtype = _signed_index_dtype(
-                    table.index, self.index
-                )
-            table = _normalize_signed_index(
-                table, self._index_dtype, partitions_info
-            )
         if not self.initialized:
             idx = table.index
             self._write_index = self.index
@@ -2055,6 +2067,14 @@ class ParquetWriter:
 
         columns = table._columns
         if self._write_index:
+            table = _materialize_parquet_index(table)
+            if not self.initialized:
+                dtype = table.index.dtype
+                self._index_dtype = dtype if dtype.kind == "i" else None
+            else:
+                table = _normalize_signed_index(
+                    table, self._index_dtype, partitions_info
+                )
             columns = table.index._columns + columns
         with access_columns(*columns, mode="read", scope="internal"):
             plc_table = plc.Table([col.plc_column for col in columns])
@@ -2220,6 +2240,7 @@ class ParquetDatasetWriter:
         names and storage types for all files written by this instance.
         For a single signed integer index, later labels must fit the first
         table's width. An explicit RangeIndex establishes an int64 width.
+        Categorical index levels are stored as their labels.
 
         Name the index before writing to retain both labels and partition
         columns on a default cuDF Hive read. Reading with
@@ -2368,18 +2389,15 @@ class ParquetDatasetWriter:
         """
         Write a dataframe to the file/dataset
         """
-        part_names, grouped_df, part_offsets = _get_groups_and_offsets(
-            df=df,
-            partition_cols=self.partition_cols,
-            preserve_index=self.common_args["index"],
-        )
-        if self.common_args["index"] and len(grouped_df):
-            # Validate and cast the entire batch before appending or rotating
-            # any file. Every child must share the same physical index schema.
+        if self.common_args["index"] and len(df):
+            # Validate the whole batch before grouping or rotating any files.
+            df = _materialize_parquet_index(df)
             if not self._chunked_writers:
-                self._index_dtype = _signed_index_dtype(df.index)
-            grouped_df = _normalize_signed_index(grouped_df, self._index_dtype)
-            index = grouped_df.index
+                dtype = df.index.dtype
+                self._index_dtype = dtype if dtype.kind == "i" else None
+            else:
+                df = _normalize_signed_index(df, self._index_dtype)
+            index = df.index
             schema = (
                 tuple(index.names),
                 tuple(_parquet_index_type(c.dtype) for c in index._columns),
@@ -2392,6 +2410,11 @@ class ParquetDatasetWriter:
                     "types must match the first table."
                 )
 
+        part_names, grouped_df, part_offsets = _get_groups_and_offsets(
+            df=df,
+            partition_cols=self.partition_cols,
+            preserve_index=self.common_args["index"],
+        )
         if self.fs_meta.get("is_remote", False):
             # `self.path` is the local staging dir (see `__init__`)
             fs = ioutils._ensure_filesystem(None, self.path, None)

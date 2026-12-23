@@ -2091,6 +2091,286 @@ def test_parquet_writer_gpu_multi_index(tmp_path, simple_pdf, simple_gdf):
     assert_eq(expect, got, check_categorical=False)
 
 
+@pytest.mark.parametrize("signed_first", [True, False])
+@pytest.mark.parametrize("index", [None, True])
+def test_parquet_writer_mixed_ranges(signed_first, index):
+    buffer = BytesIO()
+    with cudf.option_context("default_integer_bitwidth", 32):
+        explicit = cudf.DataFrame(
+            {"x": [1, 2, 3]}, index=cudf.RangeIndex(100, 103, name="k")
+        )
+        signed = cudf.DataFrame(
+            {"k": np.array([200, 202, 204], dtype="int32"), "x": [4, 5, 6]}
+        ).set_index("k")
+        chunks = [signed, explicit] if signed_first else [explicit, signed]
+        with ParquetWriter(buffer, index=index) as writer:
+            for chunk in chunks:
+                writer.write_table(chunk)
+    expected = pd.concat([c.to_pandas() for c in chunks])
+    if signed_first:
+        expected.index = expected.index.astype("int32")
+    assert_eq(expected, cudf.read_parquet(buffer))
+
+
+@pytest.mark.parametrize("keys", [[1, 2, 3], [1, 2, 4]])
+@pytest.mark.parametrize("name", [None, "k"])
+def test_parquet_writer_incompatible_index(keys, name):
+    first = cudf.DataFrame({"k": keys, "x": [1, 2, 3]}).set_index("k")
+    second = cudf.DataFrame({"x": [4, 5]}, index=[1.5, 2.5])
+    first.index.name = second.index.name = name
+    buffer = BytesIO()
+    with pytest.raises(TypeError, match="index dtype"):
+        with ParquetWriter(buffer) as writer:
+            writer.write_table(first)
+            writer.write_table(second)
+    if name is not None:
+        assert_eq(first, cudf.read_parquet(buffer), check_index_type=False)
+
+    buffer = BytesIO()
+    with ParquetWriter(buffer, index=False) as writer:
+        writer.write_table(first)
+        writer.write_table(second)
+    assert_eq(
+        cudf.DataFrame({"x": [1, 2, 3, 4, 5]}), cudf.read_parquet(buffer)
+    )
+
+
+def test_parquet_writer_omitted_index():
+    first = cudf.from_pandas(
+        pd.DataFrame({"x": [1, 2]}, index=pd.Index([2, 5], dtype="Int64"))
+    )
+    second = cudf.DataFrame({"x": [3, 4]}, index=[1.5, 2.5])
+    buffer = BytesIO()
+    with ParquetWriter(buffer) as writer:
+        writer.write_table(first)
+        writer.write_table(second)
+    assert pq.ParquetFile(buffer).read().to_pydict() == {"x": [1, 2, 3, 4]}
+
+
+@pytest.mark.parametrize("dataset", [True, False])
+@pytest.mark.parametrize(
+    "dtype, other_dtype, labels",
+    [
+        ("int64", "Int64", [3, None]),
+        ("int64", "int32", [3, 4]),
+        ("int32", "int64[pyarrow]", [3, None]),
+        ("int32", "Int64", [None, None]),
+        ("Int32", "int64", [3, 4]),
+    ],
+)
+def test_parquet_writer_signed_index_cast(
+    tmp_path, dataset, dtype, other_dtype, labels
+):
+    path = tmp_path / "data"
+    writer = (
+        ParquetDatasetWriter(str(path), partition_cols=["p"], index=True)
+        if dataset
+        else ParquetWriter(str(path))
+    )
+    with cudf.option_context("mode.pandas_compatible", True), writer:
+        for keys, typ in (([1, 2], dtype), (labels, other_dtype)):
+            index = pd.Index(keys, dtype=typ, name="k")
+            frame = pd.DataFrame({"p": [0, 0], "x": [1, 2]}, index=index)
+            writer.write_table(cudf.from_pandas(frame))
+
+    if dataset:
+        (path,) = path.rglob("*.parquet")
+    keys = pq.ParquetFile(path).read()["k"]
+    assert keys.type == pa.from_numpy_dtype(dtype.lower())
+    assert keys.to_pylist() == [1, 2, *labels]
+
+
+@pytest.mark.parametrize("rotate", [True, False])
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_dataset_writer_index_width(tmp_path, dtype, rotate):
+    def frame(parts, values, index_dtype):
+        return cudf.DataFrame(
+            {"p": parts, "x": values},
+            index=cudf.Index(values, dtype=index_dtype, name="k"),
+        )
+
+    writer = ParquetDatasetWriter(
+        str(tmp_path),
+        partition_cols=["p"],
+        index=True,
+        file_name_prefix="part",
+        max_file_size=3000 if rotate else None,
+    )
+    writer.write_table(frame([0], [10], dtype))
+    # A new partition or a replacement file must inherit the first width.
+    other_dtype = "int64" if dtype == "int32" else "int32"
+    writer.write_table(frame([0 if rotate else 1], [20], other_dtype))
+    last = 2**32
+    if dtype == "int32":
+        # Reject the entire batch before any rows are appended or files rotated.
+        with pytest.raises(OverflowError, match="int32"):
+            writer.write_table(frame([0, 1], [30, last], "int64"))
+        last = 40
+    writer.write_table(frame([0, 1], [30, last], "int64"))
+    metadata = pq.ParquetFile(BytesIO(writer.close(return_metadata=True)))
+    assert metadata.metadata.num_rows == 4
+    assert metadata.schema_arrow.field(0).type == pa.from_numpy_dtype(dtype)
+    paths = list(tmp_path.rglob("part*"))
+    assert len(paths) == (4 if rotate else 2)
+    for path in paths:
+        assert pq.read_schema(path).field(0).type == pa.from_numpy_dtype(dtype)
+    result = cudf.read_parquet(
+        tmp_path, dataset_kwargs={"partitioning": None}
+    ).sort_values("x")
+    assert result.index.to_pandas().tolist() == [10, 20, 30, last]
+    assert result.x.to_pandas().tolist() == [10, 20, 30, last]
+
+
+@pytest.mark.parametrize("rotate", [True, False])
+@pytest.mark.parametrize(
+    "first, incompatible",
+    [
+        (pd.Index([1.5], name="key"), pd.Index([2], name="key")),
+        (pd.Index([1.5], name="key"), pd.Index([2.5], name="other")),
+        (
+            pd.MultiIndex.from_tuples([(1, 1.5)], names=["a", "b"]),
+            pd.MultiIndex.from_tuples([(2, 2)], names=["a", "b"]),
+        ),
+    ],
+)
+def test_dataset_writer_index_schema(tmp_path, rotate, first, incompatible):
+    def frame(part, index, value):
+        return cudf.DataFrame({"p": [part], "x": [value]}, index=index)
+
+    with ParquetDatasetWriter(
+        str(tmp_path),
+        partition_cols=["p"],
+        index=True,
+        file_name_prefix="part",
+        max_file_size=3000 if rotate else None,
+    ) as writer:
+        writer.write_table(frame(0, first, 10))
+        part = 0 if rotate else 1
+        with pytest.raises(TypeError, match="index schema"):
+            writer.write_table(frame(part, incompatible, 20))
+        assert not (tmp_path / "p=1").exists()
+        writer.write_table(frame(part, first, 30))
+
+    result = cudf.read_parquet(tmp_path, dataset_kwargs={"partitioning": None})
+    expected = pd.DataFrame({"x": [10, 30]}, index=first.append(first))
+    assert_eq(expected, result.sort_values("x"))
+
+
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize("name", ["k", None])
+def test_dataset_writer_categorical_index(tmp_path, multi, name):
+    with ParquetDatasetWriter(
+        str(tmp_path), partition_cols=["p"], index=True
+    ) as writer:
+        for labels, categories in [
+            (["b", "a"], ["a", "b"]),
+            (["b", None], ["b", "a"]),
+            ([None, None], ["a", "b"]),
+        ]:
+            idx = pd.CategoricalIndex(labels, categories=categories, name=name)
+            if multi:
+                idx = pd.MultiIndex.from_arrays(
+                    [idx, [1, 2]], names=[name, "n"]
+                )
+            pdf = pd.DataFrame({"p": [1, 1], "x": [2, 3]}, index=idx)
+            writer.write_table(cudf.from_pandas(pdf))
+
+    (path,) = tmp_path.rglob("*.parquet")
+    table = pq.ParquetFile(path).read()
+    field = name or "__index_level_0__"
+    assert table[field].to_pylist() == ["b", "a", "b", None, None, None]
+    if multi:
+        assert table["n"].to_pylist() == [1, 2] * 3
+
+
+def test_dataset_writer_arrow_index_timezone(tmp_path):
+    paris = pa.timestamp("us", "Europe/Paris")
+    pacific = pa.timestamp("us", "US/Pacific")
+
+    def frame(part, index):
+        index.name = "k"
+        return cudf.DataFrame({"p": [part], "x": [part]}, index=index)
+
+    with ParquetDatasetWriter(
+        str(tmp_path), partition_cols=["p"], index=True
+    ) as writer:
+        writer.write_table(
+            frame(0, cudf.Index([1], dtype=pd.ArrowDtype(paris)))
+        )
+        with pytest.raises(TypeError, match="index schema"):
+            writer.write_table(
+                frame(1, cudf.Index([2], dtype=pd.ArrowDtype(pacific)))
+            )
+        # The same zone can be represented by a pandas DatetimeTZDtype.
+        writer.write_table(
+            frame(1, cudf.Index.from_arrow(pa.array([3], type=paris)))
+        )
+
+    result = cudf.read_parquet(tmp_path, dataset_kwargs={"partitioning": None})
+    assert sorted(result.index.astype("int64").to_pandas().tolist()) == [1, 3]
+
+
+def test_parquet_writer_range_overflow():
+    buffer = BytesIO()
+    df = cudf.DataFrame({"k": np.array([1, 2], dtype="int32"), "x": [3, 4]})
+    large = cudf.RangeIndex(2**32, 2**32 + 2, name="k")
+    with pytest.raises(OverflowError, match="int32"):
+        with ParquetWriter(buffer) as writer:
+            writer.write_table(df.set_index("k"))
+            writer.write_table(cudf.DataFrame({"x": [5, 6]}, index=large))
+    assert_eq(df, cudf.read_parquet(buffer).reset_index())
+
+
+@pytest.mark.parametrize("start, step", [(2**63 - 1, 1), (-(2**63), -1)])
+def test_parquet_writer_range_exceeds_int64(start, step):
+    idx = cudf.RangeIndex(start, start + 2 * step, step, name="k")
+    with ParquetWriter(BytesIO(), index=True) as writer:
+        with pytest.raises(OverflowError, match="int64"):
+            writer.write_table(cudf.DataFrame({"x": [1, 2]}, index=idx))
+
+
+def test_parquet_writer_range_wide_step():
+    buffer = BytesIO()
+    idx = cudf.RangeIndex(-(2**63), 2**63, 2**64 - 1, name="k")
+    with ParquetWriter(buffer, index=True) as writer:
+        writer.write_table(cudf.DataFrame({"x": [1, 2]}, index=idx))
+    assert pq.ParquetFile(buffer).read()["k"].to_pylist() == [
+        -(2**63),
+        2**63 - 1,
+    ]
+
+
+@pytest.mark.parametrize("dataset", [False, True])
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ((0, 32), (2**32, 64)),
+        ((2**32, 32), (0, 64)),
+        ((0, 32), (2**32, 32)),
+    ],
+)
+def test_parquet_writer_range_width(tmp_path, dataset, chunks):
+    path = tmp_path / "data"
+    writer = (
+        ParquetDatasetWriter(str(path), partition_cols=["p"], index=True)
+        if dataset
+        else ParquetWriter(str(path), index=True)
+    )
+    data = {"p": np.array([0, 0]), "x": np.array([1, 2])}
+    with writer:
+        for start, width in chunks:
+            with cudf.option_context("default_integer_bitwidth", width):
+                idx = cudf.RangeIndex(start, start + 2, name="k")
+                writer.write_table(cudf.DataFrame(data, index=idx))
+    if dataset:
+        (path,) = path.rglob("*.parquet")
+    keys = pq.ParquetFile(path).read()["k"]
+    assert keys.type == pa.int64()
+    assert keys.to_pylist() == [
+        v for start, _ in chunks for v in (start, start + 1)
+    ]
+
+
 def test_parquet_writer_gpu_chunked(tmp_path, simple_pdf, simple_gdf):
     gdf_fname = tmp_path / "gdf.parquet"
 

@@ -178,6 +178,48 @@ TYPED_TEST(TopKTypes, TopKNullsLast)
     expected_values, sorted(cudf::top_k(input, 3, cudf::order::DESCENDING))->view());
 }
 
+TYPED_TEST(TopKTypes, TopKNullsFirst)
+{
+  using T = TypeParam;
+
+  // Values 0-9 with rows 3 and 7 null. With NULLS FIRST, nulls appear as the smallest
+  // (ASCENDING + BEFORE) or largest (DESCENDING + AFTER) values, entering the top k ahead of
+  // non-null rows. Every non-null value is distinct, so each expected set is unique.
+  auto input = cudf::test::fixed_width_column_wrapper<T, int32_t>({0, 1, 2, 0, 4, 5, 6, 0, 8, 9},
+                                                                  {1, 1, 1, 0, 1, 1, 1, 0, 1, 1});
+
+  // Ascending, nulls first: both nulls, then the smallest value.
+  auto expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 3, 7});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    expected,
+    sorted(cudf::top_k_order(input, 3, cudf::order::ASCENDING, cudf::null_order::BEFORE))->view());
+
+  // Descending, nulls first: both nulls, then the largest value.
+  expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>({3, 7, 9});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    expected,
+    sorted(cudf::top_k_order(input, 3, cudf::order::DESCENDING, cudf::null_order::AFTER))->view());
+
+  // k equal to the null count takes exactly the null rows.
+  expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>({3, 7});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    expected,
+    sorted(cudf::top_k_order(input, 2, cudf::order::ASCENDING, cudf::null_order::BEFORE))->view());
+
+  // top_k (ascending, nulls first): sorted() uses nulls-first by default, so nulls precede the
+  // valid value.
+  auto expected_values = cudf::test::fixed_width_column_wrapper<T, int32_t>({0, 0, 0}, {0, 0, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    expected_values,
+    sorted(cudf::top_k(input, 3, cudf::order::ASCENDING, cudf::null_order::BEFORE))->view());
+
+  // top_k (descending, nulls first): two nulls then 9, sorted nulls-first.
+  expected_values = cudf::test::fixed_width_column_wrapper<T, int32_t>({0, 0, 9}, {0, 0, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    expected_values,
+    sorted(cudf::top_k(input, 3, cudf::order::DESCENDING, cudf::null_order::AFTER))->view());
+}
+
 TYPED_TEST(TopKTypes, TopKNullsSliced)
 {
   using T = TypeParam;
@@ -862,6 +904,10 @@ TEST_F(TopK, Errors)
 
   EXPECT_THROW(cudf::top_k(input, -1), std::invalid_argument);
   EXPECT_THROW(cudf::top_k_order(input, -1), std::invalid_argument);
+  EXPECT_THROW(cudf::top_k(input, -1, cudf::order::DESCENDING, cudf::null_order::BEFORE),
+               std::invalid_argument);
+  EXPECT_THROW(cudf::top_k_order(input, -1, cudf::order::DESCENDING, cudf::null_order::BEFORE),
+               std::invalid_argument);
 
   auto offsets = cudf::test::fixed_width_column_wrapper<int32_t>({0, 15, 20, 23, 40, 42});
   EXPECT_THROW(cudf::segmented_top_k(input, offsets, -1), std::invalid_argument);

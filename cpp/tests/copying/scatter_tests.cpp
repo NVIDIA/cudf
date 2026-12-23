@@ -45,8 +45,6 @@ TEST_F(ScatterUntypedTests, ScatterMapTooLong)
   EXPECT_THROW(cudf::scatter(source_table, scatter_map, target_table), std::invalid_argument);
 }
 
-// Uses about 2 GiB of GPU memory (1 GiB target, 1 GiB result), so COPYING_TEST must stay in
-// `_cudf_full_gpu_tests` in cpp/tests/CMakeLists.txt.
 TEST_F(ScatterUntypedTests, LargeTarget)
 {
   auto const n_rows = cudf::size_type{(1 << 30) + 1};

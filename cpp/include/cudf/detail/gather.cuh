@@ -508,7 +508,7 @@ template <typename map_type>
 struct index_converter {
   index_converter(size_type n_rows) : n_rows(n_rows) {}
 
-  __device__ map_type operator()(map_type in) const { return ((in % n_rows) + n_rows) % n_rows; }
+  __device__ map_type operator()(map_type in) const { return in < 0 ? in + n_rows : in; }
   size_type n_rows;
 };
 

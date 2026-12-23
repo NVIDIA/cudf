@@ -56,6 +56,7 @@
 #include <limits>
 #include <locale>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -395,8 +396,7 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
     cudf::detail::make_counting_transform_iterator(0, [](auto i) { return (i % 9) != 0; });
   cudf::test::strings_column_wrapper const prefixed_str_col{
     prefixed_strings, prefixed_strings + num_rows, prefixed_valids};
-  // A nested column the classifier declines, so its pages stay on the level-decoding kernel while
-  // the flat ones above go to the consumers. They must partition the pages between them.
+  // A list column, so one subpass has both flat and list maps.
   auto const list_offsets = cudf::detail::make_counting_transform_iterator(
     cudf::size_type{0}, [](auto row) { return static_cast<cudf::size_type>(2 * row); });
   auto const nested_col = cudf::make_lists_column(
@@ -407,8 +407,8 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
     cudf::test::fixed_width_column_wrapper<int32_t>(values, values + (2 * num_rows)).release(),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
-  // A list of DELTA_BYTE_ARRAY strings, so the subpass decodes DELTA_BYTE_ARRAY pages both with
-  // and without a map.
+  // A list of DELTA_BYTE_ARRAY strings, so the subpass decodes DELTA_BYTE_ARRAY pages with both
+  // flat and list maps.
   auto const prefixed_list_col = cudf::make_lists_column(
     num_rows,
     cudf::test::fixed_width_column_wrapper<cudf::size_type>(list_offsets,
@@ -495,14 +495,17 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
   // A chunked read runs the producer once per output chunk over the same scratch, each time with
   // that chunk's row range rather than the pass's. Chunks end only at page boundaries, so the
   // bounded read is the one where the first chunk starts mid-page and the last ends mid-page.
-  // The list of strings is left out: a chunked read of a list of DELTA_BYTE_ARRAY strings pads the
-  // last string of a chunk with trailing bytes, with or without the nz map.
+  // With the map off, the list of strings is left out: a chunked read of a list of
+  // DELTA_BYTE_ARRAY strings on the level-decoding kernel pads the last string of a chunk with
+  // trailing bytes.
   // TODO: Compare every column once that is fixed (https://github.com/NVIDIA/cudf/issues/25707).
   {
-    std::vector<cudf::size_type> const chunked_cols{0, 1, 2, 3, 4, 5};
     for (auto const* const nz_map : {"0", "1"}) {
       SCOPED_TRACE(std::string{"nz map "} + nz_map);
       tmp_env_var const env{nz_map_env_var, nz_map};
+      auto const chunked_cols = std::string_view{nz_map} == "1"
+                                  ? std::vector<cudf::size_type>{0, 1, 2, 3, 4, 5, 6}
+                                  : std::vector<cudf::size_type>{0, 1, 2, 3, 4, 5};
       {
         auto const joined =
           read_chunked(buffer_reader_options(buffer, 0, std::nullopt), 1'024, 8'192);
@@ -603,7 +606,7 @@ TEST_F(ParquetReaderTest, NzMapStructMatchesLevelDecoder)
   // 4: a flat column, so one subpass has both flat and struct maps.
   int32_col flat{ints, ints + num_rows, nulls_at(7, 3)};
 
-  // 5: list<struct<int>>, which stays on the level-decoding kernels.
+  // 5: list<struct<int>>, whose leaf takes a list map.
   auto const list_offsets = cudf::detail::make_counting_transform_iterator(
     cudf::size_type{0}, [](auto row) { return static_cast<cudf::size_type>(2 * row); });
   int32_col ls_ints{ints, ints + 2 * num_rows, nulls_at(7, 1)};
@@ -719,6 +722,415 @@ TEST_F(ParquetReaderTest, NzMapStructMatchesLevelDecoder)
         expect_equal(expected, full.tbl->view());
         expect_equal(sliced, read_rows(skip, rows).tbl->view());
       }
+    }
+  }
+}
+
+TEST_F(ParquetReaderTest, NzMapListMatchesLevelDecoder)
+{
+  // Reads list columns of DELTA leaves with the nz map off and on, in full, sliced mid-page,
+  // chunked and with large strings, and requires both to match the input.
+  constexpr int num_rows = 50000;
+  using int32_col        = cudf::test::fixed_width_column_wrapper<int32_t>;
+  using int64_col        = cudf::test::fixed_width_column_wrapper<int64_t>;
+  using str_col          = cudf::test::strings_column_wrapper;
+  using struct_col       = cudf::test::structs_column_wrapper;
+
+  auto const ints = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return static_cast<int32_t>(i * 3 - 7); });
+  auto const int64s = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return static_cast<int64_t>(i) * 5 + 1; });
+  auto const strings = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return std::string(1 + (i % 37), static_cast<char>('a' + (i % 26))); });
+  auto const prefixed = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return "prefix_" + std::to_string(i / 3) + std::string(1 + (i % 4), 'x'); });
+  // Row i is null where `i % m == r`.
+  auto const nulls_at = [](int m, int r) {
+    return cudf::detail::make_counting_transform_iterator(0,
+                                                          [m, r](auto i) { return (i % m) != r; });
+  };
+
+  // Row i of a list column holds `min_len + i % len_mod` values. It is null where
+  // `i % null_mod == null_rem` and on rows [null_begin, empty_begin), and empty on rows
+  // [empty_begin, empty_end).
+  struct list_shape {
+    int len_mod;
+    int null_mod;
+    int null_rem;
+    int min_len     = 0;
+    int null_begin  = 0;
+    int empty_begin = 0;
+    int empty_end   = 0;
+    [[nodiscard]] bool is_valid(int i) const
+    {
+      return i % null_mod != null_rem and (i < null_begin or i >= empty_begin);
+    }
+    [[nodiscard]] int size(int i) const
+    {
+      return is_valid(i) and (i < empty_begin or i >= empty_end) ? min_len + i % len_mod : 0;
+    }
+  };
+  auto const list_offsets = [](int n, list_shape shape) {
+    std::vector<cudf::size_type> offsets(n + 1, 0);
+    for (int i = 0; i < n; ++i) {
+      offsets[i + 1] = offsets[i] + shape.size(i);
+    }
+    return offsets;
+  };
+  auto const make_list = [&](std::vector<cudf::size_type> const& offsets,
+                             list_shape shape,
+                             std::unique_ptr<cudf::column> child) {
+    auto const n     = static_cast<cudf::size_type>(offsets.size() - 1);
+    auto const valid = cudf::detail::make_counting_transform_iterator(
+      0, [shape](int i) { return shape.is_valid(i); });
+    auto [mask, null_count] = cudf::test::detail::make_null_mask(valid, valid + n);
+    // A list with no nulls is read back without a mask.
+    if (null_count == 0) { mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED); }
+    return cudf::make_lists_column(n,
+                                   int32_col(offsets.begin(), offsets.end()).release(),
+                                   std::move(child),
+                                   null_count,
+                                   std::move(mask));
+  };
+
+  // 0-2: a list of each DELTA encoding, with null and empty lists and null values. Column 0 is null
+  // on rows [1000, 1500) and empty on rows [1500, 2000), so its second page holds no values and the
+  // sliced reads start on that page.
+  list_shape const l0_shape{5, 13, 6, 0, 1000, 1500, 2000};
+  auto const l0_offsets = list_offsets(num_rows, l0_shape);
+  auto const l0         = make_list(
+    l0_offsets, l0_shape, int32_col(ints, ints + l0_offsets.back(), nulls_at(7, 0)).release());
+  list_shape const l1_shape{4, 11, 3};
+  auto const l1_offsets = list_offsets(num_rows, l1_shape);
+  auto const l1         = make_list(
+    l1_offsets, l1_shape, str_col(strings, strings + l1_offsets.back(), nulls_at(5, 1)).release());
+  list_shape const l2_shape{6, 17, 2};
+  auto const l2_offsets = list_offsets(num_rows, l2_shape);
+  auto const l2 =
+    make_list(l2_offsets,
+              l2_shape,
+              str_col(prefixed, prefixed + l2_offsets.back(), nulls_at(9, 2)).release());
+
+  // 3: list<list<int64>>, with null and empty lists at both depths.
+  list_shape const l3_shape{4, 19, 5};
+  auto const l3_offsets = list_offsets(num_rows, l3_shape);
+  list_shape const l3_inner_shape{3, 11, 4};
+  auto const l3_inner_offsets = list_offsets(l3_offsets.back(), l3_inner_shape);
+  auto const l3               = make_list(
+    l3_offsets,
+    l3_shape,
+    make_list(l3_inner_offsets,
+              l3_inner_shape,
+              int64_col(int64s, int64s + l3_inner_offsets.back(), nulls_at(6, 1)).release()));
+
+  // 4: list<struct<int64, int, string>>, with nulls at the list, the struct and the leaves. The
+  // PLAIN leaf comes first, so the level-decoding kernel writes the list's offsets and null masks
+  // alongside the mapped leaves.
+  list_shape const l4_shape{5, 23, 7};
+  auto const l4_offsets = list_offsets(num_rows, l4_shape);
+  auto const l4_values  = l4_offsets.back();
+  int64_col l4_plain{int64s, int64s + l4_values, nulls_at(11, 4)};
+  int32_col l4_ints{ints, ints + l4_values, nulls_at(7, 2)};
+  str_col l4_dba{prefixed, prefixed + l4_values, nulls_at(8, 3)};
+  auto const l4 = make_list(
+    l4_offsets, l4_shape, struct_col{{l4_plain, l4_ints, l4_dba}, nulls_at(10, 3)}.release());
+
+  // 5: struct<list<int>>. The list is null on the struct's null rows, so those rows hold no list
+  // values.
+  list_shape const s5_list_shape{5, 29, 5};
+  auto const s5_list_offsets = list_offsets(num_rows, s5_list_shape);
+  std::vector<std::unique_ptr<cudf::column>> s5_children;
+  s5_children.push_back(
+    make_list(s5_list_offsets,
+              s5_list_shape,
+              int32_col(ints, ints + s5_list_offsets.back(), nulls_at(3, 2)).release()));
+  auto const s5_valid = nulls_at(29, 5);
+  struct_col s5{std::move(s5_children), std::vector<bool>(s5_valid, s5_valid + num_rows)};
+
+  // 6: a required list of required values, with no empty lists, so `maybe_has_nulls`
+  // short-circuits and the map is the identity. `null_rem` is `num_rows`, past the last row, so the
+  // list is never null.
+  list_shape const l6_shape{4, num_rows + 1, num_rows, 1};
+  auto const l6_offsets = list_offsets(num_rows, l6_shape);
+  auto const l6 =
+    make_list(l6_offsets, l6_shape, int32_col(ints, ints + l6_offsets.back()).release());
+
+  // 7: a flat column, so one subpass has both flat and list maps.
+  int32_col flat{ints, ints + num_rows, nulls_at(7, 3)};
+
+  // 8: a list of PLAIN values, whose pages stay on the level-decoding kernel.
+  auto const l8 = make_list(
+    l0_offsets, l0_shape, int32_col(ints, ints + l0_offsets.back(), nulls_at(5, 4)).release());
+
+  // 9: a list nested `deep_depth` deep, which is more depths than
+  // `max_cacheable_nesting_decode_info` holds, so the producer keeps the per-depth state in the
+  // page's global `nesting_decode`. Each depth holds 0, 1 or 2 values per row, so the leaf count
+  // stays near `num_rows`. Depth d is null where `i % (29 + d) == d`.
+  constexpr int deep_depth = 10;
+  std::vector<list_shape> deep_shapes;
+  std::vector<std::vector<cudf::size_type>> deep_offsets;
+  for (int d = 0; d < deep_depth; ++d) {
+    deep_shapes.push_back({3, 29 + d, d});
+    deep_offsets.push_back(
+      list_offsets(d == 0 ? num_rows : deep_offsets.back().back(), deep_shapes.back()));
+  }
+  auto deep = int32_col(ints, ints + deep_offsets.back().back(), nulls_at(6, 5)).release();
+  for (int d = deep_depth - 1; d >= 0; --d) {
+    deep = make_list(deep_offsets[d], deep_shapes[d], std::move(deep));
+  }
+
+  auto const expected = table_view({l0->view(),
+                                    l1->view(),
+                                    l2->view(),
+                                    l3->view(),
+                                    l4->view(),
+                                    s5,
+                                    l6->view(),
+                                    flat,
+                                    l8->view(),
+                                    deep->view()});
+
+  auto input_metadata = cudf::io::table_input_metadata{expected};
+  auto& md            = input_metadata.column_metadata;
+  md[0].child(1).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[1].child(1).set_encoding(cudf::io::column_encoding::DELTA_LENGTH_BYTE_ARRAY);
+  md[2].child(1).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  md[3].child(1).child(1).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[4].child(1).child(0).set_encoding(cudf::io::column_encoding::PLAIN);
+  md[4].child(1).child(1).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[4].child(1).child(2).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  md[5].child(0).child(1).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[6].set_nullability(false);
+  md[6].child(1).set_nullability(false);
+  md[6].child(1).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[7].set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[8].child(1).set_encoding(cudf::io::column_encoding::PLAIN);
+  auto* deep_md = &md[9];
+  for (int d = 0; d < deep_depth; ++d) {
+    deep_md = &deep_md->child(1);
+  }
+  deep_md->set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+
+  // With the map off, the chunked reads leave out columns 2 and 4. The level-decoding kernel pads
+  // the last DELTA_BYTE_ARRAY string of a chunk in a list with trailing bytes.
+  // TODO: Compare every column once that is fixed (https://github.com/NVIDIA/cudf/issues/25707).
+  std::vector<cudf::size_type> const level_decoder_chunked_cols{0, 1, 3, 5, 6, 7, 8, 9};
+
+  // V1 and V2 pages lay out their levels differently, so write both.
+  for (bool const v2 : {true, false}) {
+    SCOPED_TRACE(v2 ? "V2 pages" : "V1 pages");
+    std::vector<char> buffer;
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+        .write_v2_headers(v2)
+        .metadata(input_metadata)
+        .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+        .max_page_fragment_size(1000)
+        .max_page_size_rows(1000)
+        .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
+        .build());
+    {
+      // The writer must keep the requested encodings with either header version, and start column
+      // 0's pages every 1000 rows, so its second page is rows [1000, 2000).
+      auto const footer_source = cudf::io::datasource::create(cudf::host_span<std::byte const>{
+        reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()});
+      cudf::io::parquet::FileMetaData fmd;
+      read_footer(footer_source, &fmd);
+      expect_column_encoding(fmd, 0, cudf::io::parquet::Encoding::DELTA_BINARY_PACKED);
+      expect_column_encoding(fmd, 1, cudf::io::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY);
+      expect_column_encoding(fmd, 2, cudf::io::parquet::Encoding::DELTA_BYTE_ARRAY);
+      auto const pages =
+        read_offset_index(footer_source, fmd.row_groups[0].columns[0]).page_locations;
+      ASSERT_GE(pages.size(), 3);
+      EXPECT_EQ(pages[1].first_row_index, 1000);
+      EXPECT_EQ(pages[2].first_row_index, 2000);
+    }
+    auto const read_rows = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
+      return cudf::io::read_parquet(buffer_reader_options(buffer, skip, rows));
+    };
+    // 1500 lands mid-page against 1000-row pages.
+    constexpr cudf::size_type skip = 1500;
+    constexpr cudf::size_type rows = 4321;
+    auto const sliced              = cudf::slice(expected, {skip, skip + rows})[0];
+    // `cudf::tables_equal` compares every struct depth's null mask, which the `CUDF_TEST_EXPECT_*`
+    // macros skip. The macros check each column's null count.
+    auto const expect_equal = [](table_view const& lhs, table_view const& rhs) {
+      CUDF_TEST_EXPECT_TABLES_EQUAL(lhs, rhs);
+      EXPECT_TRUE(cudf::tables_equal(lhs, rhs));
+    };
+
+    for (auto const* const nz_map : {"0", "1"}) {
+      SCOPED_TRACE(std::string{"nz map "} + nz_map);
+      tmp_env_var const env{nz_map_env_var, nz_map};
+      expect_equal(expected, read_rows(0, std::nullopt).tbl->view());
+      expect_equal(sliced, read_rows(skip, rows).tbl->view());
+      // Read past the end of the file from mid-page, so the last page is cut short too.
+      expect_equal(cudf::slice(expected, {num_rows - 2345, num_rows})[0],
+                   read_rows(num_rows - 2345, std::nullopt).tbl->view());
+
+      auto const expect_chunked_equal = [&](table_view lhs, table_view rhs) {
+        if (std::string_view{nz_map} == "0") {
+          lhs = lhs.select(level_decoder_chunked_cols);
+          rhs = rhs.select(level_decoder_chunked_cols);
+        }
+        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(lhs, rhs);
+        EXPECT_TRUE(cudf::tables_equal(lhs, rhs));
+      };
+      expect_chunked_equal(
+        expected,
+        read_chunked(buffer_reader_options(buffer, 0, std::nullopt), 1'024, 8'192)->view());
+      expect_chunked_equal(
+        sliced, read_chunked(buffer_reader_options(buffer, skip, rows), 1'024, 8'192)->view());
+      {
+        tmp_env_var const threshold{"LIBCUDF_LARGE_STRINGS_THRESHOLD", "1000"};
+        auto const full = read_rows(0, std::nullopt);
+        EXPECT_EQ(
+          cudf::strings_column_view(cudf::lists_column_view(full.tbl->view().column(1)).child())
+            .offsets()
+            .type(),
+          cudf::data_type{cudf::type_id::INT64});
+        expect_equal(expected, full.tbl->view());
+        expect_equal(sliced, read_rows(skip, rows).tbl->view());
+        expect_chunked_equal(
+          expected,
+          read_chunked(buffer_reader_options(buffer, 0, std::nullopt), 1'024, 8'192)->view());
+      }
+    }
+  }
+}
+
+TEST_F(ParquetReaderTest, NzMapListRowSpansPages)
+{
+  // Reads list rows that span V1 pages, with the nz map off and on. Each file has three pages of
+  // 11, 24 and 23 levels. Row 1 starts in the first page and ends in the third. The second page
+  // holds only row 1's values. The libcudf writer starts every page at a row, so the files are
+  // built by hand, one list column per DELTA encoding.
+  namespace pq = cudf::io::parquet;
+  // Rows hold 3, 48, 3, null, 2 and 0 values. Leaf k is null where k % 5 == 0.
+  std::vector<std::optional<int>> const list_sizes{3, 48, 3, std::nullopt, 2, 0};
+  std::array<int, 3> const page_levels{11, 24, 23};
+  auto const num_rows = static_cast<cudf::size_type>(list_sizes.size());
+
+  // The levels of an optional list of optional leaves. Definition level 0 is a null list, 1 an
+  // empty list, 2 a null leaf and 3 a valid leaf. `leaf` holds each level's leaf index, or -1.
+  std::vector<int> rep;
+  std::vector<int> def;
+  std::vector<int> leaf;
+  std::vector<cudf::size_type> offsets{0};
+  for (auto const size : list_sizes) {
+    if (size.value_or(0) == 0) {
+      rep.push_back(0);
+      def.push_back(size.has_value() ? 1 : 0);
+      leaf.push_back(-1);
+    }
+    for (int j = 0; j < size.value_or(0); ++j) {
+      int const k = offsets.back() + j;
+      rep.push_back(j == 0 ? 0 : 1);
+      def.push_back(k % 5 == 0 ? 2 : 3);
+      leaf.push_back(k);
+    }
+    offsets.push_back(offsets.back() + size.value_or(0));
+  }
+  ASSERT_EQ(std::accumulate(page_levels.begin(), page_levels.end(), 0),
+            static_cast<int>(rep.size()));
+
+  auto const ints = cudf::detail::make_counting_transform_iterator(
+    0, [](auto k) { return static_cast<int64_t>(k) * 3 - 7; });
+  auto const strs = cudf::detail::make_counting_transform_iterator(
+    0, [](auto k) { return std::string(1 + k % 7, static_cast<char>('a' + k % 26)); });
+  auto const prefixed = cudf::detail::make_counting_transform_iterator(
+    0, [](auto k) { return "prefix_" + std::to_string(k / 3) + std::string(1 + k % 4, 'x'); });
+
+  // Builds a file of one list column "col" in V1 pages of `page_levels` levels. Each page holds its
+  // valid values from `source`, encoded by `encode`. The expected columns read the same `source`.
+  auto const build_file =
+    [&](pq::Type leaf_type, pq::Encoding encoding, bool utf8, auto source, auto encode) {
+      std::vector<uint8_t> chunk;
+      int first = 0;
+      for (auto const n : page_levels) {
+        std::vector<uint8_t> body;
+        // V1 pages prefix each level run with its 4-byte length.
+        auto const append_levels = [&](std::vector<int> const& levels, int width) {
+          auto const run =
+            encode_levels_bit_packed({levels.begin() + first, levels.begin() + first + n}, width);
+          auto const size = static_cast<uint32_t>(run.size());
+          for (int b = 0; b < 4; ++b) {
+            body.push_back((size >> (8 * b)) & 0xff);
+          }
+          body.insert(body.end(), run.begin(), run.end());
+        };
+        append_levels(rep, 1);
+        append_levels(def, 2);
+        std::vector<std::iter_value_t<decltype(source)>> valid_values;
+        for (int i = first; i < first + n; ++i) {
+          if (def[i] == 3) { valid_values.push_back(source[leaf[i]]); }
+        }
+        auto const values = encode(valid_values, 128, 4);
+        body.insert(body.end(), values.begin(), values.end());
+        auto const header =
+          parquet_delta_test::serialize_data_page_header(n, encoding, body.size());
+        chunk.insert(chunk.end(), header.begin(), header.end());
+        chunk.insert(chunk.end(), body.begin(), body.end());
+        first += n;
+      }
+
+      auto const file = wrap_list_chunk_parquet(
+        chunk, num_rows, static_cast<int>(rep.size()), leaf_type, encoding, utf8);
+      return std::vector<char>(file.begin(), file.end());
+    };
+
+  auto const int_file = build_file(
+    pq::Type::INT64, pq::Encoding::DELTA_BINARY_PACKED, false, ints, encode_delta_binary_packed);
+  auto const dlba_file = build_file(pq::Type::BYTE_ARRAY,
+                                    pq::Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                                    true,
+                                    strs,
+                                    encode_delta_length_byte_array);
+  auto const dba_file  = build_file(
+    pq::Type::BYTE_ARRAY, pq::Encoding::DELTA_BYTE_ARRAY, true, prefixed, encode_delta_byte_array);
+
+  auto const make_list = [&](std::unique_ptr<cudf::column> child) {
+    auto const row_valid = cudf::detail::make_counting_transform_iterator(
+      0, [&](auto i) { return list_sizes[i].has_value(); });
+    auto [mask, null_count] = cudf::test::detail::make_null_mask(row_valid, row_valid + num_rows);
+    return cudf::make_lists_column(
+      num_rows,
+      cudf::test::fixed_width_column_wrapper<cudf::size_type>(offsets.begin(), offsets.end())
+        .release(),
+      std::move(child),
+      null_count,
+      std::move(mask));
+  };
+  auto const num_leaves = offsets.back();
+  auto const leaf_valid =
+    cudf::detail::make_counting_transform_iterator(0, [](auto k) { return k % 5 != 0; });
+  auto const int_list = make_list(
+    cudf::test::fixed_width_column_wrapper<int64_t>(ints, ints + num_leaves, leaf_valid).release());
+  auto const dlba_list =
+    make_list(cudf::test::strings_column_wrapper(strs, strs + num_leaves, leaf_valid).release());
+  auto const dba_list = make_list(
+    cudf::test::strings_column_wrapper(prefixed, prefixed + num_leaves, leaf_valid).release());
+
+  for (auto const* const nz_map : {"0", "1"}) {
+    SCOPED_TRACE(std::string{"nz map "} + nz_map);
+    tmp_env_var const env{nz_map_env_var, nz_map};
+    for (auto const& [name, file, expected] :
+         {std::tuple{"DELTA_BINARY_PACKED", &int_file, int_list->view()},
+          std::tuple{"DELTA_LENGTH_BYTE_ARRAY", &dlba_file, dlba_list->view()},
+          std::tuple{"DELTA_BYTE_ARRAY", &dba_file, dba_list->view()}}) {
+      SCOPED_TRACE(name);
+      // Every row range, including row 1 alone, row 2 alone and both together.
+      for (cudf::size_type skip = 0; skip < num_rows; ++skip) {
+        for (cudf::size_type rows = 1; skip + rows <= num_rows; ++rows) {
+          SCOPED_TRACE("rows " + std::to_string(skip) + " to " + std::to_string(skip + rows));
+          auto const got = cudf::io::read_parquet(buffer_reader_options(*file, skip, rows));
+          CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::slice(expected, {skip, skip + rows})[0],
+                                         got.tbl->view().column(0));
+        }
+      }
+      CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+        expected,
+        read_chunked(buffer_reader_options(*file, 0, std::nullopt), 1, 0)->view().column(0));
     }
   }
 }

@@ -618,28 +618,19 @@ inline list_levels compute_list_levels(std::vector<size_t> const& sizes)
   return out;
 }
 
-// V2 data page + footer around the encoded `values` of a single list column "col" of leaf
-// "element" with the given physical type and encoding
-inline std::vector<uint8_t> wrap_single_page_list_parquet(
-  list_levels const& levels,
-  int num_rows,
-  std::vector<uint8_t> const& values,
-  cudf::io::parquet::Type leaf_physical_type,
-  cudf::io::parquet::Encoding encoding,
-  bool utf8)
+// Footer around `column_chunk`, the pages of a single list column "col" of leaf "element" with the
+// given physical type and encoding. `num_values` counts the chunk's level entries.
+inline std::vector<uint8_t> wrap_list_chunk_parquet(std::vector<uint8_t> const& column_chunk,
+                                                    int num_rows,
+                                                    int num_values,
+                                                    cudf::io::parquet::Type leaf_physical_type,
+                                                    cudf::io::parquet::Encoding encoding,
+                                                    bool utf8)
 {
   namespace pq = cudf::io::parquet;
 
-  auto const num_values = static_cast<int>(levels.rep.size());
-  auto const rep        = encode_levels_bit_packed(levels.rep, 1);  // max_rep_level 1
-  auto const dfn        = encode_levels_bit_packed(levels.def, 2);  // max_def_level 3
-  auto const page_size  = static_cast<int64_t>(rep.size() + dfn.size() + values.size());
-
-  auto const page_header = parquet_delta_test::serialize_data_page_header_v2(
-    num_values, levels.num_nulls, num_rows, encoding, dfn.size(), rep.size(), page_size);
-
   int const data_page_offset = 4;
-  auto const chunk_size      = static_cast<int64_t>(page_header.size()) + page_size;
+  auto const chunk_size      = static_cast<int64_t>(column_chunk.size());
 
   pq::FileMetaData file_metadata;
   file_metadata.version  = 2;
@@ -685,7 +676,30 @@ inline std::vector<uint8_t> wrap_single_page_list_parquet(
   meta.total_compressed_size   = chunk_size;
   meta.data_page_offset        = data_page_offset;
 
-  return assemble_single_page_file({&page_header, &rep, &dfn, &values}, file_metadata);
+  return assemble_single_page_file({&column_chunk}, file_metadata);
+}
+
+// V2 data page + footer around the encoded `values` of a single list column "col" of leaf
+// "element" with the given physical type and encoding
+inline std::vector<uint8_t> wrap_single_page_list_parquet(
+  list_levels const& levels,
+  int num_rows,
+  std::vector<uint8_t> const& values,
+  cudf::io::parquet::Type leaf_physical_type,
+  cudf::io::parquet::Encoding encoding,
+  bool utf8)
+{
+  auto const num_values = static_cast<int>(levels.rep.size());
+  auto const rep        = encode_levels_bit_packed(levels.rep, 1);  // max_rep_level 1
+  auto const dfn        = encode_levels_bit_packed(levels.def, 2);  // max_def_level 3
+  auto const page_size  = static_cast<int64_t>(rep.size() + dfn.size() + values.size());
+
+  auto chunk = parquet_delta_test::serialize_data_page_header_v2(
+    num_values, levels.num_nulls, num_rows, encoding, dfn.size(), rep.size(), page_size);
+  for (auto const* section : {&rep, &dfn, &values}) {
+    chunk.insert(chunk.end(), section->begin(), section->end());
+  }
+  return wrap_list_chunk_parquet(chunk, num_rows, num_values, leaf_physical_type, encoding, utf8);
 }
 
 inline std::vector<uint8_t> build_delta_binary_list_parquet(

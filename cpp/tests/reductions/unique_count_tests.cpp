@@ -287,6 +287,19 @@ TEST_F(UniqueCount, NullableStructOfStructs)
   EXPECT_EQ(8, cudf::unique_count(input, null_equality::UNEQUAL));
 }
 
+TEST_F(UniqueCount, NestedColumn)
+{
+  auto const lists =
+    lists_col{{{1}, {1}, {} /*NULL*/, {} /*NULL*/, {2}, {}, {}, {1, 2}, {1}}, nulls_at({2, 3})};
+  EXPECT_EQ(6, cudf::unique_count(lists, null_policy::INCLUDE, nan_policy::NAN_IS_VALID));
+  EXPECT_EQ(6, cudf::unique_count(cudf::table_view{{lists}}, null_equality::EQUAL));
+
+  auto child         = cudf::test::fixed_width_column_wrapper<int32_t>{1, 1, 2, 2, 1, 3};
+  auto const structs = structs_col{{child}};
+  EXPECT_EQ(4, cudf::unique_count(structs, null_policy::INCLUDE, nan_policy::NAN_IS_VALID));
+  EXPECT_EQ(4, cudf::unique_count(cudf::table_view{{structs}}, null_equality::EQUAL));
+}
+
 TEST_F(UniqueCount, ExplicitMemoryResources)
 {
   auto const input =

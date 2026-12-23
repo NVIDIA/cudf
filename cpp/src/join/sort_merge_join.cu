@@ -61,6 +61,35 @@ namespace cudf {
 namespace {
 
 /**
+ * @brief Looks up a sorted row index from an optional sorted-order column, falling back to
+ * identity order when `d_order == nullptr` (pre-sorted or empty right table).
+ *
+ * Unifying the indirect (`size_type const*`) and identity (`counting_iterator`) paths into a
+ * single iterator type avoids instantiating `merge` and `build_right_run_index` twice, reducing
+ * compile time and binary size.
+ */
+struct sorted_order_lookup {
+  size_type const* d_order;
+
+  __device__ size_type operator()(size_type idx) const noexcept
+  {
+    return d_order != nullptr ? d_order[idx] : idx;
+  }
+};
+
+using sorted_order_iterator =
+  cuda::transform_iterator<sorted_order_lookup, cuda::counting_iterator<size_type>>;
+
+[[nodiscard]] sorted_order_iterator make_sorted_order_iterator(
+  std::optional<std::unique_ptr<column>> const& sorted_order)
+{
+  auto const* d_order =
+    sorted_order.has_value() ? (*sorted_order)->view().begin<size_type>() : nullptr;
+  return cuda::transform_iterator(cuda::counting_iterator<size_type>{0},
+                                  sorted_order_lookup{d_order});
+}
+
+/**
  * @brief Functor to map indices through a provided mapping container.
  *
  * Non-negative indices are mapped through the container, while negative indices
@@ -912,13 +941,11 @@ sort_merge_join::sort_merge_join(table_view const& right,
                std::invalid_argument);
 
   auto const& right_view = preprocessed_right._null_processed_table_view;
-  auto run_index         = [&] {
-    if (preprocessed_right._null_processed_table_sorted_order.has_value()) {
-      auto const order = preprocessed_right._null_processed_table_sorted_order.value()->view();
-      return build_right_run_index(right_view, order.begin<size_type>(), stream, mr);
-    }
-    return build_right_run_index(right_view, cuda::counting_iterator<size_type>{0}, stream, mr);
-  }();
+  auto run_index         = build_right_run_index(
+    right_view,
+    make_sorted_order_iterator(preprocessed_right._null_processed_table_sorted_order),
+    stream,
+    mr);
   right_run_rows    = std::move(run_index.rows);
   right_run_offsets = std::move(run_index.offsets);
   num_right_runs    = run_index.num_runs;
@@ -1012,22 +1039,9 @@ auto sort_merge_join::invoke_merge(table_view right_view,
       ? typed_run_keys_view{right_typed_run_keys->keys.data(), right_typed_run_keys->samples.data()}
       : typed_run_keys_view{};
   // The merge object is a temporary; this class takes no caller-provided temporary resource.
-  auto const merge_mr          = mr.as_temporary();
-  auto has_right_sorting_order = preprocessed_right._null_processed_table_sorted_order.has_value();
-  if (has_right_sorting_order) {
-    auto r_view = preprocessed_right._null_processed_table_sorted_order.value()->view();
-    merge obj(right_view,
-              r_view.begin<size_type>(),
-              unique_right_rows,
-              right_offsets,
-              typed_right_keys,
-              left_view,
-              stream,
-              merge_mr);
-    return op(obj);
-  }
+  auto const merge_mr = mr.as_temporary();
   merge obj(right_view,
-            cuda::counting_iterator<cudf::size_type>{0},
+            make_sorted_order_iterator(preprocessed_right._null_processed_table_sorted_order),
             unique_right_rows,
             right_offsets,
             typed_right_keys,

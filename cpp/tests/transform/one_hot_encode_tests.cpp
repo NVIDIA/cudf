@@ -14,6 +14,8 @@
 #include <cudf/transform.hpp>
 #include <cudf/utilities/error.hpp>
 
+#include <cuda/iterator>
+
 #include <limits>
 
 using lists_col   = cudf::test::lists_column_wrapper<int32_t>;
@@ -191,6 +193,15 @@ TEST_F(OneHotEncodingTest, MismatchTypes)
   auto category = cudf::test::fixed_width_column_wrapper<int64_t>{1};
 
   EXPECT_THROW(cudf::one_hot_encode(input, category), cudf::data_type_error);
+}
+
+TEST_F(OneHotEncodingTest, OutputSizeOverflow)
+{
+  auto const size = cudf::size_type{1} << 16;
+  auto input      = cudf::test::fixed_width_column_wrapper<int32_t>(
+    cuda::counting_iterator<int32_t>{0}, cuda::counting_iterator<int32_t>{size});
+
+  EXPECT_THROW(cudf::one_hot_encode(input, input), std::overflow_error);
 }
 
 TEST_F(OneHotEncodingTest, List)

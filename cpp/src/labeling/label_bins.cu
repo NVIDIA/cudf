@@ -133,9 +133,9 @@ std::unique_ptr<column> label_bins(column_view const& input,
   // for columns of compound types. The column_view iterators fail for compound
   // types because they return raw pointers to the start of the data. The output
   // does not require these iterators because it's always a primitive type.
-  auto input_device_view       = column_device_view::create(input, stream);
-  auto left_edges_device_view  = column_device_view::create(left_edges, stream);
-  auto right_edges_device_view = column_device_view::create(right_edges, stream);
+  auto input_device_view       = column_device_view::create(input, stream, mr.as_temporary());
+  auto left_edges_device_view  = column_device_view::create(left_edges, stream, mr.as_temporary());
+  auto right_edges_device_view = column_device_view::create(right_edges, stream, mr.as_temporary());
 
   auto left_begin  = left_edges_device_view->begin<T>();
   auto left_end    = left_edges_device_view->end<T>();

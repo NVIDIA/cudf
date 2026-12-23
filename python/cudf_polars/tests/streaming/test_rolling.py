@@ -16,7 +16,6 @@ from cudf_streaming.channel_metadata import OrderScheme
 from cudf_polars import Translator
 from cudf_polars.engine.core import all_gather_host_data
 from cudf_polars.engine.options import StreamingOptions
-from cudf_polars.engine.spmd import SPMDEngine
 from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id
 from cudf_polars.streaming.actor_graph.collectives.overlap import (
     OverlapInput,
@@ -712,42 +711,6 @@ def test_over_colliding_internal_agg_names(engine):
     assert_gpu_result_equal(q, engine=engine, check_row_order=True)
 
 
-def _assert_fallback_and_result(
-    streaming_engine_factory,
-    q: pl.LazyFrame,
-    *,
-    max_rows_per_partition: int,
-    match: str,
-) -> None:
-    """Check that ``q`` falls back to single-partition and still matches CPU."""
-    engine = streaming_engine_factory(
-        StreamingOptions(
-            max_rows_per_partition=max_rows_per_partition, fallback_mode="warn"
-        ),
-    )
-    if isinstance(engine, SPMDEngine):
-        with pytest.warns(UserWarning, match=match):
-            assert_gpu_result_equal(q, engine=engine)
-        return
-    # On Dask/Ray the fallback runs on the worker processes, so a warning is
-    # invisible to ``pytest.warns``. An error raised there does reach us, so
-    # use ``fallback_mode="raise"`` to check the fallback is taken, then run
-    # again silently to check the result.
-    engine = streaming_engine_factory(
-        StreamingOptions(
-            max_rows_per_partition=max_rows_per_partition, fallback_mode="raise"
-        ),
-    )
-    with pytest.raises(NotImplementedError, match=match):
-        assert_gpu_result_equal(q, engine=engine)
-    engine = streaming_engine_factory(
-        StreamingOptions(
-            max_rows_per_partition=max_rows_per_partition, fallback_mode="silent"
-        ),
-    )
-    assert_gpu_result_equal(q, engine=engine)
-
-
 @pytest.mark.parametrize(
     "expr",
     [
@@ -765,12 +728,20 @@ def test_over_noncol_key_fallback(streaming_engine_factory, expr) -> None:
             "x": [1, 2, 3, 4, 5, 6],
         }
     )
-    _assert_fallback_and_result(
-        streaming_engine_factory,
-        df.select(expr),
-        max_rows_per_partition=2,
-        match=r"not supported for multiple partitions",
+    q = df.select(expr)
+    match = r"not supported for multiple partitions"
+    # The fallback warning is raised on Dask/Ray workers, so pytest.warns cannot
+    # see it, but errors from workers do reach the test process.
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="raise"),
     )
+    with pytest.raises(NotImplementedError, match=match):
+        assert_gpu_result_equal(q, engine=engine)
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="warn"),
+    )
+    with warns_on_spmd(engine, UserWarning, match=match):
+        assert_gpu_result_equal(q, engine=engine)
 
 
 def test_over_mixed_keys(streaming_engine_factory) -> None:
@@ -888,12 +859,19 @@ def test_over_in_filter_unsupported(streaming_engine_factory) -> None:
             pl.LazyFrame({"k": ["x", "y"], "v": [5, 7]}),
         ]
     ).filter(pl.len().over("k") == 2)
-    _assert_fallback_and_result(
-        streaming_engine_factory,
-        q,
-        max_rows_per_partition=1,
-        match=r"over\(...\) inside filter is not supported for multiple partitions",
+    match = r"over\(...\) inside filter is not supported for multiple partitions"
+    # The fallback warning is raised on Dask/Ray workers, so pytest.warns cannot
+    # see it, but errors from workers do reach the test process.
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=1, fallback_mode="raise"),
     )
+    with pytest.raises(NotImplementedError, match=match):
+        assert_gpu_result_equal(q, engine=engine)
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=1, fallback_mode="warn"),
+    )
+    with warns_on_spmd(engine, UserWarning, match=match):
+        assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.spmd

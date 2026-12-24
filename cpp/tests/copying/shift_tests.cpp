@@ -244,6 +244,22 @@ TEST_F(ShiftTests, StringsShiftNullFillTest)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 }
 
+TEST_F(ShiftTests, StringsShiftLeftNoRemainingChars)
+{
+  auto input = cudf::test::strings_column_wrapper({"abcdefgh", ""});
+  auto fill  = cudf::string_scalar("wxyz");
+
+  // the only remaining row is empty
+  auto results  = cudf::shift(input, -1, fill);
+  auto expected = cudf::test::strings_column_wrapper({"", "wxyz"});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *results);
+
+  // no rows remain
+  results  = cudf::shift(input, -2, fill);
+  expected = cudf::test::strings_column_wrapper({"wxyz", "wxyz"});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *results);
+}
+
 TEST_F(ShiftTests, OffsetGreaterThanSize)
 {
   auto const input_str = cudf::test::strings_column_wrapper({"", "bb", "ccc", "ddé", ""},

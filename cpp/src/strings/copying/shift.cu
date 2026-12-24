@@ -50,10 +50,11 @@ struct shift_chars_fn {
   column_device_view const d_column;  // input strings column
   string_view const d_filler;
   int64_t const offset;
+  bool const shift_left;  // offset is 0 if shifting left leaves no input characters
 
   __device__ char operator()(int64_t idx)
   {
-    if (offset < 0) {
+    if (shift_left) {
       auto const last_index = -offset;
       if (idx < last_index) {
         auto const offsets     = d_column.child(strings_column_view::offsets_column_index);
@@ -112,7 +113,7 @@ std::unique_ptr<column> shift(strings_column_view const& input,
                     cuda::counting_iterator<int64_t>{0},
                     cuda::counting_iterator<int64_t>{total_bytes},
                     d_chars,
-                    shift_chars_fn{*d_input, d_fill_str, shift_offset});
+                    shift_chars_fn{*d_input, d_fill_str, shift_offset, offset < 0});
 
   // caller sets the null-mask
   return make_strings_column(input.size(),

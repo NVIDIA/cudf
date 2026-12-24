@@ -12,6 +12,7 @@
 #include "timestamp_utils.cuh"
 
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/hashing/detail/murmurhash3_x86_32.cuh>
 
 #include <cuda/cmath>
 #include <cuda/std/algorithm.lower_bound.h>
@@ -44,6 +45,45 @@ constexpr int decode_delta_byte_array_with_nz_map_block_size = 8 * cudf::detail:
 // and sm_100; on GPUs with less shared memory per SM it limits residency before registers do.
 constexpr int decode_delta_byte_array_with_nz_map_min_blocks =
   1024 / decode_delta_byte_array_with_nz_map_block_size;
+
+// Replace decoded string lengths in `ni.data_out` with MurmurHash3_x86_32 hashes of the strings
+// stored contiguously at `strings_base`, matching the `convert_strings_to_categories` path in
+// `page_data.cuh`.
+template <int block_size>
+__device__ void hash_strings_to_categories(auto const* const state,
+                                           uint8_t const* strings_base,
+                                           bool has_lists)
+{
+  auto& ni        = state->nesting.nesting_info[state->setup.col.max_nesting_depth - 1];
+  int value_count = ni.value_count;
+  if (not has_lists) { value_count -= state->setup.first_row; }
+  if (value_count <= 0) { return; }
+
+  auto* const offptr = reinterpret_cast<size_type*>(ni.data_out);
+  __shared__ size_type last_len;
+  __syncthreads();
+  if (threadIdx.x == 0) { last_len = offptr[value_count - 1]; }
+  __syncthreads();
+
+  block_excl_sum<block_size>(offptr, value_count, size_type{0});
+  __syncthreads();
+
+  auto* const hash_out         = reinterpret_cast<uint32_t*>(ni.data_out);
+  uint32_t constexpr hash_seed = 33;
+  auto const* const chars      = reinterpret_cast<char const*>(strings_base);
+  for (int base = 0; base < value_count; base += block_size) {
+    int const idx = base + static_cast<int>(threadIdx.x);
+    uint32_t hash = 0;
+    if (idx < value_count) {
+      auto const start = offptr[idx];
+      auto const len   = (idx + 1 < value_count) ? (offptr[idx + 1] - start) : last_len;
+      cudf::string_view const sv{chars + start, len};
+      hash = cudf::hashing::detail::MurmurHash3_x86_32<cudf::string_view>{hash_seed}(sv);
+    }
+    __syncthreads();
+    if (idx < value_count) { hash_out[idx] = hash; }
+  }
+}
 
 // DELTA_BYTE_ARRAY encoding (incremental encoding or front compression), is used for BYTE_ARRAY
 // columns. For each element in a sequence of strings, a prefix length from the preceding string
@@ -896,9 +936,13 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
     return;
   }
 
-  // pointer to location to output final strings
-  int const leaf_level_index = s->setup.col.max_nesting_depth - 1;
-  auto strings_data          = nesting_info_base[leaf_level_index].string_out;
+  // pointer to location to output final strings (scratch buffer when hashing to categories)
+  int const leaf_level_index   = s->setup.col.max_nesting_depth - 1;
+  bool const is_strings_to_cat = s->setup.col.is_strings_to_cat;
+  auto* const strings_base     = is_strings_to_cat
+                                   ? (s->setup.page.temp_string_buf + s->setup.page.temp_string_size)
+                                   : nesting_info_base[leaf_level_index].string_out;
+  auto* strings_data           = strings_base;
 
   // if this is a bounds page and nested, then we need to skip up front. non-nested will work
   // its way through the page.
@@ -997,9 +1041,11 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
                                                        static_cast<int>(block.thread_rank()));
   }
 
-  // For large strings, update the initial string buffer offset to be used during large string
-  // column construction. Otherwise, convert string sizes to final offsets.
-  if (s->setup.col.is_large_string_col) {
+  // Hash categorical strings into INT32 output; otherwise compute large-string offsets or
+  // small-string offsets.
+  if (is_strings_to_cat) {
+    hash_strings_to_categories<decode_block_size>(s, strings_base, has_repetition);
+  } else if (s->setup.col.is_large_string_col) {
     // page.chunk_idx are ordered by input_col_idx and row_group_idx respectively.
     auto const chunks_per_rowgroup = initial_str_offsets.size();
     auto const input_col_idx       = pages[page_idx].chunk_idx % chunks_per_rowgroup;
@@ -1138,6 +1184,11 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
   auto const* const nz_idx = pp->nz_map->nz_idx;
   int const nz_count_in    = pp->nz_map->nz_count;
 
+  bool const is_strings_to_cat = s->setup.col.is_strings_to_cat;
+  auto* const strings_base     = is_strings_to_cat
+                                   ? (s->setup.page.temp_string_buf + s->setup.page.temp_string_size)
+                                   : ni.string_out;
+
   if (block.thread_rank() == 0) {
     // initialize the prefixes and suffixes blocks
     dba->init(s->stream.data_start,
@@ -1148,7 +1199,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
     // the null count and progress that the level decoder would set
     set_nz_map_null_counts(s, *pp->nz_map, process_nulls);
     s->progress.nz_count = nz_count_in;
-    bs                   = {ni.string_out, dba->suffix_char_data, nullptr, 0};
+    bs                   = {strings_base, dba->suffix_char_data, nullptr, 0};
     nz_idx_sh            = nz_idx;
   }
   block.sync();
@@ -1285,7 +1336,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
       // but on a FIXED_LEN_BYTE_ARRAY page it is sized from the type's length, not the strings.
       auto const suffix_bytes_left = static_cast<int64_t>(s->stream.data_end - bs.suffix_data);
       auto const out_bytes_left =
-        static_cast<int64_t>(s->setup.page.str_bytes) - (bs.string_out - ni.string_out);
+        static_cast<int64_t>(s->setup.page.str_bytes) - (bs.string_out - strings_base);
       bool string_overrun = false;
       bool jump           = false;
       for (int i = 0; i < strings_per_builder; ++i) {
@@ -1497,9 +1548,11 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
                                                 static_cast<int>(block.thread_rank()));
   }
 
-  // For large strings, update the initial string buffer offset to be used during large string
-  // column construction. Otherwise, convert string sizes to final offsets.
-  if (s->setup.col.is_large_string_col) {
+  // Hash categorical strings into INT32 output; otherwise compute large-string offsets or
+  // small-string offsets.
+  if (is_strings_to_cat) {
+    hash_strings_to_categories<block_size>(s, strings_base, false);
+  } else if (s->setup.col.is_large_string_col) {
     // page.chunk_idx are ordered by input_col_idx and row_group_idx respectively.
     auto const chunks_per_rowgroup = initial_str_offsets.size();
     auto const input_col_idx       = pages[page_idx].chunk_idx % chunks_per_rowgroup;
@@ -1712,9 +1765,13 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
                                                        static_cast<int>(block.thread_rank()));
   }
 
-  // For large strings, update the initial string buffer offset to be used during large string
-  // column construction. Otherwise, convert string sizes to final offsets.
-  if (s->setup.col.is_large_string_col) {
+  auto const src = page_string_data + string_offset;
+
+  // Hash categorical strings directly from the page payload; otherwise compute offsets and copy
+  // bytes.
+  if (s->setup.col.is_strings_to_cat) {
+    hash_strings_to_categories<decode_block_size>(s, src, has_repetition);
+  } else if (s->setup.col.is_large_string_col) {
     // page.chunk_idx are ordered by input_col_idx and row_group_idx respectively.
     auto const chunks_per_rowgroup = initial_str_offsets.size();
     auto const input_col_idx       = pages[page_idx].chunk_idx % chunks_per_rowgroup;
@@ -1733,9 +1790,10 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   }
 
   // finally, copy the string data into place
-  auto const dst = nesting_info_base[leaf_level_index].string_out;
-  auto const src = page_string_data + string_offset;
-  memcpy_block<decode_block_size, true>(dst, src, s->setup.page.str_bytes, block);
+  if (not s->setup.col.is_strings_to_cat) {
+    auto const dst = nesting_info_base[leaf_level_index].string_out;
+    memcpy_block<decode_block_size, true>(dst, src, s->setup.page.str_bytes, block);
+  }
 
   if (block.thread_rank() == 0 and s->setup.error != 0) { set_error(s->setup.error, error_code); }
 }
@@ -1918,6 +1976,11 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
                                                        s->setup.num_rows,
                                                        static_cast<int>(block.thread_rank()));
   }
+  auto const src = page_string_data + string_offset;
+  if (s->setup.col.is_strings_to_cat) {
+    hash_strings_to_categories<decode_block_size>(s, src, false);
+    return;
+  }
   if (s->setup.col.is_large_string_col) {
     auto const chunks_per_rowgroup = initial_str_offsets.size();
     auto const input_col_idx       = pp->chunk_idx % chunks_per_rowgroup;
@@ -1928,7 +1991,6 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   // TODO: Copy 16 bytes per thread in `memcpy_block` to cut its barriers by four. The Parquet
   // writer shares it, so do that in a separate PR.
   auto const dst = ni.string_out;
-  auto const src = page_string_data + string_offset;
   memcpy_block<decode_block_size, true>(dst, src, s->setup.page.str_bytes, block);
 }
 

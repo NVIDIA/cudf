@@ -1033,15 +1033,29 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
   }
 }
 
+// Per-page scratch for DELTA_BYTE_ARRAY: skip scratch plus `str_bytes` when hashing to categories.
+struct delta_page_temp_size {
+  ColumnChunkDesc const* chunks;
+
+  __device__ int64_t operator()(PageInfo const& page) const
+  {
+    auto const needs_cat_buf = page.kernel_mask == decode_kernel_mask::DELTA_BYTE_ARRAY and
+                               chunks[page.chunk_idx].is_strings_to_cat;
+    return static_cast<int64_t>(page.temp_string_size) +
+           (needs_cat_buf ? static_cast<int64_t>(page.str_bytes) : int64_t{0});
+  }
+};
+
 // Functor used to set the `temp_string_buf` pointer for each page. `data` points to a buffer
-// to be used when skipping rows in the delta_byte_array decoder. Given a page and an offset,
-// set the page's `temp_string_buf` to be `data + offset`.
+// to be used when skipping rows or reconstructing categorical strings in the delta_byte_array
+// decoder. Given a page and an offset, set the page's `temp_string_buf` to be `data + offset`.
 struct page_tform_functor {
   uint8_t* const data;
+  delta_page_temp_size size_fn;
 
   __device__ PageInfo operator()(PageInfo& page, int64_t offset)
   {
-    if (page.temp_string_size != 0) { page.temp_string_buf = data + offset; }
+    if (size_fn(page) != 0) { page.temp_string_buf = data + offset; }
     return page;
   }
 };
@@ -1122,28 +1136,18 @@ void compute_page_string_sizes_pass2(cudf::detail::hostdevice_span<PageInfo> pag
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
 {
-  // check for needed temp space for DELTA_BYTE_ARRAY
-  auto const need_sizes =
-    cudf::detail::any_of(pages.device_begin(),
-                         pages.device_end(),
-                         cuda::proclaim_return_type<bool>(
-                           [] __device__(auto const& page) { return page.temp_string_size != 0; }),
-                         stream,
-                         mr.as_temporary());
+  // sum up needed temp space for DELTA_BYTE_ARRAY (skip scratch + categorical string scratch)
+  auto const page_sizes = delta_page_temp_size{chunks.device_ptr()};
+  auto const total_size = cudf::detail::transform_reduce(pages.device_begin(),
+                                                         pages.device_end(),
+                                                         page_sizes,
+                                                         int64_t{0},
+                                                         cuda::std::plus<int64_t>{},
+                                                         stream,
+                                                         mr.as_temporary());
 
-  if (need_sizes) {
-    // sum up all of the temp_string_sizes
-    auto const page_sizes = cuda::proclaim_return_type<int64_t>(
-      [] __device__(PageInfo const& page) { return page.temp_string_size; });
-    auto const total_size = cudf::detail::transform_reduce(pages.device_begin(),
-                                                           pages.device_end(),
-                                                           page_sizes,
-                                                           int64_t{0},
-                                                           cuda::std::plus<int64_t>{},
-                                                           stream,
-                                                           mr.as_temporary());
-
-    // now do an exclusive scan over the temp_string_sizes to get offsets for each
+  if (total_size > 0) {
+    // now do an exclusive scan over the temp sizes to get offsets for each
     // page's chunk of the temp buffer
     cuda::device_buffer<int64_t> page_string_offsets(
       stream, mr.get_temporary_mr(), pages.size(), cuda::no_init);
@@ -1165,7 +1169,7 @@ void compute_page_string_sizes_pass2(cudf::detail::hostdevice_span<PageInfo> pag
                       pages.device_end(),
                       page_string_offsets.begin(),
                       pages.device_begin(),
-                      page_tform_functor{temp_string_buf.data()});
+                      page_tform_functor{temp_string_buf.data(), page_sizes});
   }
 }
 

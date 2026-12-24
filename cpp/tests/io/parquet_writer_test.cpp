@@ -451,6 +451,31 @@ TEST_F(ParquetWriterTest, PartitionedWrite)
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected2, result2.tbl->view());
 }
 
+TEST_F(ParquetWriterTest, InvalidPartitionBounds)
+{
+  auto empty_col   = cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64});
+  auto empty_table = cudf::table_view{{empty_col->view()}};
+  auto filepath    = temp_env->get_temp_filepath("InvalidPartitionBounds.parquet");
+
+  auto empty_opts =
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, empty_table)
+      .partitions({cudf::io::partition_info{0, 10}})
+      .build();
+  EXPECT_THROW(cudf::io::write_parquet(empty_opts), std::out_of_range);
+
+  auto col   = cudf::test::fixed_width_column_wrapper<int64_t>{1, 2, 3, 4, 5};
+  auto table = cudf::table_view{{col}};
+  for (auto const bad_part : {cudf::io::partition_info{-1, 1},
+                              cudf::io::partition_info{0, -1},
+                              cudf::io::partition_info{6, 1},
+                              cudf::io::partition_info{3, 3}}) {
+    auto opts = cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, table)
+                  .partitions({bad_part})
+                  .build();
+    EXPECT_THROW(cudf::io::write_parquet(opts), std::out_of_range);
+  }
+}
+
 template <typename T>
 std::string create_parquet_file(int num_cols)
 {

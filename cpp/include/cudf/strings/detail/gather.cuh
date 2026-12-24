@@ -8,6 +8,7 @@
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/detail/bytes_column.cuh>
 #include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
@@ -217,7 +218,7 @@ CUDF_KERNEL void gather_chars_fn_char_parallel(StringIterator strings_begin,
 }
 
 /**
- * @brief Returns a new strings column using the specified indices to select
+ * @brief Returns a new strings or binary column using the specified indices to select
  * elements from the `strings` column.
  *
  * Caller must update the validity mask in the output column.
@@ -232,15 +233,15 @@ CUDF_KERNEL void gather_chars_fn_char_parallel(StringIterator strings_begin,
  * @tparam NullifyOutOfBounds If true, indices outside the column's range are nullified.
  * @tparam MapIterator Iterator for retrieving integer indices of the column.
  *
- * @param strings Strings instance for this operation.
+ * @param strings Strings or binary column for this operation.
  * @param begin Start of index iterator.
  * @param end End of index iterator.
  * @param stream CUDA stream used for device memory operations and kernel launches.
  * @param mr Memory resources used for temporary allocations and the returned column.
- * @return New strings column containing the gathered strings.
+ * @return New column of the same type as `strings` containing the gathered rows.
  */
 template <bool NullifyOutOfBounds, typename MapIterator>
-std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
+std::unique_ptr<cudf::column> gather(cudf::detail::bytes_column_view const& strings,
                                      MapIterator begin,
                                      MapIterator end,
                                      cuda::stream_ref stream,
@@ -250,7 +251,7 @@ std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
   auto const temp_mr   = mr.get_temporary_mr();
 
   auto const output_count = std::distance(begin, end);
-  if (output_count == 0) return make_empty_column(type_id::STRING);
+  if (output_count == 0) return make_empty_column(strings.type());
 
   // build offsets column
   auto const d_strings    = column_device_view::create(strings.parent(), stream, mr.as_temporary());
@@ -297,7 +298,11 @@ std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
                                       warps_per_threadblock * cudf::detail::warp_size,
                                       0,
                                       stream.get()>>>(
-      d_strings->begin<string_view>(), d_out_chars, offsets_view, begin, output_count);
+      cudf::detail::make_bytes_element_iterator(*d_strings),
+      d_out_chars,
+      offsets_view,
+      begin,
+      output_count);
   } else {
     // Threshold is based on empirical data on H100.
     // If row count is above this threshold we use the cub::DeviceMemcpy::Batched API, otherwise we
@@ -310,7 +315,11 @@ std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
         static_cast<int64_t>(output_count), static_cast<int64_t>(strings_per_threadblock));
       gather_chars_fn_char_parallel<strings_per_threadblock>
         <<<grid_size, warps_per_threadblock * cudf::detail::warp_size, 0, stream.get()>>>(
-          d_strings->begin<string_view>(), d_out_chars, offsets_view, begin, output_count);
+          cudf::detail::make_bytes_element_iterator(*d_strings),
+          d_out_chars,
+          offsets_view,
+          begin,
+          output_count);
     } else {
       // Iterator over the character column of input strings to gather
       auto in_chars_itr = cuda::transform_iterator(
@@ -339,15 +348,16 @@ std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
     }
   }
 
-  return make_strings_column(output_count,
-                             std::move(out_offsets_column),
-                             std::move(out_chars_data),
-                             0,  // caller sets these
-                             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  return cudf::detail::make_bytes_column(strings.type(),
+                                         output_count,
+                                         std::move(out_offsets_column),
+                                         std::move(out_chars_data),
+                                         0,  // caller sets these
+                                         cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 /**
- * @brief Returns a new strings column using the specified indices to select
+ * @brief Returns a new strings or binary column using the specified indices to select
  * elements from the `strings` column.
  *
  * Caller must update the validity mask in the output column.
@@ -361,16 +371,16 @@ std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
  *
  * @tparam MapIterator Iterator for retrieving integer indices of the column.
  *
- * @param strings Strings instance for this operation.
+ * @param strings Strings or binary column for this operation.
  * @param begin Start of index iterator.
  * @param end End of index iterator.
  * @param nullify_out_of_bounds If true, indices outside the column's range are nullified.
  * @param stream CUDA stream used for device memory operations and kernel launches.
  * @param mr Memory resources used for temporary allocations and the returned column.
- * @return New strings column containing the gathered strings.
+ * @return New column of the same type as `strings` containing the gathered rows.
  */
 template <typename MapIterator>
-std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
+std::unique_ptr<cudf::column> gather(cudf::detail::bytes_column_view const& strings,
                                      MapIterator begin,
                                      MapIterator end,
                                      bool nullify_out_of_bounds,

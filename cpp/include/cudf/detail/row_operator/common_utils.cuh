@@ -38,6 +38,82 @@ struct dispatch_void_if_nested {
     cuda::std::conditional_t<t == type_id::STRUCT or t == type_id::LIST, void, id_to_type<t>>;
 };
 
+/**
+ * @brief Returns the type id whose case `row_type_dispatcher` uses for elements of type `id`.
+ *
+ * `BINARY` and `STRING` elements are both byte sequences, and the row operators handle them the
+ * same way: they are equal when their bytes are equal, they are ordered by unsigned-byte
+ * lexicographic comparison, and they are hashed over their bytes. The `string_view` comparison and
+ * hash functions implement exactly this, so both type ids use the `STRING` case and `BINARY` adds
+ * no label to the switch.
+ *
+ * @param id The type id of the elements
+ * @return The type id to dispatch on
+ */
+CUDF_HOST_DEVICE constexpr type_id row_dispatch_id(type_id id)
+{
+  return id == type_id::BINARY ? type_id::STRING : id;
+}
+
+/**
+ * @brief Type dispatcher used by the row operators (lexicographic, equality, hashing).
+ *
+ * Dispatches the same types as `cudf::type_dispatcher`, with its own switch statement. The row
+ * operator kernels inline hundreds of these switches, and how each switch is lowered (compare tree
+ * and jump tables) affects the register usage of those kernels. Type ids that the row operators
+ * compare and hash identically share one case of this switch (see `row_dispatch_id`) instead of
+ * each adding a label to it.
+ *
+ * @tparam IdTypeMap Maps a `cudf::type_id` to its dispatched C++ type
+ * @param dtype The `cudf::data_type` whose `id()` determines which template is invoked
+ * @param f The callable whose `operator()` template is invoked
+ * @param args Parameter pack of arguments forwarded to the `operator()` invocation
+ * @return Whatever is returned by the callable's `operator()`
+ */
+template <template <cudf::type_id> typename IdTypeMap = id_to_type_impl,
+          typename Functor,
+          typename... Ts>
+__device__ __forceinline__ constexpr decltype(auto) row_type_dispatcher(cudf::data_type dtype,
+                                                                        Functor f,
+                                                                        Ts&&... args)
+{
+#define CUDF_ROW_DISPATCH_CASE(ID) \
+  case type_id::ID:                \
+    return f.template operator()<typename IdTypeMap<type_id::ID>::type>(std::forward<Ts>(args)...);
+  switch (row_dispatch_id(dtype.id())) {
+    CUDF_ROW_DISPATCH_CASE(INT8)
+    CUDF_ROW_DISPATCH_CASE(INT16)
+    CUDF_ROW_DISPATCH_CASE(INT32)
+    CUDF_ROW_DISPATCH_CASE(INT64)
+    CUDF_ROW_DISPATCH_CASE(UINT8)
+    CUDF_ROW_DISPATCH_CASE(UINT16)
+    CUDF_ROW_DISPATCH_CASE(UINT32)
+    CUDF_ROW_DISPATCH_CASE(UINT64)
+    CUDF_ROW_DISPATCH_CASE(FLOAT32)
+    CUDF_ROW_DISPATCH_CASE(FLOAT64)
+    CUDF_ROW_DISPATCH_CASE(BOOL8)
+    CUDF_ROW_DISPATCH_CASE(TIMESTAMP_DAYS)
+    CUDF_ROW_DISPATCH_CASE(TIMESTAMP_SECONDS)
+    CUDF_ROW_DISPATCH_CASE(TIMESTAMP_MILLISECONDS)
+    CUDF_ROW_DISPATCH_CASE(TIMESTAMP_MICROSECONDS)
+    CUDF_ROW_DISPATCH_CASE(TIMESTAMP_NANOSECONDS)
+    CUDF_ROW_DISPATCH_CASE(DURATION_DAYS)
+    CUDF_ROW_DISPATCH_CASE(DURATION_SECONDS)
+    CUDF_ROW_DISPATCH_CASE(DURATION_MILLISECONDS)
+    CUDF_ROW_DISPATCH_CASE(DURATION_MICROSECONDS)
+    CUDF_ROW_DISPATCH_CASE(DURATION_NANOSECONDS)
+    CUDF_ROW_DISPATCH_CASE(DICTIONARY32)
+    CUDF_ROW_DISPATCH_CASE(STRING)
+    CUDF_ROW_DISPATCH_CASE(LIST)
+    CUDF_ROW_DISPATCH_CASE(DECIMAL32)
+    CUDF_ROW_DISPATCH_CASE(DECIMAL64)
+    CUDF_ROW_DISPATCH_CASE(DECIMAL128)
+    CUDF_ROW_DISPATCH_CASE(STRUCT)
+    default: CUDF_UNREACHABLE("Invalid type_id.");
+  }
+#undef CUDF_ROW_DISPATCH_CASE
+}
+
 namespace row {
 
 enum class lhs_index_type : size_type {};

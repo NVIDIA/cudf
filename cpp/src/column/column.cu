@@ -158,11 +158,11 @@ struct create_column_from_view {
   cuda::stream_ref stream;
   cudf::memory_resources mr;
 
-  template <cudf::concepts::string_view ColumnType>
+  template <cudf::concepts::bytes_view ColumnType>
   std::unique_ptr<column> operator()()
   {
-    cudf::strings_column_view sview(view);
-    return cudf::strings::detail::copy_slice(sview, 0, view.size(), stream, mr);
+    return cudf::strings::detail::copy_slice(
+      cudf::detail::bytes_column_view(view), 0, view.size(), stream, mr);
   }
 
   template <cudf::concepts::dictionary ColumnType>

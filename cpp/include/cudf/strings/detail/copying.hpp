@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cudf/column/column.hpp>
+#include <cudf/detail/bytes_column.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -30,15 +31,15 @@ namespace strings::detail {
  * s2 is ["b", "c"]
  * @endcode
  *
- * @param strings Strings instance for this operation.
+ * @param strings Strings or binary column for this operation.
  * @param start Index to first string to select in the column (inclusive).
  * @param end Index to last string to select in the column (exclusive).
  *            Default -1 indicates the last element.
  * @param stream CUDA stream used for device memory operations and kernel launches.
  * @param mr Device memory resource used to allocate the returned column's device memory.
- * @return New strings column of size (end-start)/step.
+ * @return New column of the same type as `strings` of size (end-start)/step.
  */
-std::unique_ptr<cudf::column> copy_slice(strings_column_view const& strings,
+std::unique_ptr<cudf::column> copy_slice(cudf::detail::bytes_column_view const& strings,
                                          size_type start,
                                          size_type end,
                                          cuda::stream_ref stream,

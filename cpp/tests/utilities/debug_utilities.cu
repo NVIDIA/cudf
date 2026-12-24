@@ -6,6 +6,8 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/debug_utilities.hpp>
 
+#include <cudf/copying.hpp>
+#include <cudf/detail/bytes_column.hpp>
 #include <cudf/detail/get_value.cuh>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/lists/lists_column_view.hpp>
@@ -263,6 +265,49 @@ struct column_view_printer {
                      std::cend(h_data.first),
                      std::back_inserter(out),
                      [col](auto const& fp) { return static_cast<std::string>(fp); });
+    }
+  }
+
+  template <cudf::concepts::binary_view Element>
+  void operator()(cudf::column_view const& col,
+                  std::vector<std::string>& out,
+                  std::string const&,
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr)
+  {
+    //
+    //  Implementation for binary: each row is printed as hex bytes, e.g. "00ff41"
+    //
+    if (col.is_empty()) return;
+    cudf::detail::bytes_column_view const bytes(col);
+    // offsets of this view's rows (the offsets child is not sliced)
+    auto const offsets =
+      cudf::slice(bytes.offsets(), {col.offset(), col.offset() + col.size() + 1}, stream).front();
+    std::vector<int64_t> h_offsets(offsets.size());
+    if (offsets.type().id() == type_id::INT64) {
+      auto const h = cudf::test::to_host<int64_t>(offsets, stream, mr).first;
+      std::copy(h.begin(), h.end(), h_offsets.begin());
+    } else {
+      auto const h = cudf::test::to_host<int32_t>(offsets, stream, mr).first;
+      std::copy(h.begin(), h.end(), h_offsets.begin());
+    }
+    auto const h_bytes = cudf::detail::make_std_vector(
+      cudf::device_span<char const>(bytes.chars_begin(stream), h_offsets.back()), stream);
+    auto const h_mask =
+      col.nullable() ? cudf::test::bitmask_to_host(col, stream, mr) : std::vector<bitmask_type>{};
+
+    out.resize(col.size());
+    for (size_type idx = 0; idx < col.size(); ++idx) {
+      if (not h_mask.empty() and not bit_is_set(h_mask.data(), idx)) {
+        out[idx] = "NULL";
+        continue;
+      }
+      std::ostringstream hex;
+      for (auto i = h_offsets[idx]; i < h_offsets[idx + 1]; ++i) {
+        hex << std::hex << std::setw(2) << std::setfill('0')
+            << static_cast<int>(static_cast<unsigned char>(h_bytes[i]));
+      }
+      out[idx] = hex.str();
     }
   }
 

@@ -196,6 +196,23 @@ concept mutable_string_view =
   cuda::std::same_as<cuda::std::remove_cv_t<T>, cudf::mutable_string_view>;
 
 /**
+ * @brief Satisfied if `T` is the cudf binary type, `cudf::binary_view`.
+ *
+ * @tparam T The type to verify
+ */
+template <typename T>
+concept binary_view = cuda::std::same_as<cuda::std::remove_cv_t<T>, cudf::binary_view>;
+
+/**
+ * @brief Satisfied if `T` is a variable-length bytes type: `cudf::string_view` or
+ * `cudf::binary_view`.
+ *
+ * @tparam T The type to verify
+ */
+template <typename T>
+concept bytes_view = string_view<T> || binary_view<T>;
+
+/**
  * @brief Satisfied if `T` is the cudf list type, `cudf::list_view`.
  *
  * @tparam T The type to verify
@@ -246,7 +263,7 @@ concept nested = list_view<T> || struct_view<T>;
  * @tparam T The type to verify
  */
 template <typename T>
-concept compound = string_view<T> || dictionary<T> || nested<T>;
+concept compound = bytes_view<T> || dictionary<T> || nested<T>;
 
 /** @} */
 

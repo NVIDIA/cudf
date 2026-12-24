@@ -360,6 +360,12 @@ std::unique_ptr<column> concatenate_dispatch::operator()<cudf::string_view>()
 }
 
 template <>
+std::unique_ptr<column> concatenate_dispatch::operator()<cudf::binary_view>()
+{
+  return cudf::strings::detail::concatenate(views, stream, mr);
+}
+
+template <>
 std::unique_ptr<column> concatenate_dispatch::operator()<cudf::list_view>()
 {
   return cudf::lists::detail::concatenate(views, stream, mr);
@@ -412,6 +418,14 @@ void traverse_children::operator()<cudf::string_view>(host_span<column_view cons
   check_offsets_size(cols);
 
   // chars -- checked in call to cudf::strings::detail::concatenate
+}
+
+template <>
+void traverse_children::operator()<cudf::binary_view>(host_span<column_view const> cols,
+                                                      cuda::stream_ref stream)
+{
+  // same layout as strings: verify offsets; bytes are checked in cudf::strings::detail::concatenate
+  check_offsets_size(cols);
 }
 
 template <>

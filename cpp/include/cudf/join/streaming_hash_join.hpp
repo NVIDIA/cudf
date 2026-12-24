@@ -106,8 +106,7 @@ class streaming_hash_join {
    * @brief Insert a right-side partition into the persistent hash table.
    *
    * The partition is not deep-copied; the caller must keep `right_partition` and the columns it
-   * views alive until this object is destroyed. The row index stored for each hash-table entry is
-   * local to this partition.
+   * views alive until this object is destroyed.
    *
    * This function may be called concurrently from multiple host threads. Batch IDs are assigned
    * in an unspecified order when calls overlap. All `insert()` calls must return, and the caller

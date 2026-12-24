@@ -8,7 +8,10 @@
 
 #include <rmm/mr/polymorphic_allocator.hpp>
 
+#include <cuco/extent.cuh>
+#include <cuco/probing_scheme.cuh>
 #include <cuco/static_set.cuh>
+#include <cuda/atomic>
 #include <cuda/functional>
 #include <cuda/std/functional>
 

@@ -6,6 +6,16 @@
 #include "join/filter_join_indices/filter_join_indices_kernel.cuh"
 #include "join/filter_join_indices/filter_join_indices_kernel.hpp"
 
+#include <cudf/ast/detail/expression_parser.hpp>
+#include <cudf/detail/utilities/grid_1d.cuh>
+#include <cudf/table/table_device_view.cuh>
+#include <cudf/types.hpp>
+#include <cudf/utilities/span.hpp>
+
+#include <cuda/stream>
+
+#include <cstddef>
+
 namespace cudf::detail {
 template void launch_filter_gather_map_kernel<true, true>(
   cudf::table_device_view const& left_table,

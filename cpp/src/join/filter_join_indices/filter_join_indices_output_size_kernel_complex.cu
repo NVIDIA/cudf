@@ -6,6 +6,17 @@
 #include "join/filter_join_indices/filter_join_indices_output_size_kernel.cuh"
 #include "join/filter_join_indices/filter_join_indices_output_size_kernel.hpp"
 
+#include <cudf/ast/detail/expression_parser.hpp>
+#include <cudf/detail/utilities/grid_1d.cuh>
+#include <cudf/join/join.hpp>
+#include <cudf/table/table_device_view.cuh>
+#include <cudf/types.hpp>
+#include <cudf/utilities/span.hpp>
+
+#include <cuda/stream>
+
+#include <cstddef>
+
 namespace cudf::detail {
 template void launch_filter_output_size_kernel<false, true>(
   cudf::table_device_view const& left_table,

@@ -11,11 +11,12 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <cudf/utilities/span.hpp>
 
 #include <cuda/buffer>
 #include <cuda/stream>
 
+#include <cstddef>
+#include <memory>
 #include <optional>
 #include <utility>
 

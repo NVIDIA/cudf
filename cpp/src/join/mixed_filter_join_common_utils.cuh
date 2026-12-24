@@ -7,11 +7,17 @@
 #include "mixed_join_common_utils.cuh"
 
 #include <cudf/ast/detail/expression_evaluator.cuh>
+#include <cudf/detail/row_operator/common_utils.cuh>
 #include <cudf/types.hpp>
 
 #include <rmm/mr/polymorphic_allocator.hpp>
 
+#include <cuco/extent.cuh>
+#include <cuco/operator.hpp>
+#include <cuco/probing_scheme.cuh>
 #include <cuco/static_set.cuh>
+#include <cuco/storage.cuh>
+#include <cuda/atomic>
 
 #include <cstddef>
 

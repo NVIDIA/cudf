@@ -3,19 +3,34 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "hash_csr.cuh"
 #include "hash_csr_kernels.cuh"
 
+#include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
+#include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/cuda.hpp>
+#include <cudf/detail/utilities/dispatchers.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/join/join.hpp>
+#include <cudf/types.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/prefetch.hpp>
+#include <cudf/utilities/span.hpp>
 
 #include <cooperative_groups.h>
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/algorithm.max.h>
 #include <cuda/std/algorithm.min.h>
 #include <cuda/std/algorithm.upper_bound.h>
+#include <cuda/std/cstdint>
+#include <cuda/stream>
+
+#include <cstddef>
+#include <memory>
+#include <utility>
 
 namespace cudf::detail {
 namespace {

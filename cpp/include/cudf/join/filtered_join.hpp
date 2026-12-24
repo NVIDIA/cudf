@@ -14,6 +14,8 @@
 #include <cuda/buffer>
 #include <cuda/stream>
 
+#include <memory>
+
 /**
  * @file
  * @brief Class definition for filtered hash join, which builds a hash table from a filter table

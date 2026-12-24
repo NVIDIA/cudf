@@ -24,6 +24,7 @@
 #include <cuda/stream>
 #include <thrust/uninitialized_fill.h>
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <utility>

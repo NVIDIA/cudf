@@ -672,6 +672,14 @@ def test_string_join(engine: pl.GPUEngine, ldf, ignore_nulls, delimiter):
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize("ignore_nulls", [False, True])
+@pytest.mark.parametrize("values", [[], [None], [None, None]])
+def test_string_join_no_valid_strings(engine: pl.GPUEngine, ignore_nulls, values):
+    ldf = pl.LazyFrame({"a": values}, schema={"a": pl.String})
+    q = ldf.select(pl.col("a").str.join("/", ignore_nulls=ignore_nulls))
+    assert_gpu_result_equal(q, engine=engine)
+
+
 @pytest.mark.parametrize(
     "fill",
     [

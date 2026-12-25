@@ -129,6 +129,8 @@ TEST_F(PinnedMemoryTest, HostSpan)
     // Test conversion from a vector
     auto const span = host_span<int16_t>{vec};
     EXPECT_EQ(span.is_device_accessible(), is_vec_device_accessible);
+    EXPECT_EQ(span.first(1).is_device_accessible(), is_vec_device_accessible);
+    EXPECT_EQ(span.last(1).is_device_accessible(), is_vec_device_accessible);
     // Test conversion from host_span with different type
     auto const span_converted = host_span<int16_t const>{span};
     EXPECT_EQ(span_converted.is_device_accessible(), is_vec_device_accessible);

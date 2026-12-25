@@ -131,7 +131,7 @@ class span_base {
    */
   [[nodiscard]] constexpr Derived first(size_type count) const noexcept
   {
-    return Derived(_data, count);
+    return static_cast<Derived const&>(*this).subspan(0, count);
   }
 
   /**
@@ -142,7 +142,7 @@ class span_base {
    */
   [[nodiscard]] constexpr Derived last(size_type count) const noexcept
   {
-    return Derived(_data + _size - count, count);
+    return static_cast<Derived const&>(*this).subspan(_size - count, count);
   }
 
  protected:

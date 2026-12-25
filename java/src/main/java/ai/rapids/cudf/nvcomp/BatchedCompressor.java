@@ -14,6 +14,8 @@ import ai.rapids.cudf.MemoryBuffer;
 import ai.rapids.cudf.NvtxColor;
 import ai.rapids.cudf.NvtxRange;
 
+import java.util.Arrays;
+
 /** Multi-buffer compressor */
 public abstract class BatchedCompressor {
 
@@ -48,7 +50,11 @@ public abstract class BatchedCompressor {
    * @return compressed buffers corresponding to the input buffers
    */
   public DeviceMemoryBuffer[] compress(BaseDeviceMemoryBuffer[] origInputs, Cuda.Stream stream) {
-    try (CloseableArray<BaseDeviceMemoryBuffer> inputs = CloseableArray.wrap(origInputs)) {
+    // Wrap a copy: CloseableArray.close() nulls the slots it closes, and the caller's
+    // array must keep referencing any buffers whose refcount the caller retained
+    // (same approach as BatchedDecompressor).
+    try (CloseableArray<BaseDeviceMemoryBuffer> inputs =
+            CloseableArray.wrap(Arrays.copyOf(origInputs, origInputs.length))) {
       if (chunkSize <= 0) {
         throw new IllegalArgumentException("Illegal chunk size: " + chunkSize);
       }

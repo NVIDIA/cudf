@@ -182,6 +182,11 @@ public final class Table implements AutoCloseable {
       try {
         deleteCudfTable(handle);
       } catch (Throwable t) {
+        // deleteCudfTable can fail before freeing the view (e.g. cudaSetDevice fails in
+        // auto_set_device, so safe_delete never runs). Restore the handle so a retry of
+        // close() can still free it; the columns below are detached either way, so the
+        // retry only re-attempts the native delete.
+        nativeHandle = handle;
         error = t;
       }
     }

@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -175,5 +176,43 @@ public class CloseableArrayTest {
     assertSame(pending, thrown.getCause());
     assertEquals(1, first.closes);
     assertEquals(1, second.closes);
+  }
+
+
+  @Test
+  void elementThrowingTheCheckedPendingErrorIsNotAlsoSuppressed() {
+    Exception pending = new Exception("pending");
+    TrackingCloseable first = new TrackingCloseable(pending);
+    TrackingCloseable second = new TrackingCloseable(null);
+    CloseableArray<TrackingCloseable> array =
+        CloseableArray.wrap(new TrackingCloseable[] {first, second});
+
+    RuntimeException thrown = assertThrows(RuntimeException.class, () -> array.close(pending));
+    assertSame(pending, thrown.getCause());
+    assertEquals(0, thrown.getSuppressed().length);
+    assertEquals(1, second.closes);
+  }
+
+  @Test
+  void closeAtSkipsNullSlotsAndWrapsCheckedFailures() {
+    Exception checked =
+        new Exception("checked close") {
+          @Override
+          public String toString() {
+            throw new IllegalStateException("broken toString");
+          }
+        };
+    TrackingCloseable only = new TrackingCloseable(checked);
+    TrackingCloseable[] backing = new TrackingCloseable[] {null, only};
+    CloseableArray<TrackingCloseable> array = CloseableArray.wrap(backing);
+
+    array.closeAt(0);
+    RuntimeException thrown = assertThrows(RuntimeException.class, () -> array.closeAt(1));
+    assertSame(checked, thrown.getCause());
+    assertEquals(1, only.closes);
+    assertNull(backing[1]);
+    // The slot was cleared before closing, so closing it again is a no-op.
+    array.closeAt(1);
+    assertEquals(1, only.closes);
   }
 }

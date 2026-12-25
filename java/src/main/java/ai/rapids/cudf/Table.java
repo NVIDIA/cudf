@@ -170,16 +170,44 @@ public final class Table implements AutoCloseable {
 
   @Override
   public void close() {
-    if (nativeHandle != 0) {
-      deleteCudfTable(nativeHandle);
-      nativeHandle = 0;
-    }
-    if (columns != null) {
-      for (int i = 0; i < columns.length; i++) {
-        columns[i].close();
-        columns[i] = null;
+    // Detach the handle and columns before closing anything, so that a failure below cannot
+    // leave this table half-closed: every column is still closed, and a retry of close() is a
+    // no-op instead of double-closing the native handle or dereferencing a nulled column.
+    long handle = nativeHandle;
+    nativeHandle = 0;
+    ColumnVector[] toClose = columns;
+    columns = null;
+    Throwable error = null;
+    if (handle != 0) {
+      try {
+        deleteCudfTable(handle);
+      } catch (Throwable t) {
+        error = t;
       }
-      columns = null;
+    }
+    if (toClose != null) {
+      for (int i = 0; i < toClose.length; i++) {
+        ColumnVector column = toClose[i];
+        toClose[i] = null;
+        if (column != null) {
+          try {
+            column.close();
+          } catch (Throwable t) {
+            if (error == null) {
+              error = t;
+            } else if (t != error) {
+              error.addSuppressed(t);
+            }
+          }
+        }
+      }
+    }
+    if (error instanceof Error) {
+      throw (Error) error;
+    } else if (error instanceof RuntimeException) {
+      throw (RuntimeException) error;
+    } else if (error != null) {
+      throw new RuntimeException(error);
     }
   }
 

@@ -54,42 +54,51 @@ public class CloseableArray<T extends AutoCloseable> implements AutoCloseable {
 
   @Override
   public void close() {
-    close(null);
+    close((Throwable) null);
   }
 
   public void close(Exception pendingError) {
-    if (array == null) {
-      return;
-    }
+    close((Throwable) pendingError);
+  }
+
+  /**
+   * Close every element, even if closing an earlier element fails with an {@link Error} (for
+   * example an {@link OutOfMemoryError}) rather than an {@link Exception}. The first failure --
+   * {@code pendingError} if given -- is rethrown after all elements have been closed, with any
+   * later failures attached via {@link Throwable#addSuppressed}. An {@code Error} or
+   * {@code RuntimeException} is rethrown as-is; a checked exception is wrapped in a
+   * {@code RuntimeException}, as before. The array is detached before anything is closed, so a
+   * retry of {@code close()} never closes an element twice.
+   */
+  public void close(Throwable pendingError) {
     T[] toClose = array;
     array = null;
-    RuntimeException error = null;
-    if (pendingError instanceof RuntimeException) {
-      error = (RuntimeException) pendingError;
-    } else if (pendingError != null) {
-      error = new RuntimeException(pendingError);
+    Throwable error = pendingError;
+    if (error != null && !(error instanceof RuntimeException) && !(error instanceof Error)) {
+      error = new RuntimeException(error);
     }
-    for (T obj: toClose) {
-      if (obj != null) {
-        try {
-          obj.close();
-        } catch (RuntimeException e) {
-          if (error != null) {
-            error.addSuppressed(e);
-          } else {
-            error = e;
-          }
-        } catch (Exception e) {
-          if (error != null) {
-            error.addSuppressed(e);
-          } else {
-            error = new RuntimeException(e);
+    if (toClose != null) {
+      for (int i = 0; i < toClose.length; i++) {
+        T obj = toClose[i];
+        toClose[i] = null;
+        if (obj != null) {
+          try {
+            obj.close();
+          } catch (Throwable t) {
+            if (error == null) {
+              error = (t instanceof RuntimeException || t instanceof Error) ? t
+                  : new RuntimeException(t);
+            } else if (t != error) {
+              error.addSuppressed(t);
+            }
           }
         }
       }
     }
-    if (error != null) {
-      throw error;
+    if (error instanceof Error) {
+      throw (Error) error;
+    } else if (error != null) {
+      throw (RuntimeException) error;
     }
   }
 }

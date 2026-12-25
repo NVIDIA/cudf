@@ -142,15 +142,38 @@ public class CloseableArrayTest {
   }
 
   @Test
-  void closeWithPendingErrorAfterCloseStillRethrowsIt() {
+  void closeWithPendingErrorAfterReleaseReturnsWithoutClosing() {
     TrackingCloseable only = new TrackingCloseable(null);
     CloseableArray<TrackingCloseable> array =
         CloseableArray.wrap(new TrackingCloseable[] {only});
-    array.close();
+    TrackingCloseable[] released = array.release();
+    assertEquals(1, released.length);
 
-    RuntimeException pending = new IllegalStateException("pending");
-    RuntimeException thrown = assertThrows(RuntimeException.class, () -> array.close(pending));
-    assertSame(pending, thrown);
-    assertEquals(1, only.closes);
+    // Ownership transferred: close(pending) is a no-op, as before this change,
+    // and the pending error remains the caller's to propagate.
+    array.close(new IllegalStateException("pending"));
+    array.close();
+    assertEquals(0, only.closes);
+  }
+
+  @Test
+  void checkedThrowableWithThrowingToStringDoesNotStopCleanup() {
+    Throwable pending =
+        new Throwable("pending") {
+          @Override
+          public String toString() {
+            throw new IllegalStateException("broken toString");
+          }
+        };
+    TrackingCloseable first = new TrackingCloseable(null);
+    TrackingCloseable second = new TrackingCloseable(null);
+    CloseableArray<TrackingCloseable> array =
+        CloseableArray.wrap(new TrackingCloseable[] {first, second});
+
+    RuntimeException thrown =
+        assertThrows(RuntimeException.class, () -> array.close(pending));
+    assertSame(pending, thrown.getCause());
+    assertEquals(1, first.closes);
+    assertEquals(1, second.closes);
   }
 }

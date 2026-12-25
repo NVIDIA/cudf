@@ -73,6 +73,12 @@ public class CloseableArray<T extends AutoCloseable> implements AutoCloseable {
   public void close(Throwable pendingError) {
     T[] toClose = array;
     array = null;
+    if (toClose == null) {
+      // Ownership was transferred via release() (or already closed): as
+      // before, there is nothing to close and pendingError remains the
+      // caller's to propagate.
+      return;
+    }
     // A checked failure is wrapped in a RuntimeException, as before, but the
     // wrapping allocation is guarded: if it runs out of heap, the raw failure
     // is kept as the primary and wrapping is retried after every element has
@@ -105,7 +111,7 @@ public class CloseableArray<T extends AutoCloseable> implements AutoCloseable {
     } else if (error != null) {
       // Wrapping failed earlier for lack of heap; every element is closed by
       // now, so retry it and carry over any suppressed failures.
-      RuntimeException wrapped = new RuntimeException(error);
+      RuntimeException wrapped = new RuntimeException("Checked exception during close", error);
       for (Throwable suppressed : error.getSuppressed()) {
         CleanupHelpers.addSuppressed(wrapped, suppressed);
       }
@@ -123,8 +129,11 @@ public class CloseableArray<T extends AutoCloseable> implements AutoCloseable {
       return failure;
     }
     try {
-      return new RuntimeException(failure);
-    } catch (OutOfMemoryError reportingFailure) {
+      // Fixed message: RuntimeException(Throwable) would call
+      // failure.toString(), which a hostile/broken Throwable can make throw
+      // before any element has been closed.
+      return new RuntimeException("Checked exception during close", failure);
+    } catch (RuntimeException | OutOfMemoryError reportingFailure) {
       return failure;
     }
   }

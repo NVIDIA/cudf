@@ -170,9 +170,11 @@ public final class Table implements AutoCloseable {
 
   @Override
   public void close() {
-    // Detach the handle and columns before closing anything, so that a failure below cannot
-    // leave this table half-closed: every column is still closed, and a retry of close() is a
-    // no-op instead of double-closing the native handle or dereferencing a nulled column.
+    // Detach the handle and columns before closing anything, so that a column failure below
+    // cannot leave this table half-closed: every remaining column is still closed, and a
+    // retry of close() after that is a no-op instead of double-closing the native handle or
+    // dereferencing a nulled column. The one exception is a failed native-view delete, which
+    // restores the handle and columns for a full retry (see below).
     long handle = nativeHandle;
     nativeHandle = 0;
     ColumnVector[] toClose = columns;
@@ -183,11 +185,21 @@ public final class Table implements AutoCloseable {
         deleteCudfTable(handle);
       } catch (Throwable t) {
         // deleteCudfTable can fail before freeing the view (e.g. cudaSetDevice fails in
-        // auto_set_device, so safe_delete never runs). Restore the handle so a retry of
-        // close() can still free it; the columns below are detached either way, so the
-        // retry only re-attempts the native delete.
+        // auto_set_device, so safe_delete never runs). Restore the handle and keep the
+        // columns, and do not close them on this attempt: if device selection is still
+        // failing, each column's cleaner would clear its owning handle even though its
+        // native delete also failed before freeing the device allocation, and neither
+        // this table nor the cleaner could retry it once CUDA recovers. A retry of
+        // close() re-attempts the whole teardown instead.
         nativeHandle = handle;
-        error = t;
+        columns = toClose;
+        if (t instanceof Error) {
+          throw (Error) t;
+        } else if (t instanceof RuntimeException) {
+          throw (RuntimeException) t;
+        } else {
+          throw new RuntimeException(t);
+        }
       }
     }
     if (toClose != null) {

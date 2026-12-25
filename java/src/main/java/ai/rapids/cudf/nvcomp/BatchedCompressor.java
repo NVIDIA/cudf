@@ -53,8 +53,33 @@ public abstract class BatchedCompressor {
     // Wrap a copy: CloseableArray.close() nulls the slots it closes, and the caller's
     // array must keep referencing any buffers whose refcount the caller retained
     // (same approach as BatchedDecompressor).
-    try (CloseableArray<BaseDeviceMemoryBuffer> inputs =
-            CloseableArray.wrap(Arrays.copyOf(origInputs, origInputs.length))) {
+    CloseableArray<BaseDeviceMemoryBuffer> inputs;
+    try {
+      inputs = CloseableArray.wrap(Arrays.copyOf(origInputs, origInputs.length));
+    } catch (Throwable t) {
+      // The copy failed (e.g. OutOfMemoryError) before the wrapper that owns closing
+      // the inputs was installed. This method still owns the delegated input
+      // references, so close them directly instead of returning without closing any.
+      for (BaseDeviceMemoryBuffer input : origInputs) {
+        if (input != null) {
+          try {
+            input.close();
+          } catch (Throwable closeError) {
+            if (closeError != t) {
+              t.addSuppressed(closeError);
+            }
+          }
+        }
+      }
+      if (t instanceof Error) {
+        throw (Error) t;
+      } else if (t instanceof RuntimeException) {
+        throw (RuntimeException) t;
+      } else {
+        throw new RuntimeException(t);
+      }
+    }
+    try (inputs) {
       if (chunkSize <= 0) {
         throw new IllegalArgumentException("Illegal chunk size: " + chunkSize);
       }

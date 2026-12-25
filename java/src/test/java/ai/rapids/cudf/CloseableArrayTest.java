@@ -44,10 +44,13 @@ public class CloseableArrayTest {
     TrackingCloseable first = new TrackingCloseable(primary);
     TrackingCloseable second = new TrackingCloseable(secondary);
     TrackingCloseable third = new TrackingCloseable(null);
-    CloseableArray<TrackingCloseable> array =
-        CloseableArray.wrap(new TrackingCloseable[] {first, null, second, third});
+    TrackingCloseable[] backing = new TrackingCloseable[] {first, null, second, third};
+    CloseableArray<TrackingCloseable> array = CloseableArray.wrap(backing);
 
     AssertionError thrown = assertThrows(AssertionError.class, array::close);
+    // The caller's backing array is not cleared: they may track separately
+    // retained references through it.
+    assertArrayEquals(new TrackingCloseable[] {first, null, second, third}, backing);
     assertSame(primary, thrown);
     assertArrayEquals(new Throwable[] {secondary}, thrown.getSuppressed());
     assertEquals(1, first.closes);

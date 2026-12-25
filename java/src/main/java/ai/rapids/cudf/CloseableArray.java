@@ -79,8 +79,10 @@ public class CloseableArray<T extends AutoCloseable> implements AutoCloseable {
     }
     if (toClose != null) {
       for (int i = 0; i < toClose.length; i++) {
+        // Do not null the slot: the backing array may be the caller's, and they may
+        // still track separately retained references through it. Detaching `array`
+        // above is what makes a retry of close() a no-op.
         T obj = toClose[i];
-        toClose[i] = null;
         if (obj != null) {
           try {
             obj.close();

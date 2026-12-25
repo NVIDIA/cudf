@@ -12,6 +12,24 @@ final class CleanupHelpers {
   private CleanupHelpers() {}
 
   /**
+   * Attach {@code secondary} to {@code primary} as a suppressed exception, unless it is {@code
+   * primary} itself. Recording a suppressed exception allocates, so it can fail with {@link
+   * OutOfMemoryError} when the heap is exhausted; that reporting failure is swallowed here so it
+   * can neither mask {@code primary} nor stop the remaining cleanup attempts. The secondary
+   * failure is dropped in that case, which is preferable to leaking the resources that have not
+   * been closed yet.
+   */
+  static void addSuppressed(Throwable primary, Throwable secondary) {
+    if (secondary != primary) {
+      try {
+        primary.addSuppressed(secondary);
+      } catch (OutOfMemoryError reportingFailure) {
+        // See above: failure reporting must not prevent the remaining closes.
+      }
+    }
+  }
+
+  /**
    * Close {@code resource} on a cleanup path, attaching any close-time failure
    * as a suppressed exception on {@code primary} so the original cause is
    * preserved. A close that throws {@code primary} itself adds nothing, since an
@@ -27,9 +45,7 @@ final class CleanupHelpers {
     try {
       resource.close();
     } catch (Throwable closeFailure) {
-      if (closeFailure != primary) {
-        primary.addSuppressed(closeFailure);
-      }
+      addSuppressed(primary, closeFailure);
     }
   }
 

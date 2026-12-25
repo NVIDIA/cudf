@@ -212,8 +212,10 @@ public final class Table implements AutoCloseable {
           } catch (Throwable t) {
             if (error == null) {
               error = t;
-            } else if (t != error) {
-              error.addSuppressed(t);
+            } else {
+              // Guarded: recording the failure must not abort closing the
+              // remaining columns (addSuppressed can run out of heap).
+              CleanupHelpers.addSuppressed(error, t);
             }
           }
         }

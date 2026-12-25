@@ -73,10 +73,11 @@ public class CloseableArray<T extends AutoCloseable> implements AutoCloseable {
   public void close(Throwable pendingError) {
     T[] toClose = array;
     array = null;
-    Throwable error = pendingError;
-    if (error != null && !(error instanceof RuntimeException) && !(error instanceof Error)) {
-      error = new RuntimeException(error);
-    }
+    // A checked failure is wrapped in a RuntimeException, as before, but the
+    // wrapping allocation is guarded: if it runs out of heap, the raw failure
+    // is kept as the primary and wrapping is retried after every element has
+    // been closed, so failure reporting never skips a remaining close.
+    Throwable error = wrapChecked(pendingError);
     if (toClose != null) {
       for (int i = 0; i < toClose.length; i++) {
         // Do not null the slot: the backing array may be the caller's, and they may
@@ -88,10 +89,10 @@ public class CloseableArray<T extends AutoCloseable> implements AutoCloseable {
             obj.close();
           } catch (Throwable t) {
             if (error == null) {
-              error = (t instanceof RuntimeException || t instanceof Error) ? t
-                  : new RuntimeException(t);
-            } else if (t != error) {
-              error.addSuppressed(t);
+              error = wrapChecked(t);
+            } else {
+              // Guarded for the same reason: addSuppressed can run out of heap.
+              CleanupHelpers.addSuppressed(error, t);
             }
           }
         }
@@ -99,8 +100,32 @@ public class CloseableArray<T extends AutoCloseable> implements AutoCloseable {
     }
     if (error instanceof Error) {
       throw (Error) error;
-    } else if (error != null) {
+    } else if (error instanceof RuntimeException) {
       throw (RuntimeException) error;
+    } else if (error != null) {
+      // Wrapping failed earlier for lack of heap; every element is closed by
+      // now, so retry it and carry over any suppressed failures.
+      RuntimeException wrapped = new RuntimeException(error);
+      for (Throwable suppressed : error.getSuppressed()) {
+        CleanupHelpers.addSuppressed(wrapped, suppressed);
+      }
+      throw wrapped;
+    }
+  }
+
+  /**
+   * Return {@code failure} as-is if it is unchecked, wrapped in a {@code RuntimeException} if it
+   * is checked, or the raw checked failure if wrapping runs out of heap (the caller retries the
+   * wrapping once cleanup is done).
+   */
+  private static Throwable wrapChecked(Throwable failure) {
+    if (failure == null || failure instanceof RuntimeException || failure instanceof Error) {
+      return failure;
+    }
+    try {
+      return new RuntimeException(failure);
+    } catch (OutOfMemoryError reportingFailure) {
+      return failure;
     }
   }
 }

@@ -395,3 +395,15 @@ def test_select_with_mixed_fusable_non_fusable_exprs(df, engine):
         baz=pl.col("c").sum(),
     )
     assert_gpu_result_equal(q, engine=engine)
+
+
+def test_select_aggregations_before_over_keep_column_order(streaming_engine_factory):
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="raise"),
+    )
+    df = pl.LazyFrame({"x": [1, 2, 3, 4], "g": [1, 1, 2, 2]})
+    x = pl.col("x")
+    q = df.select(a=x.sum(), b=x.max(), q=x.sum().over("g"))
+    assert_gpu_result_equal(q, engine=engine)
+    # A following step must see the values under their own names.
+    assert_gpu_result_equal(q.with_columns(z=pl.col("a") - pl.col("b")), engine=engine)

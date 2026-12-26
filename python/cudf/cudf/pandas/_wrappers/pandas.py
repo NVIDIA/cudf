@@ -1687,6 +1687,9 @@ def _find_user_frame(level=0):
 
 _eval_func = _FunctionProxy(_Unusable(), pd.eval)
 
+# cudf.isna delegates host scalars to pandas, so keep these calls on the CPU.
+register_proxy_func(pd.isna)(_FunctionProxy(_Unusable(), pd.isna))
+
 register_proxy_func(pd.read_pickle)(
     _FunctionProxy(_Unusable(), pd.read_pickle)
 )

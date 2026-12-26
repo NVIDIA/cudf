@@ -20,6 +20,14 @@ Data manipulations
    pivot_table
    unstack
 
+Missing data
+------------
+
+.. autosummary::
+   :toctree: api/
+
+   isna
+
 Top-level conversions
 ---------------------
 .. autosummary::

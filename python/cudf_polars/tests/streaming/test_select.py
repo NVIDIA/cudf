@@ -414,5 +414,5 @@ def test_select_passthrough_before_over_multi_partition(streaming_engine_factory
         StreamingOptions(max_rows_per_partition=2, fallback_mode="raise"),
     )
     df = pl.LazyFrame({"x": [1, 2, 3, 4], "g": [1, 1, 2, 2]})
-    q = df.select(pl.col("x"), pl.col("x").sum().over("g"))
+    q = df.select(pl.col("x"), pl.col("x").sum().over("g").alias("x_sum"))
     assert_gpu_result_equal(q, engine=engine)

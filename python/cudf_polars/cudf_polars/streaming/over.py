@@ -345,7 +345,7 @@ def _fuse_over_nodes(
     result = [
         merged_by_first.get(id(sel), sel)
         for sel in selections
-        if id(sel) not in absorbed_ids
-        and (id(sel) in merged_by_first or id(sel) not in grouped_ids)
+        if id(sel) in merged_by_first
+        or (id(sel) not in absorbed_ids and id(sel) not in grouped_ids)
     ]
     return result, partition_info

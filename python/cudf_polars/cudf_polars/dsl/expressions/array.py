@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from enum import IntEnum, auto
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import polars as pl
 
@@ -161,27 +161,25 @@ class ArrayFunction(Expr):
                 # Rows whose values are all NaN (or NaN and null) have a null
                 # result above but hold values, so they become NaN.
                 n_values = results[1].columns()[0]
-                has_values = plc.binaryop.binary_operation(
-                    n_values,
-                    plc.Scalar.from_py(0, n_values.type(), stream=stream),
-                    plc.binaryop.BinaryOperator.GREATER,
-                    plc.DataType(plc.TypeId.BOOL8),
-                    stream=stream,
-                )
-                is_null = plc.unary.unary_operation(
-                    plc.unary.is_valid(result, stream=stream),
-                    plc.unary.UnaryOperator.NOT,
-                    stream=stream,
+                is_nan_row = plc.expressions.Operation(
+                    plc.expressions.ASTOperator.LOGICAL_AND,
+                    plc.expressions.Operation(
+                        plc.expressions.ASTOperator.IS_NULL,
+                        plc.expressions.ColumnReference(0),
+                    ),
+                    plc.expressions.Operation(
+                        plc.expressions.ASTOperator.GREATER,
+                        plc.expressions.ColumnReference(1),
+                        plc.expressions.Literal(
+                            plc.Scalar.from_py(0, n_values.type(), stream=stream)
+                        ),
+                    ),
                 )
                 result = plc.copying.copy_if_else(
                     plc.Scalar.from_py(float("nan"), result.type(), stream=stream),
                     result,
-                    plc.binaryop.binary_operation(
-                        is_null,
-                        has_values,
-                        plc.binaryop.BinaryOperator.LOGICAL_AND,
-                        plc.DataType(plc.TypeId.BOOL8),
-                        stream=stream,
+                    plc.transform.compute_column(
+                        plc.Table([result, n_values]), is_nan_row, stream=stream
                     ),
                     stream=stream,
                 )
@@ -191,10 +189,18 @@ class ArrayFunction(Expr):
                     plc.Scalar.from_py(0, result.type(), stream=stream),
                     stream=stream,
                 )
-            result = Column(result, dtype=self.dtype).astype(self.dtype, stream=stream)
+            # libcudf sums integers as int64; other results keep the input type.
+            inner = cast("pl.Array", column.dtype.polars_type).inner
+            if self.name is ArrayFunction.Name.Sum and inner.is_integer():
+                inner = pl.Int64()
+            reduced = Column(result, dtype=DataType(inner)).astype(
+                self.dtype, stream=stream
+            )
+            if column.null_count == 0:
+                return reduced
             return Column(
                 plc.copying.copy_if_else(
-                    result.obj,
+                    reduced.obj,
                     plc.Scalar.from_py(None, self.dtype.plc_type, stream=stream),
                     plc.unary.is_valid(column.obj, stream=stream),
                     stream=stream,

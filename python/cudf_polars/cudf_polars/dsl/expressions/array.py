@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from enum import IntEnum, auto
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import polars as pl
 
@@ -15,6 +15,7 @@ from cudf_polars.containers import Column, DataType
 from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Self
 
     from polars import _plr as polars
@@ -64,8 +65,16 @@ class ArrayFunction(Expr):
     _valid_ops: ClassVar[frozenset[Name]] = frozenset(
         {
             Name.Length,
+            Name.Max,
+            Name.Min,
+            Name.Sum,
         }
     )
+    _REDUCTIONS: ClassVar[dict[Name, Callable[[], plc.aggregation.Aggregation]]] = {
+        Name.Max: plc.aggregation.max,
+        Name.Min: plc.aggregation.min,
+        Name.Sum: plc.aggregation.sum,
+    }
 
     def __init__(
         self,
@@ -83,6 +92,13 @@ class ArrayFunction(Expr):
             raise NotImplementedError(
                 f"ArrayFunction.{self.name.name} is not supported"
             )
+        if self.name in self._REDUCTIONS:
+            inner = children[0].dtype.polars_type
+            assert isinstance(inner, pl.Array)
+            if not (inner.inner.is_numeric() and not inner.inner.is_decimal()):
+                raise NotImplementedError(
+                    f"ArrayFunction.{self.name.name} on {inner.inner}"
+                )
 
     def do_evaluate(
         self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME
@@ -95,6 +111,102 @@ class ArrayFunction(Expr):
                 plc.lists.count_elements(column.obj, stream=df.stream),
                 dtype=DataType(pl.Int32()),
             ).astype(self.dtype, stream=df.stream)
+        if self.name in self._REDUCTIONS:
+            (column,) = (child.evaluate(df, context=context) for child in self.children)
+            stream = df.stream
+            agg = self._REDUCTIONS[self.name]()
+            # Explode each row together with its row number and aggregate by
+            # that number: one output row per input row, in order. Nulls
+            # inside a row are skipped, so an empty sum is 0 while an empty
+            # min or max is null; a null row gives a null result.
+            int32 = plc.DataType(plc.TypeId.INT32)
+            row_ids = plc.filling.sequence(
+                column.size,
+                plc.Scalar.from_py(0, int32, stream=stream),
+                plc.Scalar.from_py(1, int32, stream=stream),
+                stream=stream,
+            )
+            row_id_col, values = plc.lists.explode_outer(
+                plc.Table([row_ids, column.obj]), 1, stream=stream
+            ).columns()
+            # Polars ignores NaN in min and max unless a row holds nothing
+            # else, in which case the result is NaN. Sum propagates NaN.
+            skip_nan = self.name is not ArrayFunction.Name.Sum and (
+                plc.traits.is_floating_point(values.type())
+            )
+            requests = [
+                plc.groupby.GroupByRequest(
+                    plc.transform.column_nans_to_nulls(values, stream=stream)
+                    if skip_nan
+                    else values,
+                    [agg],
+                )
+            ]
+            if skip_nan:
+                requests.append(
+                    plc.groupby.GroupByRequest(
+                        values,
+                        [plc.aggregation.count(plc.types.NullPolicy.EXCLUDE)],
+                    )
+                )
+            grouper = plc.groupby.GroupBy(
+                plc.Table([row_id_col]),
+                keys_are_sorted=plc.types.Sorted.YES,
+                column_order=[plc.types.Order.ASCENDING],
+                null_precedence=[plc.types.NullOrder.BEFORE],
+            )
+            _, results = grouper.aggregate(requests, stream=stream)
+            result = results[0].columns()[0]
+            if skip_nan:
+                # Rows whose values are all NaN (or NaN and null) have a null
+                # result above but hold values, so they become NaN.
+                n_values = results[1].columns()[0]
+                is_nan_row = plc.expressions.Operation(
+                    plc.expressions.ASTOperator.LOGICAL_AND,
+                    plc.expressions.Operation(
+                        plc.expressions.ASTOperator.IS_NULL,
+                        plc.expressions.ColumnReference(0),
+                    ),
+                    plc.expressions.Operation(
+                        plc.expressions.ASTOperator.GREATER,
+                        plc.expressions.ColumnReference(1),
+                        plc.expressions.Literal(
+                            plc.Scalar.from_py(0, n_values.type(), stream=stream)
+                        ),
+                    ),
+                )
+                result = plc.copying.copy_if_else(
+                    plc.Scalar.from_py(float("nan"), result.type(), stream=stream),
+                    result,
+                    plc.transform.compute_column(
+                        plc.Table([result, n_values]), is_nan_row, stream=stream
+                    ),
+                    stream=stream,
+                )
+            if self.name is ArrayFunction.Name.Sum:
+                result = plc.replace.replace_nulls(
+                    result,
+                    plc.Scalar.from_py(0, result.type(), stream=stream),
+                    stream=stream,
+                )
+            # libcudf sums integers as int64; other results keep the input type.
+            inner = cast("pl.Array", column.dtype.polars_type).inner
+            if self.name is ArrayFunction.Name.Sum and inner.is_integer():
+                inner = pl.Int64()
+            reduced = Column(result, dtype=DataType(inner)).astype(
+                self.dtype, stream=stream
+            )
+            if column.null_count == 0:
+                return reduced
+            return Column(
+                plc.copying.copy_if_else(
+                    reduced.obj,
+                    plc.Scalar.from_py(None, self.dtype.plc_type, stream=stream),
+                    plc.unary.is_valid(column.obj, stream=stream),
+                    stream=stream,
+                ),
+                dtype=self.dtype,
+            )
         raise NotImplementedError(
             f"ArrayFunction.{self.name.name} is not supported"
         )  # pragma: no cover

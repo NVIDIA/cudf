@@ -65,7 +65,6 @@ __device__ void segmented_reduce_kernel(segmented_reduce_phase phase,
     State local{};
 
     auto error = cuda::std::apply([&](auto&... fields) { return init(&fields...); }, local);
-
     auto status = evaluation_status::make(error, evaluation_status::no_row);
 
     for (auto pos = begin + lane; pos < end; pos += lanes) {
@@ -159,7 +158,6 @@ __device__ void segmented_reduce_kernel(segmented_reduce_phase phase,
           State state{};
 
           auto error = cuda::std::apply([&](auto&... fields) { return init(&fields...); }, state);
-
           thread_status = cuda::std::min(thread_status,
                                          evaluation_status::make(error, evaluation_status::no_row));
 

@@ -147,7 +147,7 @@ std::string reflect_columns(std::span<Spec const> specs,
       }
     }
 
-    // User data pointers and generated indices are always non-nullable, even for null-aware
+    // User data pointers and generated row indices are always non-nullable, even for null-aware
     // UDFs.
     auto parameter = is_null_aware == null_aware::YES && !is_user_data && !is_index
                        ? std::format("cuda::std::optional<{}>", non_optional_value)

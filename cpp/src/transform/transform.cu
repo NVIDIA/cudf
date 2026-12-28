@@ -387,15 +387,14 @@ void perform_checks(null_aware is_null_aware,
     return is_fixed_width(c.type()) || c.type().id() == type_id::STRING || is_dictionary(c.type());
   };
   static constexpr auto is_supported_input_type = [&](auto const& input) {
-    if (std::holds_alternative<column_view>(input) ||
-        std::holds_alternative<scalar_column_view>(input) ||
-        std::holds_alternative<user_data>(input) || std::holds_alternative<row_index>(input)) {
-      auto col = jit::as_column_view(input);
-      return is_input_value_supported(col) ||
-             (is_dictionary(col.type()) &&
-              is_input_value_supported(col.child(dictionary_keys_column_index)));
+    if (std::holds_alternative<left_row_index>(input) ||
+        std::holds_alternative<right_row_index>(input)) {
+      return false;
     }
-    return false;
+    auto col = jit::as_column_view(input);
+    return is_input_value_supported(col) ||
+           (is_dictionary(col.type()) &&
+            is_input_value_supported(col.child(dictionary_keys_column_index)));
   };
   CUDF_EXPECTS(
     std::none_of(

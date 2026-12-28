@@ -656,9 +656,9 @@ class streaming_groupby {
  * `is_streaming_groupby_supported()` to query a specific (value type, aggregation kind)
  * combination.
  *
- * Destroying the object releases the aggregate state without waiting for any stream. Destroy it
- * only after the work enqueued by `aggregate()` and `finalize()` has completed, for example
- * after synchronizing every stream passed to those calls.
+ * Destroying the object, or move-assigning to it, releases its aggregate state without waiting
+ * for any stream. Do either only after the work enqueued by `aggregate()` and `finalize()` on
+ * that state has completed, for example after synchronizing every stream passed to those calls.
  */
 class direct_groupby {
  public:

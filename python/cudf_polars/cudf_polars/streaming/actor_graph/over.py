@@ -125,7 +125,7 @@ class _ScalarOverPlan:
 def _build_scalar_over_plan(ir: Over) -> _ScalarOverPlan:
     """Pre-compute the IR rewrites needed by the scalar Over path."""
     gw_nodes = tuple(ne.value for ne in ir.exprs if isinstance(ne.value, GroupedWindow))
-    # Lowering rejects non-Col partition-by keys, so every by-child here is a Col.
+    # Lowering materializes partition-by expressions as columns before Over.
     by_children = gw_nodes[0].children[: gw_nodes[0].by_count]
     key_names = tuple(cast("Col", c).name for c in by_children)
     piecewise_ir, reduction_ir, agg_select_ir = _build_over_groupby_irs(

@@ -26,15 +26,42 @@ build:
     content: |
       # maturin takes the package version from Cargo.toml, which must be SemVer.
       ./ci/utils/set_cargo_version.sh "${RAPIDS_PACKAGE_VERSION}" python/cudf_polars/quent/bridge/Cargo.toml
+      # Avoid passing an empty wrapper to cargo when sccache is not configured locally.
+      [[ -n "${RUSTC_WRAPPER:-}" ]] || unset RUSTC_WRAPPER
       # Link with the conda compiler instead of the system `cc` so the build uses the conda sysroot.
       export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="${CC}"
       export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="${CC}"
       ./build.sh cudf_polars_quent --release -v
+    secrets:
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - AWS_SESSION_TOKEN
+      - SCCACHE_DIST_AUTH_TOKEN
+      # script.env values are included in the build hash. Use runtime passthrough
+      # so the random socket path does not invalidate the staging cache.
+      - SCCACHE_SERVER_UDS
     env:
       CARGO_INCREMENTAL: "0"
       # build.sh requires a CUDA version even though this package does not use CUDA.
       RAPIDS_CUDA_VERSION: ${{ env.get("RAPIDS_CUDA_VERSION") }}
       RAPIDS_PACKAGE_VERSION: ${{ version }}
+      RUSTC_WRAPPER: ${{ env.get("RUSTC_WRAPPER", default="") }}
+      SCCACHE_BUCKET: ${{ env.get("SCCACHE_BUCKET", default="") }}
+      SCCACHE_CONF: ${{ env.get("SCCACHE_CONF", default="") }}
+      SCCACHE_DIST_AUTH_TYPE: ${{ env.get("SCCACHE_DIST_AUTH_TYPE", default="token") }}
+      SCCACHE_DIST_FALLBACK_TO_LOCAL_COMPILE: ${{ env.get("SCCACHE_DIST_FALLBACK_TO_LOCAL_COMPILE", default="false") }}
+      SCCACHE_DIST_MAX_RETRIES: ${{ env.get("SCCACHE_DIST_MAX_RETRIES", default="inf") }}
+      SCCACHE_DIST_REQUEST_TIMEOUT: ${{ env.get("SCCACHE_DIST_REQUEST_TIMEOUT", default="7140") }}
+      SCCACHE_DIST_SCHEDULER_URL: ${{ env.get("SCCACHE_DIST_SCHEDULER_URL", default="") }}
+      SCCACHE_ERROR_LOG: ${{ env.get("SCCACHE_ERROR_LOG", default="/tmp/sccache.log") }}
+      SCCACHE_IDLE_TIMEOUT: ${{ env.get("SCCACHE_IDLE_TIMEOUT", default="0") }}
+      SCCACHE_NO_CACHE: ${{ env.get("SCCACHE_NO_CACHE", default="") }}
+      SCCACHE_RECACHE: ${{ env.get("SCCACHE_RECACHE", default="") }}
+      SCCACHE_REGION: ${{ env.get("SCCACHE_REGION", default="") }}
+      SCCACHE_S3_KEY_PREFIX: cudf-polars-quent-${{ env.get("RAPIDS_CONDA_ARCH") }}
+      SCCACHE_S3_NO_CREDENTIALS: ${{ env.get("SCCACHE_S3_NO_CREDENTIALS", default="false") }}
+      SCCACHE_S3_USE_SSL: ${{ env.get("SCCACHE_S3_USE_SSL", default="true") }}
+      SCCACHE_SERVER_LOG: ${{ env.get("SCCACHE_SERVER_LOG", default="sccache=debug") }}
 
 requirements:
   build:

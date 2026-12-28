@@ -295,7 +295,7 @@ def test_groupby_repeated_boundaries_avoid_raw_strictification(
         "_strictify_chunkwise_groupby",
         side_effect=AssertionError("repeated boundaries must not strictify raw input"),
     ):
-        assert_frame_equal(q.collect(engine=engine), q.collect())
+        assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.engine_params(["ray"])

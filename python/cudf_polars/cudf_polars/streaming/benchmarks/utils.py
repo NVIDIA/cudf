@@ -228,6 +228,7 @@ class QuentBrowserRole:
     format_version: int
     context_count: int
     event_count: int
+    quent_revision: str
     model_name: Literal["cudf-polars"] = dataclasses.field(
         default="cudf-polars", init=False
     )

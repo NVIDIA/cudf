@@ -59,6 +59,7 @@ NARWHALS_POLARS_GPU=1 \
     -p narwhals_cudf_polars_test_plugin \
     --numprocesses=8 \
     --dist=worksteal \
+    --capture=sys \
     --durations=50 \
     --durations-min=1 \
     --constructors=polars[lazy]

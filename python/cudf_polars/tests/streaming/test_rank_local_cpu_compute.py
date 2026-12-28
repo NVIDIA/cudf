@@ -1132,7 +1132,7 @@ def test_device_oom(cpu_calls, mode):
                 q.collect(engine=engine)
             assert not cpu_calls
         else:
-            assert_frame_equal(q.collect(engine=engine), q.collect())
+            assert_gpu_result_equal(q, engine=engine)
             # Fails if the limit no longer makes the sort run out of device
             # memory on the GPU.
             assert cpu_calls["Sort"] > 0

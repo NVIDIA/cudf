@@ -226,7 +226,7 @@ void find_utility(strings_column_view const& input,
 {
   auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
   auto d_results = output.mutable_view().data<size_type>();
-  if ((input.chars_size(stream) / (input.size() - input.null_count())) > AVG_CHAR_BYTES_THRESHOLD) {
+  if (get_strings_column_sizes(input, stream).avg_bytes > AVG_CHAR_BYTES_THRESHOLD) {
     // warp-per-string runs faster for longer strings (but not shorter ones)
     constexpr auto block_size             = 256;
     constexpr thread_index_type warp_size = cudf::detail::warp_size;

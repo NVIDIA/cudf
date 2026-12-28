@@ -15,6 +15,7 @@
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/strings_column_factories.cuh>
 #include <cudf/strings/detail/utilities.cuh>
+#include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -154,9 +155,7 @@ std::unique_ptr<column> join_strings(strings_column_view const& input,
 
   auto chars = [&] {
     // build the strings column and commandeer the chars column
-    if ((input.size() == input.null_count()) ||
-        ((input.chars_size(stream) / (input.size() - input.null_count())) <=
-         AVG_CHAR_BYTES_THRESHOLD)) {
+    if (get_strings_column_sizes(input, stream).avg_bytes <= AVG_CHAR_BYTES_THRESHOLD) {
       return std::get<1>(make_strings_children(
         join_fn{*d_strings, d_separator, d_narep, separator_cutoff}, input.size(), stream, mr));
     }

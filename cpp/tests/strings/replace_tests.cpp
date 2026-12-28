@@ -6,12 +6,17 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/default_stream.hpp>
 #include <cudf_test/iterator_utilities.hpp>
 
 #include <cudf/column/column.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/strings/combine.hpp>
 #include <cudf/strings/replace.hpp>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/utilities/memory_resource.hpp>
+
+#include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <cuda/iterator>
 
@@ -110,7 +115,7 @@ TEST_F(StringsReplaceTest, ReplaceReplLimitInputSliced)
                                       nullptr};
   cudf::test::strings_column_wrapper expected(
     h_expected.begin(), h_expected.end(), cudf::test::iterators::nulls_from_nullptrs(h_expected));
-  std::vector<cudf::size_type> slice_indices{0, 2, 2, 3, 3, 7};
+  std::vector<cudf::size_type> slice_indices{0, 2, 2, 3, 3, 7, 5, 7};
   auto sliced_strings  = cudf::slice(input, slice_indices);
   auto sliced_expected = cudf::slice(expected, slice_indices);
 
@@ -742,4 +747,58 @@ TEST_F(StringsReplaceTest, EmptyStringsColumn)
   auto const target_view = cudf::strings_column_view(target);
   results                = cudf::strings::replace_multiple(strings_view, target_view, target_view);
   cudf::test::expect_column_empty(results->view());
+}
+
+TEST_F(StringsReplaceTest, ReplaceSlicedWidthHeuristic)
+{
+  constexpr cudf::size_type slice_rows = 32;
+  auto const wide_row                  = std::string(slice_rows * 400, 'x');
+  auto const stream                    = cudf::test::get_default_stream();
+  auto const output_mr                 = cudf::get_current_device_resource_ref();
+  auto const target_s                  = cudf::string_scalar{"é", true, stream};
+  auto const repl_s                    = cudf::string_scalar{"e", true, stream};
+  auto const targets                   = cudf::test::strings_column_wrapper({"é", "b"});
+  auto const repls                     = cudf::test::strings_column_wrapper({"e", "B"});
+  auto const tv                        = cudf::strings_column_view(targets);
+  auto const rv                        = cudf::strings_column_view(repls);
+
+  auto check_slice = [&](cudf::strings_column_view const& sliced) {
+    auto const materialized = cudf::column(sliced.parent(), stream);
+    auto const mat_sv       = cudf::strings_column_view(materialized.view());
+
+    {
+      auto sliced_temp_mr = rmm::mr::statistics_resource_adaptor(output_mr);
+      auto mat_temp_mr    = rmm::mr::statistics_resource_adaptor(output_mr);
+      auto const s_res    = cudf::strings::replace(
+        sliced, target_s, repl_s, -1, stream, cudf::memory_resources{output_mr, sliced_temp_mr});
+      auto const m_res = cudf::strings::replace(
+        mat_sv, target_s, repl_s, -1, stream, cudf::memory_resources{output_mr, mat_temp_mr});
+      stream.sync();
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(s_res->view(), m_res->view());
+      EXPECT_EQ(sliced_temp_mr.get_bytes_counter().total, mat_temp_mr.get_bytes_counter().total);
+    }
+    {
+      auto sliced_temp_mr = rmm::mr::statistics_resource_adaptor(output_mr);
+      auto mat_temp_mr    = rmm::mr::statistics_resource_adaptor(output_mr);
+      auto const s_res    = cudf::strings::replace_multiple(
+        sliced, tv, rv, stream, cudf::memory_resources{output_mr, sliced_temp_mr});
+      auto const m_res = cudf::strings::replace_multiple(
+        mat_sv, tv, rv, stream, cudf::memory_resources{output_mr, mat_temp_mr});
+      stream.sync();
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(s_res->view(), m_res->view());
+      EXPECT_EQ(sliced_temp_mr.get_bytes_counter().total, mat_temp_mr.get_bytes_counter().total);
+    }
+  };
+
+  std::vector<std::string> front_rows(slice_rows, "a-é-b-c");
+  front_rows.push_back(wide_row);
+  auto const front_col = cudf::test::strings_column_wrapper(
+    front_rows.begin(), front_rows.end(), cudf::test::iterators::null_at(3));
+  check_slice(cudf::strings_column_view(cudf::slice(front_col, {0, slice_rows}).front()));
+
+  std::vector<std::string> tail_rows{wide_row};
+  tail_rows.insert(tail_rows.end(), slice_rows, "a-é-b-c");
+  auto const tail_col = cudf::test::strings_column_wrapper(
+    tail_rows.begin(), tail_rows.end(), cudf::test::iterators::null_at(4));
+  check_slice(cudf::strings_column_view(cudf::slice(tail_col, {1, 1 + slice_rows}).front()));
 }

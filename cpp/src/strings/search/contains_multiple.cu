@@ -262,11 +262,7 @@ std::unique_ptr<table> contains_multiple(strings_column_view const& input,
   auto d_indices     = indices.data();
   auto d_offsets     = offsets.data();
 
-  bool const row_parallel = ((input.null_count() == input.size()) ||
-                             ((input.chars_size(stream) / (input.size() - input.null_count())) <=
-                              AVG_CHAR_BYTES_THRESHOLD));
-
-  if (row_parallel) {
+  if (get_strings_column_sizes(input, stream).avg_bytes <= AVG_CHAR_BYTES_THRESHOLD) {
     // Smaller strings perform better with a row per string
     cudf::detail::grid_1d grid{static_cast<cudf::thread_index_type>(input.size()), block_size};
     multi_contains_kernel<1>

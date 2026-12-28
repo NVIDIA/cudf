@@ -519,9 +519,8 @@ std::unique_ptr<column> replace_multiple(strings_column_view const& input,
   if (repls.size() > 1)
     CUDF_EXPECTS(repls.size() == targets.size(), "Sizes for targets and repls must match");
 
-  return (input.size() == input.null_count() ||
-          ((input.chars_size(stream) / (input.size() - input.null_count())) <
-           detail::AVG_CHAR_BYTES_THRESHOLD))
+  return detail::get_strings_column_sizes(input, stream).avg_bytes <
+             detail::AVG_CHAR_BYTES_THRESHOLD
            ? detail::replace_string_parallel(input, targets, repls, stream, mr)
            : detail::replace_character_parallel(input, targets, repls, stream, mr);
 }

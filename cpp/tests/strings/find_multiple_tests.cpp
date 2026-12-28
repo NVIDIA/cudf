@@ -6,6 +6,8 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/default_stream.hpp>
+#include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/column/column.hpp>
@@ -13,6 +15,9 @@
 #include <cudf/copying.hpp>
 #include <cudf/strings/find_multiple.hpp>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/utilities/memory_resource.hpp>
+
+#include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <cuda/iterator>
 
@@ -261,4 +266,46 @@ TEST_F(StringsFindMultipleTest, MultiContainsLongStrings)
   auto expected =
     cudf::table_view({expected_0, expected_1, expected_2, expected_3, expected_4, expected_5});
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(results->view(), expected);
+}
+
+TEST_F(StringsFindMultipleTest, ContainsMultipleSlicedWidthHeuristic)
+{
+  constexpr cudf::size_type slice_rows = 32;
+  auto const wide_row                  = std::string(slice_rows * 200, 'x');
+  auto const stream                    = cudf::test::get_default_stream();
+  auto const output_mr                 = cudf::get_current_device_resource_ref();
+
+  // >32 targets triggers working_memory allocation only on the wide warp-parallel path.
+  std::vector<std::string> target_rows;
+  for (int i = 0; i < 33; ++i) {
+    target_rows.push_back("t" + std::to_string(i));
+  }
+  auto const targets = cudf::test::strings_column_wrapper(target_rows.begin(), target_rows.end());
+  auto const tv      = cudf::strings_column_view(targets);
+
+  auto check_slice = [&](cudf::strings_column_view const& sliced) {
+    auto const materialized = cudf::column(sliced.parent(), stream);
+    auto const mat_sv       = cudf::strings_column_view(materialized.view());
+    auto sliced_temp_mr     = rmm::mr::statistics_resource_adaptor(output_mr);
+    auto mat_temp_mr        = rmm::mr::statistics_resource_adaptor(output_mr);
+    auto const s_res        = cudf::strings::contains_multiple(
+      sliced, tv, stream, cudf::memory_resources{output_mr, sliced_temp_mr});
+    auto const m_res = cudf::strings::contains_multiple(
+      mat_sv, tv, stream, cudf::memory_resources{output_mr, mat_temp_mr});
+    stream.sync();
+    CUDF_TEST_EXPECT_TABLES_EQUAL(s_res->view(), m_res->view());
+    EXPECT_EQ(sliced_temp_mr.get_bytes_counter().total, mat_temp_mr.get_bytes_counter().total);
+  };
+
+  std::vector<std::string> front_rows(slice_rows, "a t0 t32 z");
+  front_rows.push_back(wide_row);
+  auto const front_col = cudf::test::strings_column_wrapper(
+    front_rows.begin(), front_rows.end(), cudf::test::iterators::null_at(3));
+  check_slice(cudf::strings_column_view(cudf::slice(front_col, {0, slice_rows}).front()));
+
+  std::vector<std::string> tail_rows{wide_row};
+  tail_rows.insert(tail_rows.end(), slice_rows, "a t0 t32 z");
+  auto const tail_col = cudf::test::strings_column_wrapper(
+    tail_rows.begin(), tail_rows.end(), cudf::test::iterators::null_at(4));
+  check_slice(cudf::strings_column_view(cudf::slice(tail_col, {1, 1 + slice_rows}).front()));
 }

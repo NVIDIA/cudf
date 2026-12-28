@@ -15,6 +15,7 @@
 #include <cudf/scalar/scalar_device_view.cuh>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/strings_column_factories.cuh>
+#include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/slice.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/strings/strings_column_view.hpp>
@@ -247,7 +248,7 @@ std::unique_ptr<column> compute_substrings_from_fn(strings_column_view const& in
 
   auto const d_column = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
-  if ((input.chars_size(stream) / (input.size() - input.null_count())) < AVG_CHAR_BYTES_THRESHOLD) {
+  if (get_strings_column_sizes(input, stream).avg_bytes < AVG_CHAR_BYTES_THRESHOLD) {
     thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<size_type>{0},
                       cuda::counting_iterator<size_type>{input.size()},

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -78,3 +79,11 @@ def test_series_nlargest_nsmallest_keep_last_with_nulls(attr):
     assert_eq(
         getattr(sr, attr)(4, keep="last"), getattr(psr, attr)(4, keep="last")
     )
+
+
+@pytest.mark.parametrize("keep", ["first", "last"])
+def test_series_nlargest_with_nan(keep):
+    data = [0.4, np.nan, 2.5, -1.0]
+    psr = pd.Series(data)
+    sr = cudf.Series(data, nan_as_null=False)
+    assert_eq(sr.nlargest(4, keep=keep), psr.nlargest(4, keep=keep))

@@ -99,8 +99,7 @@ struct interleave_columns_impl<T> {
                     [child_type](auto const& col) { return child_type == col.type(); }),
         "Children of the input structs columns at the same child index must have the same type");
 
-      auto const children_nullable = std::any_of(
-        children.cbegin(), children.cend(), [](auto const& col) { return col.nullable(); });
+      auto const children_nullable = std::ranges::any_of(children, &column_view::nullable);
       output_struct_members.emplace_back(
         type_dispatcher<dispatch_storage_type>(child_type,
                                                interleave_columns_functor{},
@@ -252,8 +251,7 @@ std::unique_ptr<column> interleave_columns(table_view const& input,
                            [dtype](auto const& col) { return dtype == col.type(); }),
                "Input columns must have the same type");
 
-  auto const output_needs_mask = std::any_of(
-    std::cbegin(input), std::cend(input), [](auto const& col) { return col.nullable(); });
+  auto const output_needs_mask = std::ranges::any_of(input, &column_view::nullable);
 
   return type_dispatcher<dispatch_storage_type>(
     dtype, detail::interleave_columns_functor{}, input, output_needs_mask, stream, mr);

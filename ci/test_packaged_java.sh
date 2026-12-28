@@ -11,9 +11,9 @@
 # rapids-download-from-github (pr.yaml for PRs, build.yaml otherwise).
 #
 # Inputs (environment variables):
-#   JAVA_JAR                       Optional. Absolute path to the classifier JAR.
-#                                  If unset, the JAR is downloaded from the
-#                                  matching java-build artifact.
+#   JAVA_JAR                       Optional. Path to the classifier JAR with its
+#                                  <jar-name>.test-resources directory alongside.
+#                                  If unset, both come from the matching java-build artifact.
 #   LIBCUDF_LARGE_STRINGS_ENABLED  Optional; defaults to 0.
 
 set -euo pipefail
@@ -70,7 +70,7 @@ rm -rf "${REPO_ROOT}/java/target"
 
 pushd "${REPO_ROOT}/java" >/dev/null
 set +e
-timeout 30m mvn -B test -Ppackaged-jar-tests \
+timeout 15m mvn -B test -Ppackaged-jar-tests \
   "-Dcudf.jar.path=${PRODUCT_JAR}" \
   "-DCUDF_JNI_ENABLE_PROFILING=OFF"
 EXITCODE=$?

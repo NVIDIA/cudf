@@ -22,13 +22,13 @@ from cudf_streaming.table_chunk import (
     make_table_chunks_available_or_wait,
 )
 from rapidsmpf.memory.memory_reservation import opaque_memory_usage
-from rapidsmpf.streaming.coll.sparse_alltoall import SparseAlltoall
 from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.ir import IR, CallbackSink, DataFrameScan, PythonScan, Sink
 from cudf_polars.quent._reservation_sites import ReservationSite
+from cudf_polars.streaming.actor_graph.collectives.slice_exchange import SparseExchange
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
@@ -942,12 +942,12 @@ async def callback_sink_actor(
 
         # Ordered callbacks and the default mode process all chunks on rank 0.
         async with (
-            SparseAlltoall(
+            SparseExchange(
                 context,
                 comm,
                 collective_id,
-                srcs=range(1, comm.nranks) if comm.rank == 0 else (),
-                dsts=(0,) if comm.rank != 0 else (),
+                sources=range(1, comm.nranks) if comm.rank == 0 else (),
+                destinations=(0,) if comm.rank != 0 else (),
                 reservation_context=exchange_context,
             )
             if comm.nranks > 1 and not parallel
@@ -963,24 +963,19 @@ async def callback_sink_actor(
                 if consumer is not None:
                     await consumer.consume(chunk)
                 else:
-                    chunk, extra = await make_table_chunks_available_or_wait(
-                        context,
-                        chunk,
-                        reserve_extra=chunk.into_packed_data_cost(),
-                        net_memory_delta=0,
-                        reservation_context=exchange_context,
-                    )
                     assert exchange is not None
-                    exchange.insert(0, chunk.into_packed_data(extra))
+                    await exchange.insert_chunk(0, chunk)
 
             if exchange is not None:
-                await exchange.insert_finished()
+                await exchange.finish()
                 if consumer is not None:
                     for src in range(1, comm.nranks):
-                        for packed in exchange.extract(src):
-                            if not consumer.stopped:
-                                chunk = TableChunk.from_packed_data(
-                                    packed, context.br()
+                        with exchange.extract(src) as chunks:
+                            for message in chunks:
+                                if consumer.stopped:
+                                    break
+                                chunk = TableChunk.from_message(
+                                    message, br=context.br()
                                 )
                                 await consumer.consume(chunk)
 

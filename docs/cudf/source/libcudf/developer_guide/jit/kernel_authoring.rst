@@ -40,9 +40,9 @@ Place the kernel in ``cpp/src/sample_ternary_op_kernel/jit/ternary_op_kernel.cu`
    :language: cpp
    :start-at: #include <cudf/column/column_device_view_base.cuh>
 
-:ref:`cudf_kernel_entry <jit-authoring-kernel>` is the entry-point name required by `cudf::get_lto_linked_kernel <https://github.com/NVIDIA/cudf/blob/06447e1ee9c67d71c354248e67588c1d2f54449a/cpp/src/jit/cache.hpp#L150>`__. C linkage keeps the exported name independent of the kernel's C++ namespace and template parameters. Its pointer arguments let the host launch it without knowing the element types at compile time.
+:ref:`__cudf_kernel <jit-authoring-kernel>` is the entry-point name required by ``cudf::get_lto_linked_kernel``. C linkage keeps the exported name independent of the kernel's C++ namespace and template parameters. Its pointer arguments let the host launch it without knowing the element types at compile time.
 
-``#pragma nv_hdrstop`` marks the end of the source prefix used to create a **precompiled header (PCH)**. With PCH enabled, NVRTC can reuse the compiler state produced by processing that prefix. The generated ``kernel_instance.cuh`` follows the pragma so each compilation processes its own ``CUDF_KERNEL_INSTANCE``, ``CUDF_TRANSFORM_UDF_TYPE``, and ``CUDF_TRANSFORM_UDF_INDEXED`` definitions.
+``#pragma nv_hdrstop`` marks the end of the source prefix used to create a **precompiled header (PCH)**. With PCH enabled, NVRTC can reuse the compiler state produced by processing that prefix. The generated ``kernel_instance.cuh`` follows the pragma so each compilation processes its own ``CUDF_KERNEL_INSTANCE`` and ``CUDF_TRANSFORM_UDF_TYPE`` definitions.
 
 The user writes a UDF in a separate translation unit. For this example, it can evaluate asymmetric squared loss, weighting rows where ``actual < target`` by ``penalty``:
 
@@ -57,7 +57,7 @@ The user writes a UDF in a separate translation unit. For this example, it can e
    :language: cpp
    :start-at: #include <cudf/errc.hpp>
 
-The kernel declares its fixed dispatch symbol, ``cudf_transform_udf``, while this UDF exports the user-chosen name ``asymmetric_squared_loss``.
+The kernel declares its fixed dispatch symbol, ``__cudf_transform``, while this UDF exports the user-chosen name ``asymmetric_squared_loss``.
 A forwarding adapter from `cudf::get_udf_adapter <https://github.com/NVIDIA/cudf/blob/06447e1ee9c67d71c354248e67588c1d2f54449a/cpp/src/jit/cache.hpp#L136>`__ connects the two names at link time. The UDF assigns its output and returns ``cudf::errc::SUCCESS``; another implementation can return an evaluation error.
 
 2. Embed the Kernel Source and Prepare UDF Fragments
@@ -102,7 +102,7 @@ First, provide a reflection function mapping runtime types to the kernel's templ
    :start-at: std::string reflect_ternary_op_kernel(
    :end-before: cudf::kernel get_kernel(
 
-For the UDF signature, use `cudf::jit::reflect_udf_signature <https://github.com/NVIDIA/cudf/blob/06447e1ee9c67d71c354248e67588c1d2f54449a/cpp/src/jit/reflect.cpp#L357>`__. Pass input/output specifications and the requested index count. This example uses logical types (``use_physical_types = false``) to match its typed column accessors. The caller must supply supported arithmetic types and a UDF with the matching signature.
+Use ``cudf::jit::kernel_reflection::make`` in ``cpp/src/jit/reflect.hpp`` to derive logical and physical specifications, accessor types, UDF parameters, and signatures in one call. Pass the input/output specifications, null awareness, and requested index count. This example uses the logical reflection to match its typed column accessors. The caller must supply supported arithmetic types and a UDF with the matching signature.
 
 .. _jit-authoring-get-kernel:
 
@@ -120,9 +120,8 @@ Append the kernel getter to the same file:
    // Generated cudf/detail/kernel_instance.cuh
    #define CUDF_KERNEL_INSTANCE       cudf::detail::ternary_op_kernel<double, double, double, double>
    #define CUDF_TRANSFORM_UDF_TYPE    cudf::errc(double*, double, double, double)
-   #define CUDF_TRANSFORM_UDF_INDEXED 0
 
-:ref:`get_kernel <jit-authoring-get-kernel>` then links the kernel fragment, a forwarding adapter when needed, and all fragments supplied through ``udf.fragments``.
+:ref:`get_kernel <jit-authoring-get-kernel>` then links the kernel fragment, a forwarding adapter when needed, and all fragments supplied through ``udf.fragments``. Index pseudo-inputs supply non-nullable row indices in the requested input positions. The adapter only forwards the reflected arguments to the user symbol.
 
 
 .. _jit-authoring-launch:

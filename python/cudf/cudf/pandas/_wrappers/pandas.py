@@ -49,9 +49,11 @@ from ..fast_slow_proxy import (
     _FastSlowAttribute,
     _FunctionProxy,
     _maybe_wrap_result,
+    _MethodProxy,
     _setattr_fsproxy_no_mirror,
     _State,
     _Unusable,
+    as_proxy_object,
     is_proxy_object,
     make_final_proxy_type as _make_final_proxy_type,
     make_intermediate_proxy_type as _make_intermediate_proxy_type,
@@ -302,6 +304,13 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
+def _groupby_fast_rejection(*args, **kwargs):
+    # cuDF rejects literal observed=False before inspecting the data.
+    if kwargs.get("observed") is False:
+        return "observed parameter is not yet implemented"
+    return None
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
@@ -309,6 +318,9 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
+        "groupby": _FastSlowAttribute(
+            "groupby", fast_rejection=_groupby_fast_rejection
+        ),
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
         "__arrow_c_stream__": _FastSlowAttribute("__arrow_c_stream__"),
@@ -403,6 +415,9 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
+        "groupby": _FastSlowAttribute(
+            "groupby", fast_rejection=_groupby_fast_rejection
+        ),
         "__array__": array_method,
         "__array_function__": array_function_method,
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
@@ -483,6 +498,36 @@ def Index__setattr__(self, name, value):
     )
 
 
+class _IndexRename(_MethodProxy):
+    def __call__(self, index, name, *, inplace=False):
+        return self._rename(index, name, inplace)
+
+    def _rename(self, index, name, inplace, *, level=None):
+        inplace = bool(inplace)
+        kwargs = {} if level is None else {"level": level}
+        # A slow Index can be shared with a Categorical or another pandas owner.
+        # Mutating a GPU copy would leave that original owner's name unchanged.
+        if is_proxy_object(index):
+            wrapped = index._fsproxy_wrapped
+            if isinstance(wrapped, pd.Index):
+                if inplace:
+                    return _FunctionProxy(_Unusable(), wrapped.rename)(
+                        name, inplace=True, **kwargs
+                    )
+                # Convert a temporary proxy so the original keeps its owner.
+                temporary = as_proxy_object(wrapped)
+                temporary.set_transfer_block_state(
+                    index._fsproxy_transfer_block
+                )
+                index = temporary
+        return super().__call__(index, name, inplace=inplace, **kwargs)
+
+
+class _MultiIndexRename(_IndexRename):
+    def __call__(self, index, names, *, level=None, inplace=False):
+        return self._rename(index, names, inplace, level=level)
+
+
 Index = make_final_proxy_type(
     "Index",
     cudf.Index,
@@ -506,6 +551,7 @@ Index = make_final_proxy_type(
         "__init__": _DELETE,
         "__new__": Index__new__,
         "__setattr__": Index__setattr__,
+        "rename": _FastSlowAttribute("rename", method_proxy=_IndexRename),
         "_constructor": _FastSlowAttribute("_constructor"),
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
         "_accessors": set(),
@@ -530,6 +576,7 @@ RangeIndex = make_final_proxy_type(
     additional_attributes={
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _FastSlowAttribute("rename", method_proxy=_IndexRename),
         "name": _FastSlowAttribute("name"),
         "nbytes": _FastSlowAttribute("nbytes", private=True),
         "array": _FastSlowAttribute("array", private=True),
@@ -591,6 +638,7 @@ CategoricalIndex = make_final_proxy_type(
     additional_attributes={
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _FastSlowAttribute("rename", method_proxy=_IndexRename),
         "name": _FastSlowAttribute("name"),
         "nbytes": _FastSlowAttribute("nbytes", private=True),
         "array": _FastSlowAttribute("array", private=True),
@@ -634,6 +682,7 @@ DatetimeIndex = make_final_proxy_type(
     additional_attributes={
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _FastSlowAttribute("rename", method_proxy=_IndexRename),
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),
         "_engine": _FastSlowAttribute("_engine", private=True),
@@ -683,6 +732,7 @@ TimedeltaIndex = make_final_proxy_type(
     additional_attributes={
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _FastSlowAttribute("rename", method_proxy=_IndexRename),
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),
         "_engine": _FastSlowAttribute("_engine", private=True),
@@ -851,6 +901,7 @@ MultiIndex = make_final_proxy_type(
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "names": _FastSlowAttribute("names"),
+        "rename": _FastSlowAttribute("rename", method_proxy=_MultiIndexRename),
         "_lexsort_depth": _FastSlowAttribute("_lexsort_depth", private=True),
         "_should_fallback_to_positional": _FastSlowAttribute(
             "_should_fallback_to_positional", private=True
@@ -1127,6 +1178,7 @@ IntervalIndex = make_final_proxy_type(
     additional_attributes={
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _FastSlowAttribute("rename", method_proxy=_IndexRename),
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),
         "_engine": _FastSlowAttribute("_engine", private=True),

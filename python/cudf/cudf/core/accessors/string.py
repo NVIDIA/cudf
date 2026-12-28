@@ -483,7 +483,7 @@ class StringMethods(BaseAccessor):
                 )
             data = self._column.concatenate(other_cols, sep, na_rep)
 
-        if len(data) == 1 and data.null_count == 1:
+        if others is None and len(data) == 1 and data.null_count == 1:
             data = as_column("", length=len(data))
         # We only want to keep the index if we are adding something to each
         # row, not if we are joining all the rows into a single string.
@@ -5695,7 +5695,7 @@ class StringMethods(BaseAccessor):
         dtype: list
         >>> sl = cudf.Series([['this', 'is', 'my'], ['favorite', 'book']])
         >>> sl.str.minhash(width=2, seed=0, a=a, b=b)
-        0      [416367551, 832735099, 1249102647]
+        0     [964903260, 1929806517, 2346459691]
         1    [1906668704, 3813337405, 1425038810]
         dtype: list
         """
@@ -5807,7 +5807,7 @@ class StringMethods(BaseAccessor):
         >>> a = cudf.Series([1, 2, 3], dtype=np.uint32)
         >>> b = cudf.Series([4, 5, 6], dtype=np.uint32)
         >>> s.str.minhash_ngrams(ngrams=2, seed=0, a=a, b=b)
-        0      [416367551, 832735099, 1249102647]
+        0     [964903260, 1929806517, 2346459691]
         1    [1906668704, 3813337405, 1425038810]
         dtype: list
         """
@@ -5858,7 +5858,7 @@ class StringMethods(BaseAccessor):
         >>> a = cudf.Series([2, 3], dtype=np.uint64)
         >>> b = cudf.Series([5, 6], dtype=np.uint64)
         >>> s.str.minhash64_ngrams(ngrams=2, seed=0, a=a, b=b)
-        0    [1304293339825194559, 1956440009737791829]
+        0    [1493048675120637870, 1086651508074109828]
         1     [472203876238918632, 1861227318965224922]
         dtype: list
         """

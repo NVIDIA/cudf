@@ -16,8 +16,13 @@ namespace cudf::detail {
 
 /**
  * @brief Packed 64-bit status used for device-side error selection and host-side decoding.
+ *
  */
-using packed_evaluation_status = uint64_t;
+
+// Workaround for CCCL `unsigned long` and `unsigned long long` mismatch
+// (https://github.com/NVIDIA/cccl/pull/9384)
+
+using packed_evaluation_status = unsigned long long;
 
 /**
  * @brief An evaluation status with logical row and row-program operator context.

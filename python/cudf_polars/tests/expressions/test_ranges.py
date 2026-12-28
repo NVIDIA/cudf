@@ -53,7 +53,9 @@ def test_int_ranges_large_bounds(engine: pl.GPUEngine) -> None:
 
 def test_int_ranges_zero_step(in_memory_engine: pl.GPUEngine) -> None:
     lf = pl.LazyFrame({"end": [4, 2], "step": [1, 0]})
-    with pytest.raises(pl.exceptions.ComputeError, match="step must not be zero"):
+    with pytest.raises(
+        pl.exceptions.InvalidOperationError, match="step must not be zero"
+    ):
         lf.select(pl.int_ranges(0, "end", "step")).collect(engine=in_memory_engine)
 
 

@@ -86,7 +86,7 @@ class IntRanges(Expr):
             step = plc.copying.copy_if_else(step, one, valid, stream=stream)
 
         if any_true(binary(step, op.EQUAL, zero, boolean)):
-            raise pl.exceptions.ComputeError("step must not be zero")
+            raise pl.exceptions.InvalidOperationError("step must not be zero")
 
         descending = binary(step, op.LESS, zero, boolean)
         lower = plc.copying.copy_if_else(end, start, descending, stream=stream)

@@ -7,12 +7,12 @@ import pytest
 import polars as pl
 
 import pylibcudf as plc
-from rmm.pylibrmm.stream import Stream
 
 from cudf_polars.containers import DataType
 from cudf_polars.dsl import expr
 from cudf_polars.dsl.to_ast import to_ast
 from cudf_polars.testing.asserts import assert_gpu_result_equal
+from cudf_polars.utils.cuda_stream import get_cuda_stream
 
 
 @pytest.mark.parametrize("sql", ["a % b", "MOD(a, b)", "a // b", "DIV(a, b)"])
@@ -110,4 +110,4 @@ def test_sql_division_rejects_unchecked_ast() -> None:
         expr.Literal(dtype, -(2**63)),
         expr.Literal(dtype, -1),
     )
-    assert to_ast(division, stream=Stream()) is None
+    assert to_ast(division, stream=get_cuda_stream()) is None

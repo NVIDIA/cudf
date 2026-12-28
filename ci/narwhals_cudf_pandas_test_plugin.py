@@ -63,8 +63,6 @@ EXPECTED_FAILURES: Mapping[str, str] = {
     "tests/expr_and_series/str/strip_chars_test.py::test_str_strip_chars[pandas--expected2]": "AssertionError: Mismatch at index 1, key a: bar != bar",
     "tests/expr_and_series/str/strip_chars_test.py::test_str_strip_chars_series[pandas--expected2]": "AssertionError: Mismatch at index 1, key a: bar != bar",
     "tests/expr_and_series/str/to_datetime_test.py::test_to_datetime_invalid_raises[pandas-trailing]": "Failed: DID NOT RAISE <class 'Exception'>",
-    "tests/frame/select_test.py::test_select_boolean_cols": "NVIDIA/cudf#19421: selecting boolean columns raises a length-mismatch error.",
-    "tests/frame/select_test.py::test_select_boolean_cols_multi_group_by": "NVIDIA/cudf#19421: selecting boolean columns raises a length-mismatch error.",
     "tests/frame/with_columns_test.py::test_with_columns_numpy_array_pandas_no_copy": "AssertionError: assert False",
     "tests/series_only/arg_min_max_test.py::test_arg_extremum_preserves_comparison_errors[arg_max]": "Failed: DID NOT RAISE any of (<class 'TypeError'>, <class 'ValueError'>)",
     "tests/series_only/arg_min_max_test.py::test_arg_extremum_preserves_comparison_errors[arg_min]": "Failed: DID NOT RAISE any of (<class 'TypeError'>, <class 'ValueError'>)",

@@ -2343,6 +2343,17 @@ TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
     cudf::test::fixed_width_column_wrapper<cudf::size_type>({1, 0, 0, 0}),
     *retried_results[1].results[0]);
 
+  // The first non-empty batch decides whether the value types are supported.
+  cudf::test::strings_column_wrapper strings{"a", "b", "c"};
+  cudf::groupby::direct_groupby string_sum(
+    num_groups, single_agg_req(0, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
+  EXPECT_THROW(string_sum.aggregate(cudf::column_view{small_ids}, cudf::table_view{{strings}}),
+               std::invalid_argument);
+  cudf::groupby::direct_groupby string_mean(
+    num_groups, single_agg_req(0, cudf::make_mean_aggregation<cudf::groupby_aggregation>()));
+  EXPECT_THROW(string_mean.aggregate(cudf::column_view{small_ids}, cudf::table_view{{strings}}),
+               cudf::logic_error);
+
   auto const moved_to = std::move(retried);
   EXPECT_THROW(
     retried.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values, other_values}}),

@@ -1830,6 +1830,17 @@ def _translate_function(
                 base,
                 exponent,
             )
+        elif name in {"trunc_int_div", "trunc_rem"}:
+            # SQL division truncates toward zero and the remainder takes the
+            # dividend's sign, unlike Python floor division and modulo.
+            if not (dtype.polars_type.is_integer() or dtype.polars_type.is_float()):
+                raise NotImplementedError(f"Unsupported {name} output {dtype=}")
+            left, right = children
+            if name == "trunc_int_div":
+                return expr.SQLIntDiv(
+                    dtype, plc.binaryop.BinaryOperator.DIV, left, right
+                )
+            return expr.BinOp(dtype, plc.binaryop.BinaryOperator.MOD, left, right)
         elif name == "atan2":
             y, x = children
             return expr.BinOp(

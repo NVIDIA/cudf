@@ -8,12 +8,17 @@ from __future__ import annotations
 
 import functools
 import re
+import unicodedata
 from datetime import datetime
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from polars import Struct as pl_Struct  # noqa: TC002 (used in runtime cast())
-from polars.exceptions import InvalidOperationError
+import polars as pl
+from polars import (
+    String as pl_String,
+    Struct as pl_Struct,  # noqa: TC002 (used in runtime cast())
+)
+from polars.exceptions import InvalidOperationError, ShapeError
 
 import pylibcudf as plc
 
@@ -22,7 +27,8 @@ from cudf_polars.containers.column import with_mask_from
 from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
 from cudf_polars.dsl.expressions.literal import Literal, LiteralColumn
 from cudf_polars.dsl.utils.reshape import broadcast
-from cudf_polars.utils.dtypes import make_empty_column
+from cudf_polars.utils.dtypes import make_all_null_column, make_empty_column
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from typing import Self
@@ -34,6 +40,53 @@ if TYPE_CHECKING:
 __all__ = ["StringFunction"]
 
 JsonDecodeType = list[tuple[str, plc.DataType, "JsonDecodeType"]]
+
+
+def _has_unsupported_extract_all_syntax(pattern: str) -> bool:
+    """Return True if *pattern* uses regex syntax unsupported by libcudf findall."""
+    if "\x00" in pattern:
+        return True
+    in_class = False
+    class_start = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 < n:
+                nxt = pattern[i + 1]
+                # \b/\B can match empty without matching ""; \Z and octal escapes
+                # are rejected by Rust regex; \N/\U/\u/\v/\x are unsupported or
+                # misparsed in libcudf.
+                if nxt in ("b", "B", "Z", "N", "U", "u", "v", "x") or "0" <= nxt <= "7":
+                    return True
+            i += 2
+            class_start = False
+            continue
+        if in_class:
+            if ch == "]" and not class_start:
+                in_class = False
+            elif ch == "[" or (
+                ch in ("&", "-", "~", "|") and i + 1 < n and pattern[i + 1] == ch
+            ):
+                # Rust nested/POSIX character classes and set operators (also
+                # avoids Python re FutureWarning without mutating global filters).
+                return True
+            elif ch == "-" and not class_start and i + 1 < n and pattern[i + 1] == "\\":
+                # libcudf build_cclass does not decode escapes on range RHS.
+                return True
+            else:
+                class_start = False
+        elif ch == "[":
+            in_class = True
+            class_start = True
+            if i + 1 < n and pattern[i + 1] == "^":
+                i += 1
+        elif ch == "$":
+            # libcudf non-multiline '$' also matches before a trailing '\n'.
+            return True
+        i += 1
+    return False
 
 
 def _dtypes_for_json_decode(dtype: DataType) -> JsonDecodeType:
@@ -50,6 +103,131 @@ def _dtypes_for_json_decode(dtype: DataType) -> JsonDecodeType:
         ]
     else:
         return []
+
+
+@functools.cache
+def _get_unicode_data() -> pl.DataFrame:
+    """Build and cache the UnicodeData table matching Polars' Unicode version."""
+    if not POLARS_VERSION_LT_22:
+        chars = (
+            pl.concat(
+                [
+                    pl.int_range(0x0080, 0xAC00, dtype=pl.UInt32, eager=True),
+                    pl.int_range(0xE000, 0x110000, dtype=pl.UInt32, eager=True),
+                ],
+                rechunk=False,
+            )
+            .str.from_code_point()
+            .alias("c")
+        )
+    else:  # pragma: no cover; polars <2.2 only
+        chars = pl.Series(
+            "c",
+            [
+                chr(cp)
+                for start, stop in ((0x0080, 0xAC00), (0xE000, 0x110000))
+                for cp in range(start, stop)
+            ],
+            dtype=pl.String(),
+        )
+    probe = pl.DataFrame({"c": chars}).select(
+        pl.col("c"),
+        nfd=pl.col("c").str.normalize("NFD"),
+        nfkd=pl.col("c").str.normalize("NFKD"),
+    )
+    canon_mask = pl.col("c") != pl.col("nfd")
+    canon = (
+        probe.filter(canon_mask)
+        .with_columns(
+            nfc=pl.col("c").str.normalize("NFC"),
+            head_nfc=pl.col("nfd")
+            .str.slice(0, pl.col("nfd").str.len_chars() - 1)
+            .str.normalize("NFC"),
+        )
+        .select("c", "nfd", "nfc", "head_nfc")
+    )
+    compat = probe.filter(~canon_mask & (pl.col("c") != pl.col("nfkd"))).select(
+        "c", "nfkd"
+    )
+
+    # Identify non-decomposing combining marks (CCC > 0) in Polars via
+    # canonical reordering against U+0345 (CCC 240) and U+0334 (CCC 1).
+    prefix = pl.concat_str(pl.lit("\u0345"), pl.col("c"))
+    suffix = pl.concat_str(pl.col("c"), pl.lit("\u0334"))
+    ccc_marks = (
+        probe.filter(
+            ~canon_mask
+            & (
+                (prefix.str.normalize("NFD") != prefix)
+                | (suffix.str.normalize("NFD") != suffix)
+            )
+        )
+        .get_column("c")
+        .to_list()
+    )
+    ccc_reps: dict[int, str] = {}
+    for ch in ccc_marks:
+        ccc = unicodedata.combining(ch)
+        if ccc and ccc not in ccc_reps:
+            ccc_reps[ccc] = ch
+    sorted_cccs = sorted(ccc_reps)
+    rep_list = [ccc_reps[k] for k in sorted_cccs]
+    lo = [0] * len(ccc_marks)
+    hi = [len(sorted_cccs)] * len(ccc_marks)
+    while any(a < b for a, b in zip(lo, hi, strict=True)):
+        mids = [(a + b) // 2 for a, b in zip(lo, hi, strict=True)]
+        pairs = pl.Series(
+            [
+                rep_list[m] + c if a < b else ""
+                for c, a, b, m in zip(ccc_marks, lo, hi, mids, strict=True)
+            ],
+            dtype=pl.String(),
+        )
+        swapped = (pairs.str.normalize("NFD") != pairs).to_list()
+        for idx, (a, b, m, did_swap) in enumerate(
+            zip(lo, hi, mids, swapped, strict=True)
+        ):
+            if a < b:
+                if did_swap:
+                    hi[idx] = m
+                else:
+                    lo[idx] = m + 1
+    ccc_map = {c: sorted_cccs[i - 1] for c, i in zip(ccc_marks, lo, strict=True)}
+
+    cp_hex: list[str] = []
+    ccc_list: list[int] = []
+    decomp_list: list[str] = []
+    for c, nfd_val, nfc_val, head_nfc in canon.iter_rows():
+        if nfc_val != c and len(nfc_val) == 1:
+            decomp = f"{ord(nfc_val):04X}"
+        elif nfc_val == c:
+            if len(nfd_val) == 2:
+                decomp = f"{ord(nfd_val[0]):04X} {ord(nfd_val[1]):04X}"
+            else:
+                decomp = f"{ord(head_nfc):04X} {ord(nfd_val[-1]):04X}"
+        else:
+            decomp = unicodedata.decomposition(c) or " ".join(
+                f"{ord(ch):04X}" for ch in nfc_val
+            )
+        cp_hex.append(f"{ord(c):04X}")
+        ccc_list.append(unicodedata.combining(c))
+        decomp_list.append(decomp)
+    for c, nfkd_val in compat.iter_rows():
+        cp_hex.append(f"{ord(c):04X}")
+        ccc_list.append(ccc_map.pop(c, 0))
+        decomp_list.append("<compat> " + " ".join(f"{ord(ch):04X}" for ch in nfkd_val))
+    for c, ccc in ccc_map.items():
+        cp_hex.append(f"{ord(c):04X}")
+        ccc_list.append(ccc)
+        decomp_list.append("")
+    return pl.DataFrame(
+        {"cp_hex": cp_hex, "ccc": ccc_list, "decomp": decomp_list},
+        schema={
+            "cp_hex": pl.String(),
+            "ccc": pl.Int32(),
+            "decomp": pl.String(),
+        },
+    )
 
 
 class StringFunction(Expr):
@@ -104,6 +282,10 @@ class StringFunction(Expr):
         ToInteger = auto()
         Uppercase = auto()
         ZFill = auto()
+        # Serialized plans carry these numbers, so new members go at the end
+        # to keep the numbers of existing ones unchanged.
+        FormatWithSpecs = auto()
+        FromCodePoint = auto()
 
         @classmethod
         def from_polars(cls, obj: polars._expr_nodes.StringFunction) -> Self:
@@ -126,6 +308,7 @@ class StringFunction(Expr):
         Name.EndsWith,
         Name.EscapeRegex,
         Name.Extract,
+        Name.ExtractAll,
         Name.ExtractGroups,
         Name.Find,
         Name.Head,
@@ -134,6 +317,7 @@ class StringFunction(Expr):
         Name.LenBytes,
         Name.LenChars,
         Name.Lowercase,
+        Name.Normalize,
         Name.PadEnd,
         Name.PadStart,
         Name.Replace,
@@ -162,6 +346,14 @@ class StringFunction(Expr):
     # backslash via a back-reference replacement template.
     _ESCAPE_REGEX_PATTERN: ClassVar[str] = r"([#$&()*+\-.?\[\\\]\^{|}~])"
     _ESCAPE_REGEX_REPLACEMENT: ClassVar[str] = r"\\1"
+    _NORMALIZE_FORMS: ClassVar[
+        dict[str, plc.nvtext.unicode_normalize.UnicodeNormalizationForm]
+    ] = {
+        "nfc": plc.nvtext.unicode_normalize.UnicodeNormalizationForm.NFC,
+        "nfd": plc.nvtext.unicode_normalize.UnicodeNormalizationForm.NFD,
+        "nfkc": plc.nvtext.unicode_normalize.UnicodeNormalizationForm.NFKC,
+        "nfkd": plc.nvtext.unicode_normalize.UnicodeNormalizationForm.NFKD,
+    }
     __slots__ = ("_empty_regex", "_invalid_regex", "_regex_program", "name", "options")
     _non_child = ("dtype", "name", "options")
 
@@ -213,6 +405,15 @@ class StringFunction(Expr):
                         self._invalid_regex = True
                     else:
                         self._regex_program = self._create_regex_program(pattern)
+        elif self.name is StringFunction.Name.ContainsAny:
+            patterns = self.children[1]
+            if patterns.dtype.id() != plc.TypeId.STRING and not (
+                isinstance(patterns, LiteralColumn)
+                and patterns.value.dtype == pl_String
+            ):
+                raise NotImplementedError(
+                    "contains_any requires string patterns or a literal list of strings"
+                )
         elif self.name is StringFunction.Name.EscapeRegex:
             self._regex_program = self._create_regex_program(self._ESCAPE_REGEX_PATTERN)
         elif self.name is StringFunction.Name.Extract:
@@ -226,6 +427,36 @@ class StringFunction(Expr):
                 # (the entire match).
                 pattern = f"({pattern})"
             self._regex_program = self._create_regex_program(pattern)
+        elif self.name is StringFunction.Name.ExtractAll:
+            if (
+                not isinstance(self.children[1], Literal)
+                or self.children[0].dtype.id() != plc.TypeId.STRING
+                or self.children[1].dtype.id() != plc.TypeId.STRING
+            ):
+                raise NotImplementedError(
+                    "extract_all only supports a scalar string pattern on string input"
+                )
+            pattern = self.children[1].value
+            if pattern is not None:
+                if _has_unsupported_extract_all_syntax(pattern):
+                    raise NotImplementedError(
+                        f"Unsupported regex {pattern} for GPU engine."
+                    )
+                try:
+                    compiled = re.compile(pattern)
+                except re.error as e:
+                    raise NotImplementedError(
+                        f"Unsupported regex {pattern} for GPU engine."
+                    ) from e
+                if compiled.groups > 0:
+                    raise NotImplementedError(
+                        "Regex patterns with capture groups are not supported for extract_all"
+                    )
+                if compiled.search("") is not None:
+                    raise NotImplementedError(
+                        "Regex patterns matching empty strings are not supported for extract_all"
+                    )
+                self._regex_program = self._create_regex_program(pattern)
         elif self.name is StringFunction.Name.ExtractGroups:
             (_, pattern) = self.options
             self._regex_program = self._create_regex_program(pattern)
@@ -365,17 +596,19 @@ class StringFunction(Expr):
                 ).astype(self.dtype, stream=df.stream)
                 for child in self.children
             ]
+            check_output_size = len(self.options) == 3 and self.options[2]
+            non_unit_sizes = [c.size for c in columns if c.size != 1]
+            if check_output_size and len(set(non_unit_sizes)) > 1:
+                raise ShapeError("format operands have mismatched lengths")
             if len(columns) == 1:
                 return columns[0]
-
-            non_unit_sizes = [c.size for c in columns if c.size != 1]
             broadcasted = broadcast(
                 *columns,
                 target_length=max(non_unit_sizes) if non_unit_sizes else None,
                 stream=df.stream,
             )
 
-            delimiter, ignore_nulls = self.options
+            delimiter, ignore_nulls = self.options[:2]
 
             return Column(
                 plc.strings.combine.concatenate(
@@ -561,6 +794,21 @@ class StringFunction(Expr):
             return Column(
                 plc.strings.extract.extract_single(
                     plc_column, self._regex_program, group, stream=df.stream
+                ),
+                dtype=self.dtype,
+            )
+        elif self.name is StringFunction.Name.ExtractAll:
+            child, expr = self.children
+            assert isinstance(expr, Literal)
+            column = child.evaluate(df, context=context)
+            if expr.value is None:
+                return Column(
+                    make_all_null_column(self.dtype, column.size, df.stream),
+                    dtype=self.dtype,
+                )
+            return Column(
+                plc.strings.findall.findall(
+                    column.obj, self._regex_program, stream=df.stream
                 ),
                 dtype=self.dtype,
             )
@@ -1215,6 +1463,22 @@ class StringFunction(Expr):
                     self._regex_program,
                     self._ESCAPE_REGEX_REPLACEMENT,
                     stream=df.stream,
+                ),
+                dtype=self.dtype,
+            )
+        elif self.name is StringFunction.Name.Normalize:
+            (column,) = columns
+            if column.size == 0 or column.null_count == column.size:
+                return column
+            (form,) = self.options
+            normalizer = plc.nvtext.unicode_normalize.UnicodeNormalizer(
+                plc.Table.from_arrow(_get_unicode_data(), stream=df.stream),
+                self._NORMALIZE_FORMS[form.lower()],
+                stream=df.stream,
+            )
+            return Column(
+                plc.nvtext.unicode_normalize.normalize_unicode(
+                    column.obj, normalizer, stream=df.stream
                 ),
                 dtype=self.dtype,
             )

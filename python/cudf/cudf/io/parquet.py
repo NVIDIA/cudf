@@ -138,20 +138,11 @@ def _plc_write_parquet(
             columns = itertools.chain(table.index._columns, table._columns)
             plc_table = plc.Table([col.plc_column for col in columns])
             tbl_meta = plc.io.types.TableInputMetadata(plc_table)
-            for level, idx_name in enumerate(table.index.names):
-                idx_name_str = ioutils._index_level_name(
-                    idx_name, level, table._column_names
-                )
-                if not isinstance(idx_name_str, str):
-                    raise ValueError(
-                        f"Index name must be a string, got {type(idx_name_str)}"
-                    )
-                tbl_meta.column_metadata[level].set_name(idx_name_str)
-            num_index_cols_meta = table.index.nlevels
+            index_fields = _set_index_metadata(table, tbl_meta)
         else:
             plc_table = plc.Table([col.plc_column for col in table._columns])
             tbl_meta = plc.io.types.TableInputMetadata(plc_table)
-            num_index_cols_meta = 0
+            index_fields = []
 
         if get_option("mode.pandas_compatible"):
             # Non-string column labels are written as `str(label)`, so match
@@ -171,7 +162,7 @@ def _plc_write_parquet(
                     str(k): v for k, v in column_type_length.items()
                 }
 
-        for i, name in enumerate(table._column_names, num_index_cols_meta):
+        for i, name in enumerate(table._column_names, len(index_fields)):
             if not isinstance(name, str):
                 if get_option("mode.pandas_compatible"):
                     tbl_meta.column_metadata[i].set_name(str(name))
@@ -201,14 +192,16 @@ def _plc_write_parquet(
                             deep=False
                         ),
                         index,
+                        index_fields=index_fields,
                     )
                 }
                 for start_row, num_row in partitions_info
             ]
         else:
-            user_data = [
-                {"pandas": ioutils.generate_pandas_metadata(table, index)}
-            ]
+            metadata = ioutils.generate_pandas_metadata(
+                table, index, index_fields=index_fields
+            )
+            user_data = [{"pandas": metadata}]
 
         if header_version not in ("1.0", "2.0"):
             raise ValueError(
@@ -1668,6 +1661,14 @@ def to_parquet(
                     )
 
         if partition_cols:
+            # Grouping drops the index unless explicitly preserved. Keep the
+            # same schema for evenly and unevenly spaced signed keys.
+            if (
+                index is None
+                and not isinstance(df.index, RangeIndex)
+                and df.index.dtype.kind == "i"
+            ):
+                index = True
             if metadata_file_path is not None:
                 warnings.warn(
                     "metadata_file_path will be ignored/overwritten when "
@@ -1880,8 +1881,12 @@ class ParquetWriter:
         to a list of file paths or buffers.
     index : bool or None, default None
         If ``True``, include a dataframe's index(es) in the file output.
-        If ``False``, they will not be written to the file. If ``None``,
-        index(es) other than RangeIndex will be saved as columns.
+        If ``False``, they will not be written to the file. With ``None``,
+        the first table determines whether to include the index for all
+        tables. This includes named indexes, MultiIndexes and signed
+        NumPy integer keys, even when the keys have no name. An unnamed
+        explicit RangeIndex is omitted. Set ``index=False`` to exclude
+        index labels regardless of the first table's index type.
     compression : {'snappy', 'ZSTD', 'LZ4', 'GZIP', None}, default 'snappy'
         Name of the compression to use. Use ``None`` for no compression.
     statistics : {'ROWGROUP', 'PAGE', 'COLUMN', 'NONE'}, default 'ROWGROUP'
@@ -1909,6 +1914,13 @@ class ParquetWriter:
     store_schema : bool, default False
         If ``True``, enable computing and writing arrow schema to Parquet
         file footer's key-value metadata section for faithful round-tripping.
+    utc_timestamps : bool, default True
+        Value of ``isAdjustedToUTC`` in the Parquet logical type of
+        timestamp columns and duration columns written as ``TIME``.
+        With ``store_schema=True``, timestamps in the stored Arrow schema
+        have timezone ``"UTC"`` if ``True`` and no timezone if ``False``;
+        durations other than days are written as unannotated ``INT64`` and
+        are unaffected. The values themselves are not shifted.
 
     See Also
     --------
@@ -1928,6 +1940,7 @@ class ParquetWriter:
         max_dictionary_size: int = 1048576,
         use_dictionary: bool = True,
         store_schema: bool = False,
+        utc_timestamps: bool = True,
     ):
         filepaths_or_buffers = (
             list(filepath_or_buffer)
@@ -1946,22 +1959,37 @@ class ParquetWriter:
         self.max_dictionary_size = max_dictionary_size
         self.use_dictionary = use_dictionary
         self.write_arrow_schema = store_schema
+        self.utc_timestamps = utc_timestamps
 
     def write_table(self, table, partitions_info=None) -> None:
         """Writes a single table to the file"""
         if not self.initialized:
-            self._initialize_chunked_state(
-                table,
-                num_partitions=len(partitions_info) if partitions_info else 1,
-            )
-        if self.index is not False and (
-            table.index.name is not None or isinstance(table.index, MultiIndex)
-        ):
-            columns = itertools.chain(table.index._columns, table._columns)
+            idx = table.index
+            self._write_index = self.index
+            if self.index is None:
+                signed = (
+                    isinstance(idx.dtype, np.dtype) and idx.dtype.kind == "i"
+                )
+                explicit = isinstance(idx, RangeIndex) and not getattr(
+                    idx, "_is_inferred", False
+                )
+                self._write_index = (
+                    idx.name is not None
+                    or isinstance(idx, MultiIndex)
+                    or (signed and not explicit)
+                )
+
+        columns = table._columns
+        if self._write_index:
+            columns = table.index._columns + columns
+        with access_columns(*columns, mode="read", scope="internal"):
             plc_table = plc.Table([col.plc_column for col in columns])
-        else:
-            plc_table = plc.Table([col.plc_column for col in table._columns])
-        self.writer.write(plc_table, partitions_info)
+            if not self.initialized:
+                num_partitions = len(partitions_info) if partitions_info else 1
+                self._initialize_chunked_state(
+                    table, plc_table, num_partitions
+                )
+            self.writer.write(plc_table, partitions_info)
 
     def close(self, metadata_file_path=None) -> np.ndarray | None:
         if not self.initialized:
@@ -1984,43 +2012,20 @@ class ParquetWriter:
         self.close()
 
     def _initialize_chunked_state(
-        self, table, num_partitions: int = 1
+        self, table, plc_table: plc.Table, num_partitions: int = 1
     ) -> None:
         """Prepares all the values required to build the
         chunked_parquet_writer_options and creates a writer
         """
 
-        # Set the table_metadata
-        num_index_cols_meta = 0
-        plc_table = plc.Table([col.plc_column for col in table._columns])
+        # Describe the columns actually written, including named ranges.
+        num_index_cols_meta = plc_table.num_columns() - table._num_columns
         self.tbl_meta = plc.io.types.TableInputMetadata(plc_table)
-        if self.index is not False:
-            if isinstance(table.index, MultiIndex):
-                plc_table = plc.Table(
-                    [
-                        col.plc_column
-                        for col in itertools.chain(
-                            table.index._columns, table._columns
-                        )
-                    ]
-                )
-                self.tbl_meta = plc.io.types.TableInputMetadata(plc_table)
-                for level, idx_name in enumerate(table.index.names):
-                    self.tbl_meta.column_metadata[level].set_name(idx_name)
-                num_index_cols_meta = len(table.index.names)
-            else:
-                if table.index.name is not None:
-                    plc_table = plc.Table(
-                        [
-                            col.plc_column
-                            for col in itertools.chain(
-                                table.index._columns, table._columns
-                            )
-                        ]
-                    )
-                    self.tbl_meta = plc.io.types.TableInputMetadata(plc_table)
-                    self.tbl_meta.column_metadata[0].set_name(table.index.name)
-                    num_index_cols_meta = 1
+        index_fields = (
+            _set_index_metadata(table, self.tbl_meta)
+            if num_index_cols_meta
+            else []
+        )
 
         for i, name in enumerate(table._column_names, num_index_cols_meta):
             self.tbl_meta.column_metadata[i].set_name(name)
@@ -2029,10 +2034,10 @@ class ParquetWriter:
                 self.tbl_meta.column_metadata[i],
             )
 
-        index = False if isinstance(table.index, RangeIndex) else self.index
-        user_data = [
-            {"pandas": ioutils.generate_pandas_metadata(table, index)}
-        ] * num_partitions
+        metadata = ioutils.generate_pandas_metadata(
+            table, index=bool(index_fields), index_fields=index_fields
+        )
+        user_data = [{"pandas": metadata}] * num_partitions
         comp_type = _get_comp_type(self.compression)
         stat_freq = _get_stat_freq(self.statistics)
         dict_policy = (
@@ -2052,6 +2057,7 @@ class ParquetWriter:
             .max_page_size_rows(self.max_page_size_rows)
             .max_dictionary_size(self.max_dictionary_size)
             .write_arrow_schema(self.write_arrow_schema)
+            .utc_timestamps(self.utc_timestamps)
             .build()
         )
         options.set_dictionary_policy(dict_policy)
@@ -2158,6 +2164,13 @@ class ParquetDatasetWriter:
         "gcs://") the key-value pairs are forwarded to ``fsspec.open``.
         Please see ``fsspec`` and ``urllib`` for more details.
 
+    Notes
+    -----
+    Remote files are staged locally until ``close()``. If an exception
+    leaves the writer context, staged files are discarded without upload.
+    Local writes and uploads already in progress cannot be rolled back.
+    Write to a separate location and publish it only after success.
+    Discard or rebuild incomplete datasets.
 
     Examples
     --------
@@ -2431,13 +2444,7 @@ class ParquetDatasetWriter:
                 )
                 self._chunked_writers[cw_idx] = None
 
-    @_performance_tracking
-    def close(self, return_metadata=False):
-        """
-        Close all open files and optionally return footer metadata as a binary
-        blob
-        """
-
+    def _close_writers(self, return_metadata):
         metadata = []
         for idx, entry in enumerate(self._chunked_writers):
             if entry is None:
@@ -2455,6 +2462,16 @@ class ParquetDatasetWriter:
         self._live_paths = []
         self.path_cw_map = {}
 
+        return metadata
+
+    @_performance_tracking
+    def close(self, return_metadata=False):
+        """
+        Close all open files and upload staged remote output. Optionally
+        return footer metadata as a binary blob.
+        """
+
+        metadata = self._close_writers(return_metadata)
         if self.fs_meta.get("is_remote", False):
             local_path = self.path
             remote_path = self.fs_meta["actual_path"]
@@ -2478,8 +2495,12 @@ class ParquetDatasetWriter:
     def __enter__(self):
         return self
 
-    def __exit__(self, *args):
-        self.close()
+    def __exit__(self, exc_type, *args):
+        if exc_type is not None and self.dir_ is not None:
+            with self.dir_:
+                self._close_writers(return_metadata=False)
+        else:
+            self.close()
 
 
 def _hive_dirname(name, val):
@@ -2487,6 +2508,25 @@ def _hive_dirname(name, val):
     if pd.isna(val):
         val = "__HIVE_DEFAULT_PARTITION__"
     return f"{name}={val}"
+
+
+def _set_index_metadata(
+    table: DataFrame, tbl_meta: plc.io.types.TableInputMetadata
+) -> list[str]:
+    # Keep generated fields distinct from data columns and earlier levels.
+    used = set(map(str, table._column_names))
+    index_fields = []
+    for level, name in enumerate(table.index.names):
+        if name is None or name in used:
+            candidate = level
+            while (name := f"__index_level_{candidate}__") in used:
+                candidate += 1
+        if not isinstance(name, str):
+            raise ValueError(f"Index name must be a string, got {type(name)}")
+        tbl_meta.column_metadata[level].set_name(name)
+        used.add(name)
+        index_fields.append(name)
+    return index_fields
 
 
 def _set_col_metadata(
@@ -2676,11 +2716,10 @@ def _process_metadata(
                         index_col_names[idx_col] = c["name"]
 
     if meta is not None:
-        # Book keep each column metadata as the order
-        # of `meta["columns"]` and `column_names` are not
-        # guaranteed to be deterministic and same always.
+        # Physical fields are unique even when an index and data column
+        # share a logical name. Older pandas metadata may omit field_name.
         meta_data_per_column = {
-            col_meta["name"]: col_meta for col_meta in meta["columns"]
+            col.get("field_name", col["name"]): col for col in meta["columns"]
         }
 
         # update the decimal precision of each column

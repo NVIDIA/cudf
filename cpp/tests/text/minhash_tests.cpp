@@ -423,9 +423,9 @@ TEST_F(MinHashTest, Ngrams)
   using LCW32 = cudf::test::lists_column_wrapper<uint32_t>;
   // clang-format off
   LCW32 expected({
-    { 230924604u,   55492793u, 963436400u},
-    { 230924604u,  367515795u, 963436400u},
-    {2380648568u, 1330223236u, 279797904u}
+    { 259800974u,  367515795u,  485918728u},
+    { 259800974u,  367515795u, 1170754628u},
+    {2380648568u, 1330223236u,  279797904u}
   });
   // clang-format on
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
@@ -436,8 +436,8 @@ TEST_F(MinHashTest, Ngrams)
   using LCW64 = cudf::test::lists_column_wrapper<uint64_t>;
   // clang-format off
   LCW64 expected64({
-    { 208926840193078200ul, 576399628675212695ul,  312927673584437419ul},
-    { 677038498284219393ul, 326338087730412201ul,  298455901014050223ul},
+    { 475850070013383131ul, 249756535370575805ul,   27248829078318156ul},
+    { 475850070013383131ul, 249756535370575805ul,   27248829078318156ul},
     {1493265692486268500ul, 720255058049417768ul, 2253087432826260995ul}
   });
   // clang-format on
@@ -465,8 +465,8 @@ TEST_F(MinHashTest, NgramsWide)
   using LCW32 = cudf::test::lists_column_wrapper<uint32_t>;
   // clang-format off
   LCW32 expected({
-    { 571536396u, 2346676954u, 4121817512u},
-    { 571536396u, 2346676954u, 4121817512u}
+    {3353524122u, 2829883075u, 2306242028u},
+    {3353524122u, 2829883075u, 2306242028u}
   });
   // clang-format on
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
@@ -477,11 +477,41 @@ TEST_F(MinHashTest, NgramsWide)
   using LCW64 = cudf::test::lists_column_wrapper<uint64_t>;
   // clang-format off
   LCW64 expected64({
-    { 1947142336021414174ul, 1219519365938078011ul, 491896395854741840ul},
-    { 1947142336021414174ul, 1219519365938078011ul, 491896395854741840ul}
+    { 1025727033696274696ul, 1128299737065902164ul, 1230872440435529632ul},
+    { 1025727033696274696ul, 1128299737065902164ul, 1230872440435529632ul}
   });
   // clang-format on
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results64, expected64);
+}
+
+TEST_F(MinHashTest, NgramsWindow)
+{
+  // With single-character list elements, each window of `ngrams` strings is the same
+  // as a substring of `ngrams` characters of the concatenated row.
+  // So minhash_ngrams(row, n) must match minhash(concatenated row, width=n).
+  using LCWS = cudf::test::lists_column_wrapper<cudf::string_view>;
+  auto input =
+    LCWS({{"a", "b", "c"}, {"a", "b", "c", "d", "e", "f", "g"}, {"x", "y"}, {"é", "ß", "中", "z"}});
+  auto strings = cudf::test::strings_column_wrapper({"abc", "abcdefg", "xy", "éß中z"});
+
+  auto view  = cudf::lists_column_view(input);
+  auto sview = cudf::strings_column_view(strings);
+  auto first = cuda::counting_iterator<uint32_t>{10};
+
+  auto params   = cudf::test::fixed_width_column_wrapper<uint32_t>(first, first + 40);
+  auto params64 = cudf::test::fixed_width_column_wrapper<uint64_t, uint32_t>(first, first + 40);
+  auto pview    = cudf::column_view(params);
+  auto pview64  = cudf::column_view(params64);
+
+  for (cudf::size_type ngrams : {2, 3, 4}) {
+    auto results  = nvtext::minhash_ngrams(view, ngrams, 0, pview, pview);
+    auto expected = nvtext::minhash(sview, 0, pview, pview, ngrams);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, *expected);
+
+    auto results64  = nvtext::minhash64_ngrams(view, ngrams, 0, pview64, pview64);
+    auto expected64 = nvtext::minhash64(sview, 0, pview64, pview64, ngrams);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results64, *expected64);
+  }
 }
 
 TEST_F(MinHashTest, NgramsSliced)
@@ -504,9 +534,9 @@ TEST_F(MinHashTest, NgramsSliced)
   using LCW32 = cudf::test::lists_column_wrapper<uint32_t>;
   // clang-format off
   LCW32 expected({
-    { 230924604u,   55492793u, 963436400u},
-    { 230924604u,  367515795u, 963436400u},
-    {2380648568u, 1330223236u, 279797904u}
+    { 259800974u,  367515795u,  485918728u},
+    { 259800974u,  367515795u, 1170754628u},
+    {2380648568u, 1330223236u,  279797904u}
   });
   // clang-format on
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
@@ -517,8 +547,8 @@ TEST_F(MinHashTest, NgramsSliced)
   using LCW64 = cudf::test::lists_column_wrapper<uint64_t>;
   // clang-format off
   LCW64 expected64({
-    { 208926840193078200ul, 576399628675212695ul,  312927673584437419ul},
-    { 677038498284219393ul, 326338087730412201ul,  298455901014050223ul},
+    { 475850070013383131ul, 249756535370575805ul,   27248829078318156ul},
+    { 475850070013383131ul, 249756535370575805ul,   27248829078318156ul},
     {1493265692486268500ul, 720255058049417768ul, 2253087432826260995ul}
   });
   // clang-format on

@@ -208,3 +208,24 @@ def test_tpc_fixture_raise_on_fail(
     request = SimpleNamespace(config=Config())
     options = tpc_streaming_options.__wrapped__(request)  # type: ignore[attr-defined]
     assert options.to_engine_options()["raise_on_fail"] is expected
+
+
+def test_run_config_checks_rapidsmpf_options_at_startup(
+    clean_rapidsmpf_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_NOT_A_REAL_OPTION", "x")
+    args = parse_args(
+        [
+            "1",
+            "--path",
+            str(tmp_path),
+            "--scale",
+            "1",
+            "--frontend",
+            "duckdb",
+        ],
+        num_queries=PDSDSPolarsQueries.num_queries,
+    )
+    vars(args).update({"query_set": PDSDSPolarsQueries.name})
+    with pytest.raises(ValueError, match="RAPIDSMPF_NOT_A_REAL_OPTION"):
+        RunConfig.from_args(args)

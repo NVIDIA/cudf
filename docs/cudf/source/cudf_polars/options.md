@@ -58,6 +58,23 @@ Most options have a corresponding environment variable. When an option is not se
 value is read from the environment variable if present; otherwise the underlying library applies
 its built-in default. `raise_on_fail` has no environment variable. The environment variables for
 `join_filter_pushdown` and `quent_context` accept a boolean that enables or disables the feature.
+
+Rapidsmpf options without a dedicated `StreamingOptions` field go in the
+`extra_rapidsmpf_options` field, a mapping of option name to value, and are passed to rapidsmpf
+unchanged. Its default holds the `RAPIDSMPF_*` environment variables that no other field reads.
+As in rapidsmpf, the part of a `RAPIDSMPF_*` name after the prefix is case-insensitive. An extra
+option that the installed rapidsmpf does not recognize raises `ValueError`. Set `unknown_rapidsmpf_env_mode`
+(`CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE`) to `"warn"` to forward it with a warning, to
+`"forward"` to forward it without a warning, or to `"drop"` to leave it out.
+
+`StreamingOptions` resolves its fields and reads the `RAPIDSMPF_*` variables in the process that
+constructs it, and the resolved values are sent to the workers. Variables read by the libraries
+themselves, such as `LIBCUDF_*` and `KVIKIO_*`, are read in each worker process. When `RayEngine`
+or `DaskEngine` starts its own cluster, the workers inherit the environment of the process that
+creates the engine, as it is at that time. When connecting to an
+existing Ray or Dask cluster, you are responsible for setting them on each rank, for example in
+the shell script that starts the workers.
+
 The streaming executor uses metadata and sampled chunks to choose execution algorithms at runtime.
 Tune sampling and scan ordering inference with the `dynamic_planning` field, using a dict or
 {class}`~cudf_polars.utils.config.DynamicPlanningOptions`, or the environment variables
@@ -115,7 +132,7 @@ Environment variables follow these patterns:
 | `fallback_mode`          | When an unsupported operation forces a fallback to CPU execution: `"warn"`, `"raise"`, `"silent"`.                                                  | `"warn"`    |
 | `rank_local_cpu_compute` | When to evaluate operations on the CPU with Polars: `"never"`, `"on_oom"` to run an operation on the CPU when it runs out of device memory or its memory reservation overbooks (even with `allow_overbooking_by_default` off), or `"always"`. Unsupported operations always run on the GPU. | `"never"`   |
 | `max_rows_per_partition` | Maximum number of rows per partition. Only used for in-memory `DataFrame` sources, never for disk IO or dynamic planning.                           | `1_000_000` |
-| `broadcast_limit`        | Maximum number of bytes for broadcast joins.                                                                                                        | auto        |
+| `broadcast_limit`        | Byte threshold that may guide broadcast strategy selection using estimated sizes. Not a memory cap.                                                                                                        | auto        |
 | `target_partition_size`  | Target partition size in bytes. Used for IO and dynamic planning. `0` means auto.                                                                   | auto        |
 | `max_concurrent_io_tasks` | Number of concurrent IO producer tasks for each scan node. Tune with an integer or a `{"local": ..., "remote": ...}` dict. | auto        |
 | `dynamic_planning`       | Runtime planning configuration, dict or {class}`~cudf_polars.utils.config.DynamicPlanningOptions`.                                                     | auto        |

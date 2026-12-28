@@ -70,6 +70,15 @@ enum class io_type : int32_t {
 };
 
 /**
+ * @brief Policy for values that overflow the range of their output type during a read
+ */
+enum class overflow_policy : int32_t {
+  WRAP,      ///< Overflowing values wrap around (two's complement)
+  SATURATE,  ///< Overflowing values are clamped to the minimum or maximum output value
+  THROW      ///< Reading an overflowing value throws
+};
+
+/**
  * @brief Behavior when handling quotations in field data
  */
 enum class quote_style : int32_t {
@@ -358,13 +367,10 @@ struct source_info {
   {
     if constexpr (not std::is_same_v<std::remove_cv_t<T>, std::byte>) {
       _host_buffers.reserve(host_buffers.size());
-      std::transform(host_buffers.begin(),
-                     host_buffers.end(),
-                     std::back_inserter(_host_buffers),
-                     [](auto const s) {
-                       return cudf::host_span<std::byte const>{
-                         reinterpret_cast<std::byte const*>(s.data()), s.size()};
-                     });
+      std::ranges::transform(host_buffers, std::back_inserter(_host_buffers), [](auto const s) {
+        return cudf::host_span<std::byte const>{reinterpret_cast<std::byte const*>(s.data()),
+                                                s.size()};
+      });
     } else {
       _host_buffers.assign(host_buffers.begin(), host_buffers.end());
     }

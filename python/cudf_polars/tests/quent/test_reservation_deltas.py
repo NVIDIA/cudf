@@ -7,6 +7,10 @@ import uuid
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
+import pytest
+
+pytest.importorskip("cudf_polars_quent")
+
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.buffer_resource import MemoryEventBatch, ReservationEvent
 from rapidsmpf.memory.reservation_events import ReservationContextCreator

@@ -156,9 +156,8 @@ class datasource {
   {
     std::vector<std::unique_ptr<datasource>> sources;
     sources.reserve(args.size());
-    std::transform(args.cbegin(), args.cend(), std::back_inserter(sources), [](auto const& arg) {
-      return datasource::create(arg);
-    });
+    std::ranges::transform(
+      args, std::back_inserter(sources), [](auto const& arg) { return datasource::create(arg); });
     return sources;
   }
 

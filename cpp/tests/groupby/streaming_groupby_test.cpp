@@ -892,22 +892,31 @@ TEST_F(StreamingGroupbyTest, MultipleRequestsOnDifferentColumns)
   auto [keys, results] = streaming_agg.finalize();
 
   verify_against_groupby(keys, results, {batch1, batch2}, KEY_COL, reqs);
+}
 
+TEST_F(StreamingGroupbyTest, RequestsOnAliasedColumns)
+{
   // Both value positions hold one view in the first batch and different columns in the second.
-  std::vector<cudf::groupby::streaming_aggregation_request> sum_reqs;
-  sum_reqs.push_back(make_req(1, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
-  sum_reqs.push_back(make_req(2, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
-  cudf::test::fixed_width_column_wrapper<int32_t> col_c2{400, 500};
-  cudf::table_view aliased_batch{{keys1, col_a1, col_a1}};
-  cudf::table_view distinct_batch{{keys2, col_a2, col_c2}};
+  cudf::test::fixed_width_column_wrapper<int32_t> keys1{1, 2, 1};
+  cudf::test::fixed_width_column_wrapper<double> vals1{1.0, 2.0, 3.0};
+  cudf::test::fixed_width_column_wrapper<int32_t> keys2{2, 1};
+  cudf::test::fixed_width_column_wrapper<double> vals_a2{4.0, 5.0};
+  cudf::test::fixed_width_column_wrapper<double> vals_b2{40.0, 50.0};
+  cudf::table_view aliased_batch{{keys1, vals1, vals1}};
+  cudf::table_view distinct_batch{{keys2, vals_a2, vals_b2}};
 
-  cudf::groupby::streaming_groupby aliased_agg(KEY_COL, sum_reqs, DEFAULT_MAX_DISTINCT_KEYS);
-  aliased_agg.aggregate(aliased_batch);
-  aliased_agg.aggregate(distinct_batch);
-  auto [aliased_keys, aliased_results] = aliased_agg.finalize();
+  std::vector<cudf::groupby::streaming_aggregation_request> reqs;
+  reqs.push_back(make_req(1, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
+  reqs.push_back(make_req(2, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
+  reqs.push_back(make_req(1, cudf::make_mean_aggregation<cudf::groupby_aggregation>()));
+  reqs.push_back(make_req(2, cudf::make_variance_aggregation<cudf::groupby_aggregation>()));
 
-  verify_against_groupby(
-    aliased_keys, aliased_results, {aliased_batch, distinct_batch}, KEY_COL, sum_reqs);
+  cudf::groupby::streaming_groupby streaming_agg(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS);
+  streaming_agg.aggregate(aliased_batch);
+  streaming_agg.aggregate(distinct_batch);
+  auto [keys, results] = streaming_agg.finalize();
+
+  verify_against_groupby(keys, results, {aliased_batch, distinct_batch}, KEY_COL, reqs);
 }
 
 TEST_F(StreamingGroupbyTest, FinalizeDoesNotModifyState)

@@ -21,6 +21,7 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
+#include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/null_mask.hpp>
@@ -261,11 +262,11 @@ void streaming_groupby::impl::initialize(table_view const& data,
   // Extract one group at a time to bind each aggregation to the position of its column. Two
   // positions can hold the same view in this batch and different columns in a later batch.
   std::vector<size_type> value_col_indices;
-  std::vector<aggregation::Kind> agg_kinds;
+  auto agg_kinds =
+    cudf::detail::make_empty_pinned_vector<aggregation::Kind>(_requests_clone.size(), stream);
   std::vector<std::unique_ptr<aggregation>> agg_objects;
   std::vector<int8_t> is_agg_intermediate;
   value_col_indices.reserve(_requests_clone.size());
-  agg_kinds.reserve(_requests_clone.size());
   agg_objects.reserve(_requests_clone.size());
   is_agg_intermediate.reserve(_requests_clone.size());
   bool has_compound_aggs = false;

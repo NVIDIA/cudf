@@ -12,15 +12,13 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/utilities/cuda.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/join/mark_join.hpp>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
 
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
@@ -41,23 +39,6 @@ namespace cg = cooperative_groups;
 namespace cudf {
 namespace detail {
 namespace {
-
-std::pair<cuda::device_buffer<cudf::bitmask_type>, bitmask_type const*> build_row_bitmask(
-  table_view const& input, cuda::stream_ref stream, cudf::memory_resources mr)
-{
-  auto const nullable_columns = get_nullable_columns(input);
-  CUDF_EXPECTS(nullable_columns.size() > 0,
-               "The input table has nulls thus it should have nullable columns.");
-
-  if (nullable_columns.size() > 1) {
-    auto row_bitmask = cudf::detail::bitmask_and(table_view{nullable_columns}, stream, mr).first;
-    auto const row_bitmask_ptr = row_bitmask.data();
-    return std::pair(std::move(row_bitmask), row_bitmask_ptr);
-  }
-
-  return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
-                   nullable_columns.front().null_mask());
-}
 
 struct row_is_null {
   bitmask_type const* _row_bitmask;
@@ -436,9 +417,9 @@ cudf::size_type mark_join::mark_probe_with_prefilter(storage_ref_type storage_re
 {
   CUDF_EXPECTS(_bloom_filter != nullptr, "Prefilter-enabled mark_join is missing bloom filter.");
 
-  auto filtered_right_rows =
-    cuda::device_buffer<right_key_type>(stream, mr.get_output_mr(), num_right_rows, cuda::no_init);
-  cudf::detail::device_scalar<cudf::size_type> d_filtered_count(0, stream, mr.get_output_mr());
+  auto filtered_right_rows = cuda::device_buffer<right_key_type>(
+    stream, mr.get_temporary_mr(), num_right_rows, cuda::no_init);
+  cudf::detail::device_scalar<cudf::size_type> d_filtered_count(0, stream, mr.get_temporary_mr());
 
   auto const filter_ref = _bloom_filter->ref();
   using prefilter_operator_type =
@@ -456,17 +437,12 @@ cudf::size_type mark_join::mark_probe_with_prefilter(storage_ref_type storage_re
   CUDF_CUDA_TRY(cudaGetLastError());
 
   auto const filtered_count = d_filtered_count.value(stream);
-  return mark_probe_without_prefilter(storage_ref,
-                                      comparator,
-                                      filtered_right_rows.data(),
-                                      filtered_count,
-                                      nullptr,
-                                      stream,
-                                      cudf::get_current_device_resource_ref());
+  return mark_probe_without_prefilter(
+    storage_ref, comparator, filtered_right_rows.data(), filtered_count, nullptr, stream, mr);
 }
 
 template <typename Comparator>
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_retrieve(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> mark_join::mark_probe_and_retrieve(
   cudf::table_view const& right,
   std::shared_ptr<cudf::detail::row::equality::preprocessed_table> preprocessed_right,
   join_kind kind,
@@ -476,7 +452,7 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_
 {
   CUDF_FUNC_RANGE();
 
-  auto const temp_mr          = cudf::get_current_device_resource_ref();
+  auto const temp_mr          = mr.get_temporary_mr();
   auto materialize_right_rows = [&](auto const& key_fn) {
     cuda::device_buffer<right_key_type> right_rows(
       stream, temp_mr, right.num_rows(), cuda::no_init);
@@ -512,22 +488,21 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_
     right_bitmask_ptr           = bitmask_buffer_and_ptr.second;
   }
 
-  auto const marked_count =
-    (_prefilter == cudf::join_prefilter::YES)
-      ? mark_probe_with_prefilter(storage_ref,
-                                  comparator,
-                                  right_rows.data(),
-                                  right.num_rows(),
-                                  right_bitmask_ptr,
-                                  stream,
-                                  mr)
-      : mark_probe_without_prefilter(storage_ref,
-                                     comparator,
-                                     right_rows.data(),
-                                     right.num_rows(),
-                                     right_bitmask_ptr,
-                                     stream,
-                                     cudf::get_current_device_resource_ref());
+  auto const marked_count = (_prefilter == cudf::join_prefilter::YES)
+                              ? mark_probe_with_prefilter(storage_ref,
+                                                          comparator,
+                                                          right_rows.data(),
+                                                          right.num_rows(),
+                                                          right_bitmask_ptr,
+                                                          stream,
+                                                          mr)
+                              : mark_probe_without_prefilter(storage_ref,
+                                                             comparator,
+                                                             right_rows.data(),
+                                                             right.num_rows(),
+                                                             right_bitmask_ptr,
+                                                             stream,
+                                                             mr);
 
   auto const null_left_rows  = static_cast<size_type>(_left.num_rows()) - num_left_inserted();
   auto const is_anti         = (kind == join_kind::LEFT_ANTI_JOIN);
@@ -537,9 +512,10 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_
   auto const result_count =
     (kind == join_kind::LEFT_SEMI_JOIN) ? marked_count : (unmatched_valid + null_contribution);
 
-  auto result = rmm::device_uvector<size_type>(result_count, stream, mr.get_output_mr());
+  auto result =
+    cuda::device_buffer<size_type>(stream, mr.get_output_mr(), result_count, cuda::no_init);
   if (result_count == 0) {
-    return std::make_unique<rmm::device_uvector<size_type>>(std::move(result));
+    return std::make_unique<cuda::device_buffer<size_type>>(std::move(result));
   }
 
   cudf::detail::device_scalar<cudf::size_type> d_scan_offset(0, stream, temp_mr);
@@ -574,14 +550,14 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_
   if (null_contribution > 0) {
     auto const bitmask_buffer_and_ptr = build_row_bitmask(_left, stream, mr.as_temporary());
     auto const row_bitmask_ptr        = bitmask_buffer_and_ptr.second;
-    thrust::copy_if(rmm::exec_policy_nosync(stream, temp_mr),
+    thrust::copy_if(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::counting_iterator<size_type>{0},
                     cuda::counting_iterator{_left.num_rows()},
                     result.begin() + unmatched_valid,
                     row_is_null{row_bitmask_ptr});
   }
 
-  return std::make_unique<rmm::device_uvector<size_type>>(std::move(result));
+  return std::make_unique<cuda::device_buffer<size_type>>(std::move(result));
 }
 
 mark_join::mark_join(cudf::table_view const& left,
@@ -618,18 +594,16 @@ mark_join::mark_join(cudf::table_view const& left,
   // know if the right has nulls apriori, we set nullate::DYNAMIC{true} (in the case of primitive
   // row operators) and nullate::YES (in the case of non-primitive row operators) to ensure both
   // left and right row operators use consistent null handling.
-  auto const has_null_left_keys =
-    cudf::has_nested_nulls(_left) && _nulls_equal == null_equality::UNEQUAL;
-
-  auto const temp_mr = _mr.get_temporary_mr();
   auto row_bitmask_buffer =
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, _mr.as_temporary());
   bitmask_type const* row_bitmask_ptr = nullptr;
-  if (has_null_left_keys) {
+  if (cudf::has_nested_nulls(_left) && _nulls_equal == null_equality::UNEQUAL) {
     auto bitmask_buffer_and_ptr = build_row_bitmask(_left, stream, _mr.as_temporary());
     row_bitmask_buffer          = std::move(bitmask_buffer_and_ptr.first);
     row_bitmask_ptr             = bitmask_buffer_and_ptr.second;
   }
+  // Nulls inside lists are not in the row bitmask: those rows are inserted and match nothing
+  auto const has_null_left_keys = row_bitmask_ptr != nullptr;
 
   auto do_bloom_filter_insert = [&](auto const& hashes) {
     if (_bloom_filter == nullptr) return;
@@ -673,7 +647,7 @@ mark_join::mark_join(cudf::table_view const& left,
   auto do_build_and_filter = [&](auto const& d_left_hasher, auto const& d_left_comparator) {
     if (_prefilter == cudf::join_prefilter::YES) {
       cuda::device_buffer<hash_value_type> left_hashes(
-        stream, temp_mr, _left.num_rows(), cuda::no_init);
+        stream, _mr.get_temporary_mr(), _left.num_rows(), cuda::no_init);
       cub::DeviceTransform::Transform(
         cuda::counting_iterator{size_type{0}},
         left_hashes.begin(),
@@ -735,15 +709,15 @@ mark_join::mark_join(cudf::table_view const& left,
   }
 }
 
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::semi_anti_join(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> mark_join::semi_anti_join(
   cudf::table_view const& right, join_kind kind, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   clear_marks(stream);
 
-  auto const preprocessed_right = [&right, stream] {
+  auto const preprocessed_right = [&right, stream, mr] {
     cudf::scoped_range range{"mark_join::semi_anti_join::preprocessed_right"};
     return cudf::detail::row::equality::preprocessed_table::create(
-      right, stream, cudf::get_current_device_resource_ref());
+      right, stream, mr.as_temporary());
   }();
 
   if (is_primitive_row_op_compatible(_left)) {
@@ -782,27 +756,25 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::semi_anti_join(
   }
 }
 
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::semi_join(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> mark_join::semi_join(
   cudf::table_view const& right, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   if (_left.num_rows() == 0 || right.num_rows() == 0) {
-    return std::make_unique<rmm::device_uvector<cudf::size_type>>(0, stream, mr.get_output_mr());
+    return std::make_unique<cuda::device_buffer<cudf::size_type>>(stream, mr.get_output_mr());
   }
   return semi_anti_join(right, join_kind::LEFT_SEMI_JOIN, stream, mr);
 }
 
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::anti_join(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> mark_join::anti_join(
   cudf::table_view const& right, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   if (_left.num_rows() == 0) {
-    return std::make_unique<rmm::device_uvector<cudf::size_type>>(0, stream, mr.get_output_mr());
+    return std::make_unique<cuda::device_buffer<cudf::size_type>>(stream, mr.get_output_mr());
   }
   if (right.num_rows() == 0) {
-    auto result = std::make_unique<rmm::device_uvector<cudf::size_type>>(
-      _left.num_rows(), stream, mr.get_output_mr());
-    thrust::sequence(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                     result->begin(),
-                     result->end());
+    auto result = std::make_unique<cuda::device_buffer<cudf::size_type>>(
+      stream, mr.get_output_mr(), _left.num_rows(), cuda::no_init);
+    thrust::sequence(cudf::detail::exec_policy_nosync(stream, mr), result->begin(), result->end());
     return result;
   }
   return semi_anti_join(right, join_kind::LEFT_ANTI_JOIN, stream, mr);
@@ -835,14 +807,14 @@ mark_join::mark_join(cudf::table_view const& left,
 {
 }
 
-std::unique_ptr<rmm::device_uvector<size_type>> mark_join::semi_join(
+std::unique_ptr<cuda::device_buffer<size_type>> mark_join::semi_join(
   cudf::table_view const& right, cuda::stream_ref stream, cudf::memory_resources mr) const
 {
   cudf::scoped_range range{"mark_join::semi_join"};
   return _impl->semi_join(right, stream, mr);
 }
 
-std::unique_ptr<rmm::device_uvector<size_type>> mark_join::anti_join(
+std::unique_ptr<cuda::device_buffer<size_type>> mark_join::anti_join(
   cudf::table_view const& right, cuda::stream_ref stream, cudf::memory_resources mr) const
 {
   cudf::scoped_range range{"mark_join::anti_join"};

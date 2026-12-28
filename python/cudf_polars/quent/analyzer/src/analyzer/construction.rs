@@ -8,19 +8,21 @@ use quent_events::Event;
 use quent_query_engine_analyzer::{OperatorEntityMut, QueryEngineModelMut};
 use uuid::Uuid;
 
-use super::CudfPolarsUiAnalyzer;
+use super::{CudfPolarsUiAnalyzer, add_dropped_reservation_event_count};
 use crate::{
     actor::{ActorBuilder, ActorSpan},
     evaluate::{EvaluateBuilder, EvaluateSpan},
     generated::{
         ActorEvent, CudfPolarsEvent, DataChannelEvent, DeviceMemoryEvent, EngineEvent,
         EvaluateEvent, OperatorEvent, PlanEvent, PortEvent, ProcessorEvent, QueryEvent,
-        QueryGroupEvent, StorageEvent, ThreadPoolEvent, WorkerEvent,
+        QueryGroupEvent, ReservableMemoryEvent, ReservationOccupancyEvent, StorageEvent,
+        ThreadPoolEvent, WorkerEvent,
     },
     model::CudfPolarsModelBuilder,
+    reservation::build_occupancies,
     resource::{
         DATA_CHANNEL_RESOURCE_TYPE, DEVICE_MEMORY_RESOURCE_TYPE, DeclaredResource,
-        DeclaredResourceGroup, PROCESSOR_RESOURCE_TYPE,
+        DeclaredResourceGroup, PROCESSOR_RESOURCE_TYPE, reservable_memory_resource_type,
     },
 };
 
@@ -32,12 +34,31 @@ impl CudfPolarsUiAnalyzer {
         let events = events_for_engine(engine_id, events);
         let mut builder = CudfPolarsModelBuilder::try_new(engine_id)?;
         let mut actor_builders = HashMap::<Uuid, ActorBuilder>::new();
+        let mut actor_operator_ids = HashMap::new();
         let mut evaluate_builders = HashMap::<Uuid, EvaluateBuilder>::new();
         let mut resources = HashMap::new();
         let mut resource_groups = HashMap::new();
+        let mut occupancy_events = Vec::new();
+        let mut trace_end = 0;
         for event in events {
+            let Event {
+                id,
+                timestamp,
+                data,
+            } = event;
+            trace_end = trace_end.max(timestamp);
+            let event = match data {
+                CudfPolarsEvent::ReservationOccupancy(data) => {
+                    occupancy_events.push(Event::new(id, timestamp, data));
+                    continue;
+                }
+                data => Event::new(id, timestamp, data),
+            };
             match &event.data {
                 CudfPolarsEvent::Actor(actor_event) => {
+                    if let ActorEvent::Started { operator, .. } = actor_event {
+                        actor_operator_ids.insert(event.id, operator.target);
+                    }
                     actor_builders
                         .entry(event.id)
                         .or_default()
@@ -72,8 +93,9 @@ impl CudfPolarsUiAnalyzer {
                         DeclaredResource {
                             id: event.id,
                             instance_name: instance_name.clone(),
-                            type_name: PROCESSOR_RESOURCE_TYPE,
+                            type_name: PROCESSOR_RESOURCE_TYPE.to_owned(),
                             parent_group_id: thread_pool.target,
+                            memory_type: None,
                         },
                     );
                 }
@@ -87,8 +109,9 @@ impl CudfPolarsUiAnalyzer {
                         DeclaredResource {
                             id: event.id,
                             instance_name: instance_name.clone(),
-                            type_name: DATA_CHANNEL_RESOURCE_TYPE,
+                            type_name: DATA_CHANNEL_RESOURCE_TYPE.to_owned(),
                             parent_group_id: worker.target,
+                            memory_type: None,
                         },
                     );
                 }
@@ -102,8 +125,26 @@ impl CudfPolarsUiAnalyzer {
                         DeclaredResource {
                             id: event.id,
                             instance_name: instance_name.clone(),
-                            type_name: DEVICE_MEMORY_RESOURCE_TYPE,
+                            type_name: DEVICE_MEMORY_RESOURCE_TYPE.to_owned(),
                             parent_group_id: worker.target,
+                            memory_type: None,
+                        },
+                    );
+                }
+                CudfPolarsEvent::ReservableMemory(ReservableMemoryEvent::Declared {
+                    instance_name,
+                    worker,
+                    memory_type,
+                    ..
+                }) => {
+                    resources.insert(
+                        event.id,
+                        DeclaredResource {
+                            id: event.id,
+                            instance_name: instance_name.clone(),
+                            type_name: reservable_memory_resource_type(memory_type),
+                            parent_group_id: worker.target,
+                            memory_type: Some(memory_type.clone()),
                         },
                     );
                 }
@@ -139,11 +180,20 @@ impl CudfPolarsUiAnalyzer {
             .enumerate()
             .map(|(index, evaluate)| (evaluate.id, index))
             .collect();
+        let occupancies = build_occupancies(occupancy_events, trace_end)?;
+        let occupancy_indices = occupancies
+            .iter()
+            .enumerate()
+            .map(|(index, occupancy)| (occupancy.id, index))
+            .collect();
         Ok(Self {
             model,
             actors,
+            actor_operator_ids,
             evaluates,
             evaluate_indices,
+            occupancies,
+            occupancy_indices,
             resources,
             resource_groups,
         })
@@ -153,29 +203,53 @@ impl CudfPolarsUiAnalyzer {
         engine_id: Uuid,
         events: impl Iterator<Item = Event<CudfPolarsEvent>>,
     ) -> AnalyzerResult<quent_query_engine_ui::Engine> {
+        let mut engine = quent_query_engine_ui::Engine::new(engine_id);
+        let mut worker_ids = HashSet::new();
+        let mut dropped_counts = HashMap::new();
         for event in events {
-            if event.id == engine_id
-                && let CudfPolarsEvent::Engine(EngineEvent::Init {
+            match event.data {
+                CudfPolarsEvent::Engine(EngineEvent::Init {
                     instance_name,
                     implementation,
                     ..
-                }) = event.data
-            {
-                return Ok(quent_query_engine_ui::Engine {
-                    id: engine_id,
-                    start_time_unix_ns: Some(event.timestamp),
-                    duration_s: None,
-                    instance_name: Some(instance_name),
-                    custom_attributes: Vec::new(),
-                    implementation: Some(quent_query_engine_ui::EngineImplementationAttributes {
-                        name: Some(implementation.name),
-                        version: Some(implementation.version),
-                        custom_attributes: implementation.custom_attributes.0,
-                    }),
-                });
+                }) if event.id == engine_id => {
+                    engine = quent_query_engine_ui::Engine {
+                        id: engine_id,
+                        start_time_unix_ns: Some(event.timestamp),
+                        duration_s: None,
+                        instance_name: Some(instance_name),
+                        custom_attributes: Vec::new(),
+                        implementation: Some(
+                            quent_query_engine_ui::EngineImplementationAttributes {
+                                name: Some(implementation.name),
+                                version: Some(implementation.version),
+                                custom_attributes: implementation.custom_attributes.0,
+                            },
+                        ),
+                    };
+                }
+                CudfPolarsEvent::Worker(WorkerEvent::Init {
+                    engine: worker_engine,
+                    ..
+                }) if worker_engine.target == engine_id => {
+                    worker_ids.insert(event.id);
+                }
+                CudfPolarsEvent::Worker(WorkerEvent::Exit {
+                    dropped_reservation_event_count,
+                    ..
+                }) => {
+                    dropped_counts.insert(event.id, dropped_reservation_event_count);
+                }
+                _ => {}
             }
         }
-        Ok(quent_query_engine_ui::Engine::new(engine_id))
+        add_dropped_reservation_event_count(
+            &mut engine.custom_attributes,
+            worker_ids
+                .into_iter()
+                .filter_map(|worker_id| dropped_counts.get(&worker_id).copied()),
+        );
+        Ok(engine)
     }
 }
 
@@ -205,6 +279,10 @@ fn events_for_engine(
                 }
                 CudfPolarsEvent::ThreadPool(ThreadPoolEvent::Declared { worker, .. })
                 | CudfPolarsEvent::DeviceMemory(DeviceMemoryEvent::Declared { worker, .. })
+                | CudfPolarsEvent::ReservableMemory(ReservableMemoryEvent::Declared {
+                    worker,
+                    ..
+                })
                 | CudfPolarsEvent::Storage(StorageEvent::Declared { worker, .. })
                 | CudfPolarsEvent::DataChannel(DataChannelEvent::Declared { worker, .. }) => {
                     Some(worker.target)
@@ -215,6 +293,10 @@ fn events_for_engine(
                 CudfPolarsEvent::Evaluate(EvaluateEvent::Queued { actor, .. }) => {
                     Some(actor.target)
                 }
+                CudfPolarsEvent::ReservationOccupancy(ReservationOccupancyEvent::Created {
+                    worker,
+                    ..
+                }) => Some(worker.target),
                 _ => None,
             };
             parent_id.map(|parent_id| (event.id, parent_id))

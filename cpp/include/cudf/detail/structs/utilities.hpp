@@ -193,6 +193,30 @@ class flattened_table {
   cudf::memory_resources mr);
 
 /**
+ * @brief Superimpose nulls from the given parent column into the input column, using bitwise AND.
+ * Any null strings/lists in the input (if any) will also be sanitized to make sure nulls in the
+ * output always have their sizes equal to 0.
+ *
+ * Only the null mask, offset, and null count of `parent` are used. The parent's offset is applied
+ * to its null mask so a sliced parent may be passed directly without copying its null mask.
+ *
+ * This function will recurse through all struct descendants.
+ *
+ * @throw std::invalid_argument if `parent` and `input` have different sizes
+ *
+ * @param parent Column whose nulls are to be applied to the input column
+ * @param input Column to apply the null mask to
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resource used to allocate new device memory
+ * @return A new column with potentially new null mask
+ */
+[[nodiscard]] std::unique_ptr<cudf::column> superimpose_and_sanitize_nulls(
+  column_view const& parent,
+  std::unique_ptr<cudf::column>&& input,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr);
+
+/**
  * @brief Superimpose nulls from multiple null masks into corresponding input columns
  *
  * This function applies each null mask to its corresponding input column using bitwise AND

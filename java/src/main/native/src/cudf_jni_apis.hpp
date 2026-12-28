@@ -12,7 +12,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/device_uvector.hpp>
+#include <cuda/buffer>
 
 #include <memory>
 #include <utility>
@@ -96,14 +96,14 @@ jlongArray convert_table_with_row_count_for_return(
  * @return a Java long array containing, at each index:
  *   0: Size of each gather map in bytes
  *   1: Device address of the gather map for the left table
- *   2: Host address of the rmm::device_buffer instance that owns the left gather map data
+ *   2: Host address of the cuda::device_buffer instance that owns the left gather map data
  *   3: Device address of the gather map for the right table
- *   4: Host address of the rmm::device_buffer instance that owns the right gather map data
+ *   4: Host address of the cuda::device_buffer instance that owns the right gather map data
  */
 jlongArray gather_maps_to_java(
   JNIEnv* env,
-  std::pair<std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
-            std::unique_ptr<rmm::device_uvector<cudf::size_type>>> maps);
+  std::pair<std::unique_ptr<cuda::device_buffer<cudf::size_type>>,
+            std::unique_ptr<cuda::device_buffer<cudf::size_type>>> maps);
 
 //
 // ContiguousTable APIs

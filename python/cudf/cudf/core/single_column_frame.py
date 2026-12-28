@@ -22,7 +22,7 @@ from cudf.core.frame import Frame
 from cudf.core.mixins import NotIterable
 from cudf.utils.dtypes import SIZE_TYPE_DTYPE
 from cudf.utils.performance_tracking import _performance_tracking
-from cudf.utils.utils import _is_same_name
+from cudf.utils.utils import _is_same_name, _warn_pandas_31_numeric_only
 
 if TYPE_CHECKING:
     from collections.abc import Hashable, Mapping
@@ -55,6 +55,8 @@ class SingleColumnFrame(Frame, NotIterable):
         numeric_only: bool = False,
         **kwargs,
     ) -> ScalarLike:
+        if isinstance(self, cudf.Series):
+            _warn_pandas_31_numeric_only(numeric_only, op)
         if axis not in (None, 0):
             raise NotImplementedError("axis parameter is not implemented yet")
 

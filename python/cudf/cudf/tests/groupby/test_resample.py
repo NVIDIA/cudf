@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import numpy as np
@@ -137,6 +137,38 @@ def test_dataframe_resample_on():
     )
 
 
+def test_dataframe_resample_on_empty_column_name():
+    pdf = pd.DataFrame(
+        {
+            "": pd.date_range("2020-01-01", periods=3, freq="h"),
+            "value": [1, 2, 3],
+        }
+    )
+    gdf = cudf.from_pandas(pdf)
+    assert_resample_results_equal(
+        pdf.resample("D", on="").sum(),
+        gdf.resample("D", on="").sum(),
+    )
+
+
+def test_dataframe_resample_level_zero():
+    pdf = pd.DataFrame(
+        {"value": [1, 2, 3]},
+        index=pd.MultiIndex.from_arrays(
+            [
+                pd.date_range("2020-01-01", periods=3, freq="h"),
+                [0, 0, 1],
+            ],
+            names=["timestamp", "group"],
+        ),
+    )
+    gdf = cudf.from_pandas(pdf)
+    assert_resample_results_equal(
+        pdf.resample("D", level=0).sum(),
+        gdf.resample("D", level=0).sum(),
+    )
+
+
 def test_dataframe_resample_level():
     rng = np.random.default_rng(seed=0)
     # test resampling on a specific level of a MultIndex
@@ -218,6 +250,47 @@ def test_resample_empty_preserves_input_unit_and_freq(input_unit, freq, agg):
 
     assert actual.index.dtype == expected.index.dtype
     assert_eq(actual, expected, check_dtype=False, check_index_type=False)
+
+
+@pytest.mark.parametrize("operation", ["first", "last", "min", "max"])
+@pytest.mark.parametrize("has_gap", [False, True])
+def test_resample_integer_dtype_after_fill(operation, has_gap):
+    index = pd.date_range(
+        "2024-01-01", periods=2, freq="2D" if has_gap else "D"
+    )
+    frame = pd.DataFrame(
+        {
+            "integer": np.array([1, 2], dtype="uint16"),
+            "boolean": [False, True],
+            "nullable": pd.array([1, 2], dtype="Int16"),
+            "arrow": pd.array([1, 2], dtype="int64[pyarrow]"),
+        },
+        index=index.to_numpy(),
+    )
+    gdf = cudf.from_pandas(frame)
+    masked = [None, 2]
+    frame["masked"] = masked
+    gdf["masked"] = cudf.Series(masked, index=gdf.index, dtype="uint16")
+
+    expected = getattr(frame.resample("D"), operation)().reset_index(drop=True)
+    actual = getattr(gdf.resample("D"), operation)().reset_index(drop=True)
+    assert actual["masked"].dtype == actual["integer"].dtype
+    pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+    pd.testing.assert_frame_equal(actual.ffill().to_pandas(), expected.ffill())
+    selected = getattr(gdf["integer"].resample("D"), operation)()
+    assert selected.dtype == expected["integer"].dtype
+
+
+@pytest.mark.parametrize("operation", ["cummin", "cummax"])
+def test_resample_scan_keeps_uint64_precision(operation):
+    frame = pd.DataFrame(
+        {"x": np.array([2**53 + 1, 2**53 + 3], dtype="uint64")},
+        index=pd.DatetimeIndex(["2024-01-01", "2024-01-03"]),
+    )
+    expected = frame.resample("D")["x"].agg(operation)
+    result = cudf.from_pandas(frame).resample("D")["x"].agg(operation)
+    assert_eq(expected, result)
+    assert result.to_arrow().to_pylist() == [2**53 + 1, 2**53 + 3]
 
 
 def test_resample_size_matches_pandas_with_empty_buckets():

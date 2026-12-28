@@ -8,7 +8,7 @@ Run the code against the new polars and fix in this order.
    code works against it, set the gate to the next minor, `>= (16, 1)`. Keep the `# pragma: no cover` on the raise.
 2. **Enum drift.** `tests/dsl/test_serialization.py::test_from_polars_all_names` compares polars' function
    name enums with ours exactly. For each new member add `Name.X = auto()` (alphabetical) in
-   `dsl/expressions/{boolean,string,struct,temporal}.py`. If it is unsupported, ensure it raises
+   `dsl/expressions/{boolean,string,struct,datetime}.py`. If it is unsupported, ensure it raises
    `NotImplementedError` so it falls back to CPU, and add a translation-raises test. Track unimplemented
    new features in a drafted issue.
 3. **Changed IR/option payloads.** When a node gains or reshapes a field (for example `MergeSorted.key`

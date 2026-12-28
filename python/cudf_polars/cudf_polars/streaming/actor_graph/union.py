@@ -14,10 +14,11 @@ from cudf_streaming.table_chunk import (
     TableChunk,
     make_table_chunks_available_or_wait,
 )
-from rapidsmpf.streaming.coll.sparse_alltoall import SparseAlltoall
 from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.dsl.ir import Union
+from cudf_polars.quent._reservation_sites import ReservationSite
+from cudf_polars.streaming.actor_graph.collectives.slice_exchange import SparseExchange
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
 
@@ -180,12 +182,23 @@ async def _send_chunk(
     ch_out: Channel[TableChunk],
     chunk: TableChunk,
     sequence_number: int,
+    ir_context: IRExecutionContext,
 ) -> int:
     """Make ``chunk`` available, send it, and return the next sequence number."""
     chunk, _ = await make_table_chunks_available_or_wait(
-        context, chunk, reserve_extra=0, net_memory_delta=0
+        context,
+        chunk,
+        reserve_extra=0,
+        net_memory_delta=0,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.DATA_EMIT
+        ),
     )
-    await ch_out.send(context, Message(sequence_number, chunk))
+    await ch_out.send(
+        context,
+        Message(sequence_number, chunk),
+        reservation_context=ir_context.channel_reservation_context(),
+    )
     return sequence_number + 1
 
 
@@ -235,8 +248,15 @@ async def _passthrough_union(
                     TableChunk.from_message(msg, br=context.br()),
                     reserve_extra=0,
                     net_memory_delta=0,
+                    reservation_context=ir_context.maybe_reservation_context(
+                        ReservationSite.DATA_FORWARD
+                    ),
                 )
-            await ch_out.send(context, Message(sequence_number, out_chunk))
+            await ch_out.send(
+                context,
+                Message(sequence_number, out_chunk),
+                reservation_context=ir_context.channel_reservation_context(),
+            )
             num_ch_chunks += 1
         seq_num_offset += num_ch_chunks
 
@@ -251,6 +271,7 @@ async def _exchange_child(
     *,
     owned: Sequence[ChunkStore],
     drop: bool,
+    reservation_context: ReservationContext | None,
 ) -> None:
     """
     Route one child's chunks to their owning ranks.
@@ -259,11 +280,16 @@ async def _exchange_child(
     this child that this rank must emit, each in source order.
     """
     rank = comm.rank
-    # Every rank exchanges with every other rank (possibly sending nothing),
+    # Every rank exchanges with every rank (possibly sending nothing),
     # which keeps the set of peers independent of the routing plan.
-    peers = [r for r in range(comm.nranks) if r != rank]
-    async with SparseAlltoall(
-        context, comm, collective_id, srcs=peers, dsts=peers
+    peers = tuple(range(comm.nranks))
+    async with SparseExchange(
+        context,
+        comm,
+        collective_id,
+        sources=peers,
+        destinations=peers,
+        reservation_context=reservation_context,
     ) as exchange:
         index = 0
         while (msg := await ch_in.recv(context)) is not None:
@@ -273,29 +299,20 @@ async def _exchange_child(
                 continue
             dst = plan.destination(child, rank, index)
             chunk = TableChunk.from_message(msg, br=context.br())
-            if dst == rank:
-                owned[rank].insert(Message(index, chunk))
-            else:
-                chunk, extra = await make_table_chunks_available_or_wait(
-                    context,
-                    chunk,
-                    reserve_extra=chunk.into_packed_data_cost(),
-                    net_memory_delta=0,
-                )
-                exchange.insert(dst, chunk.into_packed_data(extra))
+            await exchange.insert_chunk(dst, chunk)
             index += 1
-        await exchange.insert_finished()
+        await exchange.finish()
 
         for src in peers:
-            for i, packed in enumerate(exchange.extract(src)):
-                owned[src].insert(
-                    Message(i, TableChunk.from_packed_data(packed, context.br()))
-                )
+            with exchange.extract(src) as chunks:
+                for message in chunks:
+                    owned[src].insert(message)
 
 
 async def _ordered_union(
     context: Context,
     comm: Communicator,
+    ir_context: IRExecutionContext,
     ch_out: Channel[TableChunk],
     chs_in: Sequence[Channel[TableChunk]],
     metadata: Sequence[ChannelMetadata],
@@ -311,6 +328,9 @@ async def _ordered_union(
     a collective before consuming all of its input (e.g. dynamic-planning
     sampling) could stall this rank's exchange and deadlock other ranks.
     """
+    exchange_attributes = ir_context.maybe_reservation_context(
+        ReservationSite.DATA_EXCHANGE
+    )
     nchildren = len(chs_in)
     if len(collective_ids) != nchildren:
         raise RuntimeError(
@@ -327,7 +347,15 @@ async def _ordered_union(
             local_values[child * comm.nranks + comm.rank] = meta.local_count
     # The AllGather is closed before child 0's exchange starts, so the two
     # share collective_ids[0].
-    gathered = await allgather_reduce(context, comm, collective_ids[0], *local_values)
+    gathered = await allgather_reduce(
+        context,
+        comm,
+        collective_ids[0],
+        *local_values,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.DATA_ALLGATHER
+        ),
+    )
     plan = _OrderedUnionPlan(
         nranks=comm.nranks,
         counts=tuple(
@@ -359,6 +387,7 @@ async def _ordered_union(
                 collective_ids[child],
                 owned=owned,
                 drop=meta.duplicated and comm.rank != 0,
+                reservation_context=exchange_attributes,
             )
             exchanged.put_nowait(owned)
 
@@ -373,6 +402,7 @@ async def _ordered_union(
                         ch_out,
                         TableChunk.from_message(msg, br=context.br()),
                         sequence_number,
+                        ir_context,
                     )
 
     try:
@@ -425,7 +455,7 @@ async def union_node(
         )
         if _needs_ordered_exchange(ir, comm.nranks, metadata):
             await _ordered_union(
-                context, comm, ch_out, chs_in, metadata, collective_ids
+                context, comm, ir_context, ch_out, chs_in, metadata, collective_ids
             )
         else:
             # Unordered union, single rank, or every child duplicated: each

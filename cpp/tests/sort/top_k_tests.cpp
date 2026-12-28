@@ -7,6 +7,7 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/column/column.hpp>
@@ -1002,4 +1003,37 @@ TEST_F(TopK, NullsStrings)
   for (auto const topk_order : {cudf::order::ASCENDING, cudf::order::DESCENDING}) {
     EXPECT_EQ(cudf::top_k(input, 4, topk_order)->null_count(), 1);
   }
+}
+
+TEST_F(TopK, SortFallbackMemoryResources)
+{
+  auto const input            = cudf::test::strings_column_wrapper({"b", "a", "d"});
+  auto const expected_values  = cudf::test::strings_column_wrapper({"d"});
+  auto const expected_indices = cudf::test::fixed_width_column_wrapper<cudf::size_type>({2});
+  auto const stream           = cudf::test::get_default_stream();
+  auto harness                = cudf::test::memory_resource_test_harness{};
+  auto const result_size      = [](auto const& result) { return result->alloc_size(); };
+  auto const expectations =
+    cudf::test::memory_resource_expectations{cudf::test::output_allocation_expectation::EXACT,
+                                             cudf::test::temporary_allocation_expectation::SOME};
+
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](cudf::memory_resources mr) {
+      return cudf::top_k(input, 1, cudf::order::DESCENDING, stream, mr);
+    },
+    result_size,
+    [&](auto const& result) { CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_values, result->view()); },
+    expectations,
+    stream);
+  auto order_harness = cudf::test::memory_resource_test_harness{};
+  cudf::test::expect_api_uses_memory_resources(
+    order_harness,
+    [&](cudf::memory_resources mr) {
+      return cudf::top_k_order(input, 1, cudf::order::DESCENDING, stream, mr);
+    },
+    result_size,
+    [&](auto const& result) { CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_indices, result->view()); },
+    expectations,
+    stream);
 }

@@ -55,6 +55,9 @@ class StructFunction(Expr):
                 function = None
             if function != "StructFunction":
                 raise ValueError("StructFunction required")
+            name = name.split("(", maxsplit=1)[0]
+            if name == "Drop":
+                name = "DropFields"
             return getattr(cls, name)
 
     __slots__ = ("name", "options")
@@ -62,6 +65,7 @@ class StructFunction(Expr):
 
     _supported_ops: ClassVar[set[Name]] = {
         Name.FieldByName,
+        Name.DropFields,
         Name.RenameFields,
         Name.PrefixFields,
         Name.SuffixFields,
@@ -116,6 +120,29 @@ class StructFunction(Expr):
             assert field_index is not None
             return Column(
                 column.obj.children()[field_index],
+                dtype=self.dtype,
+            )
+        elif self.name == StructFunction.Name.DropFields:
+            input_fields = cast("pl.Struct", self.children[0].dtype.polars_type).fields
+            output_fields = cast("pl.Struct", self.dtype.polars_type).fields
+            output_names = {field.name for field in output_fields}
+            children = [
+                child
+                for field, child in zip(
+                    input_fields, column.obj.children(), strict=True
+                )
+                if field.name in output_names
+            ]
+            return Column(
+                plc.Column(
+                    self.dtype.plc_type,
+                    column.size,
+                    column.obj.data(),
+                    column.obj.null_mask(),
+                    column.obj.null_count(),
+                    column.obj.offset(),
+                    children,
+                ),
                 dtype=self.dtype,
             )
         elif self.name == StructFunction.Name.JsonEncode:

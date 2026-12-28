@@ -333,11 +333,14 @@ __device__ __forceinline__ match_result reprog_device::regexec(string_view const
           }
           case BOW:
           case NBOW: {
-            auto titr               = itr;
-            auto const prev_c       = pos > 0 ? *(--titr) : 0;
-            auto const word_class   = reclass_device{CCLASS_W};
-            bool const curr_is_word = word_class.is_match(c, _codepoint_flags);
-            bool const prev_is_word = word_class.is_match(prev_c, _codepoint_flags);
+            auto titr             = itr;
+            auto const prev_c     = pos > 0 ? *(--titr) : 0;
+            auto const word_class = reclass_device{CCLASS_W};
+            // inst.u1.c is non-zero if only ASCII characters are word characters
+            auto const max_c        = inst.u1.c ? char32_t{0x7F} : ~char32_t{0};
+            bool const curr_is_word = (c <= max_c) && word_class.is_match(c, _codepoint_flags);
+            bool const prev_is_word =
+              (prev_c <= max_c) && word_class.is_match(prev_c, _codepoint_flags);
             if ((curr_is_word == prev_is_word) != (inst.type == BOW)) {
               id_activate = inst.u2.next_id;
               expanded    = true;

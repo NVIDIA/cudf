@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2019-2020, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -29,7 +29,7 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
   public final void copyFromHostBuffer(long destOffset, HostMemoryBuffer src, long srcOffset, long length) {
     addressOutOfBoundsCheck(address + destOffset, length, "copy range dest");
     src.addressOutOfBoundsCheck(src.address + srcOffset, length, "copy range src");
-    Cuda.memcpy(address + destOffset, src.address + srcOffset, length, CudaMemcpyKind.HOST_TO_DEVICE);
+    Cuda.memcpy(address + destOffset, src.address + srcOffset, length);
   }
 
   /**
@@ -46,13 +46,14 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
       long srcOffset, long length, Cuda.Stream stream) {
     addressOutOfBoundsCheck(address + destOffset, length, "copy range dest");
     src.addressOutOfBoundsCheck(src.address + srcOffset, length, "copy range src");
-    Cuda.memcpy(address + destOffset, src.address + srcOffset, length,
-        CudaMemcpyKind.HOST_TO_DEVICE, stream);
+    Cuda.memcpy(address + destOffset, src.address + srcOffset, length, stream);
   }
 
   /**
    * Copy a subset of src to this buffer starting at destOffset using the specified CUDA stream.
    * The copy is async and may not have completed when this returns.
+   * The source and destination buffers must remain valid and unmodified until the stream is
+   * synchronized.
    * @param destOffset the offset in this to start copying from.
    * @param src what to copy from
    * @param srcOffset offset into src to start out
@@ -63,13 +64,14 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
                                             long srcOffset, long length, Cuda.Stream stream) {
     addressOutOfBoundsCheck(address + destOffset, length, "copy range dest");
     src.addressOutOfBoundsCheck(src.address + srcOffset, length, "copy range src");
-    Cuda.asyncMemcpy(address + destOffset, src.address + srcOffset, length,
-        CudaMemcpyKind.HOST_TO_DEVICE, stream);
+    Cuda.asyncMemcpy(address + destOffset, src.address + srcOffset, length, stream);
   }
 
   /**
    * Copy a subset of src to this buffer starting at destOffset using the specified CUDA stream.
    * The copy is async and may not have completed when this returns.
+   * The source and destination buffers must remain valid and unmodified until the stream is
+   * synchronized.
    * @param destOffset the offset in this to start copying from.
    * @param src what to copy from
    * @param srcOffset offset into src to start out
@@ -80,8 +82,7 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
                                               long srcOffset, long length, Cuda.Stream stream) {
     addressOutOfBoundsCheck(address + destOffset, length, "copy range dest");
     src.addressOutOfBoundsCheck(src.address + srcOffset, length, "copy range src");
-    Cuda.asyncMemcpy(address + destOffset, src.address + srcOffset, length,
-        CudaMemcpyKind.DEVICE_TO_DEVICE, stream);
+    Cuda.asyncMemcpy(address + destOffset, src.address + srcOffset, length, stream);
   }
 
   /**
@@ -116,6 +117,8 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
   /**
    * Copy entire host buffer starting at the beginning of this buffer using a CUDA stream.
    * The copy is async and may not have completed when this returns.
+   * The source and destination buffers must remain valid and unmodified until the stream is
+   * synchronized.
    * @param src host buffer to copy from
    * @param stream CUDA stream to use
    */
@@ -135,7 +138,7 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
     boolean success = false;
     try {
       ret = DeviceMemoryBuffer.allocate(len);
-      Cuda.memcpy(ret.getAddress(), getAddress() + offset, len, CudaMemcpyKind.DEVICE_TO_DEVICE);
+      Cuda.memcpy(ret.getAddress(), getAddress() + offset, len);
       success = true;
       return ret;
     } finally {

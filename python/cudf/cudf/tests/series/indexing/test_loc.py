@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 
 
@@ -55,6 +56,22 @@ def test_series_loc_numerical():
         gs.loc[[True, False, True, False, True]],
     )
     assert_eq(ps.loc[[5, 8, 9]], gs.loc[cp.array([5, 8, 9])])
+
+
+def test_series_scalar_range_index_stays_lazy():
+    index = cudf.RangeIndex(9, 1, -2)
+    series = cudf.Series([1, None, 3, 4], index=index, dtype="int64")
+
+    assert series[np.uint64(5)] == 3
+    assert series.loc[7] is cudf.NA
+    assert series.at[3] == 4
+    assert series.loc[7.0] is cudf.NA
+    assert series.at[np.float16(3)] == 4
+    with pytest.raises(KeyError):
+        series.loc[1]
+    with pytest.raises(KeyError):
+        series.loc[5.5]
+    assert "_column" not in vars(series.index)
 
 
 def test_series_loc_float_index():
@@ -492,3 +509,22 @@ def test_loc_datetime_key_out_of_bounds():
         ser_pd.loc[[key]]
     with pytest.raises(pd.errors.OutOfBoundsDatetime):
         ser_cudf.loc[[key]]
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 float32 list-key precision"
+)
+@pytest.mark.parametrize("label", [1.1, float(np.float32(1.1)), np.nan])
+def test_float32_loc_list_preserves_key_precision(label):
+    source = pd.Series(
+        [0, 1, 2], index=np.array([1.1, 2.2, np.nan], dtype="float32")
+    )
+    actual = cudf.from_pandas(source)
+    if label == 1.1:
+        with pytest.raises(KeyError):
+            source.loc[[label]]
+        with pytest.raises(KeyError):
+            actual.loc[[label]]
+    else:
+        assert_eq(source.loc[[label]], actual.loc[[label]])
+    assert actual.loc[1.1] == source.loc[1.1]

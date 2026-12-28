@@ -31,4 +31,4 @@ CI measures coverage on the newest polars only.
   block is excluded. Code that is now live loses its pragma.
 - Defensive raises that polars validates first use `# pragma: no cover; polars validates this ahead of time`.
 - New behaviour gets a real test. Fallbacks get `assert_ir_translation_raises`; parity gets `assert_gpu_result_equal`;
-  error parity gets `assert_collect_raises`.
+  error parity gets `pytest.raises` around the GPU `collect`.

@@ -6,23 +6,31 @@ from __future__ import annotations
 import threading
 import uuid
 from contextlib import ExitStack
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 import pylibcudf as plc
 
 import cudf_polars.engine.core
-from cudf_polars.dsl.ir import Distinct, Empty, GroupBy, Join, Sort, Union
+from cudf_polars.dsl.ir import (
+    IR,
+    Distinct,
+    Empty,
+    GroupBy,
+    Join,
+    Projection,
+    Sort,
+    Union,
+)
 from cudf_polars.streaming.actor_graph.collectives import (
     ReserveOpIDs,
     collective_id_scope,
     reserve_op_id,
 )
+from cudf_polars.streaming.actor_graph.dispatch import generate_ir_sub_network
 from cudf_polars.streaming.over import Over
-
-if TYPE_CHECKING:
-    from cudf_polars.dsl.ir import IR
 
 
 def _sort_ir():
@@ -114,9 +122,10 @@ def test_evaluate_on_rank_uses_fresh_scope(monkeypatch) -> None:
         cudf_polars.engine.core, "_evaluate_on_rank", fake_evaluate_on_rank
     )
     unused: Any = None
+    config_options: Any = SimpleNamespace(executor=SimpleNamespace(quent_context=None))
     with reserve_op_id():
         cudf_polars.engine.core.evaluate_on_rank(
-            unused, unused, unused, unused, unused, query_id=uuid.uuid4()
+            unused, unused, unused, unused, config_options, query_id=uuid.uuid4()
         )
     assert seen == [expected]
 
@@ -131,6 +140,7 @@ def test_union_reserves_one_id_per_child(nchildren) -> None:
 @pytest.mark.parametrize(
     "kind,expected",
     [
+        ("default", 0),
         ("join", 3),
         ("sort", 3),
         ("groupby", 2),
@@ -143,7 +153,13 @@ def test_required_collective_id_slots(kind, expected) -> None:
     # Reservation only needs the IR structure; no device or execution config.
     child = Empty({})
     ir: IR
-    if kind == "join":
+    if kind == "default":
+        # Bounded fanout assumes default unary actors have no cross-rank
+        # dependencies. Revisit that assumption if they need collective IDs.
+        ir = Projection({}, child)
+        default_handler = generate_ir_sub_network.dispatch(IR)
+        assert generate_ir_sub_network.dispatch(type(ir)) is default_handler
+    elif kind == "join":
         ir = Join(
             {},
             (),
@@ -169,6 +185,6 @@ def test_required_collective_id_slots(kind, expected) -> None:
     else:
         ir = Over({}, (0,), kind == "scalar-over", (), child)
     with collective_id_scope(), ReserveOpIDs(ir) as collective_id_map:
-        assert len(collective_id_map[ir]) == expected
+        assert len(collective_id_map.get(ir, ())) == expected
         ids = [i for slots in collective_id_map.values() for i in slots]
         assert len(ids) == len(set(ids))

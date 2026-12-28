@@ -258,8 +258,8 @@ def test_cached_parquet_info_hybrid_scan_reader_lazy(tmp_path, df) -> None:
 @pytest.mark.parametrize(
     "paths,expected",
     [
-        ([], 2),
-        (["file.parquet"], 2),
+        ([], 4),
+        (["file.parquet"], 4),
         (["file.parquet", "s3://bucket/file.parquet"], 8),
         (["s3://bucket/file.parquet"], 8),
     ],
@@ -298,7 +298,7 @@ def test_resolve_max_concurrent_io_tasks_local_remote_policy(
 def test_resolve_max_concurrent_io_tasks_partial_override() -> None:
     max_concurrent_io_tasks = MaxConcurrentIOTasks(remote=7)
     assert (
-        resolve_max_concurrent_io_tasks(max_concurrent_io_tasks, ["file.parquet"]) == 2
+        resolve_max_concurrent_io_tasks(max_concurrent_io_tasks, ["file.parquet"]) == 4
     )
     assert (
         resolve_max_concurrent_io_tasks(
@@ -1060,6 +1060,19 @@ def _make_config(target: int) -> ConfigOptions:
         executor_options={"target_partition_size": target},
     )
     return ConfigOptions.from_polars_engine(engine)
+
+
+@pytest.mark.parametrize("n_paths", [1, 2])
+@pytest.mark.parametrize("nranks", [1, 2])
+def test_scan_compact(n_paths, nranks):
+    scan = _make_parquet_scan([f"f{i}" for i in range(n_paths)])
+    for rank in range(nranks):
+        lowering = lower_ir_graph(
+            scan, _make_config(100), StatsCollector(), rank=rank, nranks=nranks
+        )
+        assert lowering.partition_info[lowering.lowered].compact == (
+            nranks == 1 and n_paths == 1
+        )
 
 
 @pytest.mark.parametrize(

@@ -201,8 +201,7 @@ std::vector<aggregation::Kind> get_simple_aggregations(groupby_aggregation const
 {
   auto aggs = collect_simple_aggs(values_type, agg, mode);
   std::vector<aggregation::Kind> agg_kinds;
-  std::ranges::transform(
-    aggs, std::back_inserter(agg_kinds), [](auto const& a) { return a->kind; });
+  std::ranges::transform(aggs, std::back_inserter(agg_kinds), &aggregation::kind);
   return agg_kinds;
 }
 

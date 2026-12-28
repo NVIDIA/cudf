@@ -460,7 +460,7 @@ class BooleanFunction(Expr):
                     if self.name is BooleanFunction.Name.IsNan
                     else plc.unary.is_not_nan
                 )
-                base = op(column.obj)
+                base = op(column.obj, stream=df.stream)
             else:
                 base = plc.Column.from_scalar(
                     plc.Scalar.from_py(

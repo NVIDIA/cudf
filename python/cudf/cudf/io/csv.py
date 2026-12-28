@@ -15,7 +15,8 @@ import pandas as pd
 import pylibcudf as plc
 
 from cudf.api.types import is_scalar
-from cudf.core.column import access_columns
+from cudf.core._compat import PANDAS_GE_31
+from cudf.core.column import StringColumn, access_columns
 from cudf.core.dataframe import DataFrame
 from cudf.core.dtypes import (
     CategoricalDtype,
@@ -25,6 +26,7 @@ from cudf.core.dtypes import (
     dtype as cudf_dtype,
 )
 from cudf.core.index import CategoricalIndex
+from cudf.core.tools.numeric import _convert_str_col
 from cudf.options import get_option
 from cudf.utils import ioutils
 from cudf.utils.dtypes import (
@@ -35,6 +37,7 @@ from cudf.utils.performance_tracking import _performance_tracking
 
 if TYPE_CHECKING:
     from cudf._typing import DtypeObj
+    from cudf.core.column import ColumnBase
 
 
 _CSV_HEX_TYPE_MAP: dict[str, np.dtype] = {
@@ -88,6 +91,60 @@ def _unsupported_compression_error(fmt: str) -> NotImplementedError:
     )
 
 
+def _infer_csv_categories(
+    tokens: StringColumn,
+    *,
+    numeric: bool,
+    float_only: bool,
+    true_values: list[str],
+    false_values: list[str],
+) -> ColumnBase:
+    """Infer a single type for the distinct, non-null CSV strings."""
+    if numeric:
+        stripped = tokens.strip(plc.strings.side_type.SideType.BOTH)
+        try:
+            numbers = _convert_str_col(stripped, errors="raise")
+        except OverflowError:
+            if float_only:
+                return stripped.astype(np.dtype("float64"))
+            # No common 64-bit integer dtype can represent these labels.
+            # Keep the original strings instead of rounding through float.
+            return tokens
+        except ValueError:
+            pass
+        else:
+            # The GPU float parser accepts partial numbers like "1e" and
+            # converts empty strings to NaN. Preserve all original labels
+            # unless every token represents a complete number.
+            if numbers.dtype.kind != "f":
+                if float_only:
+                    return numbers.astype(np.dtype("float64"))
+                return numbers
+            if (
+                stripped.to_lower()
+                .matches_re(
+                    r"[+-]?(([0-9]+[.]?[0-9]*|[.][0-9]+)(e[+-]?[0-9]+)?|inf(inity)?)$",
+                    flags=0,
+                )
+                .all()
+            ):
+                return numbers
+
+    # Only the built-in boolean spellings are case-insensitive. An exact
+    # user-supplied token takes precedence over case folding.
+    lower = tokens.to_lower()
+    yes = lower == "true"
+    no = lower == "false"
+    if true_values or false_values:
+        true_tokens = ["True", "TRUE", "true", *true_values]
+        false_tokens = ["False", "FALSE", "false", *false_values]
+        exact = tokens.isin(true_tokens + false_tokens)
+        folded = tokens.where(exact | ~(yes | no), lower, inplace=False)
+        yes = folded.isin(true_tokens)
+        no = folded.isin(false_tokens)
+    return yes if (yes | no).all() else tokens
+
+
 @_performance_tracking
 @ioutils.doc_read_csv()
 def read_csv(
@@ -125,6 +182,8 @@ def read_csv(
     storage_options=None,
     bytes_per_thread: int | None = None,
     filesystem=None,
+    *,
+    _infer_category_labels: bool = True,
 ) -> DataFrame:
     """{docstring}"""
 
@@ -289,9 +348,23 @@ def read_csv(
     if prefix is not None:
         options.set_prefix(prefix)
 
+    # libcudf broadcasts a one-element dtype list to all source columns.
+    if isinstance(cudf_dtypes, list) and len(cudf_dtypes) == 1:
+        cudf_dtypes = cudf_dtypes[0]
+
+    project_names = None
     if usecols is not None:
+        usecols = list(usecols)
         if all(isinstance(col, int) for col in usecols):
-            options.set_use_cols_indexes(list(usecols))
+            options.set_use_cols_indexes(usecols)
+        elif (
+            not names
+            and isinstance(cudf_dtypes, list)
+            and any(isinstance(t, CategoricalDtype) for t in cudf_dtypes)
+        ):
+            # A name projection loses the positions needed to match a dtype
+            # list. Without explicit names, project after the single read.
+            project_names = {str(name) for name in usecols}
         else:
             options.set_use_cols_names([str(name) for name in usecols])
 
@@ -313,10 +386,12 @@ def read_csv(
     options.set_dtypes(plc_dtypes)
 
     if true_values is not None:
-        options.set_true_values([str(val) for val in true_values])
+        true_values = [str(val) for val in true_values]
+        options.set_true_values(true_values)
 
     if false_values is not None:
-        options.set_false_values([str(val) for val in false_values])
+        false_values = [str(val) for val in false_values]
+        options.set_false_values(false_values)
 
     if na_values is not None:
         options.set_na_values([str(val) for val in na_values])
@@ -327,23 +402,66 @@ def read_csv(
     if get_option("mode.pandas_compatible") and len(df._column_names) == 0:
         raise pd.errors.EmptyDataError("No columns to parse from file")
 
-    # Cast result to categorical if specified in dtype=
-    # since categorical is not handled in pylibcudf
-    if isinstance(cudf_dtypes, dict):
-        to_category = {
-            k: v
-            for k, v in cudf_dtypes.items()
-            if isinstance(v, CategoricalDtype)
-        }
-        if to_category:
-            df = df.astype(to_category)
+    # Match positional dtypes to the source columns, in file order.
+    if isinstance(cudf_dtypes, list) and any(
+        isinstance(t, CategoricalDtype) for t in cudf_dtypes
+    ):
+        labels = df._column_names
+        if usecols and all(isinstance(col, int) for col in usecols):
+            cudf_dtypes = [cudf_dtypes[i] for i in sorted(set(usecols))]
+        elif names:
+            labels = [str(name) for name in names]
+        cudf_dtypes = dict(zip(labels, cudf_dtypes, strict=False))
     elif isinstance(cudf_dtypes, CategoricalDtype):
-        df = df.astype(dtype)
-    elif isinstance(cudf_dtypes, list):
-        for index, col_dtype in enumerate(cudf_dtypes):
-            if isinstance(col_dtype, CategoricalDtype):
-                col_name = df._column_names[index]
-                df._data[col_name] = df._data[col_name].astype(col_dtype)
+        cudf_dtypes = dict.fromkeys(df._column_names, cudf_dtypes)
+
+    if project_names is not None:
+        if not project_names.issubset(df._column_names):
+            raise ValueError("Nonexistent column selected")
+        df = df[[name for name in df._column_names if name in project_names]]
+
+    # libcudf reads inferred categoricals as strings. Convert only the
+    # dictionary, so a failed conversion never needs a second CSV read.
+    column_types = cudf_dtypes if isinstance(cudf_dtypes, dict) else {}
+    for name, cat_dtype in column_types.items():
+        if not isinstance(cat_dtype, CategoricalDtype) or name not in df._data:
+            continue
+        col = df._data[name]
+        # Native reads must keep distinct labels such as "001" and "1".
+        if (
+            not PANDAS_GE_31
+            or not _infer_category_labels
+            or not get_option("mode.pandas_compatible")
+            or cat_dtype._categories is not None
+        ):
+            df._data[name] = col.astype(cat_dtype)
+        elif not isinstance(col, StringColumn):
+            # A suppressed duplicate header can leave a different, already
+            # typed column in this position.
+            continue
+        elif col.is_all_null:
+            df._data[name] = col.astype(
+                CategoricalDtype(
+                    pd.Index([], dtype=object), ordered=cat_dtype.ordered
+                )
+            )
+        else:
+            tokens = col.unique().dropna()
+            converted = _infer_csv_categories(
+                tokens,
+                numeric=decimal == "." and thousands is None,
+                float_only=quoting == csv.QUOTE_NONNUMERIC,
+                true_values=true_values or [],
+                false_values=false_values or [],
+            )
+            # Sort after conversion and merge equivalent labels such as
+            # "1" and "1.0".
+            values = converted.as_categorical_column(cat_dtype)
+            codes = col._label_encoding(tokens)
+            # Null codes (-1) wrap to the last token before we restore the mask.
+            df._data[name] = values.take(codes, check_bounds=False).set_mask(
+                col.mask, col.null_count
+            )
 
     if names is not None and len(names) and isinstance(names[0], int):
         df.columns = [int(x) for x in df._data]

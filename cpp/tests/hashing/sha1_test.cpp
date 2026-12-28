@@ -9,6 +9,7 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/hashing.hpp>
+#include <cudf/table/table_view.hpp>
 #include <cudf/utilities/error.hpp>
 
 class SHA1HashTest : public cudf::test::BaseFixture {};
@@ -25,6 +26,14 @@ TEST_F(SHA1HashTest, EmptyTable)
   auto const output_one_empty_column = cudf::hashing::sha1(empty_table);
   EXPECT_EQ(empty_column->size(), output_one_empty_column->size());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(empty_column->view(), output_one_empty_column->view());
+}
+
+TEST_F(SHA1HashTest, ZeroColumns)
+{
+  constexpr auto digest = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+  cudf::test::strings_column_wrapper const expected{digest, digest, digest};
+  auto const result = cudf::hashing::sha1(cudf::table_view{{}, 3});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
 }
 
 TEST_F(SHA1HashTest, MultiValue)

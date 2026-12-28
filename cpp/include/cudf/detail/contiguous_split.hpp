@@ -12,6 +12,7 @@
 
 #include <cuda/stream>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -141,6 +142,14 @@ std::vector<uint8_t> pack_metadata(table_view const& table,
                                    uint8_t const* contiguous_buffer,
                                    size_t buffer_size,
                                    metadata_builder& builder);
+
+/**
+ * @brief Alignment of every buffer in the packed data produced by `pack` and `contiguous_split`.
+ *
+ * Each buffer of a packed table starts at a multiple of this alignment, in depth-first column
+ * order: a column's null mask, then its data, then its children.
+ */
+constexpr std::size_t split_align = 64;
 
 /**
  * @brief Version of the packed metadata layout produced by `pack`/`pack_metadata`.

@@ -8,10 +8,12 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import ipaddress
+import logging
 import socket
 import threading
 from typing import TYPE_CHECKING
 
+from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
 from cudf_polars.utils.cleanup import run_cleanup_steps
 
 if TYPE_CHECKING:
@@ -20,6 +22,8 @@ if TYPE_CHECKING:
     from os import PathLike
 
     import cudf_polars_quent as quent_bindings
+
+    from rapidsmpf.memory.buffer_resource import BufferResource
 
     from cudf_polars.containers import DataFrame
     from cudf_polars.dsl.ir import IR
@@ -35,6 +39,8 @@ try:
     import cudf_polars_quent as _quent
 except ImportError:  # pragma: no cover - depends on optional extension
     _quent = None  # type: ignore[assignment]
+
+_logger = logging.getLogger(__name__)
 
 
 def _dataframe_statistics(frame: DataFrame) -> quent_bindings.DataFrameStatisticsDict:
@@ -225,7 +231,8 @@ class QuentWorkerRuntime:
     config: QuentConfig
     session: QuentSession
     worker_resources: WorkerResources
-    _worker_handle: quent_bindings.WorkerInitHandle | None
+    worker_handle: quent_bindings.WorkerInitHandle | None
+    _dropped_reservation_event_count: int = dataclasses.field(default=0, init=False)
 
     @classmethod
     def create(
@@ -237,6 +244,7 @@ class QuentWorkerRuntime:
         rank: int,
         nranks: int,
         instance_name: str,
+        buffer_resource: BufferResource,
     ) -> QuentWorkerRuntime:
         """Create a worker runtime and declare its resources."""
         from cudf_polars.quent._context import WorkerResources
@@ -255,12 +263,13 @@ class QuentWorkerRuntime:
                 worker_id=worker_id,
                 rank=rank,
                 nranks=nranks,
+                buffer_resource=buffer_resource,
             )
             resources.declare(session)
         except BaseException:  # pragma: no cover
             if worker_handle is not None:
                 with contextlib.suppress(Exception):
-                    worker_handle.exit()
+                    worker_handle.exit(dropped_reservation_event_count=0)
             with contextlib.suppress(Exception):
                 session.close()
             raise
@@ -268,14 +277,59 @@ class QuentWorkerRuntime:
             config=config,
             session=session,
             worker_resources=resources,
-            _worker_handle=worker_handle,
+            worker_handle=worker_handle,
         )
 
-    def query_worker_state(self, query_id: uuid.UUID) -> QuentQueryWorkerState:
-        """Build state for one query executing on this worker."""
+    def _record_current_memory_limits(self, buffer_resource: BufferResource) -> None:
+        """Update worker resource bounds after replacing its buffer resource."""
+        from rapidsmpf.memory.buffer import MemoryType
+
+        try:
+            observer = self.session.binding_context.reservable_memory_observer()
+            for name, memory_id in self.worker_resources.reservable_memory_ids.items():
+                configured_limit = buffer_resource.memory_limit(
+                    MemoryType[name.upper()]
+                )
+                observer.handle(memory_id).resized(
+                    limits={"bytes": max(configured_limit, 0)},
+                    configured_limit=configured_limit,
+                )
+        except Exception:  # pragma: no cover
+            _logger.warning("Failed to record current memory limits", exc_info=True)
+
+    @contextlib.contextmanager
+    def query(
+        self, query_id: uuid.UUID, buffer_resource: BufferResource
+    ) -> Iterator[QuentQueryWorkerState]:
+        """Scope one query executing on this worker."""
         from cudf_polars.quent._context import QuentQueryWorkerState
 
-        return QuentQueryWorkerState(runtime=self, query_id=query_id)
+        ingestor = ReservationDeltaIngestor(
+            self.session.binding_context,
+            self.worker_resources.worker_id,
+            self.worker_resources.reservable_memory_ids,
+        )
+        state = QuentQueryWorkerState(
+            runtime=self, query_id=query_id, reservation_ingestor=ingestor
+        )
+        try:
+            buffer_resource.start_memory_event_recording()
+        except Exception:  # pragma: no cover
+            _logger.warning("Failed to start memory event recording", exc_info=True)
+            yield dataclasses.replace(state, reservation_ingestor=None)
+            return
+        try:
+            yield state
+        finally:
+            try:
+                state.ingest_memory_events(buffer_resource.stop_memory_event_recording)
+                ingestor.close()
+            except Exception:  # pragma: no cover
+                _logger.warning(
+                    "Quent query reservation finalization failed", exc_info=True
+                )
+            finally:
+                self._dropped_reservation_event_count += ingestor.dropped_event_count
 
     def emit_physical_plan(
         self,
@@ -369,7 +423,7 @@ class QuentWorkerRuntime:
         error: BaseException | None,
     ) -> None:
         """Emit an Evaluate terminal event."""
-        if error is not None:
+        if error is not None:  # pragma: no cover
             self.session._evaluations.pop(evaluate_id).failed(error=str(error))
         else:
             assert result is not None
@@ -379,12 +433,16 @@ class QuentWorkerRuntime:
             )
 
     def close(self) -> None:
-        """Close the Worker and its process-local Collector client."""
-        worker_handle = self._worker_handle
-        self._worker_handle = None
+        """Close Worker and session."""
+        worker_handle = self.worker_handle
+        self.worker_handle = None
         steps: list[Callable[[], object]] = []
         if worker_handle is not None:
-            steps.append(worker_handle.exit)
+            steps.append(
+                lambda: worker_handle.exit(
+                    dropped_reservation_event_count=self._dropped_reservation_event_count,
+                )
+            )
         steps.append(self.session.close)
         run_cleanup_steps("Quent worker shutdown failed", *steps)
 

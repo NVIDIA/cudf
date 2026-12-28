@@ -23,7 +23,7 @@ dependencies = [
     "cupy-cuda13x[ctk]>=14.0.1,!=14.1.0",
     "fsspec>=0.6.0",
     "libcudf==27.2.*,>=0.0.0a0",
-    "numba-cuda-mlir>=0.3.0",
+    "numba-cuda-mlir>=0.6.1",
     "numpy>=2.0,<3.0",
     "nvtx>=0.2.1",
     "packaging",

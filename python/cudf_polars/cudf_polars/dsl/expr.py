@@ -14,6 +14,7 @@ In particular, the interpretation of the expression language in a
 from __future__ import annotations
 
 from cudf_polars.dsl.expressions.aggregation import Agg, Item, Kurtosis, Skew, SortedAgg
+from cudf_polars.dsl.expressions.array import ArrayFunction
 from cudf_polars.dsl.expressions.base import (
     Col,
     ColRef,
@@ -42,6 +43,7 @@ from cudf_polars.dsl.expressions.unary import Cast, Len, UnaryFunction
 
 __all__ = [
     "Agg",
+    "ArrayFunction",
     "BinOp",
     "BitwiseFunction",
     "BooleanFunction",

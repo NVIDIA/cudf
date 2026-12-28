@@ -11,6 +11,7 @@
 #include <cudf_test/cudf_gtest.hpp>
 #include <cudf_test/default_stream.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/random.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
@@ -293,6 +294,37 @@ TEST_P(JsonReaderParamTest, BasicJsonLines)
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(0), int_wrapper{{1, 2, 3}});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(1), float64_wrapper{{1.1, 2.2, 3.3}});
+}
+
+TEST_P(JsonReaderParamTest, SingleBatchMemoryResources)
+{
+  using cudf::test::iterators::null_at;
+  auto const rows          = is_row_orient_test(GetParam());
+  std::string const first  = rows ? "[[1,null],[2]]" : R"({"a":[1,null],"b":[2]})";
+  std::string const second = rows ? "[null,[3]]" : R"({"a":null,"b":[3]})";
+  auto const expected =
+    cudf::test::lists_column_wrapper<int64_t>{{{{1, 0}, null_at(1)}, {}}, null_at(1)};
+  auto const all_valid = cudf::test::lists_column_wrapper<int64_t>{{2}, {3}};
+  for (bool const lines : {false, true}) {
+    auto const data = lines ? first + "\n" + second : "[" + first + "," + second + "]";
+    auto const source =
+      cudf::io::source_info{cudf::host_span<char const>{data.data(), data.size()}};
+    auto const opts = cudf::io::json_reader_options::builder(source)
+                        .compression(cudf::io::compression_type::NONE)
+                        .lines(lines)
+                        .build();
+    auto harness = cudf::test::memory_resource_test_harness{};
+    {
+      auto const result =
+        cudf::io::read_json(opts, cudf::test::get_default_stream(), harness.resources());
+      harness.expect_resource_usage(result.tbl->alloc_size(),
+                                    {cudf::test::output_allocation_expectation::EXACT,
+                                     cudf::test::temporary_allocation_expectation::SOME});
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(0), expected);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(1), all_valid);
+    }
+    harness.expect_no_live_allocations();
+  }
 }
 
 TEST_P(JsonReaderParamTest, FloatingPoint)
@@ -3653,6 +3685,61 @@ TEST_F(JsonBatchedReaderTest, EmptyLastBatch)
   EXPECT_EQ(result.metadata.schema_info[0].name, "a");
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(0),
                                  cudf::test::strings_column_wrapper{{"b", "b", "b", "b"}});
+}
+
+TEST_F(JsonBatchedReaderTest, UTF8StringValues)
+{
+  // A 30-byte batch boundary splits a UTF-8 code point in the second record.
+  std::string const data = R"({"v": "résumé"})"
+                           "\n"
+                           R"({"v": "日本語"})"
+                           "\n"
+                           R"({"v": "emoji: 😀"})"
+                           "\n"
+                           R"({"v": "café ☕"})"
+                           "\n";
+
+  cudf::test::strings_column_wrapper const expected{"résumé", "日本語", "emoji: 😀", "café ☕"};
+
+  for (auto batch_size : {25, 30, 40, 50, 60}) {
+    this->set_batch_size(batch_size);
+    auto opts = cudf::io::json_reader_options::builder(
+                  cudf::io::source_info{cudf::host_span<std::byte const>{
+                    reinterpret_cast<std::byte const*>(data.data()), data.size()}})
+                  .lines(true)
+                  .build();
+    auto const result = cudf::io::read_json(opts);
+
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::table_view{{expected}}, result.tbl->view());
+  }
+}
+
+TEST_F(JsonBatchedReaderTest, SplitSingleBatchMemoryResources)
+{
+  // The 25-byte range fits in one 30-byte batch, but completing its third record reads 32 bytes,
+  // so the batch is split into two partial tables that are concatenated into the result.
+  std::string const data = "{\"a\":\"bb\"}\n{\"a\":\"bb\"}\n{\"a\":\"bb\"}\n{\"a\":\"bb\"}\n";
+  this->set_batch_size(30);
+  auto const opts = cudf::io::json_reader_options::builder(
+                      cudf::io::source_info{cudf::host_span<std::byte const>{
+                        reinterpret_cast<std::byte const*>(data.data()), data.size()}})
+                      .lines(true)
+                      .byte_range_offset(0)
+                      .byte_range_size(25)
+                      .build();
+
+  // The current resource is not made to fail because the parser's value tries still use it.
+  auto harness = cudf::test::memory_resource_test_harness{};
+  {
+    auto const result =
+      cudf::io::read_json(opts, cudf::test::get_default_stream(), harness.resources());
+    harness.expect_resource_usage(result.tbl->alloc_size(),
+                                  {cudf::test::output_allocation_expectation::EXACT,
+                                   cudf::test::temporary_allocation_expectation::SOME});
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(0),
+                                   cudf::test::strings_column_wrapper{{"bb", "bb", "bb"}});
+  }
+  harness.expect_no_live_allocations();
 }
 
 TEST_F(JsonReaderTest, DeviceReadAsyncThrows)

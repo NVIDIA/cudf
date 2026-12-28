@@ -30,7 +30,6 @@ using cudf::io::detail::string_index_pair;
 constexpr int bytestream_buffer_size = 512 * 8 * 2;
 constexpr int bytestream_buffer_mask = (bytestream_buffer_size - 1) >> 2;
 
-// TODO: Should be more efficient with 512 threads per block and circular queue for values
 constexpr int num_warps  = 32;
 constexpr int block_size = 32 * num_warps;
 // Add some margin to look ahead to future rows in case there are many zeroes
@@ -1259,6 +1258,7 @@ static __device__ int decode_decimals(orc_bytestream_s* bs,
  * @param[in] row_groups Row group descriptors [rowgroup][column], empty if the row index is unused
  * @param[in] decode_nulls_by_rowgroup Whether the null decode grid is sized one block per row group
  * rather than one per (column, stripe)
+ * @param[out] error_status Sticky bitmask of errors during decode
  */
 // blockDim {block_size,1,1}
 template <int block_size>
@@ -1269,7 +1269,8 @@ CUDF_KERNEL void __launch_bounds__(block_size)
                                               size_type num_stripes,
                                               int64_t first_row,
                                               device_2dspan<row_group> row_groups,
-                                              bool decode_nulls_by_rowgroup)
+                                              bool decode_nulls_by_rowgroup,
+                                              kernel_error::pointer error_status)
 {
   __shared__ __align__(16) orcdec_state_s state_g;
   using warp_reduce  = cub::WarpReduce<uint32_t>;
@@ -1488,7 +1489,8 @@ CUDF_KERNEL void __launch_bounds__(block_size)
         uint32_t total_len;
         block_scan(temp_storage.scan_storage).InclusiveSum(len, end_pos, total_len);
         if (numvals == 0) {
-          // This is an error (ran out of data)
+          // The length stream ran out before the dictionary did
+          if (t == 0) { set_error(error_status); }
           numvals = min(s->top.dict.dict_len, blockDim.x);
         }
         if (t < numvals) {
@@ -1512,7 +1514,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
  * @param[in,out] s Column chunk decoder state
  * @param[in] first_row crop all rows below first rows
  * @param[in] t thread id
- * @param[in] temp_storage shared memory storage to perform block reduce and scan
+ * @param[in] temp_storage shared memory storage to perform block scan
  */
 template <int block_size, typename Storage>
 static __device__ void DecodeRowPositions(orcdec_state_s* s,
@@ -1520,8 +1522,7 @@ static __device__ void DecodeRowPositions(orcdec_state_s* s,
                                           int t,
                                           Storage& temp_storage)
 {
-  using block_reduce = cub::BlockReduce<uint32_t, block_size>;
-  using block_scan   = cub::BlockScan<uint32_t, block_size, cub::BLOCK_SCAN_WARP_SCANS>;
+  using block_scan = cub::BlockScan<uint32_t, block_size, cub::BLOCK_SCAN_WARP_SCANS>;
 
   if (t == 0) {
     if (s->chunk.skip_count != 0) {
@@ -1551,26 +1552,25 @@ static __device__ void DecodeRowPositions(orcdec_state_s* s,
       uint32_t valid = (t < nrows && r < rmax)
                          ? (((uint8_t const*)s->chunk.valid_map_base)[r >> 3] >> (r & 7)) & 1
                          : 0;
-      uint32_t nz_pos, row_plus1, nz_count = s->u.rowdec.nz_count, last_row;
-      uint32_t valid_pos;
-      block_scan(temp_storage.scan_u32).InclusiveSum(valid, valid_pos);
-      if (t < nrows) {
-        nz_count += valid_pos;
-        row_plus1 = s->top.data.nrows + t + 1;
-      } else {
-        row_plus1 = 0;
-      }
-      __syncthreads();
-      if (t == nrows - 1) { s->u.rowdec.nz_count = min(nz_count, s->top.data.max_vals); }
-      __syncthreads();
+      auto const previous_count = s->u.rowdec.nz_count;
+      auto const previous_rows  = s->top.data.nrows;
+      auto const max_vals       = s->top.data.max_vals;
+      uint32_t valid_pos, batch_valids;
+      block_scan(temp_storage.scan_u32).InclusiveSum(valid, valid_pos, batch_valids);
 
-      // TBD: Brute-forcing this, there might be a more efficient way to find the thread with the
-      // last row
-      last_row = (nz_count == s->u.rowdec.nz_count) ? row_plus1 : 0;
-      last_row = block_reduce(temp_storage.blk_uint32).Reduce(last_row, cuda::maximum{});
-      nz_pos   = (valid) ? nz_count : 0;
-      if (t == 0) { s->top.data.nrows = last_row; }
-      if (valid && nz_pos - 1 < s->u.rowdec.nz_count) { s->u.rowdec.row[nz_pos - 1] = row_plus1; }
+      auto const nz_count  = previous_count + valid_pos;
+      auto const total     = previous_count + batch_valids;
+      auto const row_plus1 = previous_rows + t + 1;
+      if (valid && nz_count <= max_vals) { s->u.rowdec.row[nz_count - 1] = row_plus1; }
+
+      // Finish reading the current batch before updating its shared counters.
+      __syncthreads();
+      if (t == 0) {
+        if (total <= max_vals) { s->top.data.nrows = previous_rows + nrows; }
+        s->u.rowdec.nz_count = min(total, max_vals);
+      }
+      // Retain the null rows before the first value that doesn't fit.
+      if (valid && nz_count == max_vals + 1) { s->top.data.nrows = row_plus1 - 1; }
     } else {
       // All values are valid
       nrows = min(nrows, s->top.data.max_vals - s->u.rowdec.nz_count);
@@ -1620,7 +1620,6 @@ CUDF_KERNEL void __launch_bounds__(block_size)
   using block_reduce = cub::BlockReduce<uint64_t, block_size>;
   using block_scan   = cub::BlockScan<uint32_t, block_size, cub::BLOCK_SCAN_WARP_SCANS>;
   __shared__ union {
-    typename cub::BlockReduce<uint32_t, block_size>::TempStorage blk_uint32;
     typename cub::BlockReduce<uint64_t, block_size>::TempStorage blk_uint64;
     typename block_scan::TempStorage scan_u32;
   } temp_storage;
@@ -1946,8 +1945,8 @@ CUDF_KERNEL void __launch_bounds__(block_size)
       // decode
       DecodeRowPositions<block_size>(s, first_row, t, temp_storage);
       if (!s->top.data.nrows && !s->u.rowdec.nz_count && !vals_skipped) {
-        // This is a bug (could happen with bitstream errors with a bad run that would produce more
-        // values than the number of remaining rows)
+        // No progress is possible, e.g. a bad run produced more values than the remaining rows
+        if (t == 0) { set_error(error_status); }
         return;
       }
 
@@ -1975,11 +1974,10 @@ CUDF_KERNEL void __launch_bounds__(block_size)
               break;
             case MAP:
             case LIST: {
-              // Since the offsets column in cudf is `size_type`,
-              // If the limit exceeds then value will be 0, which is Fail.
-              cudf_assert(
-                (s->vals.u64[t + vals_skipped] <= cuda::std::numeric_limits<size_type>::max()) and
-                "Number of elements is more than what size_type can handle");
+              // The offsets column is `size_type`, so a longer list cannot be represented
+              if (s->vals.u64[t + vals_skipped] > cuda::std::numeric_limits<size_type>::max()) {
+                set_error(error_status, error_code::LIST_SIZE_OVERFLOW);
+              }
               list_child_elements                   = s->vals.u64[t + vals_skipped];
               static_cast<uint32_t*>(data_out)[row] = list_child_elements;
             } break;
@@ -2133,6 +2131,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
  * @param[in] first_row Crop all rows below first_row
  * @param[in] row_groups Row group descriptors [rowgroup][column], empty if the row index is unused
  * @param[in] level Nesting level being decoded
+ * @param[out] error_status Sticky bitmask of errors during decode
  * @param[in] stream CUDA stream used for device memory operations and kernel launches
  */
 void __host__ decode_nulls_and_string_dictionaries(column_desc* chunks,
@@ -2142,6 +2141,7 @@ void __host__ decode_nulls_and_string_dictionaries(column_desc* chunks,
                                                    int64_t first_row,
                                                    device_2dspan<row_group> row_groups,
                                                    size_t level,
+                                                   kernel_error::pointer error_status,
                                                    cuda::stream_ref stream)
 {
   // A row index lets the null decode use one block per row group rather than one per stripe. Its
@@ -2165,7 +2165,8 @@ void __host__ decode_nulls_and_string_dictionaries(column_desc* chunks,
                                                 num_stripes,
                                                 first_row,
                                                 row_groups,
-                                                decode_nulls_by_rowgroup);
+                                                decode_nulls_by_rowgroup,
+                                                error_status);
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 

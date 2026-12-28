@@ -661,10 +661,9 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table(
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
-  auto const num_rows = table_to_hash.num_rows();
-  auto const temp_mr  = mr.get_temporary_mr();
-
-  auto const row_hasher = detail::row::hash::row_hasher(table_to_hash, stream, temp_mr);
+  auto const num_rows   = table_to_hash.num_rows();
+  auto const row_hasher = detail::row::hash::row_hasher(
+    detail::row::hash::preprocessed_table::create(table_to_hash, stream, mr.as_temporary()));
   auto const hasher =
     row_hasher.device_hasher<hash_function>(nullate::DYNAMIC{hash_has_nulls}, seed);
 
@@ -970,8 +969,8 @@ std::pair<std::unique_ptr<column>, std::vector<size_type>> hash_partition_indice
   }
 
   // HistogramEven writes num_partitions bins; the extra element becomes num_rows after the scan
-  auto offsets =
-    cudf::detail::make_zeroed_device_buffer_async<size_type>(num_partitions + 1, stream, temp_mr);
+  auto offsets = cudf::detail::make_zeroed_device_buffer_async<size_type>(
+    num_partitions + 1, stream, mr.as_temporary());
   CUDF_CUDA_TRY(cub::DeviceHistogram::HistogramEven(row_partition_numbers.data(),
                                                     offsets.data(),
                                                     num_partitions + 1,
@@ -1002,7 +1001,8 @@ std::pair<std::unique_ptr<column>, std::vector<size_type>> hash_partition_indice
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
-  auto const row_hasher = detail::row::hash::row_hasher(keys, stream, mr.get_temporary_mr());
+  auto const row_hasher = detail::row::hash::row_hasher(
+    detail::row::hash::preprocessed_table::create(keys, stream, mr.as_temporary()));
   auto const hasher =
     row_hasher.device_hasher<hash_function>(nullate::DYNAMIC{hash_has_nulls}, seed);
   if (is_power_two(num_partitions)) {
@@ -1053,7 +1053,7 @@ struct dispatch_map_type {
   {
     // Build a histogram of the number of rows in each partition
     cuda::device_buffer<size_type> histogram(
-      stream, cudf::get_current_device_resource_ref(), num_partitions + 1, cuda::no_init);
+      stream, mr.get_temporary_mr(), num_partitions + 1, cuda::no_init);
     std::size_t temp_storage_bytes{};
     std::size_t const num_levels = num_partitions + 1;
     size_type const lower_level  = 0;
@@ -1069,7 +1069,7 @@ struct dispatch_map_type {
                                         stream.get());
 
     cuda::device_buffer<std::byte> temp_storage(
-      stream, cudf::get_current_device_resource_ref(), temp_storage_bytes, cuda::no_init);
+      stream, mr.get_temporary_mr(), temp_storage_bytes, cuda::no_init);
 
     cub::DeviceHistogram::HistogramEven(temp_storage.data(),
                                         temp_storage_bytes,
@@ -1083,7 +1083,7 @@ struct dispatch_map_type {
 
     // `histogram` was created with an extra entry at the end such that an
     // exclusive scan will put the total number of rows at the end
-    thrust::exclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::exclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                            histogram.begin(),
                            histogram.end(),
                            histogram.begin());
@@ -1094,11 +1094,11 @@ struct dispatch_map_type {
     // Unfortunately need to materialize the scatter map because
     // `detail::scatter` requires multiple passes through the iterator
     cuda::device_buffer<size_type> scatter_map(
-      stream, cudf::get_current_device_resource_ref(), partition_map.size(), cuda::no_init);
+      stream, mr.get_temporary_mr(), partition_map.size(), cuda::no_init);
 
     // For each `partition_map[i]`, atomically increment the corresponding
     // partition offset to determine `i`s location in the output
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       partition_map.begin<MapType>(),
                       partition_map.end<MapType>(),
                       scatter_map.begin(),

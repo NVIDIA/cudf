@@ -13,8 +13,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <optional>
@@ -68,8 +67,8 @@ namespace CUDF_EXPORT cudf {
  * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a conditional inner join between two tables `left` and `right` .
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 conditional_inner_join(table_view const& left,
                        table_view const& right,
                        ast::expression const& binary_predicate,
@@ -115,8 +114,8 @@ conditional_inner_join(table_view const& left,
  * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a conditional left join between two tables `left` and `right` .
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 conditional_left_join(table_view const& left,
                       table_view const& right,
                       ast::expression const& binary_predicate,
@@ -160,8 +159,8 @@ conditional_left_join(table_view const& left,
  * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a conditional full join between two tables `left` and `right` .
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 conditional_full_join(table_view const& left,
                       table_view const& right,
                       ast::expression const& binary_predicate,
@@ -201,7 +200,7 @@ conditional_full_join(table_view const& left,
  * performing a conditional left semi join between two tables `left` and
  * `right` .
  */
-std::unique_ptr<rmm::device_uvector<size_type>> conditional_left_semi_join(
+std::unique_ptr<cuda::device_buffer<size_type>> conditional_left_semi_join(
   table_view const& left,
   table_view const& right,
   ast::expression const& binary_predicate,
@@ -242,7 +241,7 @@ std::unique_ptr<rmm::device_uvector<size_type>> conditional_left_semi_join(
  * performing a conditional left anti join between two tables `left` and
  * `right` .
  */
-std::unique_ptr<rmm::device_uvector<size_type>> conditional_left_anti_join(
+std::unique_ptr<cuda::device_buffer<size_type>> conditional_left_anti_join(
   table_view const& left,
   table_view const& right,
   ast::expression const& binary_predicate,

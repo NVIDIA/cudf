@@ -744,11 +744,9 @@ bool node::is_equivalent(node const& other) const
   }
   return hash_ == other.hash_ && op_ == other.op_ && target_scale_ == other.target_scale_ &&
          error_policy_ == other.error_policy_ && reference_ == other.reference_ &&
-         args_.size() == other.args_.size() &&
-         std::equal(
-           args_.begin(), args_.end(), other.args_.begin(), [](auto const& lhs, auto const& rhs) {
-             return lhs->is_equivalent(*rhs);
-           });
+         std::ranges::equal(args_, other.args_, [](auto const& lhs, auto const& rhs) {
+           return lhs->is_equivalent(*rhs);
+         });
 }
 
 std::string_view node::get_id() const { return id_; }
@@ -772,7 +770,7 @@ bool node::is_null_aware() const
   // nullable form of the generated code.
   if (op_ == opcode::UDF_CALL) {
     return udf_->is_null_aware == null_aware::YES || error_policy_ == cudf::error_policy::NULLIFY ||
-           std::ranges::any_of(args_, [](auto& a) { return a->is_null_aware(); });
+           std::ranges::any_of(args_, &node::is_null_aware);
   }
 
   // to emit nulls for always-nullable operators, we  need to mark them as null-aware
@@ -787,7 +785,7 @@ bool node::is_null_aware() const
                "have at least one argument.",
                std::runtime_error);
 
-  return std::ranges::any_of(args_, [](auto& a) { return a->is_null_aware(); });
+  return std::ranges::any_of(args_, &node::is_null_aware);
 }
 
 bool node::is_always_valid() const
@@ -799,7 +797,7 @@ bool node::is_always_valid() const
     if (udf_->is_null_aware == null_aware::YES || error_policy_ == cudf::error_policy::NULLIFY) {
       return false;
     }
-    return std::ranges::all_of(args_, [](auto& a) { return a->is_always_valid(); });
+    return std::ranges::all_of(args_, &node::is_always_valid);
   }
 
   auto null_policy = get_op_info(op_, error_policy_).null_policy;
@@ -820,7 +818,7 @@ bool node::is_always_valid() const
                "have at least one argument.",
                std::runtime_error);
 
-  return std::ranges::all_of(args_, [](auto& a) { return a->is_always_valid(); });
+  return std::ranges::all_of(args_, &node::is_always_valid);
 }
 
 std::string to_cuda_type(cudf::data_type type, bool nullable)
@@ -1075,7 +1073,9 @@ bool is_nullable(scalar_input const& in)
 
 bool is_nullable(column_input const& in) { return in.column.nullable(); }
 
-void declare_udfs(std::span<std::unique_ptr<node> const> output_irs, code_sink& sink)
+void declare_udfs(std::string_view function_name,
+                  std::span<std::unique_ptr<node> const> output_irs,
+                  code_sink& sink)
 {
   auto by_symbol = [](ast::jit::udf const& lhs, ast::jit::udf const& rhs) {
     return lhs.symbol < rhs.symbol;
@@ -1086,6 +1086,9 @@ void declare_udfs(std::span<std::unique_ptr<node> const> output_irs, code_sink& 
       self(self, *arg);
     }
     if (auto udf = ir.get_udf()) {
+      CUDF_EXPECTS(udf->symbol != function_name,
+                   "UDF symbol must differ from the generated function name",
+                   std::invalid_argument);
       // Only one declaration is emitted for each symbol. Decimal scales may differ between calls,
       // since the declared device types do not carry them.
       auto const same_type      = [](data_type lhs, data_type rhs) { return lhs.id() == rhs.id(); };
@@ -1132,8 +1135,7 @@ std::tuple<std::string, null_aware, std::vector<output_nullability>> ast_convert
     return std::visit([](auto& c) { return is_nullable(c); }, in);
   });
 
-  bool is_null_aware =
-    std::ranges::any_of(output_irs_, [](auto& ir) { return ir->is_null_aware(); });
+  bool is_null_aware = std::ranges::any_of(output_irs_, &node::is_null_aware);
 
   std::vector<output_nullability> null_policies;
   std::ranges::transform(output_irs_, std::back_inserter(null_policies), [&](auto& ir) {
@@ -1195,10 +1197,13 @@ std::tuple<std::string, null_aware, std::vector<output_nullability>> ast_convert
   }();
 
   code_sink sink;
-  declare_udfs(output_irs_, sink);
-  sink.emit(std::format("__device__ cudf::errc {}(", function_name));
-  sink.emit(args_decl);
-  sink.emit(")\n{\n");
+  sink.emit("#include <jit/pch.cuh>\n#pragma nv_hdrstop\n");
+  declare_udfs(function_name, output_irs_, sink);
+  sink.emit(std::format(R"CUDA(extern "C" __device__ cudf::errc {0}({1})
+{{
+)CUDA",
+                        function_name,
+                        args_decl));
   for (auto& ir : output_irs_) {
     ir->emit_code(instance_, target, sink);
   }
@@ -1207,7 +1212,7 @@ std::tuple<std::string, null_aware, std::vector<output_nullability>> ast_convert
     sink.get_code(), generate_null_aware_udf ? null_aware::YES : null_aware::NO, null_policies};
 }
 
-std::variant<column_view, scalar_column_view> get_column_view(scalar_input const& in)
+transform_input get_column_view(scalar_input const& in)
 {
   if (auto* s = std::get_if<std::unique_ptr<column>>(&in)) {
     return scalar_column_view{**s};
@@ -1216,10 +1221,7 @@ std::variant<column_view, scalar_column_view> get_column_view(scalar_input const
   }
 }
 
-std::variant<column_view, scalar_column_view> get_column_view(column_input const& in)
-{
-  return column_view{in.column};
-}
+transform_input get_column_view(column_input const& in) { return column_view{in.column}; }
 
 // Due to the AST expression tree structure, we can't generate the IR without the target
 // tables
@@ -1275,9 +1277,7 @@ transform_args ast_converter::compute_table(
                    .input_table_sources  = std::move(table_sources),
                    .input_column_indices = std::move(column_indices),
                    .udf                  = std::move(code),
-                   .source_type          = cudf::udf_source_type::CUDA,
                    .is_null_aware        = is_null_aware,
-                   .user_data            = std::nullopt,
                    .inputs               = inputs,
                    .outputs              = std::move(outputs),
                    .string_offsets{},

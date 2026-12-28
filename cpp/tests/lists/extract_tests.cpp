@@ -23,9 +23,13 @@
 #include <cudf_test/testing_main.hpp>
 #include <cudf_test/type_lists.hpp>
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/lists/extract.hpp>
+#include <cudf/null_mask.hpp>
 
+#include <string>
 #include <vector>
 
 struct ListsExtractTest : public cudf::test::BaseFixture {};
@@ -250,6 +254,73 @@ TEST_F(ListsExtractTest, ExtractElementWithNulls)
     auto result = cudf::lists::extract_list_element(cudf::lists_column_view(input), -1);
     cudf::test::strings_column_wrapper expected({"thesé", "are", "", "strings"}, {1, 1, 0, 1});
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+  }
+}
+
+TEST_F(ListsExtractTest, SlicedInputWithNonEmptyNulls)
+{
+  // Row i has (1 + i % 3) elements: {"i_0", "i_1", ...}.
+  // Every 5th row (starting at row 2) is null without being purged so its elements remain.
+  constexpr cudf::size_type num_rows = 100;
+  auto const row_size                = [](cudf::size_type i) { return 1 + (i % 3); };
+  auto const is_valid                = [](cudf::size_type i) { return (i % 5) != 2; };
+  auto const element                 = [](cudf::size_type i, cudf::size_type k) {
+    return std::to_string(i) + "_" + std::to_string(k);
+  };
+
+  std::vector<std::string> elements;
+  std::vector<cudf::size_type> offsets{0};
+  for (cudf::size_type i = 0; i < num_rows; ++i) {
+    for (cudf::size_type k = 0; k < row_size(i); ++k) {
+      elements.push_back(element(i, k));
+    }
+    offsets.push_back(static_cast<cudf::size_type>(elements.size()));
+  }
+  auto offsets_column =
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>(offsets.begin(), offsets.end())
+      .release();
+  auto child_column =
+    cudf::test::strings_column_wrapper(elements.begin(), elements.end()).release();
+  auto validity                = cudf::detail::make_counting_transform_iterator(0, is_valid);
+  auto [null_mask, null_count] = cudf::test::detail::make_null_mask(validity, validity + num_rows);
+  auto input                   = cudf::make_lists_column(num_rows,
+                                       std::move(offsets_column),
+                                       std::move(child_column),
+                                       0,
+                                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  // set_null_mask does not purge the elements of the null rows
+  input->set_null_mask(std::move(null_mask), null_count);
+  ASSERT_TRUE(cudf::has_nonempty_nulls(input->view()));
+
+  constexpr cudf::size_type slice_size = 40;
+  // offsets within and across bitmask word boundaries
+  for (auto const start : {0, 1, 7, 31, 32, 33, 59}) {
+    auto const sliced = cudf::slice(input->view(), {start, start + slice_size}).front();
+    for (auto const index : {0, 1, -1}) {
+      SCOPED_TRACE("start=" + std::to_string(start) + " index=" + std::to_string(index));
+
+      std::vector<std::string> expected_values;
+      std::vector<bool> expected_validity;
+      for (auto i = start; i < start + slice_size; ++i) {
+        auto const k     = index < 0 ? row_size(i) + index : index;
+        auto const valid = is_valid(i) && k < row_size(i);
+        expected_values.push_back(valid ? element(i, k) : std::string{});
+        expected_validity.push_back(valid);
+      }
+      auto const expected = cudf::test::strings_column_wrapper(
+        expected_values.begin(), expected_values.end(), expected_validity.begin());
+
+      auto const result = cudf::lists::extract_list_element(cudf::lists_column_view(sliced), index);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
+      EXPECT_FALSE(cudf::has_nonempty_nulls(*result));
+
+      auto const indices = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+        cuda::make_constant_iterator(index), cuda::make_constant_iterator(index) + slice_size);
+      auto const column_result =
+        cudf::lists::extract_list_element(cudf::lists_column_view(sliced), indices);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *column_result);
+      EXPECT_FALSE(cudf::has_nonempty_nulls(*column_result));
+    }
   }
 }
 

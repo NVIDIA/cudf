@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     quent_build_info::emit_source();
 
+    let quent_revision = quent_build_info::quent()
+        .commit
+        .expect("quent-build-info did not capture a git commit for the quent dependency");
+    println!("cargo:rustc-env=CUDF_POLARS_QUENT_REVISION={quent_revision}");
+
     let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../model.yaml");
     println!("cargo:rerun-if-changed={}", model.display());
 
@@ -25,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             analyzer_package: Some("cudf-polars-quent-analyzer".to_owned()),
             collector_sink: true,
+            generate_timestamped_methods: true,
             ..Default::default()
         },
     )?;
@@ -44,6 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "cudf_polars_quent_browser::generate::generate_bundle".to_owned(),
         ),
         collector_server: true,
+        timestamped_methods: true,
         ..Default::default()
     };
     let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
@@ -60,6 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for file in &mut stubs {
         if file.name == "_quent_generated/__init__.pyi" {
             file.name = "cudf_polars_quent.pyi".to_owned();
+            file.content.push_str("\nQUENT_REVISION: str\n");
         }
 
         if file.name.ends_with(".pyi") {

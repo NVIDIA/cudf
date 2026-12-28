@@ -14,8 +14,6 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <cuda/buffer>
 
 #include <memory>
@@ -24,8 +22,8 @@
 
 namespace {
 
-std::pair<std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
-          std::unique_ptr<rmm::device_uvector<cudf::size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<cudf::size_type>>,
+          std::unique_ptr<cuda::device_buffer<cudf::size_type>>>
 dispatch_partitioned(cudf::hash_join const& hash,
                      cudf::join_partition_context const& ctx,
                      jint kind)

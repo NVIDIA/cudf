@@ -56,7 +56,7 @@ function(find_and_configure_zstd VERSION)
     zstd ${VERSION}
     GLOBAL_TARGETS zstd
     CPM_ARGS
-    GIT_REPOSITORY https://github.com/facebook/zstd.git
+    GIT_REPOSITORY https://github.com/meta/zstd.git
     GIT_TAG v${VERSION}
     GIT_SHALLOW FALSE SOURCE_SUBDIR build/cmake
     EXCLUDE_FROM_ALL ${CUDF_EXCLUDE_DEPS_FROM_ALL}

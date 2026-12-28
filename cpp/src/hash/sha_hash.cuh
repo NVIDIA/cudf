@@ -10,6 +10,7 @@
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/hashing/detail/hash_functions.cuh>
 #include <cudf/hashing/detail/hashing.hpp>
 #include <cudf/scalar/scalar.hpp>
@@ -513,11 +514,11 @@ std::unique_ptr<column> sha_hash(table_view const& input,
   auto chars   = cuda::device_buffer<char>(stream, mr.get_output_mr(), bytes, cuda::no_init);
   auto d_chars = chars.data();
 
-  auto const device_input = table_device_view::create(input, stream);
+  auto const device_input = table_device_view::create(input, stream, mr.as_temporary());
 
   // Hash each row, hashing each element sequentially left to right
   thrust::for_each(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     cuda::counting_iterator<cudf::size_type>{0},
     cuda::counting_iterator{input.num_rows()},
     [d_chars, device_input = *device_input] __device__(auto row_index) {

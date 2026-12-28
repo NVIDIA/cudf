@@ -21,6 +21,7 @@ from cudf_polars.dsl.traversal import (
     make_recursive,
     post_traversal,
     reuse_if_unchanged,
+    reverse_post_traversal,
     traversal,
 )
 from cudf_polars.typing import GenericTransformer
@@ -97,6 +98,22 @@ def test_post_traversal_multi():
         e2,
         e1,
     ]
+
+
+def test_reverse_post_traversal_shared_child():
+    dt = DataType(pl.Int8())
+    shared = expr.Col(dt, "shared")
+    left = expr.BinOp(dt, plc.binaryop.BinaryOperator.ADD, shared, shared)
+    right = expr.BinOp(dt, plc.binaryop.BinaryOperator.MUL, shared, shared)
+    root = expr.BinOp(dt, plc.binaryop.BinaryOperator.ADD, left, right)
+
+    nodes = list(reverse_post_traversal([root]))
+    assert len(nodes) == len(set(nodes)) == 4
+    positions = {node: index for index, node in enumerate(nodes)}
+    for parent in nodes:
+        for child in parent.children:
+            assert positions[parent] < positions[child]
+    assert list(reverse_post_traversal([])) == []
 
 
 def rename(e, rec):

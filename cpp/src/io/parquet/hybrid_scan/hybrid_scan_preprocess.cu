@@ -335,7 +335,8 @@ hybrid_scan_reader_impl::prepare_dictionaries(
                                           nullptr,  // chunk_info
                                           0.0f,     // list_bytes_per_row_est
                                           false,    // strings_to_categorical
-                                          rg.source_index);
+                                          rg.source_index,
+                                          options.get_timestamp_overflow_policy());
       // Set the number of dictionary and data pages
       chunks[chunk_idx].num_dict_pages = static_cast<int32_t>(dict_page_data.size() > 0);
       chunks[chunk_idx].num_data_pages = 0;  // Always zero at this stage
@@ -404,12 +405,12 @@ bool hybrid_scan_reader_impl::are_all_rows_pruned(cudf::column_view const& row_m
 {
   CUDF_EXPECTS(row_mask.type().id() == type_id::BOOL8,
                "Input row mask column must be a boolean column");
-  cudf::memory_resources mr = cudf::get_current_device_resource_ref();
-  return cudf::detail::all_of(cuda::counting_iterator<cudf::size_type>{0},
-                              cuda::counting_iterator{row_mask.size()},
-                              is_row_pruned_fn{*column_device_view::create(row_mask, stream)},
-                              stream,
-                              mr.as_temporary());
+  return cudf::detail::all_of(
+    cuda::counting_iterator<cudf::size_type>{0},
+    cuda::counting_iterator{row_mask.size()},
+    is_row_pruned_fn{*column_device_view::create(row_mask, stream, _mr.as_temporary())},
+    stream,
+    _mr.as_temporary());
 }
 
 void hybrid_scan_reader_impl::update_row_mask(cudf::column_view const& in_row_mask,

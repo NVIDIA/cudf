@@ -34,6 +34,38 @@ cdef extern from "<cudf_streaming/table_chunk.hpp>" nogil:
 
 cdef extern from * nogil:
     """
+    namespace cudf_streaming {
+    struct python_table_chunk_access {
+        static std::unique_ptr<table_chunk> create(
+            cudf::table_view view,
+            cuda::stream_ref stream,
+            PyObject *owner,
+            void(*py_deleter)(void *),
+            bool exclusive_view
+        ) {
+            Py_INCREF(owner);
+            rapidsmpf::OwningWrapper backing(owner, py_deleter);
+            auto chunk = std::make_unique<table_chunk>(
+                view,
+                stream,
+                std::move(backing),
+                exclusive_view ? table_chunk::exclusive_view::YES :
+                                 table_chunk::exclusive_view::NO
+            );
+            chunk->has_python_table_owner_ = true;
+            return chunk;
+        }
+
+        static PyObject* owner(table_chunk const& chunk) noexcept
+        {
+            if (!chunk.has_python_table_owner_ || !chunk.is_spillable_) {
+                return nullptr;
+            }
+            return static_cast<PyObject*>(chunk.owner_.get());
+        }
+    };
+    }  // namespace cudf_streaming
+
     namespace {
     std::unique_ptr<cudf_streaming::table_chunk>
     cpp_release_table_chunk_from_message(
@@ -41,27 +73,6 @@ cdef extern from * nogil:
     ) {
         return std::make_unique<cudf_streaming::table_chunk>(
             msg.release<cudf_streaming::table_chunk>()
-        );
-    }
-
-    std::unique_ptr<cudf_streaming::table_chunk>
-    cpp_from_table_view_with_owner(
-        cudf::table_view view,
-        cuda::stream_ref stream,
-        PyObject *owner,
-        void(*py_deleter)(void *),
-        bool exclusive_view
-    ) {
-        // Called holding the gil.
-        // Decref is done by the deleter.
-        Py_XINCREF(owner);
-        return std::make_unique<cudf_streaming::table_chunk>(
-            view,
-            stream,
-            rapidsmpf::OwningWrapper(owner, py_deleter),
-            exclusive_view ?
-                cudf_streaming::table_chunk::exclusive_view::YES
-                : cudf_streaming::table_chunk::exclusive_view::NO
         );
     }
 
@@ -87,7 +98,9 @@ cdef extern from * nogil:
     unique_ptr[cpp_TableChunk] cpp_release_table_chunk_from_message(
         cpp_Message
     ) except +ex_handler
-    unique_ptr[cpp_TableChunk] cpp_from_table_view_with_owner(...) except +ex_handler
+    unique_ptr[cpp_TableChunk] cpp_from_table_view_with_owner\
+        "cudf_streaming::python_table_chunk_access::create"(...) except +ex_handler
+    PyObject* cpp_python_table_owner"cudf_streaming::python_table_chunk_access::owner"(const cpp_TableChunk&) noexcept
     unique_ptr[cpp_TableChunk] cpp_table_make_available(
         unique_ptr[cpp_TableChunk], cpp_MemoryReservation*
     ) except +ex_handler
@@ -163,9 +176,10 @@ cdef class TableChunk:
             underlying table view.
 
             When ``True``, the following guarantees must hold:
-              - The pylibcudf Table is the sole representation of the table data,
-                i.e. no views exist.
-              - The Table object exclusively owns the table's device memory.
+              - The table owns every backing allocation, directly or through
+                a chain of surrendered owners.
+              - No independent reference can keep the accounted device memory
+                alive when the chunk is released or spilled.
 
             These guarantees allow the TableChunk to be spillable and ensure that
             when the owner is destroyed, the underlying device memory is correctly
@@ -517,6 +531,11 @@ cdef class TableChunk:
         with nogil:
             ret = deref(handle).table_view()
         return Table.from_table_view_of_arbitrary(ret, owner=self, stream=self.stream)
+
+    def _consumable_table(self):
+        """Return the original Python table when the input can be surrendered."""
+        cdef PyObject* owner = cpp_python_table_owner(deref(self.handle_ptr()))
+        return None if owner == NULL else <object>owner
 
     def release(self):
         """

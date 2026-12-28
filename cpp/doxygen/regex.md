@@ -34,6 +34,8 @@ With `EXT_NEWLINE`, a carriage-return/line-feed pair (`\r\n`) is treated as a si
 
 Repeating a group that can match an empty string with an unbounded quantifier (`*`, `+`, or `{n,}`), such as `(a⎮)+` or `(a*)*`, is not supported and throws an exception when the regex program is created. Bounded repeats such as `(a⎮){2}` or `(a*)?` are supported.
 
+A regex pattern may compile to at most 32,767 instructions. A larger pattern, such as one with many nested counted quantifiers like `(?:.{999}){40}`, throws an exception when the regex program is created.
+
 ## Features Supported
 
 ### Characters
@@ -79,7 +81,7 @@ Repeating a group that can match an empty string with an unbounded quantifier (`
 | ---------- | ------------- | ------------- | ------------- |
 | Shorthand | `\d` | Adds all digits to the character class. Matches a single digit if used outside character classes. The behavior can be controlled by [cudf::strings::regex_flags::ASCII](@ref cudf::strings::regex_flags) to include only `[0-9]` | `\d` matches a character that is a digit |
 | Shorthand | `\w` | Adds all word characters to the character class. Matches a single word character if used outside character classes. The behavior can be controlled by [cudf::strings::regex_flags::ASCII](@ref cudf::strings::regex_flags) to include only `[0-9A-Za-z_]` | `\w` matches any single word character |
-| Shorthand | `\s` | Adds all whitespace to the character class. Matches a single whitespace character if used outside character classes. The behavior can be controlled by [cudf::strings::regex_flags::ASCII](@ref cudf::strings::regex_flags) to include only `[\t- ]` | `\s` matches any single whitespace character |
+| Shorthand | `\s` | Adds all whitespace to the character class. Matches a single whitespace character if used outside character classes. The behavior can be controlled by [cudf::strings::regex_flags::ASCII](@ref cudf::strings::regex_flags) to include only `[\t\n\x0B\f\r ]` | `\s` matches any single whitespace character |
 | Shorthand | `\D` | Adds all non-digits to the character class. Matches a single character that is not a digit character if used outside character classes. The behavior can be controlled by [cudf::strings::regex_flags::ASCII](@ref cudf::strings::regex_flags) | `[\D]` matches a single character that is not a digit character |
 | Shorthand | `\W` | Adds all non-word characters to the character class. Matches a single character that is not a word character if used outside character classes. The behavior can be controlled by [cudf::strings::regex_flags::ASCII](@ref cudf::strings::regex_flags) | [`\W`] matches a single character that is not a word character |
 | Shorthand | `\S` | Adds all non-whitespace to the character class. Matches a single character that is not a whitespace character if used outside character classes. The behavior can be controlled by [cudf::strings::regex_flags::ASCII](@ref cudf::strings::regex_flags) | `[\S]` matches a single character that is not a whitespace character |
@@ -94,13 +96,14 @@ Repeating a group that can match an empty string with an unbounded quantifier (`
 | Line anchor | `$` (dollar) | When [cudf::strings::regex_flags::MULTILINE](@ref cudf::strings::regex_flags) is specified: Matches before each line break in addition to matching at the end of the string, thus matching at the end of each line in the string. | `.$` matches `c` and `f` in `abc\ndef` and in `abc\ndef\n`　|
 | String anchor | `\A` | Matches at the start of the string | `\A\w` matches only `a` in `abc` |
 | String anchor | `\Z` | Matches at the end of the string | `\w\Z` matches `f` in `abc\ndef` but fails to match `abc\ndef\n` |
+| String anchor | `\z` | Same as `\Z` | `\w\z` matches `f` in `abc\ndef` but fails to match `abc\ndef\n` |
 
 ### Word Boundaries
 
 | Feature  | Syntax | Description | Example |
 | ---------- | ------------- | ------------- | ------------- |
-| Word boundary | `\b` | Matches at a position that is followed by a word character but not preceded by a word character, or that is preceded by a word character but not followed by a word character. | `\b.` matches `a`, the space, and `d` in `abc def` |
-| Word boundary | `\B`　| Matches at a position that is preceded and followed by a word character, or that is not preceded and not followed by a word character. | `\B.` matches `b`, `c`, `e`, and `f` in `abc def` |
+| Word boundary | `\b` | Matches at a position that is followed by a word character but not preceded by a word character, or that is preceded by a word character but not followed by a word character. The behavior can be controlled by [cudf::strings::regex_flags::ASCII](@ref cudf::strings::regex_flags) to consider only `[0-9A-Za-z_]` as word characters | `\b.` matches `a`, the space, and `d` in `abc def` |
+| Word boundary | `\B`　| Matches at a position that is preceded and followed by a word character, or that is not preceded and not followed by a word character. The behavior can be controlled by [cudf::strings::regex_flags::ASCII](@ref cudf::strings::regex_flags) to consider only `[0-9A-Za-z_]` as word characters | `\B.` matches `b`, `c`, `e`, and `f` in `abc def` |
 
 ### Quantifiers
 
@@ -134,11 +137,14 @@ Repeating a group that can match an empty string with an unbounded quantifier (`
 | Dot all | `(?s)` | Turns on [cudf::strings::regex_flags::DOTALL](@ref cudf::strings::regex_flags) for the remainder of the enclosing group | `(?s)a.c` matches `a\nc` |
 | Combined | `(?ims)` | Any combination of `i`, `m`, and `s` turns on each corresponding flag | `(?is)a.c` matches `A\nC` |
 | Modifier span | `(?ims:regex)` | Turns on the specified flags only for the regex inside the non-capturing group | `(?i:a)bc` matches `abc` and `Abc` but not `aBc` |
+| Turn off | `(?-ims)` | Turns off each specified flag for the remainder of the enclosing group | `(?i)a(?-i)bc` matches `abc` and `Abc` but not `aBc` |
+| Turn on and off | `(?ims-ims)` | Turns on the flags before the `-` and turns off the flags after it | `(?m-i)^abc$` matches `abc` on any line but not `ABC` |
+| Modifier span with turn off | `(?ims-ims:regex)` | Turns on and off the specified flags only for the regex inside the non-capturing group | `(?i)ab(?-i:c)` matches `abc` and `ABc` but not `abC` |
 
 Mode modifiers may appear anywhere in the pattern. A modifier appearing inside a group applies only
 from that point to the end of the enclosing group. For example, `(a(?i)b)c` matches `abc` and `aBc`
-but not `abC`. The flags can only be turned on using modifiers. Turning off flags (e.g. `(?-i)`)
-and other modifiers (e.g. `(?x)`) are not supported.
+but not `abC`. A modifier can also turn off a flag that was specified when creating the
+`regex_program`. Other modifiers (e.g. `(?x)`) are not supported.
 
 ### Replacement Backreferences
 

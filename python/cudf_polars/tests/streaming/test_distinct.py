@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Tests for dynamic Distinct operations using the rapidsmpf runtime."""
 
@@ -10,17 +10,17 @@ import polars as pl
 
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.testing.asserts import assert_gpu_result_equal
+from cudf_polars.testing.engine_utils import MEDIUM_MAX_ROWS_PER_PARTITION
 
 
 @pytest.fixture(scope="module")
 def df() -> pl.LazyFrame:
-    """Create a test DataFrame with duplicates."""
+    keys = range(50)
+    # Give each key enough occurrences to span the largest default partition.
+    repeats = 1 + len(range(0, MEDIUM_MAX_ROWS_PER_PARTITION, len(keys)))
+    x = list(keys) * repeats
     return pl.LazyFrame(
-        {
-            "x": list(range(50)) * 4,  # 200 rows, 50 unique
-            "y": list(range(10)) * 20,  # 200 rows, 10 unique
-            "z": [1.0, 2.0, 3.0, 4.0, 5.0] * 40,
-        }
+        {"x": x, "y": [i % 10 for i in x], "z": [float(i % 5 + 1) for i in x]}
     )
 
 

@@ -16,7 +16,7 @@ import polars as pl
 from polars.testing.asserts import assert_frame_equal
 
 from cudf_polars.dsl.translate import Translator
-from cudf_polars.engine import persisted_result, rank_local_store
+from cudf_polars.engine import core, persisted_result, rank_local_store
 from cudf_polars.engine.persisted_result import (
     PersistedHandle,
     PersistedSource,
@@ -100,31 +100,29 @@ def test_evaluate_and_persist_deduplicate_replicated(
 
     # The query output is duplicated (metadata[-1].duplicated is True).
     metadata = [types.SimpleNamespace(duplicated=True)]
-    evaluate_kwargs = {}
 
     def _fake_evaluate(*args, **kwargs):
-        evaluate_kwargs.update(kwargs)
         return evaluated, metadata
 
-    monkeypatch.setattr(persisted_result, "evaluate_on_rank", _fake_evaluate)
+    monkeypatch.setattr(core, "_evaluate_on_rank", _fake_evaluate)
     monkeypatch.setattr(persisted_result, "drop_if_replicated", _fake_drop)
     monkeypatch.setattr(rank_local_store, "open_store", lambda uid: _Store())
 
     # comm.rank != 0 is where drop_if_replicated would empty a duplicated output.
     comm = types.SimpleNamespace(rank=1)
-    quent_query_worker_state = object()
+    config_options = types.SimpleNamespace(
+        executor=types.SimpleNamespace(quent_context=None)
+    )
     persisted_result.evaluate_and_persist(
         "uid",
         None,
         comm,
         None,
         None,
-        None,
+        config_options,
         uuid.uuid4(),
         deduplicate_replicated=deduplicate_replicated,
-        quent_query_worker_state=quent_query_worker_state,
     )
-    assert evaluate_kwargs["quent_query_worker_state"] is quent_query_worker_state
 
     if deduplicate_replicated:
         # Dask/Ray: duplicated output emptied on non-root, stored as a non-duplicate

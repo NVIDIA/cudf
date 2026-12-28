@@ -2315,7 +2315,7 @@ TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
 
   // Groups 1 and 3 never receive a row.
   cudf::test::fixed_width_column_wrapper<cudf::size_type> small_ids{0, 2, -1};
-  cudf::test::fixed_width_column_wrapper<int32_t> small_values{1, 1, 1};
+  cudf::test::fixed_width_column_wrapper<int32_t> small_values{3, 3, 3};
   direct.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values}});
 
   // Two requests for the same count share one result, so they cannot differ in output type.
@@ -2371,12 +2371,13 @@ TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
     0, 2, -2, std::numeric_limits<cudf::size_type>::min()};
   // The batch is a slice that skips a leading row of group 1, so its columns have an offset.
   std::vector<cudf::size_type> id_data(num_rows + 1, 1);
-  std::vector<int32_t> value_data(num_rows + 1, 3);
+  std::vector<int32_t> value_data(num_rows + 1, 100);
   std::vector<bool> validity(num_rows + 1, true);
-  value_data.front() = 100;
   for (cudf::size_type i = 0; i < num_rows; ++i) {
-    id_data[i + 1]  = id_cycle[i % 4];
-    validity[i + 1] = i % 8 != 0;
+    id_data[i + 1] = id_cycle[i % 4];
+    // Half of the valid values of each group are 1 and half are 5.
+    value_data[i + 1] = (i / 8) % 2 == 0 ? 1 : 5;
+    validity[i + 1]   = i % 8 != 0;
   }
   cudf::test::fixed_width_column_wrapper<cudf::size_type> full_ids(id_data.begin(), id_data.end());
   cudf::test::fixed_width_column_wrapper<int32_t> full_values(
@@ -2401,11 +2402,19 @@ TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
   auto const results = direct.finalize();
   cudf::test::fixed_width_column_wrapper<cudf::size_type> count_all{513, 0, 513, 0};
   cudf::test::fixed_width_column_wrapper<cudf::size_type> count_valid{257, 0, 513, 0};
-  cudf::test::fixed_width_column_wrapper<int64_t> sum{{769, 0, 1537, 0},
+  cudf::test::fixed_width_column_wrapper<int64_t> sum{{771, 0, 1539, 0},
                                                       {true, false, true, false}};
+  cudf::test::fixed_width_column_wrapper<double> mean{{3., 0., 3., 0.}, {true, false, true, false}};
+  cudf::test::fixed_width_column_wrapper<double> variance{{4., 0., 4., 0.},
+                                                          {true, false, true, false}};
+  cudf::test::fixed_width_column_wrapper<double> std_dev{{2., 0., 2., 0.},
+                                                         {true, false, true, false}};
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(count_all, *results[0].results[0]);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(count_valid, *results[1].results[0]);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(sum, *results[2].results[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(mean, *results[3].results[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(variance, *results[4].results[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(std_dev, *results[5].results[0]);
 
   // finalize() leaves the state unchanged, so a second call returns the same results.
   auto const repeated_results = direct.finalize();

@@ -41,9 +41,9 @@ def test_int_ranges_empty(engine: pl.GPUEngine) -> None:
 def test_int_ranges_large_bounds(engine: pl.GPUEngine) -> None:
     lf = pl.LazyFrame(
         {
-            "start": [0, 0, 2**53 + 1, -(2**53)],
-            "end": [2**53, 2**53 + 1, -1, 1],
-            "step": [2**53, 2**53, -(2**53), 2**53],
+            "start": [0, 0, 2**53 + 1, -(2**53), 2**63 - 1],
+            "end": [2**53, 2**53 + 1, -1, 1, -(2**63)],
+            "step": [2**53, 2**53, -(2**53), 2**53, -(2**63)],
         }
     )
     assert_gpu_result_equal(

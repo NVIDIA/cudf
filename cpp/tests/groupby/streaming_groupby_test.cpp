@@ -792,6 +792,8 @@ TEST_F(StreamingGroupbyTest, ConcurrentAggregate)
       try {
         streaming_agg.aggregate(batches[i], *streams[i]);
         direct_agg.aggregate(batches[i].column(0), batches[i], *streams[i]);
+        // This read overlaps the aggregate() calls of the other threads.
+        static_cast<void>(direct_agg.finalize(*streams[i]));
       } catch (...) {
         errors[i] = std::current_exception();
       }
@@ -807,15 +809,18 @@ TEST_F(StreamingGroupbyTest, ConcurrentAggregate)
   for (auto const& error : errors) {
     EXPECT_FALSE(error);
   }
-  for (auto const& stream : streams) {
-    stream->sync();
-  }
 
+  // The worker streams are not synchronized: finalize() waits for their work itself.
   auto [out_keys, results] = streaming_agg.finalize();
+  auto direct_results      = direct_agg.finalize();
   verify_against_groupby(out_keys, results, batches, KEY_COL, reqs);
+  auto direct_keys = cudf::sort(out_keys->view());
+  verify_against_groupby(direct_keys, direct_results, batches, KEY_COL, reqs);
 
-  auto direct_keys    = cudf::sort(out_keys->view());
-  auto direct_results = direct_agg.finalize();
+  // aggregate() can be called again after finalize().
+  direct_agg.aggregate(batches[0].column(0), batches[0]);
+  batches.push_back(batches[0]);
+  direct_results = direct_agg.finalize();
   verify_against_groupby(direct_keys, direct_results, batches, KEY_COL, reqs);
 }
 
@@ -2368,6 +2373,23 @@ TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
     cudf::test::fixed_width_column_wrapper<cudf::size_type>({1, 0, 0, 0}),
     *retried_results[1].results[0]);
 
+  // The first non-empty batch decides whether the value types are supported.
+  cudf::test::strings_column_wrapper strings{"a", "b", "c"};
+  cudf::groupby::direct_groupby string_sum(
+    num_groups, single_agg_req(0, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
+  EXPECT_THROW(string_sum.aggregate(cudf::column_view{small_ids}, cudf::table_view{{strings}}),
+               std::invalid_argument);
+  cudf::groupby::direct_groupby string_mean(
+    num_groups, single_agg_req(0, cudf::make_mean_aggregation<cudf::groupby_aggregation>()));
+  EXPECT_THROW(string_mean.aggregate(cudf::column_view{small_ids}, cudf::table_view{{strings}}),
+               cudf::logic_error);
+
+  auto const moved_to = std::move(retried);
+  EXPECT_THROW(
+    retried.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values, other_values}}),
+    cudf::logic_error);
+  EXPECT_THROW(static_cast<void>(retried.finalize()), cudf::logic_error);
+
   // 2,048 rows over four groups raise the state to two partials per group. Unless skipped, the
   // -2 rows in a block of the second partial land in group 2 of the first partial.
   constexpr std::array<cudf::size_type, 4> id_cycle{
@@ -2459,4 +2481,51 @@ TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(ones_mean, *results_large[3].results[0]);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(ones_spread, *results_large[4].results[0]);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(ones_spread, *results_large[5].results[0]);
+}
+
+TEST_F(DirectGroupbyTest, AllocationFailures)
+{
+  constexpr cudf::size_type num_groups = 4;
+  constexpr cudf::size_type num_rows   = 2048;
+  bool fail                            = true;
+  rmm::mr::cuda_memory_resource upstream;
+  rmm::mr::callback_memory_resource mr{
+    [&](cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void*) -> void* {
+      if (fail) { throw rmm::bad_alloc{"Injected direct groupby allocation failure"}; }
+      return upstream.allocate(stream, bytes, alignment);
+    },
+    [&](cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void*) {
+      upstream.deallocate(stream, ptr, bytes, alignment);
+    }};
+  auto const requests =
+    single_agg_req(0, cudf::make_count_aggregation<cudf::groupby_aggregation>());
+  cudf::groupby::direct_groupby direct(num_groups, requests, mr);
+
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> small_ids{0, 2, -1};
+  cudf::test::fixed_width_column_wrapper<int32_t> small_values{1, 1, 1};
+  auto const small_batch = cudf::table_view{{small_values}};
+  auto const ids =
+    cudf::make_column_from_scalar(cudf::numeric_scalar<cudf::size_type>{1}, num_rows);
+  auto const values = cudf::make_column_from_scalar(cudf::numeric_scalar<int32_t>{1}, num_rows);
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> small_counts{1, 0, 1, 0};
+
+  // Nothing has changed when the first allocation fails, so the call can be repeated.
+  EXPECT_THROW(direct.aggregate(cudf::column_view{small_ids}, small_batch), rmm::bad_alloc);
+  EXPECT_THROW(static_cast<void>(direct.finalize()), cudf::logic_error);
+  fail = false;
+  direct.aggregate(cudf::column_view{small_ids}, small_batch);
+
+  // A failed read leaves the state readable.
+  fail = true;
+  EXPECT_THROW(static_cast<void>(direct.finalize(cudf::get_default_stream(), mr)), rmm::bad_alloc);
+  fail = false;
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(small_counts, *direct.finalize()[0].results[0]);
+
+  // 2,048 rows need a second partial per group. A failure while the state grows ends
+  // aggregation, and the results accumulated before it stay readable.
+  fail = true;
+  EXPECT_THROW(direct.aggregate(ids->view(), cudf::table_view{{values->view()}}), rmm::bad_alloc);
+  fail = false;
+  EXPECT_THROW(direct.aggregate(cudf::column_view{small_ids}, small_batch), cudf::logic_error);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(small_counts, *direct.finalize()[0].results[0]);
 }

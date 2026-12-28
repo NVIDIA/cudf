@@ -656,20 +656,12 @@ std::vector<aggregation_result> aggregate_state::finalize_gathered(
 std::pair<std::unique_ptr<table>, std::vector<aggregation_result>>
 streaming_groupby::impl::do_finalize(cuda::stream_ref stream, cudf::memory_resources mr) const
 {
-  std::lock_guard const lock{_insert_mutex};
-  CUDF_EXPECTS(_initialized, "Cannot finalize streaming_groupby with no accumulated data.");
-  _aggregate_done.wait(stream);
-  try {
+  return read_results(stream, [&] {
     auto keys    = gather_distinct_keys(stream, mr);
     auto results = finalize_gathered(
       gather_agg_results(_distinct_keys.load(std::memory_order_relaxed), stream, mr), stream, mr);
-    record_result_read(stream);
-    return {std::move(keys), std::move(results)};
-  } catch (...) {
-    // A failed read must not leave untracked accesses before a subsequent resize.
-    synchronize_on_error(stream);
-    throw;
-  }
+    return std::pair{std::move(keys), std::move(results)};
+  });
 }
 
 std::pair<std::unique_ptr<table>, std::vector<aggregation_result>>

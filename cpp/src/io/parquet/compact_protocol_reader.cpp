@@ -530,7 +530,7 @@ class parquet_field_struct_list : public parquet_field {
       }
     } else {
       // For small numbers of elements, use sequential processing to avoid overhead
-      std::for_each(val.begin(), val.end(), [&cpr](auto& elem) { cpr->read(&elem); });
+      std::ranges::for_each(val, [&cpr](auto& elem) { cpr->read(&elem); });
     }
     return true;
   }

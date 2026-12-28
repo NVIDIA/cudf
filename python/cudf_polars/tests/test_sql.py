@@ -12,6 +12,7 @@ from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
     assert_ir_translation_raises,
 )
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 
 @pytest.fixture
@@ -53,6 +54,18 @@ def test_scalar_subquery_is_broadcast(engine: pl.GPUEngine, frames):
     assert_gpu_result_equal(q, engine=engine)
 
 
+def test_in_subquery_combined_with_or(engine: pl.GPUEngine):
+    frames = {
+        "t": pl.LazyFrame({"a": [1, 2, 3, 4], "b": [10, 20, 30, 40]}),
+        "u": pl.LazyFrame({"b": [10, 20, 99]}),
+    }
+    q = sql(
+        frames,
+        "SELECT a FROM t WHERE a IN (1, 2) OR b IN (SELECT b FROM u)",
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
 def test_union_all_with_null_string_key(engine: pl.GPUEngine):
     t = pl.LazyFrame({"g": ["x", "x", "y"], "v": [1.0, 2.0, 3.0]})
     q = sql(
@@ -68,9 +81,13 @@ def test_left_join_on_constant_key(engine: pl.GPUEngine, frames):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_left_join_with_hidden_predicate_raises(engine: pl.GPUEngine, frames):
-    q = sql(frames, "SELECT g, k FROM t LEFT JOIN u ON g = k AND v > 0")
-    assert_ir_translation_raises(q, engine, NotImplementedError)
+@pytest.mark.parametrize("rhs", ["0", "w"])
+def test_left_join_with_hidden_predicate(engine: pl.GPUEngine, frames, rhs):
+    q = sql(frames, f"SELECT g, k FROM t LEFT JOIN u ON g = k AND v > {rhs}")
+    if POLARS_VERSION_LT_22 or rhs == "w":
+        assert_ir_translation_raises(q, engine, NotImplementedError)
+    else:
+        assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
 def test_array_literal(engine: pl.GPUEngine, frames):

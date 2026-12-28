@@ -118,6 +118,38 @@ def manager(request):
         set_global_manager(manager=None)
 
 
+@pytest.mark.parametrize(
+    "manager", [{"device_memory_limit": 0}], indirect=True
+)
+@pytest.mark.parametrize("target", ["cpu", "gpu"])
+def test_range_index_preserves_spillability(manager: SpillManager, target):
+    df = cudf.DataFrame({"a": [10, 0, 2, 5, 8]}).iloc[1:]
+    labels = df.set_index("a").index
+    assert labels._column.data.owner.spillable
+    resident = cudf.Series([1, 2])._column.data.owner
+    resident.spill(target="gpu")
+    labels._column.data.owner.spill(target=target)
+    with cupy.cuda.Stream(non_blocking=True) as stream:
+        actual = cudf.RangeIndex(0, 9, 2).get_indexer(labels)
+        assert stream.done or not labels._column.data.owner.spillable
+    assert resident.is_spilled
+    assert_eq(np.array([0, 1, -1, 4]), actual)
+    assert labels._column.data.owner.spillable
+
+
+def test_range_index_retry_after_failed_reload(manager: SpillManager):
+    labels = cudf.Series([0, 2, 5, 8])
+    index = cudf.RangeIndex(0, 9, 2)
+    expected = index.get_indexer(labels)
+    labels._column.data.owner.spill(target="cpu")
+    with set_rmm_memory_pool(1024):
+        allocation = rmm.DeviceBuffer(size=1024)
+        with pytest.raises(MemoryError):
+            index.get_indexer(labels)
+        del allocation
+    assert_eq(index.get_indexer(labels), expected)
+
+
 def test_spillable_buffer(manager: SpillManager):
     buf = as_buffer(data=rmm.DeviceBuffer(size=10))
     assert isinstance(buf, SpillableBuffer)
@@ -326,6 +358,8 @@ def test_spill_to_device_limit(manager: SpillManager):
     df1 = single_column_df()
     df2 = single_column_df()
     assert spilled_and_unspilled(manager) == (0, gen_df_data_nbytes * 2)
+    for limit in (gen_df_data_nbytes * 2, gen_df_data_nbytes * 3):
+        assert manager.spill_to_device_limit(device_limit=limit) == 0
     manager.spill_to_device_limit(device_limit=0)
     assert spilled_and_unspilled(manager) == (gen_df_data_nbytes * 2, 0)
     df3 = df1 + df2

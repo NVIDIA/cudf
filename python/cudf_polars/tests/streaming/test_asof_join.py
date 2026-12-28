@@ -8,7 +8,6 @@ from __future__ import annotations
 import pytest
 
 import polars as pl
-from polars.testing import assert_frame_equal
 
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.testing.asserts import assert_gpu_result_equal
@@ -200,11 +199,9 @@ def test_asof_join_nulls_last(streaming_engine_factory, *, check_sortedness):
     engine = streaming_engine_factory(
         StreamingOptions(max_rows_per_partition=2, fallback_mode="raise")
     )
-    assert_frame_equal(
-        left.join_asof(right, on="time", check_sortedness=check_sortedness).collect(
-            engine=engine
-        ),
-        pl.DataFrame({"time": [1, 3, None], "quote": [10, 20, None]}),
+    assert_gpu_result_equal(
+        left.join_asof(right, on="time", check_sortedness=check_sortedness),
+        engine=engine,
     )
 
 
@@ -228,9 +225,10 @@ def test_asof_join_interleaved_left_nulls(streaming_engine_factory, by):
     engine = streaming_engine_factory(
         StreamingOptions(max_rows_per_partition=2, fallback_mode="raise")
     )
-    assert_frame_equal(
-        left.join_asof(right, on="time", by=by).collect(engine=engine),
-        left.set_sorted("time").join_asof(right, on="time", by=by).collect(),
+    assert_gpu_result_equal(
+        left.join_asof(right, on="time", by=by),
+        engine=engine,
+        polars_engine="streaming",
     )
 
 
@@ -355,10 +353,7 @@ def test_asof_join_unused_right_validation(
         with pytest.RaisesGroup(pl.exceptions.InvalidOperationError):
             query.collect(engine=engine)
     else:
-        assert_frame_equal(
-            query.collect(engine=engine),
-            pl.DataFrame({"time": [1]} | ({"quote": [10]} if has_payload else {})),
-        )
+        assert_gpu_result_equal(query, engine=engine)
 
 
 @pytest.mark.engine_params(["spmd-small"])

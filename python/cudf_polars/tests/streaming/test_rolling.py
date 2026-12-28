@@ -10,7 +10,6 @@ from unittest.mock import Mock
 import pytest
 
 import polars as pl
-from polars.testing import assert_frame_equal
 
 from cudf_streaming.channel_metadata import OrderScheme
 
@@ -593,23 +592,7 @@ def test_rolling_sum_over(engine):
         "notional_before",
         "volume_after",
     )
-    expected = pl.DataFrame(
-        {
-            "ric": ["A", "A", "A", "B", "B", "B"],
-            "ts": [
-                dt.datetime(2025, 1, 1, 9, 0),
-                dt.datetime(2025, 1, 1, 9, 1),
-                dt.datetime(2025, 1, 1, 9, 3),
-                dt.datetime(2025, 1, 1, 9, 0),
-                dt.datetime(2025, 1, 1, 9, 2),
-                dt.datetime(2025, 1, 1, 9, 3),
-            ],
-            "volume_before": [0, 100, 200, 0, 400, 500],
-            "notional_before": [0.0, 1000.0, 2200.0, 0.0, 8000.0, 10500.0],
-            "volume_after": [100, 300, 300, 400, 500, 1100],
-        }
-    )
-    assert_frame_equal(q.collect(engine=engine), expected)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_rolling_common_aggs_over(engine):
@@ -628,17 +611,7 @@ def test_rolling_common_aggs_over(engine):
         pl.col("x").count().rolling("ts", period="2i").over("g").alias("count"),
         pl.len().rolling("ts", period="2i").over("g").alias("len"),
     )
-    expected = pl.DataFrame(
-        {
-            "sum": [100, 300, 300, 400, 500, 1100],
-            "min": [100, 100, 300, 400, 500, 500],
-            "max": [100, 200, 300, 400, 500, 600],
-            "mean": [100.0, 150.0, 300.0, 400.0, 500.0, 550.0],
-            "count": pl.Series([1, 2, 1, 1, 1, 2], dtype=pl.UInt32),
-            "len": pl.Series([1, 2, 1, 1, 1, 2], dtype=pl.UInt32),
-        }
-    )
-    assert_frame_equal(q.collect(engine=engine), expected)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.parametrize("strategy", ["forward", "backward"])
@@ -689,6 +662,10 @@ def test_over_shift_without_order_by_single_rank(spmd_engine_factory) -> None:
         .fill_null(strategy="forward")
         .over("g", order_by="x"),
         pl.col("x").shift(1).fill_null(strategy="forward").over("g"),
+        pl.col("x")
+        .fill_null(strategy="forward")
+        .fill_null(strategy="backward")
+        .over("g"),
     ],
     ids=[
         "rank_fill",
@@ -697,11 +674,12 @@ def test_over_shift_without_order_by_single_rank(spmd_engine_factory) -> None:
         "cum_sum_abs_fill",
         "cum_sum_fill_fill",
         "shift_fill",
+        "fill_fill",
     ],
 )
-def test_over_fill_null_over_window_fails_translation(engine, expr):
+def test_over_fill_null_over_window_fails_translation(in_memory_engine, expr):
     df = pl.LazyFrame({"g": [1, 1, 2, 2, 2, 1], "x": [1.0, None, 3, 4, None, 6]})
-    assert_ir_translation_raises(df.select(expr), engine, NotImplementedError)
+    assert_ir_translation_raises(df.select(expr), in_memory_engine, NotImplementedError)
 
 
 def test_over_with_columns(engine):

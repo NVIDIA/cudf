@@ -15,10 +15,10 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cstddef>
 #include <span>
 #include <utility>
+#include <vector>
 
 struct DLManagedTensor;
 
@@ -797,39 +797,12 @@ std::unique_ptr<column> from_arrow_host_column(
 /**
  * @brief Create `cudf::table_view` from given `ArrowDeviceArray` and `ArrowSchema`
  *
- * Constructs a non-owning `cudf::table_view` using `ArrowDeviceArray` and `ArrowSchema`,
- * data must be accessible to the CUDA device. Because the resulting `cudf::table_view` will
- * not own the data, the `ArrowDeviceArray` must be kept alive for the lifetime of the result.
- * It is the responsibility of callers to ensure they call the release callback on the
- * `ArrowDeviceArray` after it is no longer needed, and that the `cudf::table_view` is not
- * accessed after this happens.
+ * @copydetails cudf::from_arrow_device_column
  *
- * @throws std::invalid_argument if device_type is not `ARROW_DEVICE_CUDA`, `ARROW_DEVICE_CUDA_HOST`
- * or `ARROW_DEVICE_CUDA_MANAGED`
+ * Each child of the input struct will be a column of the resulting table_view.
  *
  * @throws cudf::data_type_error if the input array is not a struct array, non-struct
  * arrays should be passed to `from_arrow_device_column` instead.
- *
- * @throws cudf::data_type_error if the input arrow data type is not supported.
- *
- * @throws std::overflow_error if the input arrow object exceeds the column size limit.
- *
- * Each child of the input struct will be the columns of the resulting table_view.
- *
- * @note The custom deleter used for the unique_ptr to the table_view maintains ownership
- * over any memory which is allocated, such as converting boolean columns from the bitmap
- * used by Arrow to the 1-byte per value for cudf.
- *
- * @note If the input `ArrowDeviceArray` contained a non-null sync_event it is assumed
- * to be a `cudaEvent_t*` and the passed in stream will have `cudaStreamWaitEvent` called
- * on it with the event. This function, however, will not explicitly synchronize on the
- * stream.
- *
- * @param schema `ArrowSchema` pointer to object describing the type of the device array
- * @param input `ArrowDeviceArray` pointer to object owning the Arrow data
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to perform any allocations
- * @return `cudf::table_view` generated from given Arrow data
  */
 unique_table_view_t from_arrow_device(
   ArrowSchema const* schema,
@@ -840,34 +813,42 @@ unique_table_view_t from_arrow_device(
 /**
  * @brief Create `cudf::column_view` from given `ArrowDeviceArray` and `ArrowSchema`
  *
- * Constructs a non-owning `cudf::column_view` using `ArrowDeviceArray` and `ArrowSchema`,
- * data must be accessible to the CUDA device. Because the resulting `cudf::column_view` will
- * not own the data, the `ArrowDeviceArray` must be kept alive for the lifetime of the result.
+ * Constructs a non-owning view using `ArrowDeviceArray` and `ArrowSchema`,
+ * data must be accessible to the CUDA device. Because the resulting view will not own
+ * the data, the `ArrowDeviceArray` must be kept alive for the lifetime of the result.
  * It is the responsibility of callers to ensure they call the release callback on the
- * `ArrowDeviceArray` after it is no longer needed, and that the `cudf::column_view` is not
+ * `ArrowDeviceArray` after it is no longer needed, and that the resulting view is not
  * accessed after this happens.
  *
  * @throws std::invalid_argument if device_type is not `ARROW_DEVICE_CUDA`, `ARROW_DEVICE_CUDA_HOST`
  * or `ARROW_DEVICE_CUDA_MANAGED`
  *
- * @throws cudf::data_type_error input arrow data type is not supported.
+ * @throws cudf::data_type_error if the input arrow data type is not supported.
  *
  * @throws std::overflow_error if the input arrow object exceeds the column size limit.
  *
- * @note The custom deleter used for the unique_ptr to the table_view maintains ownership
+ * @pre Validity bitmaps, including those of nested arrays, must be aligned to
+ * `alignof(cudf::bitmask_type)` and provide storage for complete `cudf::bitmask_type`
+ * words covering the array's offset and length. Minimally byte-sized Arrow bitmaps
+ * without this padding are not supported by the borrowed cuDF views.
+ *
+ * @note The custom deleter used for the unique_ptr to the view maintains ownership
  * over any memory which is allocated, such as converting boolean columns from the bitmap
  * used by Arrow to the 1-byte per value for cudf.
  *
  * @note If the input `ArrowDeviceArray` contained a non-null sync_event it is assumed
  * to be a `cudaEvent_t*` and the passed in stream will have `cudaStreamWaitEvent` called
- * on it with the event. This function, however, will not explicitly synchronize on the
- * stream.
+ * on it with the event. Resolving an unknown null count (`null_count == -1`) for a
+ * non-empty array with a validity bitmap synchronizes the stream to read the count,
+ * including for nested arrays. Validity bitmaps of dictionary keys are ignored.
+ * Imports that require this synchronization must be performed outside CUDA Graph
+ * capture; resolve unknown null counts before capture if importing during capture.
  *
  * @param schema `ArrowSchema` pointer to object describing the type of the device array
  * @param input `ArrowDeviceArray` pointer to object owning the Arrow data
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to perform any allocations
- * @return `cudf::column_view` generated from given Arrow data
+ * @return A non-owning view generated from the given Arrow data
  */
 unique_column_view_t from_arrow_device_column(
   ArrowSchema const* schema,
@@ -896,10 +877,10 @@ namespace experimental {
  * The schema of the result is returned by `unpack_to_arrow_schema`.
  *
  * @throws cudf::logic_error if `metadata` is truncated or cannot be parsed
- * @throws std::invalid_argument if the packed table is compressed, or if `metadata` or `data`
- * describe an invalid table
- * @throws std::out_of_range if `metadata` refers to bytes outside of `data`, or to children that
- * a column does not have
+ * @throws std::invalid_argument if the packed table is compressed
+ * @throws std::invalid_argument if `metadata` or `data` describe an invalid table
+ * @throws std::out_of_range if `metadata` refers to bytes outside of `data`
+ * @throws std::out_of_range if `metadata` refers to children that a column does not have
  *
  * @param metadata The packed metadata
  * @param data The packed payload in host memory
@@ -918,10 +899,10 @@ unique_device_array_t unpack_to_arrow_host(std::span<uint8_t const> metadata,
  * `columns_metadata` describes the columns as for `cudf::to_arrow_schema`, with one entry per
  * column.
  *
- * @throws cudf::logic_error if `metadata` is truncated or cannot be parsed, or if
- * `columns_metadata` does not have one entry per column
- * @throws std::invalid_argument if the packed table is compressed, or if `metadata` describes an
- * invalid table
+ * @throws cudf::logic_error if `metadata` is truncated or cannot be parsed
+ * @throws cudf::logic_error if `columns_metadata` does not have one entry per column
+ * @throws std::invalid_argument if the packed table is compressed
+ * @throws std::invalid_argument if `metadata` describes an invalid table
  * @throws cudf::data_type_error if a column has a type that cannot be converted to Arrow
  *
  * @param metadata The packed metadata
@@ -930,6 +911,63 @@ unique_device_array_t unpack_to_arrow_host(std::span<uint8_t const> metadata,
  */
 unique_schema_t unpack_to_arrow_schema(std::span<uint8_t const> metadata,
                                        std::span<column_metadata const> columns_metadata);
+
+/**
+ * @brief Compute the size in bytes of the packed payload that `pack_from_arrow_host` writes.
+ *
+ * `input` must be valid Arrow data, with each buffer aligned to the size of its elements.
+ *
+ * @throws std::invalid_argument if `schema` or `input` is invalid
+ * @throws std::invalid_argument if `input` has null dictionary keys
+ * @throws cudf::data_type_error if `schema` is not a struct or has a type that cannot be packed
+ * @throws std::overflow_error if `input` exceeds the size limits of cudf
+ *
+ * @param schema Arrow schema of `input`, a struct with one child per column
+ * @param input Arrow host array of type `schema`
+ * @return The size in bytes of the packed payload, not including the metadata
+ */
+[[nodiscard]] std::size_t packed_size_from_arrow_host(ArrowSchema const* schema,
+                                                      ArrowArray const* input);
+
+/**
+ * @brief Convert Arrow host data to a packed table in host memory
+ *
+ * Writes `input` into `destination` in the layout of `cudf::pack`, and returns the packed
+ * metadata. The result is the same as `cudf::pack` of the table that `cudf::from_arrow_host`
+ * returns, except that:
+ * - a column has a null mask only if it has nulls.
+ * - the offset and length of `input` apply to its columns, where `cudf::from_arrow_host` ignores
+ *   them.
+ * - null string or list rows in a child of a struct keep their data instead of being emptied,
+ *   except string-view rows that are null in `input` itself, which have none. Use
+ *   `cudf::purge_nonempty_nulls` to remove it if needed.
+ *
+ * Like `cudf::from_arrow_host`, the validity of `input` itself is ignored, so a null row of
+ * `input` is a row of its columns' values. It can be unpacked with `cudf::unpack` once copied to
+ * the device, or converted back with `unpack_to_arrow_host`.
+ *
+ * Packing is two steps: `packed_size_from_arrow_host` returns the size of the payload, and the
+ * caller allocates `destination`, for example in pinned or pageable host memory.
+ *
+ * Runs entirely on the host: it launches no kernels and allocates no device memory.
+ *
+ * `input` must be valid Arrow data, with each buffer aligned to the size of its elements.
+ *
+ * @throws std::invalid_argument if `schema` or `input` is invalid
+ * @throws std::invalid_argument if `input` has null dictionary keys
+ * @throws std::invalid_argument if `destination` is too small or not aligned to 8 bytes
+ * @throws cudf::data_type_error if `schema` is not a struct or has a type that cannot be packed
+ * @throws std::overflow_error if `input` exceeds the size limits of cudf
+ *
+ * @param schema Arrow schema of `input`, a struct with one child per column
+ * @param input Arrow host array of type `schema`
+ * @param destination Host memory for the packed payload, aligned to 8 bytes and not overlapping
+ * the buffers of `input`
+ * @return The packed metadata
+ */
+[[nodiscard]] std::vector<uint8_t> pack_from_arrow_host(ArrowSchema const* schema,
+                                                        ArrowArray const* input,
+                                                        std::span<uint8_t> destination);
 
 /** @} */  // end of group
 }  // namespace experimental

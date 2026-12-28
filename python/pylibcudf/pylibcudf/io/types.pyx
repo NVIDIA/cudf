@@ -49,6 +49,7 @@ from pylibcudf.libcudf.io.types import (
     column_encoding as ColumnEncoding,  # no-cython-lint
     compression_type as CompressionType,  # no-cython-lint
     dictionary_policy as DictionaryPolicy,  # no-cython-lint
+    overflow_policy as OverflowPolicy,  # no-cython-lint
     quote_style as QuoteStyle,  # no-cython-lint
     statistics_freq as StatisticsFreq,  # no-cython-lint
 )
@@ -64,6 +65,7 @@ __all__ = [
     "DictionaryPolicy",
     "FilepathSource",
     "JSONRecoveryMode",
+    "OverflowPolicy",
     "PartitionInfo",
     "QuoteStyle",
     "SinkInfo",
@@ -766,5 +768,6 @@ cdef class SinkInfo:
 ColumnEncoding.__str__ = ColumnEncoding.__repr__
 CompressionType.__str__ = CompressionType.__repr__
 DictionaryPolicy.__str__ = DictionaryPolicy.__repr__
+OverflowPolicy.__str__ = OverflowPolicy.__repr__
 QuoteStyle.__str__ = QuoteStyle.__repr__
 StatisticsFreq.__str__ = StatisticsFreq.__repr__

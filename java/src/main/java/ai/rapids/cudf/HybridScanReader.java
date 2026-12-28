@@ -220,6 +220,7 @@ public class HybridScanReader implements AutoCloseable {
    * <p>The reader shares the parsed footer with {@code metadata} rather than parsing it again,
    * and keeps it alive on its own, so {@code metadata} may be closed before this reader.
    * Otherwise behaves as {@link #HybridScanReader(HostMemoryBuffer, ParquetOptions)}.
+   * See {@link HybridScanMetadata} for thread safety when sharing it across readers.
    *
    * @param metadata the parsed footer
    * @param opts     Parquet reader options. {@link ParquetOptions#DEFAULT} by default.

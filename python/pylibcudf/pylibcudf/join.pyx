@@ -22,7 +22,7 @@ from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport null_equality, size_type
 from pylibcudf.experimental._join_streams cimport join_streams
 from rmm.librmm.cuda_stream_ref cimport stream_ref
-from rmm.librmm.memory_resource cimport device_async_resource_ref
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 from pylibcudf.libcudf.asof_join import (
     asof_join_exact_matches as AsofJoinExactMatches,  # no-cython-lint
@@ -95,6 +95,7 @@ cdef extern from * nogil:
     #include <cudf/column/column.hpp>
     #include <cudf/column/column_view.hpp>
     #include <cudf/types.hpp>
+    #include <cuda/memory_resource>
     #include <cuda/stream>
     #include <memory>
 
@@ -103,7 +104,7 @@ cdef extern from * nogil:
       cudf::table_view const& left_by, cudf::column_view const& left_on,
       cudf::experimental::asof_join_strategy strategy,
       cudf::experimental::asof_join_exact_matches exact_matches,
-      cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+      cuda::stream_ref stream, cuda::mr::device_resource_ref mr)
     {
       auto indices = joiner.join(
         left_by, left_on, strategy, exact_matches, stream, mr);
@@ -118,7 +119,7 @@ cdef extern from * nogil:
         asof_join_strategy strategy,
         asof_join_exact_matches exact_matches,
         stream_ref stream,
-        device_async_resource_ref mr,
+        device_resource_ref mr,
     ) except +libcudf_exception_handler
 
 

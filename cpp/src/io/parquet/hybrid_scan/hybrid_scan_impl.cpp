@@ -7,6 +7,7 @@
 
 #include "cudf/io/text/byte_range_info.hpp"
 #include "hybrid_scan_helpers.hpp"
+#include "io/parquet/column_path_helpers.hpp"
 #include "io/parquet/reader_impl_chunking_utils.cuh"
 #include "io/parquet/synthetic_column_helpers.hpp"
 #include "page_index_filter_utils.hpp"
@@ -27,12 +28,15 @@
 #include <thrust/host_vector.h>
 
 #include <algorithm>
+#include <format>
 #include <iterator>
 #include <numeric>
 #include <ranges>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace cudf::io::parquet::hybrid_scan::detail {
 
@@ -75,9 +79,8 @@ namespace {
 {
   std::vector<cudf::data_type> output_dtypes;
   output_dtypes.reserve(output_buffer_template.size());
-  std::ranges::transform(output_buffer_template,
-                         std::back_inserter(output_dtypes),
-                         [](auto const& col) { return col.type; });
+  std::ranges::transform(
+    output_buffer_template, std::back_inserter(output_dtypes), &inline_column_buffer::type);
   return output_dtypes;
 }
 
@@ -147,9 +150,9 @@ namespace {
 {
   auto column_schemas = std::vector<size_type>{};
   column_schemas.reserve(input_columns.size());
-  std::ranges::transform(input_columns, std::back_inserter(column_schemas), [](auto const& col) {
-    return col.schema_idx;
-  });
+  std::ranges::transform(input_columns,
+                         std::back_inserter(column_schemas),
+                         &parquet::detail::input_column_info::schema_idx);
   return column_schemas;
 }
 
@@ -274,8 +277,17 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
     // https://github.com/NVIDIA/cudf/blob/a8b25cd205dc5d04b9918dcb0b3abd6b8c4e4a74/cpp/src/io/parquet/reader_impl.cpp#L556-L569
     std::optional<std::vector<std::string>> filter_only_columns_names;
     if (options.get_filter().has_value() and select_column_names.has_value()) {
+      // Pandas index columns are always selected, so a filter on one must not read it again
+      auto skip_names = *select_column_names;
+      if (options.is_enabled_use_pandas_metadata()) {
+        std::ranges::move(_metadata->get_pandas_index_names(), std::back_inserter(skip_names));
+      }
       filter_only_columns_names = parquet::detail::get_column_names_in_expression(
-        options.get_filter(), *select_column_names, options, _extended_metadata->get_schema_tree());
+        options.get_filter(),
+        skip_names,
+        options,
+        _extended_metadata->get_schema_tree(),
+        get_column_path_resolver(options.is_enabled_case_sensitive_names()));
       _num_filter_only_columns = filter_only_columns_names->size();
     }
     std::tie(_input_columns, _output_buffers, _output_column_schemas) =
@@ -285,7 +297,11 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
     selection_options.ignore_missing_columns = false;
 
     _filter_columns_names = cudf::io::parquet::detail::get_column_names_in_expression(
-      options.get_filter(), {}, options, _extended_metadata->get_schema_tree());
+      options.get_filter(),
+      {},
+      options,
+      _extended_metadata->get_schema_tree(),
+      get_column_path_resolver(options.is_enabled_case_sensitive_names()));
     // Select only filter columns using the base `select_columns` method
     std::tie(_input_columns, _output_buffers, _output_column_schemas) =
       _extended_metadata->select_columns(_filter_columns_names, {}, selection_options);
@@ -293,7 +309,11 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
     // Ensure filter columns are already selected to be excluded from payload columns
     if (not _filter_columns_names.has_value() and options.get_filter().has_value()) {
       _filter_columns_names = cudf::io::parquet::detail::get_column_names_in_expression(
-        options.get_filter(), {}, options, _extended_metadata->get_schema_tree());
+        options.get_filter(),
+        {},
+        options,
+        _extended_metadata->get_schema_tree(),
+        get_column_path_resolver(options.is_enabled_case_sensitive_names()));
     }
     auto select_column_names = get_column_projection(options);
     std::tie(_input_columns, _output_buffers, _output_column_schemas) =
@@ -316,6 +336,53 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
 
   // Initialize mutable output buffers for this materialization pass.
   reset_output_buffers();
+}
+
+void hybrid_scan_reader_impl::initialize_output_dict_column_indices(
+  read_columns_mode columns_mode, parquet_reader_options const& options)
+{
+  if (columns_mode == read_columns_mode::ALL_COLUMNS) {
+    reader_impl::initialize_output_dict_column_indices(options);
+    return;
+  }
+
+  _output_dict_column_indices.clear();
+  auto const& column_names = options.get_dict32_encoded_columns();
+  if (not column_names.has_value()) { return; }
+
+  // Each pass outputs either the filter or the payload columns, so validate against both
+  if (not ignore_missing_columns_policy(options)) {
+    auto output_names = get_column_projection(options).value_or(top_level_column_names());
+    if (_filter_columns_names.has_value()) {
+      output_names.insert(
+        output_names.end(), _filter_columns_names->begin(), _filter_columns_names->end());
+    }
+    for (auto const& name : *column_names) {
+      CUDF_EXPECTS(std::ranges::any_of(output_names,
+                                       [&](auto const& other) {
+                                         return parquet::detail::are_column_paths_equal(
+                                           other, name, _options.case_sensitive_names);
+                                       }),
+                   std::format("Cannot encode output column '{}' as DICTIONARY32 because it is "
+                               "not a part of the projection.",
+                               name),
+                   std::invalid_argument);
+    }
+  }
+
+  _output_dict_column_indices =
+    resolve_output_dict_column_indices(*column_names, _output_buffers, true);
+}
+
+std::vector<std::string> hybrid_scan_reader_impl::top_level_column_names() const
+{
+  auto const& top_level_schema_indices = _extended_metadata->get_schema(0).children_idx;
+  std::vector<std::string> names;
+  names.reserve(top_level_schema_indices.size());
+  std::ranges::transform(top_level_schema_indices, std::back_inserter(names), [&](auto const idx) {
+    return _extended_metadata->get_schema(idx).name;
+  });
+  return names;
 }
 
 void hybrid_scan_reader_impl::reset_output_buffers()
@@ -731,6 +798,7 @@ void hybrid_scan_reader_impl::prepare_materialization(
   initialize_options(options, row_group_indices.size(), stream, mr);
   select_columns(columns_mode, options);
   reset_output_buffers();
+  initialize_output_dict_column_indices(columns_mode, options);
 
   _input_pass_read_limit   = pass_read_limit;
   _output_chunk_read_limit = chunk_read_limit;
@@ -974,14 +1042,16 @@ void hybrid_scan_reader_impl::reset_internal_state()
   _output_metadata.reset();
   _sparse_page_io = false;
 
-  _options.timestamp_type = cudf::data_type{};
-  _options.decimal_width  = type_id::EMPTY;
-  _options.num_rows       = std::nullopt;
+  _options.timestamp_type     = cudf::data_type{};
+  _options.ts_overflow_policy = cudf::io::overflow_policy::WRAP;
+  _options.decimal_width      = type_id::EMPTY;
+  _options.num_rows           = std::nullopt;
   _options.row_group_indices.clear();
   _options.use_jit_filter              = false;
   _options.case_sensitive_names        = true;
   _options.prepend_source_index_column = false;
   _options.prepend_row_index_column    = false;
+  _output_dict_column_indices.clear();
 
   _num_sources             = 0;
   _input_pass_read_limit   = 0;
@@ -1001,6 +1071,7 @@ void hybrid_scan_reader_impl::initialize_reader_config(parquet_reader_options co
   _strings_to_categorical = options.is_enabled_convert_strings_to_categories();
 
   _options.timestamp_type              = cudf::data_type{options.get_timestamp_type().id()};
+  _options.ts_overflow_policy          = options.get_timestamp_overflow_policy();
   _options.decimal_width               = options.get_decimal_width();
   _options.use_jit_filter              = options.is_enabled_use_jit_filter();
   _options.case_sensitive_names        = options.is_enabled_case_sensitive_names();
@@ -1032,11 +1103,12 @@ parquet_filter_normalizer hybrid_scan_reader_impl::build_normalized_expression(
 
   table_metadata metadata;
   populate_metadata(metadata);
-  auto expr_conv = parquet_filter_normalizer(options.get_filter(),
-                                             metadata,
-                                             _extended_metadata->get_schema_tree(),
-                                             options,
-                                             options.is_enabled_case_sensitive_names());
+  auto expr_conv =
+    parquet_filter_normalizer(options.get_filter(),
+                              metadata,
+                              _extended_metadata->get_schema_tree(),
+                              options,
+                              get_column_path_resolver(options.is_enabled_case_sensitive_names()));
   CUDF_EXPECTS(expr_conv.get_converted_expr().has_value(),
                "Columns names in filter expression must be convertible to index references");
   return expr_conv;
@@ -1086,7 +1158,7 @@ table_with_metadata hybrid_scan_reader_impl::read_chunk_internal(read_mode mode,
 
   // A non-empty row mask copies the surviving rows to the output, so columns are temporary until
   // then
-  auto const mr = row_mask.is_empty() ? _mr : _mr.as_temporary();
+  auto const intermediate_mr = row_mask.is_empty() ? _mr : _mr.as_temporary();
 
   // If `_output_metadata` has been constructed, just copy it over.
   auto out_metadata = _output_metadata ? table_metadata{*_output_metadata} : table_metadata{};
@@ -1114,7 +1186,7 @@ table_with_metadata hybrid_scan_reader_impl::read_chunk_internal(read_mode mode,
       std::vector<std::size_t>(_file_itm_data.num_rows_per_source.size(), 0);
 
     // Finalize output
-    return finalize_output(columns_mode, out_metadata, out_columns, row_mask, mr);
+    return finalize_output(columns_mode, out_metadata, out_columns, row_mask, _mr);
   }
 
   auto& pass            = *_pass_itm_data;
@@ -1141,7 +1213,7 @@ table_with_metadata hybrid_scan_reader_impl::read_chunk_internal(read_mode mode,
   preprocess_chunk_strings(mode, read_info);
 
   // Allocate memory buffers for the output columns.
-  allocate_columns(mode, read_info.skip_rows, read_info.num_rows, mr);
+  allocate_columns(mode, read_info.skip_rows, read_info.num_rows, intermediate_mr);
 
   // Parse data into the output buffers.
   decode_page_data(mode, read_info.skip_rows, read_info.num_rows);
@@ -1159,7 +1231,7 @@ table_with_metadata hybrid_scan_reader_impl::read_chunk_internal(read_mode mode,
   }
 
   out_columns = cudf::structs::detail::enforce_null_consistency(
-    std::move(out_columns), _stream, mr.get_output_mr());
+    std::move(out_columns), _stream, intermediate_mr.get_output_mr());
 
   // Compute the output number of rows per source
   if (mode == read_mode::CHUNKED_READ) {
@@ -1171,7 +1243,7 @@ table_with_metadata hybrid_scan_reader_impl::read_chunk_internal(read_mode mode,
   }
 
   // Add empty columns if needed. Filter output columns based on filter.
-  return finalize_output(columns_mode, out_metadata, out_columns, row_mask, mr);
+  return finalize_output(columns_mode, out_metadata, out_columns, row_mask, _mr);
 }
 
 template <typename RowMaskView>
@@ -1182,11 +1254,15 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
   RowMaskView row_mask,
   cudf::memory_resources mr)
 {
+  // Columns are intermediate until a filter copies the surviving rows to the output
+  auto const intermediate_mr = row_mask.is_empty() ? mr : mr.as_temporary();
+
   // Create empty columns as needed (this can happen if we've ended up with no actual data to
   // read)
   for (std::size_t i = out_columns.size(); i < _output_buffers.size(); ++i) {
-    auto const buffer_mr =
-      is_intermediate_column(_output_buffers[i], i) ? mr.get_temporary_mr() : mr.get_output_mr();
+    auto const buffer_mr = is_intermediate_column(_output_buffers[i], i)
+                             ? intermediate_mr.get_temporary_mr()
+                             : intermediate_mr.get_output_mr();
     if (!_output_metadata) {
       column_name_info& col_name = out_metadata.schema_info[i];
       out_columns.emplace_back(
@@ -1225,19 +1301,25 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
     if (_options.prepend_row_index_column) {
       out_columns.emplace(out_columns.begin(),
                           parquet::detail::synthesize_row_index_column(
-                            _file_itm_data.row_groups, read_info, _stream, mr));
+                            _file_itm_data.row_groups, read_info, _stream, intermediate_mr));
       out_metadata.schema_info.emplace(out_metadata.schema_info.begin(),
                                        column_name_info{.name = "row_index", .is_nullable = false});
     }
     if (_options.prepend_source_index_column) {
       out_columns.emplace(out_columns.begin(),
                           parquet::detail::synthesize_source_index_column(
-                            out_metadata.num_rows_per_source, _stream, mr));
+                            out_metadata.num_rows_per_source, _stream, intermediate_mr));
       out_metadata.schema_info.emplace(
         out_metadata.schema_info.begin(),
         column_name_info{.name = "source_index", .is_nullable = false});
     }
   }
+
+  auto const num_prepended_columns =
+    columns_mode == read_columns_mode::FILTER_COLUMNS
+      ? static_cast<std::size_t>(_options.prepend_source_index_column) +
+          static_cast<std::size_t>(_options.prepend_row_index_column)
+      : std::size_t{0};
 
   // Create a table from the output columns.
   auto read_table = std::make_unique<table>(std::move(out_columns));
@@ -1245,7 +1327,8 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
   // If the input row mask is empty, all rows are pruned anyway.
   if (row_mask.is_empty()) {
     _output_chunk_produced = true;
-    return {std::move(read_table), std::move(out_metadata)};
+    return {encode_output_dict_columns(std::move(read_table), num_prepended_columns, _stream, mr),
+            std::move(out_metadata)};
   }
 
   CUDF_EXPECTS(row_mask.type().id() == type_id::BOOL8, "Input row mask must be a boolean column");
@@ -1280,13 +1363,14 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
   // Apply the corresponding range of the row mask to the table
   auto const effective_row_mask = cudf::detail::slice(
     cudf::column_view{row_mask}, mask_offset, mask_offset + read_table->num_rows(), _stream);
-  auto output_table = cudf::detail::apply_mask(read_table->view(),
-                                               effective_row_mask,
-                                               cudf::detail::mask_type::RETENTION,
-                                               cudf::null_policy::EXCLUDE,
-                                               _stream,
-                                               _mr);
-  return {std::move(output_table), std::move(out_metadata)};
+  auto filtered_columns = filter_output_columns(
+    read_table->view(), effective_row_mask, num_prepended_columns, _stream, mr);
+  // Release the decoded input before encoding
+  read_table.reset();
+  return {
+    encode_output_dict_columns(
+      std::make_unique<table>(std::move(filtered_columns)), num_prepended_columns, _stream, mr),
+    std::move(out_metadata)};
 }
 
 void hybrid_scan_reader_impl::set_pass_page_mask(std::span<bool const> data_page_mask)

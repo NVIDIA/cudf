@@ -33,7 +33,7 @@ fi
 TIMEOUT_TOOL_PATH="${SCRIPT_DIR}/timeout_with_stack.py"
 test_timeout=5400
 if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request ]]; then
-    test_timeout=1800
+    test_timeout=900
 fi
 DESELECTED_TESTS_FILE="${SCRIPT_DIR}/cudf_polars/polars_test_deselections.txt"
 AARCH64_DESELECTED_TESTS_FILE="${SCRIPT_DIR}/cudf_polars/polars_test_deselections_aarch64.txt"
@@ -160,7 +160,9 @@ if [[ "${ENGINE}" == "both" || "${ENGINE}" == "in-memory" ]]; then
            -n 4 \
            --dist=worksteal \
            --tb=native \
-           --durations=50 --durations-min=1 \
+           --capture=sys \
+           --durations=50 \
+           --durations-min=1 \
            -W "${SQLALCHEMY_SQLITE_URI_WARNING}" \
            "${DESELECTED_TEST_ARGS[@]}" \
            "${OPTIONAL_DEPENDENCY_TEST_ARGS[@]}" \
@@ -187,7 +189,9 @@ if [[ "${ENGINE}" == "both" || "${ENGINE}" == "spmd" ]]; then
            -n 4 \
            --dist=worksteal \
            --tb=native \
-           --durations=50 --durations-min=1 \
+           --capture=sys \
+           --durations=50 \
+           --durations-min=1 \
            -W "${SQLALCHEMY_SQLITE_URI_WARNING}" \
            "${DESELECTED_TEST_ARGS[@]}" \
            "${OPTIONAL_DEPENDENCY_TEST_ARGS[@]}" \

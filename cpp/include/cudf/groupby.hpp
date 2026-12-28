@@ -650,6 +650,10 @@ class streaming_groupby {
  * The supported aggregation kinds and value types are those of `streaming_groupby`; use
  * `is_streaming_groupby_supported()` to query a specific (value type, aggregation kind)
  * combination.
+ *
+ * Destroying the object releases the aggregate state without waiting for any stream. Destroy it
+ * only after the work enqueued by `aggregate()` and `finalize()` has completed, for example
+ * after synchronizing every stream passed to those calls.
  */
 class direct_groupby {
  public:

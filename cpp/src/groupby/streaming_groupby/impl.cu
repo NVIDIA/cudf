@@ -264,6 +264,10 @@ void streaming_groupby::impl::initialize(table_view const& data,
   std::vector<aggregation::Kind> agg_kinds;
   std::vector<std::unique_ptr<aggregation>> agg_objects;
   std::vector<int8_t> is_agg_intermediate;
+  value_col_indices.reserve(_requests_clone.size());
+  agg_kinds.reserve(_requests_clone.size());
+  agg_objects.reserve(_requests_clone.size());
+  is_agg_intermediate.reserve(_requests_clone.size());
   bool has_compound_aggs = false;
   for (std::size_t i = 0; i < agg_requests.size(); ++i) {
     auto [values, kinds, objects, is_intermediate, has_compound] =

@@ -2351,6 +2351,7 @@ TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
   std::vector<cudf::size_type> id_data(num_rows + 1, 1);
   std::vector<int32_t> value_data(num_rows + 1, 3);
   std::vector<bool> validity(num_rows + 1, true);
+  value_data.front() = 100;
   for (cudf::size_type i = 0; i < num_rows; ++i) {
     id_data[i + 1]  = id_cycle[i % 4];
     validity[i + 1] = i % 8 != 0;

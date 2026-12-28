@@ -52,9 +52,9 @@ struct direct_groupby::impl : aggregate_state {
     try {
       auto const state_mr = cudf::memory_resources{_mr, mr.get_temporary_mr()};
       if (!_initialized) { initialize_aggregates(values, stream, state_mr); }
-      update_partial_budget(values.num_rows());
       _insert_done.wait(stream);
       reshape_started = true;
+      update_partial_budget(values.num_rows());
       reshape_aggregate_results(_num_groups, _num_groups, stream, state_mr);
       _insert_done.record(stream);
       // Only now does finalize() have storage to read.

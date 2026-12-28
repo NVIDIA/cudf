@@ -271,11 +271,9 @@ def _fuse_over_nodes(
     Returns
     -------
     list[Select]
-        The rewritten selections, in the order of the input selections:
-        each Over group is replaced by its merged ``Select`` at the
-        position of the group's first selection, and selections that
-        were neither part of an Over group nor absorbed into one keep
-        their relative position.
+        The rewritten selections: one merged ``Select`` per Over group,
+        followed by any selections that were neither part of an Over
+        group nor absorbed into one.
     MutableMapping[IR, PartitionInfo]
         ``partition_info`` augmented with entries for the merged Over
         nodes and merged Select nodes introduced by the rewrite.
@@ -298,9 +296,7 @@ def _fuse_over_nodes(
     if not over_groups:
         return selections, partition_info
 
-    merged_by_first: dict[int, Select] = {}
-    absorbed_ids: set[int] = set()
-    grouped_ids: set[int] = set()
+    result: list[Select] = []
     for (key_indices, is_scalar, input_ir), group in over_groups.items():
         pi = partition_info[group[0][1]]
 
@@ -334,18 +330,7 @@ def _fuse_over_nodes(
 
         merged_sel = Select(outer_schema, outer_exprs, True, merged_over)  # noqa: FBT003
         partition_info[merged_sel] = pi
-        first = next(s for s in selections if s in this_group)
-        merged_by_first[id(first)] = merged_sel
-        absorbed_ids.update(id(s) for s in absorbed)
-        grouped_ids.update(id(sel) for sel, _ in group)
+        result.append(merged_sel)
 
-    # Downstream fusion and HConcat assume the selections are in the
-    # original output order, so emit each merged group where its first
-    # member appeared instead of moving every group to the front.
-    result = [
-        merged_by_first.get(id(sel), sel)
-        for sel in selections
-        if id(sel) in merged_by_first
-        or (id(sel) not in absorbed_ids and id(sel) not in grouped_ids)
-    ]
+    result.extend(passthrough)
     return result, partition_info

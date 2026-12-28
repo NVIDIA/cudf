@@ -407,6 +407,9 @@ def test_select_aggregations_before_over_keep_column_order(streaming_engine_fact
     assert_gpu_result_equal(q, engine=engine)
     # A following step must see the values under their own names.
     assert_gpu_result_equal(q.with_columns(z=pl.col("a") - pl.col("b")), engine=engine)
+    # over() columns sharing a group key are fused, but must stay interleaved.
+    q = df.select(o=x.sum().over("g"), a=x.sum(), p=x.max().over("g"), b=x.max())
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_select_passthrough_before_over_multi_partition(streaming_engine_factory):
@@ -414,5 +417,15 @@ def test_select_passthrough_before_over_multi_partition(streaming_engine_factory
         StreamingOptions(max_rows_per_partition=2, fallback_mode="raise"),
     )
     df = pl.LazyFrame({"x": [1, 2, 3, 4], "g": [1, 1, 2, 2]})
+    x = pl.col("x")
     q = df.select(pl.col("x"), pl.col("x").sum().over("g").alias("x_sum"))
+    assert_gpu_result_equal(q, engine=engine)
+    # A passthrough column ahead of reductions and an over() must keep
+    # its place when the selection collapses to a single Select.
+    q = df.select(
+        pl.col("x"),
+        x.sum().alias("a"),
+        x.max().alias("b"),
+        x.sum().over("g").alias("q"),
+    )
     assert_gpu_result_equal(q, engine=engine)

@@ -201,7 +201,19 @@ def decompose_select(
             compact=all(partition_info[c].compact for c in aligned_selections),
         )
     else:
-        new_ir = selections[0]
+        (new_ir,) = selections
+        # Fusion can move over() columns ahead of their siblings, and there
+        # is no HConcat here to restore the output order.
+        if tuple(new_ir.schema) != tuple(select_ir.schema):
+            by_name = {ne.name: ne for ne in new_ir.exprs}
+            reordered = Select(
+                select_ir.schema,
+                tuple(by_name[name] for name in select_ir.schema),
+                new_ir.should_broadcast,
+                new_ir.children[0],
+            )
+            partition_info[reordered] = partition_info[new_ir]
+            new_ir = reordered
 
     return new_ir, partition_info
 

@@ -725,6 +725,7 @@ class direct_groupby {
    *         different output types
    * @throws cudf::logic_error if an earlier `aggregate()` call failed while it changed the
    *         aggregate state
+   * @throws cudf::logic_error if this object was moved from
    */
   void aggregate(device_span<size_type const> group_ids,
                  table_view const& values,
@@ -747,6 +748,7 @@ class direct_groupby {
    * @return A vector of aggregation_results (one per request)
    *
    * @throws cudf::logic_error if no non-empty batch has been aggregated
+   * @throws cudf::logic_error if this object was moved from
    */
   [[nodiscard]] std::vector<aggregation_result> finalize(
     cuda::stream_ref stream   = cudf::get_default_stream(),

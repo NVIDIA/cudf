@@ -2343,6 +2343,12 @@ TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
     cudf::test::fixed_width_column_wrapper<cudf::size_type>({1, 0, 0, 0}),
     *retried_results[1].results[0]);
 
+  auto const moved_to = std::move(retried);
+  EXPECT_THROW(
+    retried.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values, other_values}}),
+    cudf::logic_error);
+  EXPECT_THROW(static_cast<void>(retried.finalize()), cudf::logic_error);
+
   // 2,048 rows over four groups raise the state to two partials per group. Unless skipped, the
   // -2 rows in a block of the second partial land in group 2 of the first partial.
   constexpr std::array<cudf::size_type, 4> id_cycle{

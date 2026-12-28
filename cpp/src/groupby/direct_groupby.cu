@@ -106,6 +106,7 @@ void direct_groupby::aggregate(device_span<size_type const> group_ids,
                                cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
+  CUDF_EXPECTS(_impl != nullptr, "direct_groupby has been moved from.");
   _impl->do_aggregate(group_ids, values, stream, mr);
 }
 
@@ -113,6 +114,7 @@ std::vector<aggregation_result> direct_groupby::finalize(cuda::stream_ref stream
                                                          cudf::memory_resources mr) const
 {
   CUDF_FUNC_RANGE();
+  CUDF_EXPECTS(_impl != nullptr, "direct_groupby has been moved from.");
   return _impl->do_finalize(stream, mr);
 }
 

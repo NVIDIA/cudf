@@ -2164,6 +2164,48 @@ public class TableTest extends CudfTestBase {
     }
   }
 
+  /** Only top-level STRING columns become DICTIONARY32: strings in a LIST or STRUCT stay STRING. */
+  @Test
+  void testReadParquetDict32EncodedColumnsKeepsNestedStrings() throws IOException {
+    ListType listType = new ListType(true, new BasicType(true, DType.STRING));
+    StructType structType = new StructType(true, new BasicType(true, DType.STRING));
+    ParquetWriterOptions writeOpts = ParquetWriterOptions.builder()
+        .withColumns(true, "s")
+        .withListColumn(listBuilder("l").withNullableColumns("e").build())
+        .withStructColumn(structBuilder("st").withNullableColumns("x").build())
+        .build();
+    ParquetOptions dictOpts = ParquetOptions.builder().withDict32EncodedColumns().build();
+    try (TempFile tempFile = TempFile.create("test-output-dict-nested", ".parquet")) {
+      File file = tempFile.getFile();
+      try (Table table = new Table.TestBuilder()
+               .column("a", null, "b", "a")
+               .column(listType, Arrays.asList("x", "y"), null, Arrays.asList("y", null),
+                   Arrays.asList())
+               .column(structType, new StructData("p"), null, new StructData((Object) null),
+                   new StructData("q"))
+               .build();
+           TableWriter writer = Table.writeParquetChunked(writeOpts, file)) {
+        writer.write(table);
+      }
+      try (Table expected = Table.readParquet(file);
+           Table actual = Table.readParquet(dictOpts, file)) {
+        assertEquals(DType.DICTIONARY32, actual.getColumn(0).getType());
+        assertEquals(DType.LIST, actual.getColumn(1).getType());
+        assertEquals(DType.STRUCT, actual.getColumn(2).getType());
+        try (ColumnView listChild = actual.getColumn(1).getChildColumnView(0);
+             ColumnView structChild = actual.getColumn(2).getChildColumnView(0)) {
+          assertEquals(DType.STRING, listChild.getType());
+          assertEquals(DType.STRING, structChild.getType());
+        }
+        assertColumnsAreEqual(expected.getColumn(1), actual.getColumn(1));
+        assertColumnsAreEqual(expected.getColumn(2), actual.getColumn(2));
+        try (ColumnVector decoded = actual.getColumn(0).dictionaryDecode()) {
+          assertColumnsAreEqual(expected.getColumn(0), decoded);
+        }
+      }
+    }
+  }
+
   @Test
   void testDict32EncodedColumnsRejectsNullNames() {
     ParquetOptions.Builder builder = ParquetOptions.builder();

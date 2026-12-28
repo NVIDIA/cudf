@@ -70,7 +70,8 @@ public final class HostColumnVector extends HostColumnVectorCore {
    * @param hostDataBuffer     the host side data for the vector
    * @param hostValidityBuffer Arrow-like validity buffer, 1 bit per row with padding for
    *                           64-bit alignment; may be null if nullCount is 0
-   * @throws IllegalArgumentException if type is LIST, or if type is STRING with rows > 0
+   * @throws IllegalArgumentException if type is LIST or DICTIONARY32, or if type is STRING with
+   *                                  rows > 0
    * @throws IllegalStateException    if nullCount is greater than 0 but hostValidityBuffer is null
    */
   public HostColumnVector(DType type, long rows, Optional<Long> nullCount,
@@ -90,10 +91,11 @@ public final class HostColumnVector extends HostColumnVectorCore {
    * @param offsetBuffer       only valid for STRING this is the offsets into
    *                           the hostDataBuffer indicating the start and end of a string
    *                           entry. It should be (rows + 1) ints.
-   * @param nestedHcv          list of child HostColumnVectorCore(s) for complex types
+   * @param nestedHcv          list of child HostColumnVectorCore(s) for complex types; for
+   *                           DICTIONARY32, the indices followed by the keys
    */
 
-  //Constructor for lists and struct
+  //Constructor for lists, structs and dictionaries
   public HostColumnVector(DType type, long rows, Optional<Long> nullCount,
                           HostMemoryBuffer hostDataBuffer, HostMemoryBuffer hostValidityBuffer,
                           HostMemoryBuffer offsetBuffer, List<HostColumnVectorCore> nestedHcv) {
@@ -106,7 +108,7 @@ public final class HostColumnVector extends HostColumnVectorCore {
 
   /**
    * Create a new non-nested column vector with data populated on the host.
-   * Supports fixed-width types and STRING. For LIST or STRUCT types use
+   * Supports fixed-width types and STRING. For LIST, STRUCT or DICTIONARY32 types use
    * {@link #HostColumnVector(DType, long, Optional, HostMemoryBuffer, HostMemoryBuffer, HostMemoryBuffer, List)}.
    * <p>
    * NOTE: Buffers may still be receiving asynchronous device writes. This constructor

@@ -4582,12 +4582,23 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    *
    * Be careful. This is expensive and may involve running a kernel to copy the data out.
    *
+   * For a DICTIONARY32 column this returns the key that the row refers to, as a scalar of the
+   * keys' type (STRING); a null row returns a null scalar of that type.
+   *
    * @param index the index to look at
    * @return the value at that index as a scalar.
    * @throws CudfException if the index is out of bounds.
    */
   public final Scalar getScalarElement(int index) {
-    return new Scalar(getType(), getElement(getNativeView(), index));
+    long scalarHandle = getElement(getNativeView(), index);
+    if (!DType.DICTIONARY32.equals(type)) {
+      return new Scalar(type, scalarHandle);
+    }
+    // libcudf returns an element of a dictionary as a scalar of the keys' type. The index was in
+    // bounds, so this dictionary has rows, and so it has its keys child.
+    try (ColumnView keys = getDictionaryKeys()) {
+      return new Scalar(keys.getType(), scalarHandle);
+    }
   }
 
   /**

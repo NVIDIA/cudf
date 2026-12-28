@@ -81,6 +81,10 @@ public final class ColumnVector extends ColumnView {
   private static OffHeapState makeOffHeap(DType type, long rows, Optional<Long> nullCount,
       DeviceMemoryBuffer dataBuffer, DeviceMemoryBuffer validityBuffer,
       DeviceMemoryBuffer offsetBuffer) {
+    if (type.equals(DType.DICTIONARY32)) {
+      throw new IllegalArgumentException("This constructor should not be used for DICTIONARY32" +
+          " type. Use the constructor that takes child handles instead");
+    }
     long viewHandle = initViewHandle(
         type, (int)rows, nullCount.orElse(UNKNOWN_NULL_COUNT).intValue(),
         dataBuffer, validityBuffer, offsetBuffer, null);
@@ -100,14 +104,14 @@ public final class ColumnVector extends ColumnView {
    * @param offsetBuffer a host buffer required for strings and string categories. The column
    *                    vector takes ownership of the buffer. Do not use the buffer after calling
    *                    this.
+   * @throws IllegalArgumentException if type is DICTIONARY32, which needs indices and keys
+   *                                  children; use the constructor that takes child handles
    */
   public ColumnVector(DType type, long rows, Optional<Long> nullCount,
       DeviceMemoryBuffer dataBuffer, DeviceMemoryBuffer validityBuffer,
       DeviceMemoryBuffer offsetBuffer) {
     super(makeOffHeap(type, rows, nullCount, dataBuffer, validityBuffer, offsetBuffer));
     assert !type.equals(DType.LIST) : "This constructor should not be used for list type";
-    assert !type.equals(DType.DICTIONARY32) :
-        "This constructor should not be used for DICTIONARY32 type";
     if (!type.equals(DType.STRING)) {
       assert offsetBuffer == null : "offsets are only supported for STRING";
     }

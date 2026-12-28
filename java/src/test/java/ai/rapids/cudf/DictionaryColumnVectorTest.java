@@ -248,6 +248,58 @@ public class DictionaryColumnVectorTest extends CudfTestBase {
     }
   }
 
+  /**
+   * A DICTIONARY32 view needs two children: indices that are a signed integer type without nulls
+   * and with the column's row count, then STRING keys without nulls. Anything else is rejected.
+   */
+  @Test
+  void testDictionaryViewRejectsInvalidChildren() {
+    try (ColumnVector keys = ColumnVector.fromStrings("A", "B");
+         ColumnVector indices = ColumnVector.fromInts(0, 1, 0);
+         ColumnVector unsignedIndices = ColumnVector.fromUnsignedInts(0, 1, 0);
+         ColumnVector floatIndices = ColumnVector.fromFloats(0f, 1f, 0f);
+         ColumnVector nullableIndices = ColumnVector.fromBoxedInts(0, null, 0);
+         ColumnVector shortIndices = ColumnVector.fromInts(0, 1);
+         ColumnVector intKeys = ColumnVector.fromInts(10, 20);
+         ColumnVector nullableKeys = ColumnVector.fromStrings("A", null)) {
+      assertDictionaryViewRejected(3);
+      assertDictionaryViewRejected(3, indices);
+      assertDictionaryViewRejected(3, indices, keys, keys);
+      assertDictionaryViewRejected(3, unsignedIndices, keys);
+      assertDictionaryViewRejected(3, floatIndices, keys);
+      assertDictionaryViewRejected(3, nullableIndices, keys);
+      assertDictionaryViewRejected(3, shortIndices, keys);
+      assertDictionaryViewRejected(3, indices, intKeys);
+      assertDictionaryViewRejected(3, indices, nullableKeys);
+    }
+  }
+
+  private static void assertDictionaryViewRejected(long rows, ColumnView... children) {
+    assertThrows(IllegalArgumentException.class, () ->
+        new ColumnView(DType.DICTIONARY32, rows, Optional.of(0L), null, null, children).close());
+  }
+
+  @Test
+  void testColumnVectorWithoutChildrenRejectsDictionary() {
+    assertThrows(IllegalArgumentException.class, () ->
+        new ColumnVector(DType.DICTIONARY32, 0, Optional.of(0L), null, null, null).close());
+  }
+
+  /** An element of a dictionary is the key that its row refers to, as a STRING scalar. */
+  @Test
+  void testGetScalarElement() {
+    try (ColumnVector strings = ColumnVector.fromStrings("x", null, "y", "x");
+         ColumnVector dict = strings.dictionaryEncode()) {
+      for (int i = 0; i < strings.getRowCount(); i++) {
+        try (Scalar expected = strings.getScalarElement(i);
+             Scalar actual = dict.getScalarElement(i)) {
+          assertEquals(DType.STRING, actual.getType());
+          assertEquals(expected, actual);
+        }
+      }
+    }
+  }
+
   @Test
   void testConcatenateDifferentKeys() {
     try (ColumnVector a = ColumnVector.fromStrings("x", "y", null);

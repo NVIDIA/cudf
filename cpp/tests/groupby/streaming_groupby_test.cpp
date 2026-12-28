@@ -778,6 +778,8 @@ TEST_F(StreamingGroupbyTest, ConcurrentAggregate)
       try {
         streaming_agg.aggregate(batches[i], *streams[i]);
         direct_agg.aggregate(batches[i].column(0), batches[i], *streams[i]);
+        // This read overlaps the aggregate() calls of the other threads.
+        static_cast<void>(direct_agg.finalize(*streams[i]));
       } catch (...) {
         errors[i] = std::current_exception();
       }
@@ -793,15 +795,18 @@ TEST_F(StreamingGroupbyTest, ConcurrentAggregate)
   for (auto const& error : errors) {
     EXPECT_FALSE(error);
   }
-  for (auto const& stream : streams) {
-    stream->sync();
-  }
 
+  // The worker streams are not synchronized: finalize() waits for their work itself.
   auto [out_keys, results] = streaming_agg.finalize();
+  auto direct_results      = direct_agg.finalize();
   verify_against_groupby(out_keys, results, batches, KEY_COL, reqs);
+  auto direct_keys = cudf::sort(out_keys->view());
+  verify_against_groupby(direct_keys, direct_results, batches, KEY_COL, reqs);
 
-  auto direct_keys    = cudf::sort(out_keys->view());
-  auto direct_results = direct_agg.finalize();
+  // aggregate() can be called again after finalize().
+  direct_agg.aggregate(batches[0].column(0), batches[0]);
+  batches.push_back(batches[0]);
+  direct_results = direct_agg.finalize();
   verify_against_groupby(direct_keys, direct_results, batches, KEY_COL, reqs);
 }
 

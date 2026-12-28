@@ -12,6 +12,8 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/lists/lists_column_view.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/split/partition.hpp>
@@ -1024,6 +1026,42 @@ TEST_F(StringsSplitTest, AllNullsCase)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(part_result->view(), input);
   part_result = cudf::strings::split_part(sv, cudf::string_scalar("-"), 1);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(part_result->view(), input);
+}
+
+TEST_F(StringsSplitTest, SplitRecordAllNullsSliced)
+{
+  auto const parent =
+    cudf::test::strings_column_wrapper({"", "", "a-é", "", ""}, {false, false, true, false, false});
+  auto const slices    = cudf::slice(parent, {0, 2, 3, 5});
+  auto const mask      = cudf::create_null_mask(2, cudf::mask_state::ALL_NULL);
+  auto const childless = cudf::column_view{cudf::data_type{cudf::type_id::STRING},
+                                           2,
+                                           nullptr,
+                                           static_cast<cudf::bitmask_type const*>(mask.data()),
+                                           2};
+
+  auto const delim = cudf::string_scalar{"-"};
+  auto const prog  = cudf::strings::regex_program::create("-");
+  using LCW        = cudf::test::lists_column_wrapper<cudf::string_view>;
+  LCW const expected({{}, {}}, cudf::test::iterators::all_nulls());
+
+  auto const expected_offsets = cudf::lists_column_view(expected).offsets();
+  auto check                  = [&](std::unique_ptr<cudf::column> const& result) {
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->view(), expected);
+    // List equality ignores offsets for null rows.
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::lists_column_view(result->view()).offsets(),
+                                   expected_offsets);
+  };
+
+  for (auto const& col : {slices[0], slices[1], childless}) {
+    auto const sv = cudf::strings_column_view(col);
+    check(cudf::strings::split_record(sv));
+    check(cudf::strings::rsplit_record(sv));
+    check(cudf::strings::split_record(sv, delim));
+    check(cudf::strings::rsplit_record(sv, delim));
+    check(cudf::strings::split_record_re(sv, *prog));
+    check(cudf::strings::rsplit_record_re(sv, *prog));
+  }
 }
 
 TEST_F(StringsSplitTest, SplitWhitespaceCapNotReachedWideStrings)

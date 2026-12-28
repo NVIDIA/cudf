@@ -121,7 +121,7 @@ struct probe_dispatch {
   size_type num_groups;
   size_type* output;
   cuda::stream_ref stream;
-  rmm::device_async_resource_ref temp_mr;
+  cuda::mr::device_resource_ref temp_mr;
   RowEqual row_equal;
 
   template <supported_on_type T>

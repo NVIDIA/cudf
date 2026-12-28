@@ -7,6 +7,7 @@ import functools
 import math
 from typing import TYPE_CHECKING, Any, cast
 
+import cupy as cp
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -14,7 +15,9 @@ import pyarrow as pa
 import pylibcudf as plc
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import binaryop
+from cudf.core.buffer import as_buffer
 from cudf.core.column.column import (
     ColumnBase,
     PylibcudfFunction,
@@ -57,6 +60,21 @@ def get_np_td_unit_conversion(
     if dtype is not None:
         return td.astype(dtype)
     return td
+
+
+@cp.fuse()
+def _total_seconds(ticks: cp.ndarray, pps: int) -> cp.ndarray:
+    seconds, residual = cp.divmod(ticks, pps)
+    floor = seconds.astype(cp.float64)
+    result = floor + residual / pps
+    # pandas keeps a fractional tick from rounding to either whole second.
+    adjust = (
+        (residual != 0)
+        & (cp.abs(seconds) < 2**52)
+        & ((result == floor) | (result == floor + 1))
+    )
+    direction = cp.where(result == floor, cp.inf, -cp.inf)
+    return cp.where(adjust, cp.nextafter(result, direction), result)
 
 
 class TimeDeltaColumn(TemporalBaseColumn):
@@ -218,6 +236,40 @@ class TimeDeltaColumn(TemporalBaseColumn):
         return result
 
     def total_seconds(self) -> ColumnBase:
+        if PANDAS_GE_31:
+            dtype = get_dtype_of_same_kind(self.dtype, np.dtype(np.float64))
+            pps = (
+                1_000_000_000 // unit_to_nanoseconds_conversion[self.time_unit]
+            )
+            with self.access(mode="read", scope="internal"):
+                if self.time_unit == "s" or not len(self):
+                    return self.astype(self._UNDERLYING_DTYPE).astype(dtype)
+                if isinstance(self.dtype, pd.ArrowDtype):
+                    ticks = self.astype(self._UNDERLYING_DTYPE)
+                    return (ticks / pps).astype(dtype)
+                # Read the ticks directly, then reapply the original null mask.
+                data = self.data
+                assert data is not None
+                memory = cp.cuda.UnownedMemory(data.ptr, data.size, data)
+                values = cp.ndarray(
+                    len(self),
+                    dtype=self._UNDERLYING_DTYPE,
+                    memptr=cp.cuda.MemoryPointer(
+                        memory, self.offset * self.dtype.itemsize
+                    ),
+                )
+                # Use the same stream for the kernel and its cuDF consumer,
+                # even inside a non-blocking CuPy stream context.
+                with cp.cuda.Stream.from_external(plc.utils._get_stream(None)):
+                    result = _total_seconds(values, pps)
+                mask = self.mask
+                if mask is not None and self.offset:
+                    mask = as_buffer(
+                        plc.null_mask.copy_bitmask(self.plc_column)
+                    )
+                return as_column(result, nan_as_null=False).set_mask(
+                    mask, self.null_count
+                )
         conversion = unit_to_nanoseconds_conversion[self.time_unit] / 1e9
         # Typecast to decimal128 to avoid floating point precision issues
         # https://github.com/NVIDIA/cudf/issues/17664

@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -906,6 +907,23 @@ TYPED_TEST(RollingMinMaxNaNTest, NaNPropagates)
   auto const variable_max = cudf::rolling_window(
     input, preceding, following, 1, *cudf::make_max_aggregation<cudf::rolling_aggregation>());
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_max, variable_max->view());
+}
+
+TYPED_TEST(RollingMinMaxNaNTest, TotallyOrderedNotSupported)
+{
+  using T          = TypeParam;
+  auto const input = cudf::test::fixed_width_column_wrapper<T>{T{1}, T{2}, T{3}};
+  auto const keys  = cudf::test::fixed_width_column_wrapper<int32_t>{0, 0, 1};
+  auto const agg =
+    cudf::make_min_aggregation<cudf::rolling_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED);
+
+  EXPECT_THROW(cudf::rolling_window(input, 2, 0, 1, *agg), std::invalid_argument);
+  // unbounded windows, with and without groups
+  auto const unbounded = cudf::window_bounds::unbounded();
+  for (auto const& group_keys : {cudf::table_view{}, cudf::table_view{{keys}}}) {
+    EXPECT_THROW(cudf::grouped_rolling_window(group_keys, input, unbounded, unbounded, 1, *agg),
+                 std::invalid_argument);
+  }
 }
 
 TYPED_TEST(RollingMinMaxNaNTest, Dictionary)

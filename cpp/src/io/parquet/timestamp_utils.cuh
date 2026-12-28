@@ -6,9 +6,11 @@
 #pragma once
 
 #include <cudf/io/parquet_schema.hpp>
+#include <cudf/io/types.hpp>
 #include <cudf/utilities/export.hpp>
 #include <cudf/wrappers/timestamps.hpp>
 
+#include <cuda/numeric>
 #include <cuda/std/chrono>
 #include <cuda/std/limits>
 #include <cuda/std/optional>
@@ -76,10 +78,8 @@ template <typename Duration>
 template <typename Duration>
 [[nodiscard]] CUDF_HOST_DEVICE inline bool int96_fits_duration(int64_t nanos, int32_t julian_days)
 {
-  using rep        = typename Duration::rep;
   auto const ticks = int96_to_ticks<Duration>(nanos, julian_days);
-  return ticks >= cuda::std::numeric_limits<rep>::min() and
-         ticks <= cuda::std::numeric_limits<rep>::max();
+  return not cuda::saturating_overflow_cast<typename Duration::rep>(ticks).overflow;
 }
 
 /**
@@ -107,23 +107,43 @@ template <typename Duration>
 }
 
 /**
- * @brief Converts the two halves of an INT96 timestamp to a 64-bit timestamp at `clock_rate`.
+ * @brief Converts the two halves of an INT96 timestamp to a count of `Duration`, applying the
+ * overflow policy
+ *
+ * @tparam Duration Output duration type, e.g. `cudf::duration_ms`
+ */
+template <typename Duration>
+[[nodiscard]] CUDF_HOST_DEVICE inline cuda::overflow_result<int64_t> int96_to_duration(
+  int64_t nanos, int32_t julian_days, cudf::io::overflow_policy policy)
+{
+  // WRAP does no range check
+  if (policy == cudf::io::overflow_policy::WRAP) {
+    return {int96_to_duration<Duration>(nanos, julian_days), false};
+  }
+  auto const ticks                 = int96_to_ticks<Duration>(nanos, julian_days);
+  auto const [saturated, overflow] = cuda::saturating_overflow_cast<typename Duration::rep>(ticks);
+  return {saturated, overflow and policy == cudf::io::overflow_policy::THROW};
+}
+
+/**
+ * @brief Converts the two halves of an INT96 timestamp to a 64-bit timestamp at `clock_rate`,
+ * applying the overflow policy.
  *
  * @param nanos Nanoseconds of the day (first 8 bytes of the INT96 value)
  * @param julian_days Julian day number (last 4 bytes of the INT96 value)
  * @param clock_rate Clock rate of the output timestamp column (e.g. 1000 for ms)
- * @return Timestamp value since the Unix epoch, in units of `clock_rate` (nanoseconds by default)
+ * @param policy Policy for values that overflow the output timestamp
+ * @return Timestamp value and whether it overflowed under the `THROW` policy
  */
-[[nodiscard]] CUDF_HOST_DEVICE inline int64_t int96_to_timestamp(int64_t nanos,
-                                                                 int32_t julian_days,
-                                                                 int32_t clock_rate)
+[[nodiscard]] CUDF_HOST_DEVICE inline cuda::overflow_result<int64_t> int96_to_timestamp(
+  int64_t nanos, int32_t julian_days, int32_t clock_rate, cudf::io::overflow_policy policy)
 {
   switch (clock_rate) {
-    case 1: return int96_to_duration<cudf::duration_s>(nanos, julian_days);
-    case 1'000: return int96_to_duration<cudf::duration_ms>(nanos, julian_days);
-    case 1'000'000: return int96_to_duration<cudf::duration_us>(nanos, julian_days);
+    case 1: return int96_to_duration<cudf::duration_s>(nanos, julian_days, policy);
+    case 1'000: return int96_to_duration<cudf::duration_ms>(nanos, julian_days, policy);
+    case 1'000'000: return int96_to_duration<cudf::duration_us>(nanos, julian_days, policy);
     case 1'000'000'000:
-    default: return int96_to_duration<cudf::duration_ns>(nanos, julian_days);
+    default: return int96_to_duration<cudf::duration_ns>(nanos, julian_days, policy);
   }
 }
 
@@ -176,6 +196,25 @@ template <typename Duration>
   } else {
     return value * ts_scale;
   }
+}
+
+/**
+ * @brief Apply timestamp scaling to a raw decoded value, applying the overflow policy.
+ *
+ * @param value Raw decoded int64 integer value
+ * @param ts_scale Timestamp scale
+ * @param policy Policy for values that overflow int64 when upscaled
+ * @return Scaled value and whether it overflowed under the `THROW` policy
+ */
+[[nodiscard]] CUDF_HOST_DEVICE inline cuda::overflow_result<int64_t> scale_timestamp(
+  int64_t value, int32_t ts_scale, cudf::io::overflow_policy policy)
+{
+  if (ts_scale <= 0 or policy == cudf::io::overflow_policy::WRAP) {
+    return {apply_ts_scale(value, ts_scale), false};
+  }
+  auto const [scaled, overflow] =
+    cuda::saturating_mul_overflow(value, static_cast<int64_t>(ts_scale));
+  return {scaled, overflow and policy == cudf::io::overflow_policy::THROW};
 }
 
 }  // namespace cudf::io::parquet::detail

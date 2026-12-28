@@ -71,7 +71,7 @@ gh api repos/NVIDIA/cudf/actions/runs/$RUN_ID/jobs \
 ```
 
 From the job JSON, note:
-- `name` — job name (e.g. `conda-cpp-build / 12.9.2, 3.14, amd64, rockylinux8`)
+- `name` — job name (e.g. `conda-build / 12.9.2, 3.14, amd64, rockylinux8`)
 - `steps[].name` and `steps[].conclusion` — which steps ran and their outcome
 
 Download the full job log:
@@ -82,7 +82,7 @@ gh run view "$RUN_ID" --repo NVIDIA/cudf --job "$JOB_ID" --log > /tmp/ci_job_log
 
 Read through the log to identify:
 1. The **container image** — look for the `Initialize Containers` step or docker pull lines (e.g. `rapidsai/ci-conda:<tag>`)
-2. The **CI script** executed (e.g. `./ci/build_cpp.sh`, `./ci/test_python_cudf.sh`)
+2. The **CI script** executed (e.g. `./ci/build_conda.sh`, `./ci/test_python_cudf.sh`)
 3. The **final outcome** — whether the job passed or failed
 4. If failed, the **exact failure** — error messages, test names, assertion text
 
@@ -123,7 +123,7 @@ Invoke `run.sh` with the parameters determined in Step 1:
 Use `--dry-run` first to preview the exact docker command before executing:
 
 ```bash
-.agents/skills/reproduce-ci/scripts/run.sh rapidsai/ci-conda:${RAPIDS_VERSION}-latest ci/build_cpp.sh 22538 --dry-run
+.agents/skills/reproduce-ci/scripts/run.sh rapidsai/ci-conda:${RAPIDS_VERSION}-latest ci/build_conda.sh 22538 --dry-run
 ```
 
 Examples:

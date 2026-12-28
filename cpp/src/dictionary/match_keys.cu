@@ -100,7 +100,7 @@ std::vector<std::unique_ptr<column>> match_dictionaries(
   CUDF_EXPECTS(not input.empty(), "expect at least one dictionary", std::invalid_argument);
 
   std::vector<cudf::column_view> keys(input.size());
-  std::transform(input.begin(), input.end(), keys.begin(), [](auto& col) { return col.keys(); });
+  std::ranges::transform(input, keys.begin(), &dictionary_column_view::keys);
   auto all_keys = cudf::detail::concatenate(keys, stream, mr.as_temporary());
 
   auto new_keys = cudf::type_dispatcher(
@@ -165,7 +165,7 @@ std::vector<std::unique_ptr<column>> match_dictionaries_to_indices(
   CUDF_EXPECTS(not input.empty(), "expect at least one dictionary", std::invalid_argument);
 
   std::vector<cudf::column_view> keys(input.size());
-  std::transform(input.begin(), input.end(), keys.begin(), [](auto& col) { return col.keys(); });
+  std::ranges::transform(input, keys.begin(), &dictionary_column_view::keys);
   auto all_keys = cudf::detail::concatenate(keys, stream, mr.as_temporary());
 
   auto new_keys = cudf::type_dispatcher(

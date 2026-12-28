@@ -9,7 +9,6 @@
 #include <cudf/types.hpp>
 
 #include <cuda/std/optional>
-#include <cuda/std/type_traits>
 
 namespace cudf {
 namespace jit {
@@ -21,7 +20,8 @@ struct column_accessor {
   static constexpr bool as_scalar      = AsScalar;
   static constexpr int32_t table_index = TableIndex;
 
-  static constexpr bool is_inplace_output = cudf::concepts::mutable_string_view<element_type>;
+  static constexpr bool is_inplace_output = concepts::mutable_string_view<element_type>;
+  static constexpr bool is_index_input    = concepts::index_input<element_type>;
 
   static __device__ constexpr size_type map_index(size_type row)
   {
@@ -36,22 +36,34 @@ struct column_accessor {
 
   static __device__ auto element(auto const* __restrict__ columns, size_type row)
   {
-    return columns[index].template element<element_type>(map_index(row));
+    if constexpr (is_index_input) {
+      return row;
+    } else {
+      return columns[index].template element<element_type>(map_index(row));
+    }
   }
 
   static __device__ bool is_null(auto const* __restrict__ columns, size_type row)
   {
-    return columns[index].is_null(map_index(row));
+    if constexpr (is_index_input) {
+      return false;
+    } else {
+      return columns[index].is_null(map_index(row));
+    }
   }
 
   static __device__ bool is_valid(auto const* __restrict__ columns, size_type row)
   {
-    return columns[index].is_valid(map_index(row));
+    return !is_null(columns, row);
   }
 
   static __device__ auto nullable_element(auto const* __restrict__ columns, size_type row)
   {
-    return columns[index].template nullable_element<element_type>(map_index(row));
+    if constexpr (is_index_input) {
+      return row;
+    } else {
+      return columns[index].template nullable_element<element_type>(map_index(row));
+    }
   }
 
   static __device__ void set_null_mask_word(auto const* __restrict__ columns,
@@ -64,6 +76,16 @@ struct column_accessor {
     if (mask == nullptr) { return; }
 
     mask[word_index] = word;
+  }
+
+  template <bool Nullable>
+  static __device__ auto get(auto const* __restrict__ columns, size_type row)
+  {
+    if constexpr (Nullable) {
+      return nullable_element(columns, row);
+    } else {
+      return element(columns, row);
+    }
   }
 
   static __device__ void assign(auto const* __restrict__ columns, size_type row, auto value)
@@ -93,6 +115,17 @@ struct column_accessor {
       return cuda::std::optional<typename element_type::value_type>{};
     } else {
       return cuda::std::optional<element_type>{};
+    }
+  }
+
+  template <bool Nullable>
+  static __device__ auto get_output_arg(auto const* __restrict__ columns, size_type row)
+    requires(!as_scalar)
+  {
+    if constexpr (Nullable) {
+      return nullable_output_arg(columns, row);
+    } else {
+      return output_arg(columns, row);
     }
   }
 };

@@ -169,8 +169,7 @@ STRIP_FROM_PATH        = ../include \
 # specify the list of include paths that are normally passed to the compiler
 # using the -I flag.
 
-STRIP_FROM_INC_PATH    = ../include \
-                         ../libcudf_kafka/include
+STRIP_FROM_INC_PATH    = ../include
 
 # If the SHORT_NAMES tag is set to YES, doxygen will generate much shorter (but
 # less readable) file names. This can be useful is your file systems doesn't
@@ -871,8 +870,7 @@ INPUT                  = main_page.md \
                          ../include/cudf_test/iterator_utilities.hpp \
                          ../include/cudf_test/table_utilities.hpp \
                          ../include/cudf_test/type_lists.hpp \
-                         ../include/cudf_test/type_list_utilities.hpp \
-                         ../libcudf_kafka/include
+                         ../include/cudf_test/type_list_utilities.hpp
 
 # This tag can be used to specify the character encoding of the source files
 # that doxygen parses. Internally doxygen uses the UTF-8 encoding. Doxygen uses

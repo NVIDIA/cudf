@@ -1,0 +1,9 @@
+{
+  "tests": {
+    "DOCS_TEST": {
+      "srcs": [
+        "docs/kernel_authoring_test.cu"
+      ]
+    }
+  }
+}

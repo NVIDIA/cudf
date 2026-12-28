@@ -4,6 +4,7 @@
 from libc.stdint cimport uint8_t
 from libcpp cimport bool
 from libcpp.memory cimport unique_ptr
+from libcpp.vector cimport vector
 
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from rmm.pylibrmm.stream cimport Stream
@@ -18,11 +19,14 @@ from pylibcudf.libcudf.io.hybrid_scan cimport (
     hybrid_scan_reader as cpp_hybrid_scan_reader,
     use_data_page_mask,
 )
-from pylibcudf.libcudf.io.hybrid_scan cimport const_uint8_t
+from pylibcudf.libcudf.io.hybrid_scan cimport const_uint8_t, std_span_const_uint8_t
 from pylibcudf.libcudf.utilities.span cimport device_span
 
 
 cdef device_span[const_uint8_t] _get_device_span(object obj) except *
+
+
+cdef vector[std_span_const_uint8_t] _byte_spans(list buffers) except *
 
 
 cdef class HybridScanMetadata:

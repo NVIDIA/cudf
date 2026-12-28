@@ -45,6 +45,7 @@ This page provides API documentation for pylibcudf.
     transform
     transpose
     types
+    udf
     unary
     utilities
 
@@ -53,6 +54,7 @@ This page provides API documentation for pylibcudf.
     :caption: Subpackages
 
     experimental/index.rst
+    fixed_point/index.rst
     io/index.rst
     strings/index.rst
     nvtext/index.rst

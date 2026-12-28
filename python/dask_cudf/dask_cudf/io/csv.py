@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import os
@@ -72,6 +72,10 @@ def read_csv(path, blocksize="default", **kwargs):
     2  3     ai
 
     """
+    # Independent partitions must use the same label type for concatenation.
+    if kwargs.get("dtype") is not None:
+        kwargs["_infer_category_labels"] = False
+
     # Set default `blocksize`
     if blocksize == "default":
         if (

@@ -263,6 +263,33 @@ def test_multiindex_loc(multiindex_loc_frames, key_tuple):
     assert_eq(expected, got)
 
 
+@pytest.mark.filterwarnings(
+    "ignore:indexing past lexsort depth:pandas.errors.PerformanceWarning"
+)
+@pytest.mark.parametrize(
+    "pandas_compatible,missing_code",
+    [(False, False), (True, False), (True, True)],
+)
+def test_multiindex_loc_primitive_labels(pandas_compatible, missing_code):
+    index = pd.MultiIndex(
+        levels=[pd.Index([1, 2], dtype="int8"), ["a", "b", "unused"]],
+        codes=[[1, 0, 1, -1 if missing_code else 0], [1, 0, 1, 1]],
+    )
+    pdf = pd.DataFrame({"value": range(len(index))}, index=index)
+    gdf = cudf.from_pandas(pdf)
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        for key in ((2,), (2, "b")):
+            assert_eq(pdf.loc[key, :], gdf.loc[key, :])
+        for key, missing in (
+            ((2, "a"), (2, "a")),
+            ((2, "unused"), (2, "unused")),
+            ((2, "missing"), "missing"),
+        ):
+            with pytest.raises(KeyError) as exc:
+                gdf.loc[key, :]
+            assert exc.value.args == (missing,)
+
+
 @pytest.mark.parametrize("second_val", [[0, 1], [1, 0]])
 def test_multiindex_compatible_ordering(second_val):
     indexer = (([1, 1], second_val), slice(None))
@@ -285,9 +312,11 @@ def test_multiindex_compatible_ordering(second_val):
         slice(None),
     ],
 )
-def test_multiindex_loc_slice(multiindex_loc_frames, arg):
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_multiindex_loc_slice(multiindex_loc_frames, arg, pandas_compatible):
     pdf, gdf = multiindex_loc_frames
-    assert_eq(pdf.loc[arg], gdf.loc[arg])
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        assert_eq(pdf.loc[arg], gdf.loc[arg])
 
 
 def test_multiindex_loc_errors(multiindex_loc_frames):

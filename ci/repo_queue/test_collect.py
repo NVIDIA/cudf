@@ -4,6 +4,7 @@
 """Check pagination and sampling without GitHub access."""
 
 import json
+import os
 import unittest
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -29,6 +30,18 @@ class CollectorTests(unittest.TestCase):
                 self.assertIn("--paginate", command)
                 self.assertIn("--slurp", command)
                 self.assertEqual(command[3], "GET")
+
+    def test_explicit_token_is_scoped_to_the_client(self):
+        with patch.dict(os.environ, {"GH_TOKEN": "default"}, clear=True):
+            with patch("collect.subprocess.run") as run:
+                run.return_value = SimpleNamespace(returncode=0, stdout="{}")
+                GitHub(token="search").get("search/issues")
+                self.assertEqual(
+                    run.call_args.kwargs["env"]["GH_TOKEN"], "search"
+                )
+                GitHub().get("rate_limit")
+                self.assertIsNone(run.call_args.kwargs["env"])
+                self.assertEqual(os.environ["GH_TOKEN"], "default")
 
     def test_api_failure_does_not_turn_into_empty_results(self):
         with patch("collect.subprocess.run") as run:

@@ -22,6 +22,14 @@ def test_size_series_with_name():
     assert_groupby_results_equal(result, expected)
 
 
+def test_size_callable_scalar_key():
+    # A callable returning a scalar groups all rows under that scalar
+    pdf = pd.DataFrame({"c0": [1, 2]})
+    expected = pdf.groupby(lambda _: False).size()
+    result = cudf.from_pandas(pdf).groupby(lambda _: False).size()
+    assert_groupby_results_equal(expected, result)
+
+
 @pytest.mark.parametrize("dtype", ["Int64", "Float64", "boolean"])
 def test_size_series_masked_dtype(dtype):
     # pandas GH#54132: SeriesGroupBy.size on masked dtypes returns Int64

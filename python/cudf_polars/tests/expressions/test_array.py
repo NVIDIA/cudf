@@ -46,6 +46,20 @@ def test_array_len_empty(engine: pl.GPUEngine) -> None:
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize("inner", [pl.Int64, pl.Float32, pl.Boolean])
+def test_array_to_list(engine: pl.GPUEngine, inner: pl.DataType) -> None:
+    values = pl.Series([[1, 0], [None, 1], None]).cast(pl.Array(inner, 2))
+    lf = pl.LazyFrame({"a": values})
+    q = lf.with_columns(items=pl.col("a").arr.to_list())
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_array_to_list_empty(engine: pl.GPUEngine) -> None:
+    lf = pl.LazyFrame({"a": pl.Series([], dtype=pl.Array(pl.Int64, 2))})
+    q = lf.select(pl.col("a").arr.to_list())
+    assert_gpu_result_equal(q, engine=engine)
+
+
 @pytest.fixture(params=["sum", "min", "max"])
 def op(request: pytest.FixtureRequest) -> str:
     """Name of an ``arr`` namespace reduction."""

@@ -68,6 +68,7 @@ class ArrayFunction(Expr):
             Name.Max,
             Name.Min,
             Name.Sum,
+            Name.ToList,
         }
     )
     _REDUCTIONS: ClassVar[dict[Name, Callable[[], plc.aggregation.Aggregation]]] = {
@@ -104,15 +105,17 @@ class ArrayFunction(Expr):
         self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME
     ) -> Column:
         """Evaluate this expression given a dataframe for context."""
+        (child,) = self.children
+        column = child.evaluate(df, context=context)
+        if self.name is ArrayFunction.Name.ToList:
+            # Arrays and lists share the same libcudf LIST storage.
+            return column.astype(self.dtype, stream=df.stream)
         if self.name is ArrayFunction.Name.Length:
-            (column,) = (child.evaluate(df, context=context) for child in self.children)
-            # An Array column is stored as a libcudf LIST column.
             return Column(
                 plc.lists.count_elements(column.obj, stream=df.stream),
                 dtype=DataType(pl.Int32()),
             ).astype(self.dtype, stream=df.stream)
         if self.name in self._REDUCTIONS:
-            (column,) = (child.evaluate(df, context=context) for child in self.children)
             stream = df.stream
             agg = self._REDUCTIONS[self.name]()
             # Explode each row together with its row number and aggregate by

@@ -185,7 +185,7 @@ void validate_requests(host_span<streaming_aggregation_request const> requests)
                  cudf::data_type_error);
     CUDF_EXPECTS(
       cudf::detail::get_nan_semantics(*req.aggregation) != nan_semantics::TOTALLY_ORDERED,
-      "Streaming groupby does not yet support nan_semantics::TOTALLY_ORDERED.",
+      "nan_semantics::TOTALLY_ORDERED is not supported yet.",
       std::invalid_argument);
   }
 }

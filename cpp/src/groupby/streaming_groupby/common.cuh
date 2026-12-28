@@ -303,6 +303,24 @@ struct aggregate_state {
     record_aggregate_completion(stream);
     _results_read_done.record(stream);
   }
+  // Runs `read`, which enqueues reads of the aggregate state on `stream`, after every enqueued
+  // aggregation and with host bookkeeping locked.
+  template <typename Read>
+  [[nodiscard]] auto read_results(cuda::stream_ref stream, Read read) const
+  {
+    std::lock_guard const lock{_insert_mutex};
+    CUDF_EXPECTS(_initialized, "Cannot finalize with no accumulated data.");
+    _aggregate_done.wait(stream);
+    try {
+      auto results = read();
+      record_result_read(stream);
+      return results;
+    } catch (...) {
+      // A failed read must not leave untracked accesses before a subsequent resize.
+      synchronize_on_error(stream);
+      throw;
+    }
+  }
   void aggregate_values(table_view const& data,
                         device_span<size_type const> group_ids,
                         cuda::stream_ref stream,

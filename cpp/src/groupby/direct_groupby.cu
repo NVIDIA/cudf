@@ -72,18 +72,9 @@ struct direct_groupby::impl : aggregate_state {
   [[nodiscard]] std::vector<aggregation_result> do_finalize(cuda::stream_ref stream,
                                                             cudf::memory_resources mr) const
   {
-    std::lock_guard const lock{_insert_mutex};
-    CUDF_EXPECTS(_initialized, "Cannot finalize direct_groupby with no accumulated data.");
-    _aggregate_done.wait(stream);
-    try {
-      auto results = finalize_gathered(gather_agg_results(_num_groups, stream, mr), stream, mr);
-      record_result_read(stream);
-      return results;
-    } catch (...) {
-      // A failed read must not leave untracked accesses before a subsequent resize.
-      synchronize_on_error(stream);
-      throw;
-    }
+    return read_results(stream, [&] {
+      return finalize_gathered(gather_agg_results(_num_groups, stream, mr), stream, mr);
+    });
   }
 };
 

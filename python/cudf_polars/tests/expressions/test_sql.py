@@ -6,6 +6,12 @@ import pytest
 
 import polars as pl
 
+import pylibcudf as plc
+from rmm.pylibrmm.stream import Stream
+
+from cudf_polars.containers import DataType
+from cudf_polars.dsl import expr
+from cudf_polars.dsl.to_ast import to_ast
 from cudf_polars.testing.asserts import assert_gpu_result_equal
 
 
@@ -94,3 +100,14 @@ def test_sql_invalid_quotient(
 def test_sql_null_quotient(engine: pl.GPUEngine, dtype: pl.DataType) -> None:
     lf = pl.LazyFrame({"a": [None, None], "b": [0, 1]}, schema={"a": dtype, "b": dtype})
     assert_gpu_result_equal(lf.select(pl.sql_expr("DIV(a, b)")), engine=engine)
+
+
+def test_sql_division_rejects_unchecked_ast() -> None:
+    dtype = DataType(pl.Int64())
+    division = expr.SQLIntDiv(
+        dtype,
+        plc.binaryop.BinaryOperator.DIV,
+        expr.Literal(dtype, -(2**63)),
+        expr.Literal(dtype, -1),
+    )
+    assert to_ast(division, stream=Stream()) is None

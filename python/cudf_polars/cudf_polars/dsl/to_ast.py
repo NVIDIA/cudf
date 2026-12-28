@@ -246,6 +246,9 @@ def _with_polars_nan_semantics(
 
 @_to_ast.register
 def _(node: expr.BinOp, self: Transformer) -> plc_expr.Expression:
+    if isinstance(node, expr.SQLIntDiv):
+        # AST division bypasses the overflow and cast checks in do_evaluate.
+        raise NotImplementedError("SQL integer division requires checked evaluation")
     if node.op == plc.binaryop.BinaryOperator.NULL_NOT_EQUALS:
         return plc_expr.Operation(
             plc_expr.ASTOperator.NOT,

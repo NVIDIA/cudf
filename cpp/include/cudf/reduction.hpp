@@ -338,8 +338,6 @@ struct reduce_udf {
 /**
  * @brief Reduces the input rows to a single-row table with one column per output type.
  *
- * The returned table has one row even when no output types are requested.
- *
  * @throws std::invalid_argument if input lengths differ, a type is unsupported, or filter inputs
  * are given without a filter
  * @throws cudf::evaluation_error if a callback returns an error

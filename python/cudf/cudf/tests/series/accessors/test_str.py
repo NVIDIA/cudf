@@ -2982,6 +2982,7 @@ def _assert_string_cat(data, others, sep, na_rep, index=None):
         (["nOPq", None, "RsT", None, "uVw"], "|", ""),
         (["nOPq", None, "RsT", None, "uVw"], "|", "null"),
         ([None, None, None, None, None], "|", "null"),
+        ([None], "|", None),
         (["x", None], "|", None),
         (["x", None], "<>", None),
         (["x", None], "|", "-"),
@@ -3027,6 +3028,13 @@ def test_string_cat_join(data, sep, na_rep):
             pd.Index(["f", "g", "h", "i", "j"]),
             "|",
             "null",
+        ),
+        pytest.param(
+            ["x"],
+            [pd.Series([None], dtype="str")],
+            None,
+            None,
+            id="single-row-null-other",
         ),
     ],
 )

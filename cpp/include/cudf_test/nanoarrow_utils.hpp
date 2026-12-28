@@ -36,17 +36,15 @@ struct generated_test_data {
   {
     auto validity_generator = []() { return rand() % 7 != 0; };
 
-    std::generate(int64_data.begin(), int64_data.end(), []() { return rand() % 500000; });
+    std::ranges::generate(int64_data, []() { return rand() % 500000; });
     std::generate(bool_data.begin(), bool_data.end(), validity_generator);
-    std::generate(
-      string_data.begin(), string_data.end(), []() { return rand() % 7 != 0 ? "CUDF" : "Rocks"; });
-    std::generate(validity.begin(), validity.end(), validity_generator);
+    std::ranges::generate(string_data, []() { return rand() % 7 != 0 ? "CUDF" : "Rocks"; });
+    std::ranges::generate(validity, validity_generator);
     std::generate(bool_validity.begin(), bool_validity.end(), validity_generator);
 
-    std::transform(bool_validity.cbegin(),
-                   bool_validity.cend(),
-                   std::back_inserter(bool_data_validity),
-                   [](auto val) { return static_cast<uint8_t>(val); });
+    std::ranges::transform(bool_validity, std::back_inserter(bool_data_validity), [](auto val) {
+      return static_cast<uint8_t>(val);
+    });
     list_validity = bool_data_validity;
 
     constexpr cudf::size_type length_of_individual_list = 3;
@@ -56,9 +54,8 @@ struct generated_test_data {
     }
     list_int64_data.resize(list_offsets.back());
     list_int64_data_validity.resize(list_int64_data.size());
-    std::generate(list_int64_data.begin(), list_int64_data.end(), []() { return rand() % 500000; });
-    std::generate(
-      list_int64_data_validity.begin(), list_int64_data_validity.end(), validity_generator);
+    std::ranges::generate(list_int64_data, []() { return rand() % 500000; });
+    std::ranges::generate(list_int64_data_validity, validity_generator);
   }
 
   std::vector<int64_t> int64_data;

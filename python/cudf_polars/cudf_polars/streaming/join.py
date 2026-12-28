@@ -197,17 +197,7 @@ def _(
     left, pi_left = rec(left)
     right, pi_right = rec(right)
 
-    # Fallback to single partition on the smaller table whenever either
-    # side has more than one partition.
-    left_count = pi_left[left].count
-    right_count = pi_right[right].count
-    output_count = max(left_count, right_count)
-    if left_count < right_count:
-        left = Repartition(left.schema, left)
-        pi_left[left] = PartitionInfo(count=1)
-    else:
-        right = Repartition(right.schema, right)
-        pi_right[right] = PartitionInfo(count=1)
+    output_count = max(pi_left[left].count, pi_right[right].count)
     _fallback_inform(
         "ConditionalJoin not supported for multiple partitions.",
         config_options,
@@ -224,6 +214,11 @@ def _(
 def _(
     ir: Join, rec: LowerIRTransformer
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
+    if ir.options[0] == "Cross" and ir.options[2] is not None:
+        return _lower_ir_fallback(
+            ir, rec, msg="Cross join not support for multiple partitions."
+        )
+
     # Pull slice operations out of the Join before lowering
     if (zlice := ir.options[2]) is not None:
         offset, length = zlice
@@ -268,13 +263,8 @@ def _(
 
     left, right = children[:2]
     output_count = max(partition_info[left].count, partition_info[right].count)
-    if ir.options[0] == "Cross":  # pragma: no cover
-        return _lower_ir_fallback(
-            ir, rec, msg="Cross join not support for multiple partitions."
-        )
-
     maintain_order = ir.options[5]
-    if maintain_order != "none":
+    if maintain_order != "none" and ir.options[0] != "Cross":
         return _lower_ir_fallback(
             ir,
             rec,

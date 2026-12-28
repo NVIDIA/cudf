@@ -93,8 +93,10 @@ struct DecompressTest
                                               compressed.data(),
                                               compressed.data() + compressed.size()};
     }
-    cuda::device_buffer<uint8_t> dst{
-      stream, cudf::get_current_device_resource_ref(), decompressed.size(), cuda::no_init};
+    cuda::device_buffer<uint8_t> dst{stream,
+                                     cudf::get_current_device_resource_ref(),
+                                     decompressed.data(),
+                                     decompressed.data() + decompressed.size()};
 
     cudf::detail::hostdevice_vector<device_span<uint8_t const>> inf_in(
       1, stream, cudf::get_current_device_resource_ref());
@@ -116,6 +118,7 @@ struct DecompressTest
       decompressed.data(), dst.data(), dst.size(), cudaMemcpyDefault, stream.get()));
     inf_stat.device_to_host(stream);
     CUDF_EXPECTS(inf_stat[0].status == codec_status::SUCCESS, "Failure in device decompression");
+    decompressed.resize(inf_stat[0].bytes_written);
 
     return decompressed;
   }
@@ -176,13 +179,13 @@ struct GzipDecompressTest : public DecompressTest<GzipDecompressTest> {
                                      cudf::host_span<uint8_t const> compressed,
                                      size_t uncompressed_size)
   {
-    CUDF_EXPECTS(uncompressed_size <= cudf::io::detail::get_uncompressed_size(
-                                        cudf::io::compression_type::AUTO, compressed),
-                 "Underestimating uncompressed size!");
     CUDF_EXPECTS(comp_type == cudf::io::compression_type::AUTO ||
                    comp_type == cudf::io::compression_type::GZIP,
                  "Invalid compression type");
-    return cudf::io::detail::decompress(comp_type, compressed);
+    std::vector<uint8_t> output(uncompressed_size);
+    output.resize(
+      cudf::io::detail::decompress(cudf::io::compression_type::GZIP, compressed, output));
+    return output;
   }
 };
 
@@ -536,6 +539,59 @@ std::vector<size_t> all_roundtrip_sizes()
           size_t{1 << 10},
           size_t{1 << 20},
           size_t{4 << 20}};
+}
+
+TEST_P(GzipDecompressTest, MultipleMembers)
+{
+  // Both decoders must continue into every member of a multi-member GZIP stream
+  constexpr size_t member_size = 300'000;
+  constexpr size_t max_dist    = 32'768;
+  auto const gzip              = cudf::io::compression_type::GZIP;
+  auto const& data             = roundtrip_input();
+  auto compressed =
+    cudf::io::detail::compress(gzip, cudf::host_span<uint8_t const>{data.data(), member_size});
+  // A member with extra header data, a stored block of max_dist bytes, and a fixed Huffman block
+  // with a match of length 3 that refers back the maximum distance
+  compressed.insert(
+    compressed.end(),
+    {0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 0, 0xff, 2, 0, 'x', 'y', 0, 0, 0x80, 0xff, 0x7f});
+  compressed.insert(compressed.end(), max_dist, 'A');
+  compressed.insert(compressed.end(),
+                    {3, 0xde, 0xff, 0x0f, 0, 0x7d, 0xa0, 0xdc, 0x41, 3, 0x80, 0, 0});
+  auto const last = cudf::io::detail::compress(
+    gzip, cudf::host_span<uint8_t const>{data.data() + member_size, member_size});
+  compressed.insert(compressed.end(), last.begin(), last.end());
+
+  std::vector<uint8_t> expected(data.begin(), data.begin() + member_size);
+  expected.insert(expected.end(), max_dist + 3, 'A');
+  expected.insert(expected.end(), data.begin() + member_size, data.begin() + 2 * member_size);
+  EXPECT_EQ(Decompress(GetParam(), compressed, expected.size()), expected);
+}
+
+TEST_P(GzipDecompressTest, MultipleMembersInvalid)
+{
+  auto const gzip   = cudf::io::compression_type::GZIP;
+  auto const prefix = cudf::io::detail::compress(gzip, vector_from_string("xyz"));
+  auto const world  = cudf::io::detail::compress(gzip, vector_from_string("world"));
+  struct invalid_case {
+    std::vector<uint8_t> second_member;
+    size_t output_size;
+  };
+  std::vector<invalid_case> const cases{
+    // A member that starts with a match of length 3 at distance 3, into the previous member
+    {{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 3, 0x22, 0, 0x67, 0xba, 0x8e, 0xeb, 3, 0, 0, 0}, 9},
+    // The same match in a block that is not the last one, followed by an empty last block
+    {{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 2, 0x22, 0xc0, 0, 0x67, 0xba, 0x8e, 0xeb, 3, 0, 0, 0},
+     9},
+    // The same match followed by a match that copies the bytes the first one could not write
+    {{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 3, 0x22, 0x20, 2, 0, 0, 0, 0, 0, 6, 0, 0, 0}, 9},
+    // A valid member that no longer fits once the output is full
+    {world, 3}};
+  for (auto const& [second_member, output_size] : cases) {
+    auto compressed = prefix;
+    compressed.insert(compressed.end(), second_member.begin(), second_member.end());
+    EXPECT_THROW(Decompress(GetParam(), compressed, output_size), cudf::logic_error);
+  }
 }
 
 // With a harness, the codec calls must allocate only from its temporary resource.

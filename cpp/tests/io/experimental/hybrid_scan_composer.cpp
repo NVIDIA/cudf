@@ -140,13 +140,13 @@ std::tuple<std::unique_ptr<cudf::table>, std::unique_ptr<cudf::table>> hybrid_sc
   bool case_sensitive_names,
   bool use_jit_filter,
   cuda::stream_ref stream,
-  cudf::memory_resources mr)
+  cudf::memory_resources mr,
+  cudf::io::parquet_reader_options const& base_options)
 {
-  // Create reader options with empty source info
-  cudf::io::parquet_reader_options options = cudf::io::parquet_reader_options::builder()
-                                               .filter(filter_expression)
-                                               .case_sensitive_names(case_sensitive_names)
-                                               .use_jit_filter(use_jit_filter);
+  auto options = base_options;
+  options.set_filter(filter_expression);
+  options.enable_case_sensitive_names(case_sensitive_names);
+  options.enable_use_jit_filter(use_jit_filter);
 
   // Set payload column names if provided
   if (payload_column_names.has_value()) { options.set_column_names(payload_column_names.value()); }
@@ -347,14 +347,13 @@ std::unique_ptr<cudf::table> hybrid_scan_single_step(
   bool case_sensitive_names,
   bool use_jit_filter,
   cuda::stream_ref stream,
-  cudf::memory_resources mr)
+  cudf::memory_resources mr,
+  cudf::io::parquet_reader_options const& base_options)
 {
-  // Create reader options with empty source info
-  cudf::io::parquet_reader_options options = cudf::io::parquet_reader_options::builder()
-                                               .filter(filter_expression)
-                                               .case_sensitive_names(case_sensitive_names)
-                                               .use_jit_filter(use_jit_filter)
-                                               .build();
+  auto options = base_options;
+  options.set_filter(filter_expression);
+  options.enable_case_sensitive_names(case_sensitive_names);
+  options.enable_use_jit_filter(use_jit_filter);
 
   if (column_names.has_value()) { options.set_column_names(column_names.value()); }
 

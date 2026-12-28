@@ -59,15 +59,18 @@ constexpr int hash_bits = cuda::std::numeric_limits<hash_value_type>::digits;
 // Hash value 0 is reserved as the empty-slot sentinel for the sets
 constexpr hash_value_type empty_hash = 0;
 
-// The hash values are already well distributed so they are used directly as the probe hash
-struct identity_hash {
+// The hash values are already well distributed so only their bits are reversed for the probe hash.
+// The set maps the probe hash to a slot using its high bits and partition_of() also uses the
+// high bits of the hash value. Reversing the bits keeps the slot independent of the partition
+// so the values of a partition are spread across all of the set's slots.
+struct probe_hash {
   CUDF_HOST_DEVICE constexpr hash_value_type operator()(hash_value_type hash) const noexcept
   {
-    return hash;
+    return cuda::std::bit_reverse(hash);
   }
 };
 
-using probe_type       = cuco::linear_probing<1, identity_hash>;
+using probe_type       = cuco::linear_probing<1, probe_hash>;
 using storage_ref_type = cuco::bucket_storage_ref<hash_value_type, 1, cuco::extent<int32_t>>;
 using set_ref_type     = cuco::static_set_ref<hash_value_type,
                                               cuda::thread_scope_block,
@@ -265,7 +268,7 @@ __device__ set_ref_type make_set(hash_value_type* slots, int32_t num_slots)
  * @brief Returns the partition for the given hash value
  *
  * The partition is computed from the high bits of the hash since
- * the set slot is computed from the low bits.
+ * the set slot is computed from the low bits (see `probe_hash`).
  * Scaling the hash by the number of partitions and keeping only the high bits
  * maps the hash range evenly onto `[0, partitions)`.
  *

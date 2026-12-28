@@ -34,6 +34,9 @@
   },
   "primary_contact": "vyasr",
   "escalation_contact": "vyasr",
+  "issue_triage": {
+    "observers": ["mroeschke"]
+  },
   "slack": {
     "workspace_url": "https://nvidia.slack.com",
     "channel": "swrapids-etl-scrum",
@@ -41,6 +44,7 @@
     "users": {
       "vyasr": "U01PXPJ5741",
       "bdice": "U0149B9843U",
+      "mroeschke": "U03GMCC3VNF",
       "quasiben": "UG47HBX6H",
       "pentschev": "UFXK713V3",
       "wence-": "U03AZ063EQK"

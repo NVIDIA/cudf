@@ -131,7 +131,7 @@ def align_hconcat_inputs(
             "HConcat is not supported for multiple partitions.", config_options
         )
     result: list[IR] = [Repartition(ir.schema, ir) for ir in inputs]
-    partition_info.update((ir, PartitionInfo(count=1)) for ir in result)
+    partition_info.update((ir, PartitionInfo(count=1, compact=True)) for ir in result)
     return result
 
 
@@ -178,12 +178,14 @@ def select(
         True,  # noqa: FBT003
         input_ir,
     )
-    partition_info[new_ir] = PartitionInfo(count=partition_info[input_ir].count)
+    partition_info[new_ir] = PartitionInfo(
+        count=partition_info[input_ir].count, compact=partition_info[input_ir].compact
+    )
 
     # Optionally collapse into one output partition
     if repartition:
         new_ir = Repartition(new_ir.schema, new_ir)
-        partition_info[new_ir] = PartitionInfo(count=1)
+        partition_info[new_ir] = PartitionInfo(count=1, compact=True)
 
     columns = [Col(ne.value.dtype, ne.name) for ne in named_exprs]
     return columns, new_ir, partition_info
@@ -384,7 +386,7 @@ def _decompose_agg_node(
         # TODO: Should this be a tree reduction by default?
         (child,) = agg.children
         pi = partition_info[input_ir]
-        if pi.count > 1:
+        if not pi.compact:
             children, input_ir, partition_info = select(
                 [UnaryFunction(agg.dtype, "unique", (False,), child)],
                 input_ir,
@@ -490,7 +492,7 @@ def _decompose_expr_node(
         # input IR with real columns, because it will
         # mess up the result of ``HConcat``.
         input_ir = Empty({})
-        partition_info[input_ir] = PartitionInfo(count=1)
+        partition_info[input_ir] = PartitionInfo(count=1, compact=True)
         hconcat_shape = "broadcast"
 
     if expr.is_pointwise:
@@ -602,7 +604,8 @@ def _decompose(expr: Expr, rec: ExprDecomposer) -> DecomposedExpr:
             *unique_input_irs,
         )
         partition_info[input_ir] = PartitionInfo(
-            count=max(partition_info[ir].count for ir in unique_input_irs)
+            count=max(partition_info[ir].count for ir in unique_input_irs),
+            compact=all(partition_info[ir].compact for ir in unique_input_irs),
         )
     elif len(unique_input_irs) == 1:
         input_ir = unique_input_irs[0]
@@ -612,7 +615,7 @@ def _decompose(expr: Expr, rec: ExprDecomposer) -> DecomposedExpr:
         # produce one output partition with a single row
         # See: https://github.com/NVIDIA/cudf/pull/20409
         input_ir = Empty({})
-        partition_info[input_ir] = PartitionInfo(count=1)
+        partition_info[input_ir] = PartitionInfo(count=1, compact=True)
 
     # Call into class-specific logic to decompose ``expr``
     return _decompose_expr_node(

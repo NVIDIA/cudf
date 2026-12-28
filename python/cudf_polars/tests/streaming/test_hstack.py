@@ -24,6 +24,7 @@ from cudf_polars.streaming.statistics import collect_statistics
 from cudf_polars.testing.asserts import assert_gpu_result_equal
 from cudf_polars.testing.engine_utils import warns_on_spmd
 from cudf_polars.utils.config import ConfigOptions, StreamingFallbackMode
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     import concurrent.futures
@@ -142,12 +143,11 @@ def test_cse_agg_shared_decomposition(
         q._ldf.with_optimizations(opts._pyoptflags).visit(), engine
     ).translate_ir()
 
-    # With CSE, Polars lifts sum(a) into a nested HStack(should_broadcast=False).
-    # Without CSE, a single flat HStack contains both expressions.
+    # Before 2.2, CSE lifts sum(a) into a nested HStack(should_broadcast=False).
     inner_hstacks = [
         n for n in traversal([ir]) if isinstance(n, HStack) and not n.should_broadcast
     ]
-    assert len(inner_hstacks) == (1 if comm_subexpr_elim else 0)
+    assert len(inner_hstacks) == int(comm_subexpr_elim and POLARS_VERSION_LT_22)
 
     config_options = ConfigOptions.from_polars_engine(engine)
     lowering = lower_ir_graph(

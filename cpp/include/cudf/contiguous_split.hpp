@@ -10,6 +10,8 @@
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/memory_resource>
+
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -217,7 +219,7 @@ class chunked_pack {
     "resource.")]] explicit chunked_pack(cudf::table_view const& input,
                                          std::size_t user_buffer_size,
                                          cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref temp_mr);
+                                         cuda::mr::device_resource_ref temp_mr);
 
   /**
    * @brief Destructor that will be implemented as default. Declared with definition here because
@@ -309,7 +311,7 @@ class chunked_pack {
   create(cudf::table_view const& input,
          std::size_t user_buffer_size,
          cuda::stream_ref stream,
-         rmm::device_async_resource_ref temp_mr);
+         cuda::mr::device_resource_ref temp_mr);
 
  private:
   // internal state of contiguous split
@@ -365,7 +367,7 @@ std::size_t packed_size(cudf::table_view const& input,
   "resource.")]] std::size_t
 packed_size(cudf::table_view const& input,
             cuda::stream_ref stream,
-            rmm::device_async_resource_ref temp_mr);
+            cuda::mr::device_resource_ref temp_mr);
 
 namespace experimental {
 

@@ -54,7 +54,8 @@ struct result_column_creator {
 
   std::unique_ptr<column> operator()(column_view const& col,
                                      aggregation::Kind const& agg,
-                                     bool is_agg_intermediate) const
+                                     bool is_agg_intermediate,
+                                     data_type output_type) const
   {
     auto const col_type =
       is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type();
@@ -80,9 +81,8 @@ struct result_column_creator {
       return make_fixed_width_column(d_type, size, state, stream, mr);
     };
     if (agg != aggregation::SUM_OVERFLOW) {
-      auto const target_type = cudf::detail::target_type(col_type, agg);
-      auto const mask_flag   = nullable ? mask_state::ALL_NULL : mask_state::UNALLOCATED;
-      return make_uninitialized_column(target_type, output_size, mask_flag);
+      auto const mask_flag = nullable ? mask_state::ALL_NULL : mask_state::UNALLOCATED;
+      return make_uninitialized_column(output_type, output_size, mask_flag);
     }
     auto make_children = [&make_uninitialized_column, col_type](size_type size) {
       std::vector<std::unique_ptr<column>> children;
@@ -112,6 +112,7 @@ std::unique_ptr<table> create_results_table(size_type output_size,
                                             table_view const& values,
                                             host_span<aggregation::Kind const> agg_kinds,
                                             std::span<int8_t const> is_agg_intermediate,
+                                            std::span<data_type const> output_types,
                                             cuda::stream_ref stream,
                                             cudf::memory_resources mr)
 {
@@ -124,8 +125,8 @@ std::unique_ptr<table> create_results_table(size_type output_size,
   auto const column_creator = result_column_creator{output_size, stream, mr};
   std::vector<std::unique_ptr<column>> output_cols;
   for (size_t i = 0; i < agg_kinds.size(); i++) {
-    output_cols.emplace_back(
-      column_creator(values.column(i), agg_kinds[i], static_cast<bool>(is_agg_intermediate[i])));
+    output_cols.emplace_back(column_creator(
+      values.column(i), agg_kinds[i], static_cast<bool>(is_agg_intermediate[i]), output_types[i]));
   }
   auto result_table = std::make_unique<table>(std::move(output_cols));
   cudf::detail::initialize_with_identity(result_table->mutable_view(), agg_kinds, stream);

@@ -79,6 +79,7 @@ def _bundle_info(path: Path) -> BrowserBundleInfo:
         event_count=2,
         schema_digest="sha256:" + "0" * 64,
         format_version=1,
+        quent_revision="00000000-0000-0000-0000-000000000000",
     )
 
 

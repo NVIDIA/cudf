@@ -339,12 +339,13 @@ class CategoricalDtype(_BaseDtype):
                 None,
                 False,
             }:
-                if strict:
-                    return left_cats.equals(right_cats)
-                else:
-                    return left_cats.sort_values().equals(
+                # Matching category order avoids sorting for unordered equality.
+                return left_cats.equals(right_cats) or (
+                    not strict
+                    and left_cats.sort_values().equals(
                         right_cats.sort_values()
                     )
+                )
             return self.ordered == other.ordered and left_cats.equals(
                 right_cats
             )

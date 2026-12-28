@@ -7,6 +7,7 @@
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/default_stream.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 
@@ -41,7 +42,13 @@ void run_test(cudf::io::json_writer_options const& wopts, std::string const& exp
 {
   auto outbuf   = wopts.get_sink().buffers().front();
   auto comptype = wopts.get_compression();
-  cudf::io::write_json(wopts, cudf::test::get_default_stream());
+  cudf::test::memory_resource_test_harness harness;
+  {
+    auto const scope = harness.fail_on_current_device_resource_use();
+    cudf::io::write_json(wopts, cudf::test::get_default_stream(), harness.resources());
+  }
+  harness.expect_no_live_allocations();
+  EXPECT_EQ(harness.output_mr().get_bytes_counter().total, 0);
   if (comptype != cudf::io::compression_type::NONE) {
     auto decomp_out_buffer = cudf::io::detail::decompress(
       comptype,

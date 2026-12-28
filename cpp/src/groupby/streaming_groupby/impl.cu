@@ -37,6 +37,7 @@
 
 #include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <thrust/for_each.h>
 #include <thrust/tabulate.h>
@@ -182,6 +183,10 @@ void validate_requests(host_span<streaming_aggregation_request const> requests)
                     (type == type_id::INT32 || type == type_id::INT64)),
                  "Unsupported output type for the aggregation.",
                  cudf::data_type_error);
+    CUDF_EXPECTS(
+      cudf::detail::get_nan_semantics(*req.aggregation) != nan_semantics::TOTALLY_ORDERED,
+      "Streaming groupby does not yet support nan_semantics::TOTALLY_ORDERED.",
+      std::invalid_argument);
   }
 }
 
@@ -217,7 +222,7 @@ streaming_groupby::impl::impl(host_span<size_type const> key_indices,
                               host_span<streaming_aggregation_request const> requests,
                               size_type max_distinct_keys,
                               null_policy null_handling,
-                              cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+                              cuda::mr::any_device_resource mr)
   : aggregate_state{requests, std::move(mr)},
     _max_distinct_keys{max_distinct_keys},
     _null_handling{null_handling}
@@ -232,7 +237,7 @@ streaming_groupby::impl::impl(host_span<size_type const> key_indices,
 }
 
 aggregate_state::aggregate_state(host_span<streaming_aggregation_request const> requests,
-                                 cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+                                 cuda::mr::any_device_resource mr)
   : _mr{std::move(mr)}
 {
   validate_requests(requests);
@@ -574,10 +579,7 @@ std::unique_ptr<table> streaming_groupby::impl::gather_distinct_keys(
     return std::make_unique<table>(_compacted_batches[0]->view(), stream, mr);
   }
   std::vector<table_view> distinct_keys(_compacted_batches.size());
-  std::transform(_compacted_batches.begin(),
-                 _compacted_batches.end(),
-                 distinct_keys.begin(),
-                 [](auto const& batch) { return batch->view(); });
+  std::ranges::transform(_compacted_batches, distinct_keys.begin(), &table::view);
   return cudf::concatenate(distinct_keys, stream, mr);
 }
 
@@ -692,7 +694,7 @@ streaming_groupby::streaming_groupby(host_span<size_type const> key_indices,
                                      host_span<streaming_aggregation_request const> requests,
                                      size_type max_distinct_keys,
                                      null_policy null_handling,
-                                     cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+                                     cuda::mr::any_device_resource mr)
   : _impl{std::make_unique<impl>(
       key_indices, requests, max_distinct_keys, null_handling, std::move(mr))}
 {

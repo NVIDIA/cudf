@@ -57,7 +57,7 @@ struct multifile_inputs {
   std::vector<std::unique_ptr<cudf::io::datasource>> datasources;
   std::vector<std::reference_wrapper<cudf::io::datasource>> datasource_refs;
   std::vector<std::unique_ptr<cudf::io::datasource::buffer>> footer_buffers;
-  std::vector<cudf::host_span<uint8_t const>> footer_byte_spans;
+  std::vector<std::span<uint8_t const>> footer_byte_spans;
 };
 
 /**
@@ -80,12 +80,6 @@ struct multisource_device_data {
  */
 [[nodiscard]] std::vector<cudf::io::parquet::FileMetaData> copy_parquet_metadatas(
   std::span<std::shared_ptr<cudf::io::parquet::FileMetaData const> const> metadatas);
-
-/**
- * @brief Parse the footers of all sources into shareable multi-file metadata
- */
-[[nodiscard]] cudf::io::parquet::experimental::hybrid_scan_multifile_metadata
-make_multifile_metadata(multifile_inputs const& inputs);
 
 /**
  * @brief Fetch and set up page indexes for all sources in a multifile reader

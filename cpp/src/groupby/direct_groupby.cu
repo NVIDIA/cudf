@@ -27,7 +27,7 @@ struct direct_groupby::impl : aggregate_state {
 
   impl(size_type num_groups,
        host_span<streaming_aggregation_request const> requests,
-       cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+       cuda::mr::any_device_resource mr)
     : aggregate_state{requests, std::move(mr)}, _num_groups{num_groups}
   {
     CUDF_EXPECTS(num_groups > 0, "num_groups must be positive.", std::invalid_argument);
@@ -88,7 +88,7 @@ struct direct_groupby::impl : aggregate_state {
 
 direct_groupby::direct_groupby(size_type num_groups,
                                host_span<streaming_aggregation_request const> requests,
-                               cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+                               cuda::mr::any_device_resource mr)
   : _impl{std::make_unique<impl>(num_groups, requests, std::move(mr))}
 {
 }

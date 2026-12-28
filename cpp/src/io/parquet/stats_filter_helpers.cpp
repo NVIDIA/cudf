@@ -51,6 +51,12 @@ bool is_unordered_int96(FileMetaData const& metadata, Type physical_type, std::s
   return (*metadata.column_orders)[leaf_idx].type != ColumnOrder::INT96_TIMESTAMP_ORDER;
 }
 
+bool is_undefined_logical_type(SchemaElement const& schema)
+{
+  return schema.type != Type::UNDEFINED and schema.logical_type.has_value() and
+         schema.logical_type->type == LogicalType::UNDEFINED;
+}
+
 stats_columns_collector::stats_columns_collector(ast::expression const& expr,
                                                  std::span<cudf::data_type const> output_dtypes)
   : parquet_expression_simplifier{output_dtypes}

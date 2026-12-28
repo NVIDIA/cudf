@@ -50,8 +50,7 @@ struct checked_binary_row_operation {
   }
 
   template <typename T>
-  __device__ errc operator()(size_type,
-                             cuda::std::optional<T>* out,
+  __device__ errc operator()(cuda::std::optional<T>* out,
                              cuda::std::optional<T> lhs,
                              cuda::std::optional<T> rhs) const
   {
@@ -91,9 +90,7 @@ struct checked_unary_row_operation {
   }
 
   template <typename T>
-  __device__ errc operator()(size_type,
-                             cuda::std::optional<T>* out,
-                             cuda::std::optional<T> input) const
+  __device__ errc operator()(cuda::std::optional<T>* out, cuda::std::optional<T> input) const
   {
     if (!input.has_value()) {
       *out = cuda::std::nullopt;

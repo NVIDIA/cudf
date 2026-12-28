@@ -125,6 +125,14 @@ struct zip_archive_s {
   zip_cdfh_s const* cdfh;    // start of central directory file headers
 };
 
+/**
+ * @brief Result of decoding one raw DEFLATE stream
+ */
+struct inflate_result {
+  size_t bytes_read;     ///< Number of compressed bytes read
+  size_t bytes_written;  ///< Number of decompressed bytes written
+};
+
 bool ParseGZArchive(gz_archive_s* dst, uint8_t const* raw, size_t len)
 {
   gz_file_header_s const* fhdr = nullptr;
@@ -252,35 +260,56 @@ void cpu_inflate_vector(std::vector<uint8_t>& dst, uint8_t const* comp_data, siz
 
 /**
  * @brief ZLIB host decompressor (no header)
+ *
+ * @param src Compressed input
+ * @param dst Output buffer
+ * @return Number of input bytes read and output bytes written
  */
-size_t decompress_zlib(host_span<uint8_t const> src, host_span<uint8_t> dst)
+inflate_result decompress_zlib(host_span<uint8_t const> src, host_span<uint8_t> dst)
 {
-  if (dst.empty()) { return 0; }
+  if (src.empty() and dst.empty()) { return {}; }
 
+  // zlib rejects a null output pointer, so an empty output still points at a valid byte
+  uint8_t empty_dst{};
   z_stream strm{};
   strm.next_in   = const_cast<Bytef*>(src.data());
   strm.avail_in  = src.size();
-  strm.next_out  = dst.data();
+  strm.next_out  = dst.empty() ? &empty_dst : dst.data();
   strm.avail_out = dst.size();
   auto zerr      = inflateInit2(&strm, -MAX_WBITS);  // for raw data without GZIP headers
   CUDF_EXPECTS(zerr == 0, "Error in DEFLATE stream: inflateInit2 failed");
 
   zerr = inflate(&strm, Z_FINISH);
+  inflateEnd(&strm);
   CUDF_EXPECTS(zerr == Z_STREAM_END, "Error in DEFLATE stream: Z_STREAM_END not encountered");
 
-  inflateEnd(&strm);
-  return strm.total_out;
+  return {strm.total_in, strm.total_out};
 }
 
 /**
  * @brief GZIP host decompressor (includes header)
+ *
+ * Decompresses every member of a multi-member GZIP stream into `dst`.
  */
 size_t decompress_gzip(host_span<uint8_t const> src, host_span<uint8_t> dst)
 {
   gz_archive_s gz{};
-  auto const parse_succeeded = ParseGZArchive(&gz, src.data(), src.size());
-  CUDF_EXPECTS(parse_succeeded, "Failed to parse GZIP header");
-  return decompress_zlib({gz.comp_data, gz.comp_len}, dst);
+  CUDF_EXPECTS(ParseGZArchive(&gz, src.data(), src.size()), "Failed to parse GZIP header");
+
+  size_t total_out = 0;
+  bool has_member  = true;
+  while (has_member) {
+    auto const [bytes_read, bytes_written] =
+      decompress_zlib({gz.comp_data, gz.comp_len}, dst.subspan(total_out, dst.size() - total_out));
+    total_out += bytes_written;
+    // The next member, if any, starts after the trailer of this one
+    auto const next_member_offset =
+      static_cast<size_t>(gz.comp_data - src.data()) + bytes_read + gzip_trailer_size;
+    has_member =
+      next_member_offset < src.size() and
+      ParseGZArchive(&gz, src.data() + next_member_offset, src.size() - next_member_offset);
+  }
+  return total_out;
 }
 
 /**
@@ -558,50 +587,6 @@ void device_decompress(compression_type compression,
   }
 }
 
-void host_decompress(compression_type compression,
-                     device_span<device_span<uint8_t const> const> inputs,
-                     device_span<device_span<uint8_t> const> outputs,
-                     device_span<codec_exec_result> results,
-                     cuda::stream_ref stream)
-{
-  CUDF_FUNC_RANGE();
-  if (compression == compression_type::NONE or inputs.empty()) { return; }
-
-  auto const num_chunks = inputs.size();
-  auto const h_inputs   = cudf::detail::make_host_vector_async(inputs, stream);
-  auto const h_outputs  = cudf::detail::make_host_vector_async(outputs, stream);
-  stream.sync();
-
-  std::vector<std::future<size_t>> tasks;
-  cudf::detail::futures_wait_guard tasks_guard{tasks};
-  auto const num_streams =
-    std::min<std::size_t>(num_chunks, cudf::detail::host_worker_pool().get_thread_count());
-  auto const streams = cudf::detail::fork_streams(stream, num_streams);
-  for (size_t i = 0; i < num_chunks; ++i) {
-    auto const cur_stream = streams[i % streams.size()];
-    auto task = [d_in = h_inputs[i], d_out = h_outputs[i], cur_stream, compression]() -> size_t {
-      auto h_in = cudf::detail::make_pinned_vector_async<uint8_t>(d_in, cur_stream);
-
-      auto h_out             = cudf::detail::make_pinned_vector<uint8_t>(d_out.size(), cur_stream);
-      auto const uncomp_size = decompress(compression, h_in, h_out);
-      h_in.clear();  // Free pinned memory as soon as possible
-
-      cudf::detail::cuda_memcpy<uint8_t>(d_out.subspan(0, uncomp_size),
-                                         host_span<uint8_t>{h_out}.subspan(0, uncomp_size),
-                                         cur_stream);
-      return uncomp_size;
-    };
-    tasks.emplace_back(cudf::detail::host_worker_pool().submit_task(std::move(task)));
-  }
-  auto h_results = cudf::detail::make_pinned_vector<codec_exec_result>(num_chunks, stream);
-  for (auto i = 0ul; i < num_chunks; ++i) {
-    h_results[i] = {tasks[i].get(), codec_status::SUCCESS};
-  }
-
-  cudf::detail::join_streams(streams, stream);
-  cudf::detail::cuda_memcpy<codec_exec_result>(results, h_results, stream);
-}
-
 [[nodiscard]] host_engine_state get_host_engine_state(compression_type compression)
 {
   auto const has_host_support   = is_host_decompression_supported(compression);
@@ -682,6 +667,50 @@ enum class device_decompressor : uint8_t {
 
 }  // namespace
 
+void host_decompress(compression_type compression,
+                     device_span<device_span<uint8_t const> const> inputs,
+                     device_span<device_span<uint8_t> const> outputs,
+                     device_span<codec_exec_result> results,
+                     cuda::stream_ref stream)
+{
+  CUDF_FUNC_RANGE();
+  if (compression == compression_type::NONE or inputs.empty()) { return; }
+
+  auto const num_chunks = inputs.size();
+  auto const h_inputs   = cudf::detail::make_host_vector_async(inputs, stream);
+  auto const h_outputs  = cudf::detail::make_host_vector_async(outputs, stream);
+  stream.sync();
+
+  std::vector<std::future<size_t>> tasks;
+  cudf::detail::futures_wait_guard tasks_guard{tasks};
+  auto const num_streams =
+    std::min<std::size_t>(num_chunks, cudf::detail::host_worker_pool().get_thread_count());
+  auto const streams = cudf::detail::fork_streams(stream, num_streams);
+  for (size_t i = 0; i < num_chunks; ++i) {
+    auto const cur_stream = streams[i % streams.size()];
+    auto task = [d_in = h_inputs[i], d_out = h_outputs[i], cur_stream, compression]() -> size_t {
+      auto h_in = cudf::detail::make_pinned_vector_async<uint8_t>(d_in, cur_stream);
+
+      auto h_out             = cudf::detail::make_pinned_vector<uint8_t>(d_out.size(), cur_stream);
+      auto const uncomp_size = decompress(compression, h_in, h_out);
+      h_in.clear();  // Free pinned memory as soon as possible
+
+      cudf::detail::cuda_memcpy<uint8_t>(d_out.subspan(0, uncomp_size),
+                                         host_span<uint8_t>{h_out}.subspan(0, uncomp_size),
+                                         cur_stream);
+      return uncomp_size;
+    };
+    tasks.emplace_back(cudf::detail::host_worker_pool().submit_task(std::move(task)));
+  }
+  auto h_results = cudf::detail::make_pinned_vector<codec_exec_result>(num_chunks, stream);
+  for (auto i = 0ul; i < num_chunks; ++i) {
+    h_results[i] = {tasks[i].get(), codec_status::SUCCESS};
+  }
+
+  cudf::detail::join_streams(streams, stream);
+  cudf::detail::cuda_memcpy<codec_exec_result>(results, h_results, stream);
+}
+
 size_t get_uncompressed_size(compression_type compression, host_span<uint8_t const> src)
 {
   return get_source_properties(compression, src).uncomp_len;
@@ -755,7 +784,7 @@ size_t decompress(compression_type compression,
 
   switch (compression) {
     case compression_type::GZIP: return detail::decompress_gzip(src, dst);
-    case compression_type::ZLIB: return detail::decompress_zlib(src, dst);
+    case compression_type::ZLIB: return detail::decompress_zlib(src, dst).bytes_written;
     case compression_type::SNAPPY: return detail::decompress_snappy(src, dst);
     case compression_type::ZSTD: return detail::decompress_zstd(src, dst);
     default:

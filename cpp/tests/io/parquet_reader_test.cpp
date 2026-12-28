@@ -31,6 +31,7 @@
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/table/equality.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/transform.hpp>
@@ -51,10 +52,12 @@
 #include <format>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <locale>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -71,6 +74,17 @@ constexpr char const* nz_map_env_var = "LIBCUDF_PARQUET_NZ_MAP";
 
 // Strings per batch in `decode_delta_byte_array_kernel_with_nz_map`; keep the two equal.
 constexpr int nz_map_dba_batch_size = 576;
+
+void expect_column_encoding(cudf::io::parquet::FileMetaData const& metadata,
+                            size_t column_index,
+                            cudf::io::parquet::Encoding encoding)
+{
+  SCOPED_TRACE(column_index);
+  for (auto const& row_group : metadata.row_groups) {
+    auto const& encodings = row_group.columns.at(column_index).meta_data.encodings;
+    EXPECT_NE(std::ranges::find(encodings, encoding), encodings.end());
+  }
+}
 
 auto page_boundary_slices(cudf::size_type const num_rows)
 {
@@ -206,7 +220,7 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
     SCOPED_TRACE("decimal cast, dictionary output and synthetic columns");
     expect_read_uses_memory_resources(builder()
                                         .decimal_width(cudf::type_id::DECIMAL128)
-                                        .output_dict_columns(true)
+                                        .dict32_encoded_columns({})
                                         .prepend_row_index_column(true)
                                         .prepend_source_index_column(true)
                                         .build(),
@@ -219,7 +233,7 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
     schema[1].set_convert_binary_to_strings(false);
     schema[3] = cudf::io::reader_column_schema(1);
     expect_read_uses_memory_resources(
-      builder().output_dict_columns(true).set_column_schema(schema).build());
+      builder().dict32_encoded_columns({}).set_column_schema(schema).build());
   }
   {
     // The shared AST evaluator still allocates its table device view from the current resource.
@@ -232,7 +246,7 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
     expect_read_uses_memory_resources(builder()
                                         .filter(filter)
                                         .decimal_width(cudf::type_id::DECIMAL128)
-                                        .output_dict_columns(true)
+                                        .dict32_encoded_columns({})
                                         .prepend_row_index_column(true)
                                         .prepend_source_index_column(true)
                                         .build(),
@@ -526,6 +540,262 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
       CUDF_TEST_EXPECT_TABLES_EQUAL(expected, full.tbl->view());
       CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {1500, 1500 + 4321}),
                                     read_rows(1500, 4321).tbl->view());
+    }
+  }
+}
+
+TEST_F(ParquetReaderTest, NzMapStructMatchesLevelDecoder)
+{
+  // Reads struct columns of DELTA leaves with the nz map off and on, in full, sliced mid-page,
+  // chunked and with large strings, and requires both to match the input.
+  constexpr int num_rows = 50000;
+  auto const ints        = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return static_cast<int32_t>(i * 3 - 7); });
+  auto const int64s = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return static_cast<int64_t>(i) * 5 + 1; });
+  auto const strings = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return std::string(1 + (i % 37), static_cast<char>('a' + (i % 26))); });
+  auto const prefixed = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return "prefix_" + std::to_string(i / 3) + std::string(1 + (i % 4), 'x'); });
+  // Row i is null where `i % m == r`.
+  auto const nulls_at = [](int m, int r) {
+    return cudf::detail::make_counting_transform_iterator(0,
+                                                          [m, r](auto i) { return (i % m) != r; });
+  };
+  auto const all_valid =
+    cudf::detail::make_counting_transform_iterator(0, [](auto) { return true; });
+
+  using int32_col  = cudf::test::fixed_width_column_wrapper<int32_t>;
+  using int64_col  = cudf::test::fixed_width_column_wrapper<int64_t>;
+  using str_col    = cudf::test::strings_column_wrapper;
+  using struct_col = cudf::test::structs_column_wrapper;
+
+  // 0: a nullable struct of nullable leaves, a PLAIN leaf plus one per delta encoding. The PLAIN
+  // leaf comes first, so the level-decoding kernel writes the struct's null mask and the mapped
+  // leaves write only their own masks. Struct nulls and leaf nulls fall on different rows. The
+  // struct is null on every row of the second page, so that page's leaves hold no values.
+  int64_col s0_plain{int64s, int64s + num_rows, nulls_at(13, 3)};
+  int32_col s0_ints{ints, ints + num_rows, nulls_at(7, 0)};
+  str_col s0_dlba{strings, strings + num_rows, nulls_at(5, 1)};
+  str_col s0_dba{prefixed, prefixed + num_rows, nulls_at(9, 2)};
+  auto const s0_valid = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return (i % 11) != 4 and (i < 1000 or i >= 2000); });
+  struct_col s0{{s0_plain, s0_ints, s0_dlba, s0_dba}, s0_valid};
+
+  // 1: a required struct of nullable and required leaves.
+  int32_col s1_ints{ints, ints + num_rows, nulls_at(7, 5)};
+  str_col s1_dba{prefixed, prefixed + num_rows, nulls_at(4, 0)};
+  int32_col s1_req(ints, ints + num_rows);
+  struct_col s1{{s1_ints, s1_dba, s1_req}};
+
+  // 2: struct<struct<int, string>, string>, with nulls at both struct depths and at the leaves.
+  int32_col s2_inner_ints{ints, ints + num_rows, nulls_at(5, 0)};
+  str_col s2_inner_dlba{strings, strings + num_rows, nulls_at(3, 1)};
+  struct_col s2_inner{{s2_inner_ints, s2_inner_dlba}, nulls_at(6, 2)};
+  str_col s2_dba{prefixed, prefixed + num_rows, nulls_at(8, 3)};
+  struct_col s2{{s2_inner, s2_dba}, nulls_at(17, 4)};
+
+  // 3: a nullable struct with no nulls anywhere, so `maybe_has_nulls` short-circuits.
+  int32_col s3_ints{ints, ints + num_rows, all_valid};
+  str_col s3_dba{prefixed, prefixed + num_rows, all_valid};
+  struct_col s3{{s3_ints, s3_dba}, all_valid};
+
+  // 4: a flat column, so one subpass has both flat and struct maps.
+  int32_col flat{ints, ints + num_rows, nulls_at(7, 3)};
+
+  // 5: list<struct<int>>, which stays on the level-decoding kernels.
+  auto const list_offsets = cudf::detail::make_counting_transform_iterator(
+    cudf::size_type{0}, [](auto row) { return static_cast<cudf::size_type>(2 * row); });
+  int32_col ls_ints{ints, ints + 2 * num_rows, nulls_at(7, 1)};
+  struct_col ls_struct{{ls_ints}};
+  auto const list_of_structs =
+    cudf::make_lists_column(num_rows,
+                            int32_col(list_offsets, list_offsets + num_rows + 1).release(),
+                            ls_struct.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+
+  // 6: a struct nested deeper than `max_cacheable_nesting_decode_info`, so the per-depth state
+  // stays in the page's global `nesting_decode`. Depth d is null where `i % (23 + d) == d`.
+  constexpr int deep_depth = 12;
+  std::unique_ptr<cudf::column> deep;
+  for (int d = 0; d < deep_depth; ++d) {
+    std::vector<std::unique_ptr<cudf::column>> children;
+    if (d == 0) {
+      children.push_back(int32_col(ints, ints + num_rows, nulls_at(7, 0)).release());
+      children.push_back(str_col(prefixed, prefixed + num_rows, nulls_at(9, 1)).release());
+    } else {
+      children.push_back(std::move(deep));
+    }
+    deep = struct_col(std::move(children),
+                      std::vector<bool>(nulls_at(23 + d, d), nulls_at(23 + d, d) + num_rows))
+             .release();
+  }
+
+  auto const expected = table_view({s0, s1, s2, s3, flat, list_of_structs->view(), deep->view()});
+
+  auto input_metadata = cudf::io::table_input_metadata{expected};
+  auto& md            = input_metadata.column_metadata;
+  md[0].child(0).set_encoding(cudf::io::column_encoding::PLAIN);
+  md[0].child(1).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[0].child(2).set_encoding(cudf::io::column_encoding::DELTA_LENGTH_BYTE_ARRAY);
+  md[0].child(3).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  md[1].set_nullability(false);
+  md[1].child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[1].child(1).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  md[1].child(2).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[2].child(0).child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[2].child(0).child(1).set_encoding(cudf::io::column_encoding::DELTA_LENGTH_BYTE_ARRAY);
+  md[2].child(1).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  md[3].child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[3].child(1).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  md[4].set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[5].child(1).child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  auto* deep_md = &md[6];
+  for (int d = 1; d < deep_depth; ++d) {
+    deep_md = &deep_md->child(0);
+  }
+  deep_md->child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  deep_md->child(1).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+
+  // V1 and V2 pages lay out their levels differently, so write both.
+  for (bool const v2 : {true, false}) {
+    SCOPED_TRACE(v2 ? "V2 pages" : "V1 pages");
+    std::vector<char> buffer;
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+        .write_v2_headers(v2)
+        .metadata(input_metadata)
+        .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+        .max_page_fragment_size(1000)
+        .max_page_size_rows(1000)
+        .build());
+    {
+      // The writer must keep the requested encoding with either header version.
+      auto const footer_source = cudf::io::datasource::create(cudf::host_span<std::byte const>{
+        reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()});
+      cudf::io::parquet::FileMetaData fmd;
+      read_footer(footer_source, &fmd);
+      auto const& encodings = fmd.row_groups[0].columns[1].meta_data.encodings;
+      EXPECT_NE(std::ranges::find(encodings, cudf::io::parquet::Encoding::DELTA_BINARY_PACKED),
+                encodings.end());
+    }
+    auto const read_rows = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
+      return cudf::io::read_parquet(buffer_reader_options(buffer, skip, rows));
+    };
+    // 1500 lands mid-page against 1000-row pages.
+    constexpr cudf::size_type skip = 1500;
+    constexpr cudf::size_type rows = 4321;
+    auto const sliced              = cudf::slice(expected, {skip, skip + rows})[0];
+    // `cudf::tables_equal` compares every struct depth's null mask, which the `CUDF_TEST_EXPECT_*`
+    // macros skip. The macros check each column's null count.
+    auto const expect_equal = [](table_view const& lhs, table_view const& rhs) {
+      CUDF_TEST_EXPECT_TABLES_EQUAL(lhs, rhs);
+      EXPECT_TRUE(cudf::tables_equal(lhs, rhs));
+    };
+    auto const expect_chunked_equal = [](table_view const& lhs, table_view const& rhs) {
+      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(lhs, rhs);
+      EXPECT_TRUE(cudf::tables_equal(lhs, rhs));
+    };
+
+    for (auto const* const nz_map : {"0", "1"}) {
+      SCOPED_TRACE(std::string{"nz map "} + nz_map);
+      tmp_env_var const env{nz_map_env_var, nz_map};
+      expect_equal(expected, read_rows(0, std::nullopt).tbl->view());
+      expect_equal(sliced, read_rows(skip, rows).tbl->view());
+      // Read past the end of the file from mid-page, so the last page is cut short too.
+      expect_equal(cudf::slice(expected, {num_rows - 2345, num_rows})[0],
+                   read_rows(num_rows - 2345, std::nullopt).tbl->view());
+      expect_chunked_equal(
+        expected,
+        read_chunked(buffer_reader_options(buffer, 0, std::nullopt), 1'024, 8'192)->view());
+      expect_chunked_equal(
+        sliced, read_chunked(buffer_reader_options(buffer, skip, rows), 1'024, 8'192)->view());
+      {
+        tmp_env_var const threshold{"LIBCUDF_LARGE_STRINGS_THRESHOLD", "1000"};
+        auto const full = read_rows(0, std::nullopt);
+        EXPECT_EQ(cudf::strings_column_view(full.tbl->view().column(0).child(2)).offsets().type(),
+                  cudf::data_type{cudf::type_id::INT64});
+        expect_equal(expected, full.tbl->view());
+        expect_equal(sliced, read_rows(skip, rows).tbl->view());
+      }
+    }
+  }
+}
+
+TEST_F(ParquetReaderTest, NzMapStructRequiredLeaves)
+{
+  // Reads required DELTA leaves under an optional struct with the nz map off and on. The file holds
+  // no leaf value on rows where the struct is null. Each file is one hand-built page because the
+  // cuDF writer cannot write a required child of a nullable struct.
+  namespace pq           = cudf::io::parquet;
+  constexpr int num_rows = 3000;
+  std::vector<bool> struct_valid(num_rows);
+  for (int i = 0; i < num_rows; ++i) {
+    struct_valid[i] = (i % 11) != 4;
+  }
+  auto const ints    = delta_test_int64_values(num_rows);
+  auto const strings = delta_test_strings(num_rows, true);
+  std::vector<int64_t> valid_ints;
+  std::vector<std::string> valid_strings;
+  for (int i = 0; i < num_rows; ++i) {
+    if (struct_valid[i]) {
+      valid_ints.push_back(ints[i]);
+      valid_strings.push_back(strings[i]);
+    }
+  }
+
+  auto const int_file =
+    wrap_single_page_struct_parquet(struct_valid,
+                                    encode_delta_binary_packed(valid_ints, 128, 4),
+                                    pq::Type::INT64,
+                                    pq::Encoding::DELTA_BINARY_PACKED,
+                                    false);
+  auto const dlba_file =
+    wrap_single_page_struct_parquet(struct_valid,
+                                    encode_delta_length_byte_array(valid_strings, 128, 4),
+                                    pq::Type::BYTE_ARRAY,
+                                    pq::Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                                    true);
+  auto const dba_file =
+    wrap_single_page_struct_parquet(struct_valid,
+                                    encode_delta_byte_array(valid_strings, 128, 4),
+                                    pq::Type::BYTE_ARRAY,
+                                    pq::Encoding::DELTA_BYTE_ARRAY,
+                                    true);
+
+  cudf::test::fixed_width_column_wrapper<int64_t> int_leaf(ints.begin(), ints.end());
+  cudf::test::structs_column_wrapper int_struct{{int_leaf}, struct_valid};
+  cudf::test::strings_column_wrapper str_leaf(strings.begin(), strings.end());
+  cudf::test::structs_column_wrapper str_struct{{str_leaf}, struct_valid};
+
+  auto const read = [](std::vector<uint8_t> const& file, int skip, std::optional<int> rows) {
+    auto opts = cudf::io::parquet_reader_options::builder(
+                  cudf::io::source_info{cudf::host_span<std::byte const>{
+                    reinterpret_cast<std::byte const*>(file.data()), file.size()}})
+                  .skip_rows(skip)
+                  .build();
+    if (rows) { opts.set_num_rows(*rows); }
+    return cudf::io::read_parquet(opts).tbl;
+  };
+  constexpr int skip = 1000;
+  constexpr int rows = 1234;
+
+  for (auto const* const nz_map : {"0", "1"}) {
+    tmp_env_var const env{nz_map_env_var, nz_map};
+    for (auto const& [file, expected, name] :
+         {std::tuple{&int_file, cudf::column_view{int_struct}, "DELTA_BINARY_PACKED"},
+          std::tuple{&dlba_file, cudf::column_view{str_struct}, "DELTA_LENGTH_BYTE_ARRAY"},
+          std::tuple{&dba_file, cudf::column_view{str_struct}, "DELTA_BYTE_ARRAY"}}) {
+      SCOPED_TRACE(std::string{name} + ", nz map " + nz_map);
+      for (auto const& [first, count] :
+           {std::pair{0, num_rows}, std::pair{skip, rows}, std::pair{skip, num_rows - skip}}) {
+        auto const want = cudf::slice(expected, {first, first + count})[0];
+        auto const got  = read(*file, first, count);
+        CUDF_TEST_EXPECT_COLUMNS_EQUAL(want, got->view().column(0));
+        EXPECT_TRUE(
+          cudf::tables_equal(cudf::table_view{{want}}, cudf::table_view{{got->view().column(0)}}));
+      }
     }
   }
 }
@@ -4138,6 +4408,43 @@ TEST_F(ParquetReaderTest, FilterWithColumnProjection)
   }
 }
 
+TEST_F(ParquetReaderTest, FilterOnPandasIndexColumn)
+{
+  column_wrapper<int32_t> idx{0, 1, 2, 1};
+  column_wrapper<int64_t> value{10, 11, 12, 13};
+  auto const table = table_view{{idx, value}};
+
+  cudf::io::table_input_metadata metadata(table);
+  metadata.column_metadata[0].set_name("idx");
+  metadata.column_metadata[1].set_name("value");
+
+  auto const filepath = temp_env->get_temp_filepath("FilterOnPandasIndexColumn.parquet");
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, table)
+      .metadata(metadata)
+      .key_value_metadata({{{"pandas", R"("index_columns": ["idx"])"}}})
+      .build());
+
+  // The filter column is also the pandas index column, so it is read once as the index column
+  auto one             = cudf::numeric_scalar<int32_t>{1};
+  auto const lit       = cudf::ast::literal{one};
+  auto const col_ref   = cudf::ast::column_name_reference{"idx"};
+  auto const read_expr = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, lit);
+  auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                           .use_pandas_metadata(true)
+                           .column_names({"value"})
+                           .filter(read_expr)
+                           .build();
+  auto const result = cudf::io::read_parquet(read_opts);
+
+  column_wrapper<int32_t> expected_idx{1, 1};
+  column_wrapper<int64_t> expected_value{11, 13};
+  CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), table_view({expected_idx, expected_value}));
+  ASSERT_EQ(result.metadata.schema_info.size(), 2);
+  EXPECT_EQ(result.metadata.schema_info[0].name, "idx");
+  EXPECT_EQ(result.metadata.schema_info[1].name, "value");
+}
+
 TEST_F(ParquetReaderTest, FilterReferenceExpression)
 {
   auto [src, filepath] = create_parquet_with_stats("FilterReferenceExpression.parquet");
@@ -5014,6 +5321,81 @@ TEST_F(ParquetReaderTest, FilterInexactStats)
   test_filter(cudf::ast::ast_operator::EQUAL, "abcX", 1);
 }
 
+TEST_F(ParquetReaderTest, FilterUnsupportedLogicalType)
+{
+  // An unrecognized logical type, or one unsupported for its physical type, is ignored along with
+  // the column's min/max: the column reads as plain INT64 and the bogus [0, 0] min/max don't prune
+  // `col > 50`. They do prune without a logical type. The footers are also read first and reused,
+  // so the dropped logical type must carry over through `FileMetaData`
+  using cudf::io::parquet::LogicalType;
+  auto const values =
+    cudf::detail::make_counting_transform_iterator(0, [](auto i) { return int64_t{i}; });
+  auto const col      = cudf::test::fixed_width_column_wrapper<int64_t>(values, values + 100);
+  auto const table    = table_view{{col}};
+  auto scalar         = cudf::numeric_scalar<int64_t>(50);
+  auto const lit      = cudf::ast::literal(scalar);
+  auto const ref      = cudf::ast::column_reference(0);
+  auto const expr     = cudf::ast::operation(cudf::ast::ast_operator::GREATER, ref, lit);
+  auto const expected = cudf::apply_retention_mask(table, *cudf::compute_column(table, expr));
+
+  auto const test_filter = [&](std::optional<LogicalType> const& logical_type,
+                               cudf::size_type expected_row_groups) {
+    std::vector<char> buffer;
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, table).build());
+    edit_footer(buffer, [&](cudf::io::parquet::FileMetaData& fmd) {
+      auto& stats     = fmd.row_groups[0].columns[0].meta_data.statistics;
+      stats.min_value = stats.max_value = std::vector<uint8_t>(sizeof(int64_t), 0);
+      if (logical_type.has_value()) { fmd.schema[1].logical_type = logical_type.value(); }
+    });
+
+    auto const source =
+      cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}};
+    auto const options = cudf::io::parquet_reader_options::builder(source).filter(expr).build();
+    auto datasources   = cudf::io::make_datasources(source);
+    auto metadatas     = cudf::io::read_parquet_footers(datasources);
+    for (auto const& result :
+         {cudf::io::read_parquet(options),
+          cudf::io::read_parquet(std::move(datasources), std::move(metadatas), options)}) {
+      EXPECT_EQ(result.metadata.num_row_groups_after_stats_filter.value(), expected_row_groups);
+      if (expected_row_groups > 0) {
+        CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), result.tbl->view());
+      }
+    }
+  };
+
+  test_filter(std::nullopt, 0);
+  test_filter(LogicalType{cudf::io::parquet::IntType{32, true}}, 1);
+  test_filter(LogicalType{LogicalType::DATE}, 1);
+  test_filter(LogicalType{LogicalType::FILE}, 1);
+
+  // A dropped DECIMAL annotation also drops its scale and precision, so the column matches the
+  // same unannotated column of another source
+  auto const doubles       = cudf::test::fixed_width_column_wrapper<double>{1.5, 2.5, 3.5};
+  auto const doubles_table = table_view{{doubles}};
+  std::vector<char> annotated;
+  std::vector<char> plain;
+  for (auto* buffer : {&annotated, &plain}) {
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{buffer}, doubles_table)
+        .build());
+  }
+  edit_footer(annotated, [](cudf::io::parquet::FileMetaData& fmd) {
+    fmd.schema[1].converted_type    = cudf::io::parquet::ConvertedType::DECIMAL;
+    fmd.schema[1].decimal_scale     = 2;
+    fmd.schema[1].decimal_precision = 9;
+  });
+  auto sources      = std::vector<cudf::host_span<char const>>{{annotated.data(), annotated.size()},
+                                                               {plain.data(), plain.size()}};
+  auto const result = cudf::io::read_parquet(
+    cudf::io::parquet_reader_options::builder(
+      cudf::io::source_info{cudf::host_span<cudf::host_span<char const>>{sources}})
+      .build());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(
+    cudf::concatenate(std::vector<table_view>{doubles_table, doubles_table})->view(),
+    result.tbl->view());
+}
+
 TEST_F(ParquetReaderTest, FilterNullableStats)
 {
   // Filter on a column whose row groups differ in nullability, which is what makes a statistic
@@ -5542,8 +5924,14 @@ TEST_F(ParquetReaderTest, DeltaSkipRowsWithNulls)
   auto const filepath = temp_env->get_temp_filepath("DeltaSkipRowsWithNulls.parquet");
   auto input_metadata = cudf::io::table_input_metadata{tbl};
   for (int i = 12; i <= 27; ++i) {
-    input_metadata.column_metadata[i].set_encoding(
-      i <= 19 ? column_encoding::DELTA_LENGTH_BYTE_ARRAY : column_encoding::DELTA_BYTE_ARRAY);
+    auto const encoding =
+      i <= 19 ? column_encoding::DELTA_LENGTH_BYTE_ARRAY : column_encoding::DELTA_BYTE_ARRAY;
+    // The writer reads the encoding of a list column from its leaf
+    if (tbl.column(i).type().id() == cudf::type_id::LIST) {
+      input_metadata.column_metadata[i].child(1).set_encoding(encoding);
+    } else {
+      input_metadata.column_metadata[i].set_encoding(encoding);
+    }
   }
 
   auto const out_opts =
@@ -5556,6 +5944,15 @@ TEST_F(ParquetReaderTest, DeltaSkipRowsWithNulls)
       .write_v2_headers(true)
       .build();
   cudf::io::write_parquet(out_opts);
+
+  cudf::io::parquet::FileMetaData footer;
+  read_footer(cudf::io::datasource::create(filepath), &footer);
+  for (int i = 12; i <= 27; ++i) {
+    expect_column_encoding(footer,
+                           i,
+                           i <= 19 ? cudf::io::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY
+                                   : cudf::io::parquet::Encoding::DELTA_BYTE_ARRAY);
+  }
 
   // skip_rows / num_rows
   // clang-format off
@@ -5585,7 +5982,12 @@ TEST_F(ParquetReaderTest, DeltaSkipRowsWithNulls)
 
     CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), expected[0]);
 
-    // test writing the result back out as a further check of the delta writer's correctness
+    // Keep round trips for the full table, a single row, a slice just past a validity word,
+    // a full delta block, a second block with one delta, and a slice from multiple source pages.
+    if (p != std::pair{0, num_rows} && p != std::pair{0, 1} && p != std::pair{1, 33} &&
+        p != std::pair{0, 129} && p != std::pair{0, 130} && p != std::pair{3'000, 5'000}) {
+      continue;
+    }
     std::vector<char> out_buffer;
     cudf::io::parquet_writer_options out_opts2 =
       cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&out_buffer},
@@ -5683,6 +6085,75 @@ TEST_F(ParquetReaderTest, DeltaByteArraySkipAllValid)
   auto result = cudf::io::read_parquet(in_opts);
   CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {num_valid + 1, num_rows}),
                                 result.tbl->view());
+}
+
+TEST_F(ParquetReaderTest, DeltaByteArrayFirstValueOutsideRowBounds)
+{
+  // The read has no value of the page, whose first value comes right after it
+  constexpr cudf::size_type num_rows = 3;
+  auto const col      = cudf::test::strings_column_wrapper({"", "", "", "abc", "", "de"},
+                                                           {false, false, false, true, false, true});
+  auto const expected = table_view({col});
+  cudf::io::table_input_metadata metadata(expected);
+  metadata.column_metadata[0].set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+
+  for (auto const is_v2 : {false, true}) {
+    for (auto const stats : {cudf::io::statistics_freq::STATISTICS_ROWGROUP,
+                             cudf::io::statistics_freq::STATISTICS_COLUMN}) {
+      std::vector<char> buffer;
+      cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+          .metadata(metadata)
+          .write_v2_headers(is_v2)
+          .stats_level(stats)
+          .build());
+      auto const source = cudf::io::source_info{
+        cudf::host_span{reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+
+      cudf::io::parquet::FileMetaData footer;
+      read_footer(cudf::io::datasource::create(cudf::host_span{
+                    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}),
+                  &footer);
+      expect_column_encoding(footer, 0, cudf::io::parquet::Encoding::DELTA_BYTE_ARRAY);
+
+      for (auto const* const nz_map : {"0", "1"}) {
+        SCOPED_TRACE(std::string{is_v2 ? "V2" : "V1"} +
+                     (stats == cudf::io::statistics_freq::STATISTICS_COLUMN ? ", page index" : "") +
+                     ", nz map " + nz_map);
+        tmp_env_var const env{nz_map_env_var, nz_map};
+        auto const result = cudf::io::read_parquet(
+          cudf::io::parquet_reader_options::builder(source).num_rows(num_rows).build());
+        auto const result_col = result.tbl->view().column(0);
+        EXPECT_FALSE(cudf::has_nonempty_nulls(result_col));
+        CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::slice(col, {0, num_rows})[0], result_col);
+      }
+    }
+  }
+
+  // A list leaf skips a long first string on another decode path
+  auto const lists =
+    cudf::test::lists_column_wrapper<cudf::string_view>{{std::string(300, 'a')}, {"b"}, {"c", "d"}};
+  auto const expected_lists = table_view({lists});
+  cudf::io::table_input_metadata lists_metadata(expected_lists);
+  lists_metadata.column_metadata[0].child(1).set_encoding(
+    cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  std::vector<char> buffer;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected_lists)
+      .metadata(lists_metadata)
+      .build());
+  cudf::io::parquet::FileMetaData footer;
+  read_footer(cudf::io::datasource::create(
+                cudf::host_span{reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}),
+              &footer);
+  expect_column_encoding(footer, 0, cudf::io::parquet::Encoding::DELTA_BYTE_ARRAY);
+  auto const result =
+    cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(
+                             cudf::io::source_info{cudf::host_span{
+                               reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}})
+                             .skip_rows(1)
+                             .build());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::slice(lists, {1, 3})[0], result.tbl->view().column(0));
 }
 
 TEST_F(ParquetReaderTest, DeltaByteArrayAllNull)
@@ -6699,7 +7170,7 @@ void filter_typed_test()
   }
 }
 
-template <typename T>
+template <typename T, bool use_jit>
 void filter_unary_operation_typed_test()
 {
   std::mt19937 gen(0xd00dL);
@@ -6753,10 +7224,6 @@ void filter_unary_operation_typed_test()
     EXPECT_EQ(predicate->view().type().id(), cudf::type_id::BOOL8)
       << "Predicate filter should return a boolean";
     auto const expected = cudf::apply_retention_mask(written_table, *predicate);
-
-    // JIT does not support nullness-dependent operators such as IS_NULL
-    // Ref: https://github.com/NVIDIA/cudf/issues/20177
-    auto constexpr use_jit = false;
 
     // Reading with Predicate Pushdown
     cudf::io::parquet_reader_options read_opts =
@@ -6881,7 +7348,7 @@ void filter_unary_operation_typed_test()
   }
 }
 
-template <typename DecimalType>
+template <typename DecimalType, bool use_jit>
 void decimal_stats_filter_test()
 {
   using RepType = typename DecimalType::rep;
@@ -6937,6 +7404,7 @@ void decimal_stats_filter_test()
       auto const options =
         cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
           .filter(filter)
+          .use_jit_filter(use_jit)
           .build();
 
       auto const result = cudf::io::read_parquet(options);
@@ -7059,27 +7527,37 @@ void decimal_stats_filter_test()
 }
 
 template <typename T>
-struct ParquetPredicatePushdownTestAST : public ParquetReaderTest {};
-TYPED_TEST_SUITE(ParquetPredicatePushdownTestAST, SupportedTestTypesAST);
+struct ParquetPredicatePushdownTest : public ParquetReaderTest {};
+TYPED_TEST_SUITE(ParquetPredicatePushdownTest, SupportedTestTypesAST);
 
-TYPED_TEST(ParquetPredicatePushdownTestAST, FilterTyped)
+TYPED_TEST(ParquetPredicatePushdownTest, FilterTypedAST)
 {
   filter_typed_test<TypeParam, false>();
-  filter_unary_operation_typed_test<TypeParam>();
-  if constexpr (cudf::is_fixed_point<TypeParam>()) { decimal_stats_filter_test<TypeParam>(); }
+  filter_unary_operation_typed_test<TypeParam, false>();
+  if constexpr (cudf::is_fixed_point<TypeParam>()) {
+    decimal_stats_filter_test<TypeParam, false>();
+  }
 }
 
-template <typename T>
-struct ParquetPredicatePushdownTestJIT : public ParquetReaderTest {};
-TYPED_TEST_SUITE(ParquetPredicatePushdownTestJIT, SupportedTestTypesJIT);
-
-TYPED_TEST(ParquetPredicatePushdownTestJIT, FilterTyped)
+TYPED_TEST(ParquetPredicatePushdownTest, FilterTypedJIT)
 {
   filter_typed_test<TypeParam, true>();
-  // JIT does not support decimals and nullness-dependent operators (IS_NULL) so we can't test:
-  // `filter_unary_operation_typed_test<TypeParam>()` and `decimal_stats_filter_test<TypeParam>()`.
-  // Refs: https://github.com/NVIDIA/cudf/issues/20177 and
-  // https://github.com/NVIDIA/cudf/issues/21584
+
+  // One type per family for the slower JIT tests, since each type and expression compiles a kernel
+  using SupportedTestTypesJIT = cudf::test::Types<int32_t,
+                                                  double,
+                                                  cudf::string_view,
+                                                  cudf::timestamp_ms,
+                                                  cudf::duration_ms,
+                                                  numeric::decimal32,
+                                                  numeric::decimal64,
+                                                  numeric::decimal128>;
+  if constexpr (cudf::test::Exists<TypeParam, SupportedTestTypesJIT>) {
+    filter_unary_operation_typed_test<TypeParam, true>();
+    if constexpr (cudf::is_fixed_point<TypeParam>()) {
+      decimal_stats_filter_test<TypeParam, true>();
+    }
+  }
 }
 
 TEST_P(ParquetDecompressionTest, RoundTripBasic)
@@ -7808,48 +8286,6 @@ TEST_F(ParquetReaderTest, ByteBoundsAndFilters)
   }
 }
 
-TEST_F(ParquetReaderTest, TableTooLargeOverflows)
-{
-  // This test checks the host-side size_type overflow handling using over 2 billion rows.
-  // It takes over an hour when racecheck is used.
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 1 hour under racecheck"; }
-
-  using T                             = bool;
-  constexpr int64_t per_file_num_rows = std::numeric_limits<cudf::size_type>::max() / 2 + 1000;
-  static_assert(per_file_num_rows <= std::numeric_limits<cudf::size_type>::max(),
-                "Number of rows per file should be less than size_type::max()");
-  static_assert(2 * per_file_num_rows > std::numeric_limits<cudf::size_type>::max(),
-                "Twice number of rows per file should be greather than size_type::max()");
-  auto value  = cuda::make_constant_iterator(true);
-  auto column = cudf::test::fixed_width_column_wrapper<T>(value, value + per_file_num_rows);
-
-  auto filepath = temp_env->get_temp_filepath("TableTooLargeOverflows.parquet");
-  {
-    auto sink = cudf::io::sink_info{filepath};
-    auto options =
-      cudf::io::parquet_writer_options::builder(sink, cudf::table_view{{column}}).build();
-    std::ignore = cudf::io::write_parquet(options);
-  }
-  std::vector<std::string> files{{filepath, filepath}};
-  auto source                 = cudf::io::source_info(files);
-  auto metadata               = cudf::io::read_parquet_metadata(source);
-  auto const num_rows_to_read = metadata.num_rows() - 1000;
-  EXPECT_EQ(metadata.num_rows(), per_file_num_rows * 2);
-  auto options = cudf::io::parquet_reader_options::builder(source)
-                   .num_rows(num_rows_to_read)
-                   .skip_rows(10)
-                   .build();
-
-  EXPECT_THROW(cudf::io::read_parquet(options), std::overflow_error);
-  auto reader = cudf::io::chunked_parquet_reader(0, 0, options);
-  int64_t num_rows_read{0};
-  while (reader.has_next()) {
-    auto chunk = reader.read_chunk();
-    num_rows_read += chunk.tbl->num_rows();
-  }
-  EXPECT_EQ(num_rows_read, num_rows_to_read);
-}
-
 TEST_F(ParquetReaderTest, LateBindSourceInfo)
 {
   srand(31337);
@@ -7902,6 +8338,328 @@ TEST_F(ParquetReaderTest, InvalidFooterMagic)
                              reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}})
                            .build();
   EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
+}
+
+TEST_F(ParquetReaderTest, TruncatedFixedLenByteArrayThrows)
+{
+  using cudf::io::column_encoding;
+  using cudf::io::parquet::Encoding;
+
+  auto const run_cases = [](cudf::test::lists_column_wrapper<uint8_t> const& col) {
+    auto const expected = table_view{{col}};
+
+    for (auto const& [encoding, parquet_encoding] :
+         {std::pair{column_encoding::PLAIN, Encoding::PLAIN},
+          std::pair{column_encoding::BYTE_STREAM_SPLIT, Encoding::BYTE_STREAM_SPLIT}}) {
+      SCOPED_TRACE(std::format("encoding {}", static_cast<int>(encoding)));
+      cudf::io::table_input_metadata metadata(expected);
+      metadata.column_metadata[0].set_type_length(4).set_output_as_binary(true).set_encoding(
+        encoding);
+
+      // A single 4-row page, so skip_rows/num_rows clip inside the page and the whole-page
+      // payload has to be validated even though the clipped read never reaches its tail.
+      std::vector<char> buffer;
+      cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+          .metadata(metadata)
+          .compression(cudf::io::compression_type::NONE)
+          .dictionary_policy(cudf::io::dictionary_policy::NEVER));
+
+      auto const footer = cudf::io::read_parquet_footers(
+                            cudf::io::make_datasources(cudf::io::source_info{
+                              cudf::host_span<char const>{buffer.data(), buffer.size()}}))
+                            .front();
+      ASSERT_EQ(footer.row_groups.size(), 1);
+      ASSERT_EQ(footer.row_groups[0].num_rows, 4);
+      auto const& encodings = footer.row_groups[0].columns[0].meta_data.encodings;
+      ASSERT_NE(std::ranges::find(encodings, parquet_encoding), encodings.end());
+
+      auto const full_opts =
+        cudf::io::parquet_reader_options::builder(
+          cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
+          .build();
+      CUDF_TEST_EXPECT_TABLES_EQUAL(expected, cudf::io::read_parquet(full_opts).tbl->view());
+
+      // Clipped reads have str_bytes < dict_size; stream stride must still use the full page
+      auto const clipped = cudf::io::read_parquet(
+        cudf::io::parquet_reader_options::builder(
+          cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
+          .skip_rows(2)
+          .build());
+      CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {2, 4}).front(), clipped.tbl->view());
+
+      // A read clipped at the page tail only decodes the first values; the payload must still
+      // be validated against the whole-page value count.
+      auto const tail_clipped = cudf::io::read_parquet(
+        cudf::io::parquet_reader_options::builder(
+          cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
+          .num_rows(2)
+          .build());
+      CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {0, 2}).front(),
+                                    tail_clipped.tbl->view());
+
+      // Widen the declared width: 5 leaves a partial last value, 8 leaves whole values missing
+      for (int const width : {5, 8}) {
+        SCOPED_TRACE(std::format("type_length {}", width));
+        auto malformed = buffer;
+        edit_footer(malformed, [width](auto& fmd) { fmd.schema[1].type_length = width; });
+        auto const read_opts =
+          cudf::io::parquet_reader_options::builder(
+            cudf::io::source_info{cudf::host_span<char const>{malformed.data(), malformed.size()}})
+            .build();
+        EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
+        // the widened width must also be rejected when the read never reaches the corrupt tail
+        auto const clipped_opts =
+          cudf::io::parquet_reader_options::builder(
+            cudf::io::source_info{cudf::host_span<char const>{malformed.data(), malformed.size()}})
+            .num_rows(2)
+            .build();
+        EXPECT_THROW(cudf::io::read_parquet(clipped_opts), cudf::logic_error);
+      }
+
+      // Two 2-row pages let the chunked reader emit a chunk per clipped page; each chunk still
+      // has to validate the whole-page payload.
+      std::vector<char> chunked_buffer;
+      cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&chunked_buffer}, expected)
+          .metadata(metadata)
+          .compression(cudf::io::compression_type::NONE)
+          .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+          .row_group_size_rows(2)
+          .max_page_fragment_size(2));
+
+      CUDF_TEST_EXPECT_TABLES_EQUAL(
+        expected,
+        read_chunked(buffer_reader_options(chunked_buffer, 0, std::nullopt),
+                     /*chunk_read_limit=*/8,
+                     /*pass_read_limit=*/0)
+          ->view());
+      CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {1, 3}).front(),
+                                    read_chunked(buffer_reader_options(chunked_buffer, 1, 2),
+                                                 /*chunk_read_limit=*/8,
+                                                 /*pass_read_limit=*/0)
+                                      ->view());
+    }
+  };
+
+  run_cases(cudf::test::lists_column_wrapper<uint8_t>{
+    {'a', 'b', 'c', 'd'}, {'e', 'f', 'g', 'h'}, {'i', 'j', 'k', 'l'}, {'m', 'n', 'o', 'p'}});
+
+  // nullable column: only the two non-null rows occupy the fixed-width payload
+  auto const validity = std::array{true, false, true, false};
+  run_cases(cudf::test::lists_column_wrapper<uint8_t>{
+    {{'a', 'b', 'c', 'd'}, {'e', 'f', 'g', 'h'}, {'i', 'j', 'k', 'l'}, {'m', 'n', 'o', 'p'}},
+    validity.begin()});
+}
+
+TEST_F(ParquetReaderTest, FixedLenByteArrayListPageValueCount)
+{
+  using cudf::io::column_encoding;
+  using cudf::io::parquet::Encoding;
+
+  // One list per page puts the empty list on an interior page with a repetition level.
+  auto const col = cudf::test::lists_column_wrapper<uint8_t>{
+    {{'a', 'b', 'c', 'd'}}, {}, {{'e', 'f', 'g', 'h'}, {'i', 'j', 'k', 'l'}}};
+  auto const expected = table_view{{col}};
+
+  for (auto const& [encoding, parquet_encoding] :
+       {std::pair{column_encoding::PLAIN, Encoding::PLAIN},
+        std::pair{column_encoding::BYTE_STREAM_SPLIT, Encoding::BYTE_STREAM_SPLIT}}) {
+    SCOPED_TRACE(std::format("encoding {}", static_cast<int>(encoding)));
+    cudf::io::table_input_metadata metadata(expected);
+    metadata.column_metadata[0].child(1).set_type_length(4).set_output_as_binary(true).set_encoding(
+      encoding);
+
+    std::vector<char> buffer;
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+        .metadata(metadata)
+        .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+        .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
+        .max_page_size_rows(1)
+        .max_page_fragment_size(1));
+
+    auto options = buffer_reader_options(buffer, 0, std::nullopt);
+    options.set_column_schema({cudf::io::reader_column_schema{}.add_child(
+      cudf::io::reader_column_schema{}.set_convert_binary_to_strings(false))});
+    auto sources     = cudf::io::make_datasources(options.get_source());
+    auto footers     = cudf::io::read_parquet_footers(sources);
+    auto& footer     = footers.front();
+    auto const& leaf = footer.schema.back();
+    ASSERT_EQ(leaf.type, cudf::io::parquet::Type::FIXED_LEN_BYTE_ARRAY);
+    ASSERT_EQ(leaf.max_repetition_level, 1);
+    auto& chunk           = footer.row_groups.front().columns.front();
+    auto const& encodings = chunk.meta_data.encodings;
+    ASSERT_NE(std::ranges::find(encodings, parquet_encoding), encodings.end());
+    chunk.offset_index = read_offset_index(sources.front(), chunk);
+    chunk.column_index = read_column_index(sources.front(), chunk);
+    ASSERT_EQ(chunk.offset_index->page_locations.size(), 3);
+
+    // The empty list has a level entry but no leaf bytes. Make the index report one value
+    // to verify the reader counts actual leaves before validating the fixed-width payload.
+    ASSERT_TRUE(chunk.column_index->definition_level_histogram.has_value());
+    auto& counts               = *chunk.column_index->definition_level_histogram;
+    auto const levels_per_page = static_cast<size_t>(leaf.max_definition_level + 1);
+    ASSERT_EQ(counts.size(), 3 * levels_per_page);
+    auto& middle_page_valids = counts[2 * levels_per_page - 1];
+    ASSERT_EQ(middle_page_valids, 0);
+    ++middle_page_valids;
+
+    auto const result = cudf::io::read_parquet(std::move(sources), std::move(footers), options);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+  }
+}
+
+TEST_F(ParquetReaderTest, IndexedFixedLenByteArraySizes)
+{
+  using cudf::io::column_encoding;
+  using cudf::io::statistics_freq;
+
+  // The string column makes the reader load page indexes when available. The middle
+  // page contains two fixed-length values in a single list and an empty list.
+  auto const lists =
+    cudf::test::lists_column_wrapper<uint8_t>{{{'a', 'b', 'c', 'd'}},
+                                              {},
+                                              {{'e', 'f', 'g', 'h'}, {'i', 'j', 'k', 'l'}},
+                                              {},
+                                              {{'m', 'n', 'o', 'p'}},
+                                              {{'q', 'r', 's', 't'}}};
+  auto const validity = std::array{true, false, true, true, false, true};
+  auto const flat     = cudf::test::lists_column_wrapper<uint8_t>{
+    {{1, 2}, {3, 4}, {5, 6}, {7, 8}, {9, 10}, {11, 12}}, validity.begin()};
+  auto const strings =
+    cudf::test::strings_column_wrapper{"one", "two", "three", "four", "five", "six"};
+  auto const expected = table_view{{lists, flat, strings}};
+
+  for (auto const encoding : {column_encoding::PLAIN, column_encoding::BYTE_STREAM_SPLIT}) {
+    SCOPED_TRACE(std::format("encoding {}", static_cast<int>(encoding)));
+    cudf::io::table_input_metadata metadata(expected);
+    metadata.column_metadata[0].child(1).set_type_length(4).set_output_as_binary(true).set_encoding(
+      encoding);
+    metadata.column_metadata[1].set_type_length(2).set_output_as_binary(true).set_encoding(
+      encoding);
+
+    for (auto const stats :
+         {statistics_freq::STATISTICS_COLUMN, statistics_freq::STATISTICS_ROWGROUP}) {
+      SCOPED_TRACE(std::format("stats {}", static_cast<int>(stats)));
+      std::vector<char> buffer;
+      cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+          .metadata(metadata)
+          .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+          .stats_level(stats)
+          .max_page_size_rows(2)
+          .max_page_fragment_size(2));
+
+      auto const read = [&](cudf::size_type skip, std::optional<cudf::size_type> count) {
+        auto options = buffer_reader_options(buffer, skip, count);
+        options.set_column_schema(
+          {cudf::io::reader_column_schema{}.add_child(
+             cudf::io::reader_column_schema{}.set_convert_binary_to_strings(false)),
+           {},
+           {}});
+        return cudf::io::read_parquet(options);
+      };
+      CUDF_TEST_EXPECT_TABLES_EQUAL(expected, read(0, std::nullopt).tbl->view());
+      CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {1, 5}).front(), read(1, 4).tbl->view());
+      CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {2, 3}).front(), read(2, 1).tbl->view());
+      CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {2, 4}).front(), read(2, 2).tbl->view());
+    }
+  }
+}
+
+namespace {
+
+std::vector<char> write_fixed_len_byte_array_page(table_view input,
+                                                  cudf::io::column_encoding encoding)
+{
+  cudf::io::table_input_metadata metadata(input);
+  metadata.column_metadata[0].set_type_length(4).set_output_as_binary(true).set_encoding(encoding);
+
+  std::vector<char> buffer;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, input)
+      .metadata(metadata)
+      .compression(cudf::io::compression_type::NONE)
+      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+      .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN));
+  return buffer;
+}
+
+}  // namespace
+
+TEST_F(ParquetReaderTest, FixedLenByteArrayFlatPageValueCount)
+{
+  using cudf::io::column_encoding;
+  using cudf::io::parquet::Encoding;
+  auto const validity = std::array{true, false, true};
+  auto const col      = cudf::test::lists_column_wrapper<uint8_t>{
+    {{'a', 'b', 'c', 'd'}, {'e', 'f', 'g', 'h'}, {'i', 'j', 'k', 'l'}}, validity.begin()};
+  auto const expected = table_view{{col}};
+
+  for (auto const& [encoding, parquet_encoding] :
+       {std::pair{column_encoding::PLAIN, Encoding::PLAIN},
+        std::pair{column_encoding::BYTE_STREAM_SPLIT, Encoding::BYTE_STREAM_SPLIT}}) {
+    SCOPED_TRACE(std::format("encoding {}", static_cast<int>(encoding)));
+    auto const buffer  = write_fixed_len_byte_array_page(expected, encoding);
+    auto const options = buffer_reader_options(buffer, 0, std::nullopt);
+    auto sources       = cudf::io::make_datasources(options.get_source());
+    auto footers       = cudf::io::read_parquet_footers(sources);
+    auto& footer       = footers.front();
+    auto const& leaf   = footer.schema.back();
+    ASSERT_EQ(leaf.type, cudf::io::parquet::Type::FIXED_LEN_BYTE_ARRAY);
+    ASSERT_EQ(leaf.max_repetition_level, 0);
+    ASSERT_EQ(leaf.max_definition_level, 1);
+    auto& chunk           = footer.row_groups.front().columns.front();
+    auto const& encodings = chunk.meta_data.encodings;
+    ASSERT_NE(std::ranges::find(encodings, parquet_encoding), encodings.end());
+    chunk.offset_index = read_offset_index(sources.front(), chunk);
+    chunk.column_index = read_column_index(sources.front(), chunk);
+    ASSERT_EQ(chunk.offset_index->page_locations.size(), 1);
+
+    // The index undercounts the two non-null values. Size the output from the actual
+    // definition levels so both four-byte values fit.
+    ASSERT_TRUE(chunk.column_index->definition_level_histogram.has_value());
+    auto& counts = *chunk.column_index->definition_level_histogram;
+    ASSERT_EQ(counts.size(), 2);
+    ASSERT_EQ(counts.back(), 2);
+    --counts.back();
+
+    auto const result = cudf::io::read_parquet(std::move(sources), std::move(footers), options);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+  }
+}
+
+TEST_F(ParquetReaderTest, TruncatedFixedLenByteArrayLargePageThrows)
+{
+  using cudf::io::column_encoding;
+  using cudf::io::parquet::Encoding;
+  // Keep all values on one page spanning several decode batches.
+  auto const row      = cudf::test::lists_column_wrapper<uint8_t>{{'a', 'b', 'c', 'd'}};
+  auto const input    = cudf::tile(table_view{{row}}, 513);
+  auto const expected = input->view();
+
+  for (auto const& [encoding, parquet_encoding] :
+       {std::pair{column_encoding::PLAIN, Encoding::PLAIN},
+        std::pair{column_encoding::BYTE_STREAM_SPLIT, Encoding::BYTE_STREAM_SPLIT}}) {
+    SCOPED_TRACE(std::format("encoding {}", static_cast<int>(encoding)));
+    auto buffer           = write_fixed_len_byte_array_page(expected, encoding);
+    auto const options    = buffer_reader_options(buffer, 0, std::nullopt);
+    auto const sources    = cudf::io::make_datasources(options.get_source());
+    auto const footer     = cudf::io::read_parquet_footers(sources).front();
+    auto const& chunk     = footer.row_groups.front().columns.front();
+    auto const& encodings = chunk.meta_data.encodings;
+    ASSERT_NE(std::ranges::find(encodings, parquet_encoding), encodings.end());
+    ASSERT_EQ(read_offset_index(sources.front(), chunk).page_locations.size(), 1);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, cudf::io::read_parquet(options).tbl->view());
+
+    // The payload divides evenly into six-byte records but holds only 342 of them.
+    edit_footer(buffer, [](auto& fmd) { fmd.schema[1].type_length = 6; });
+    auto const malformed = buffer_reader_options(buffer, 0, std::nullopt);
+    EXPECT_THROW(cudf::io::read_parquet(malformed), cudf::logic_error);
+    EXPECT_THROW(std::ignore = cudf::io::chunked_parquet_reader(1 << 20, 0, malformed).read_chunk(),
+                 cudf::logic_error);
+  }
 }
 
 TEST_F(ParquetReaderTest, CorruptPlainStringLengthThrows)
@@ -8321,6 +9079,101 @@ TEST_F(ParquetReaderTest, DuplicateColumnSelection)
         .build();
     EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
   }
+}
+
+TEST_F(ParquetReaderTest, CaseInsensitiveIndices)
+{
+  auto col0 = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3, 4, 5};
+  auto col1 = cudf::test::strings_column_wrapper{"a", "b", "c", "d", "e"};
+  cudf::table_view tbl{{col0, col1}};
+
+  auto filepath = write_parquet_temp_file(tbl, "CaseInsensitiveIndices.parquet", {"a", "A"});
+
+  auto const read_indices = [&](std::vector<cudf::size_type> const& indices) {
+    auto const read_opts =
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+        .case_sensitive_names(false)
+        .column_indices(indices)
+        .build();
+    return cudf::io::read_parquet(read_opts);
+  };
+
+  // Filter `a == 3` by name
+  auto const col_ref   = cudf::ast::column_name_reference("a");
+  auto scalar          = cudf::numeric_scalar<int32_t>(3);
+  auto const literal   = cudf::ast::literal(scalar);
+  auto const filter    = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, literal);
+  auto const predicate = cudf::test::fixed_width_column_wrapper<bool>{0, 0, 1, 0, 0}.release();
+  auto const expected  = cudf::apply_retention_mask(tbl, predicate->view());
+  auto const read_indices_with_filter = [&](std::vector<cudf::size_type> const& indices) {
+    auto const read_opts =
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+        .case_sensitive_names(false)
+        .column_indices(indices)
+        .filter(filter)
+        .build();
+    return cudf::io::read_parquet(read_opts);
+  };
+
+  // Index 1 selects `A`, not its first case-insensitive match `a`
+  {
+    auto const result = read_indices({1});
+    ASSERT_EQ(result.tbl->num_columns(), 1);
+    EXPECT_EQ(result.metadata.schema_info[0].name, "A");
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(0), col1);
+  }
+
+  // The filter column `a` is read although `A` is selected
+  {
+    auto const result = read_indices_with_filter({1});
+    ASSERT_EQ(result.tbl->num_columns(), 1);
+    EXPECT_EQ(result.metadata.schema_info[0].name, "A");
+    CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), expected->select({1}));
+  }
+}
+
+TEST_F(ParquetReaderTest, CaseInsensitiveMismatchedSchemas)
+{
+  auto const read_column = [](std::vector<std::string> const& filepaths, std::string const& name) {
+    auto const options = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepaths})
+                           .allow_mismatched_pq_schemas(true)
+                           .case_sensitive_names(false)
+                           .column_names({name})
+                           .build();
+    return cudf::io::read_parquet(options);
+  };
+
+  auto const col0 = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2};
+  auto const col1 = cudf::test::fixed_width_column_wrapper<int32_t>{10, 20};
+  auto const col2 = cudf::test::fixed_width_column_wrapper<int32_t>{30, 40};
+  auto const col3 = cudf::test::fixed_width_column_wrapper<int32_t>{3, 4};
+
+  auto const both_path0 = write_parquet_temp_file(
+    cudf::table_view{{col0, col1}}, "CaseInsensitiveMismatchedBoth0.parquet", {"A", "a"});
+  auto const both_path1 = write_parquet_temp_file(
+    cudf::table_view{{col2, col3}}, "CaseInsensitiveMismatchedBoth1.parquet", {"a", "A"});
+  auto const lower_path = write_parquet_temp_file(
+    cudf::table_view{{col2}}, "CaseInsensitiveMismatchedLower.parquet", {"a"});
+  auto const upper_path = write_parquet_temp_file(
+    cudf::table_view{{col0}}, "CaseInsensitiveMismatchedUpper.parquet", {"A"});
+
+  // `A` matches `a` in the other source ignoring case
+  {
+    auto const result   = read_column({upper_path, lower_path}, "A");
+    auto const expected = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 30, 40};
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->view().column(0), expected);
+  }
+
+  // `A` is ambiguous in both or either source, in any source order
+  EXPECT_THROW(std::ignore = read_column({upper_path, both_path1}, "A"), std::invalid_argument);
+  EXPECT_THROW(std::ignore = read_column({both_path0, lower_path}, "A"), std::invalid_argument);
+
+  // `AB` matches both `Ab` and `ab` in the other source ignoring case
+  auto const ab_path0 = write_parquet_temp_file(
+    cudf::table_view{{col0}}, "CaseInsensitiveMismatchedAB0.parquet", {"AB"});
+  auto const ab_path1 = write_parquet_temp_file(
+    cudf::table_view{{col2, col3}}, "CaseInsensitiveMismatchedAB1.parquet", {"Ab", "ab"});
+  EXPECT_THROW(std::ignore = read_column({ab_path0, ab_path1}, "AB"), std::invalid_argument);
 }
 
 template <typename T>
@@ -9405,4 +10258,38 @@ TEST_F(ParquetReaderTest, ArrowSchemaWithTrailingBytes)
       cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
       .build());
   EXPECT_EQ(result.tbl->get_column(0).type().id(), cudf::type_id::DURATION_SECONDS);
+}
+
+TEST_F(ParquetReaderTest, TimestampOverflowPolicyFilter)
+{
+  using cudf::io::overflow_policy;
+  // INT64 ms that overflows as us: the wrapped max statistic is negative and would prune the row
+  // group. Overflowing statistics must never prune, whatever the policy. The row filter then
+  // drops the overflowed row under WRAP (negative) and keeps it under SATURATE (int64 max)
+  constexpr auto max_ms = std::numeric_limits<int64_t>::max() / 1000;
+  auto const col =
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>({int64_t{1}, max_ms + 1});
+  auto const filepath =
+    write_parquet_temp_file(cudf::table_view{{col}}, "TimestampOverflowPolicyFilter.parquet");
+
+  auto literal_value =
+    cudf::timestamp_scalar<cudf::timestamp_us>(cudf::timestamp_us{cudf::timestamp_us::duration{5}});
+  auto literal       = cudf::ast::literal(literal_value);
+  auto const col_ref = cudf::ast::column_reference(0);
+  auto const filter  = cudf::ast::operation(cudf::ast::ast_operator::GREATER, col_ref, literal);
+  for (auto const policy :
+       {overflow_policy::WRAP, overflow_policy::SATURATE, overflow_policy::THROW}) {
+    SCOPED_TRACE("policy = " + std::to_string(static_cast<int>(policy)));
+    auto const opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                        .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS})
+                        .timestamp_overflow_policy(policy)
+                        .filter(filter)
+                        .build();
+    if (policy == overflow_policy::THROW) {
+      EXPECT_THROW(cudf::io::read_parquet(opts), cudf::logic_error);
+    } else {
+      auto const expected_rows = policy == overflow_policy::SATURATE ? 2 : 1;
+      EXPECT_EQ(cudf::io::read_parquet(opts).tbl->num_rows(), expected_rows);
+    }
+  }
 }

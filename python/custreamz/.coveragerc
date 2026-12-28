@@ -1,5 +1,0 @@
-# Configuration file for Python coverage tests
-[run]
-source = custreamz
-disable_warnings = module-not-measured
-                   no-data-collected

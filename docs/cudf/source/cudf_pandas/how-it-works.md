@@ -56,7 +56,7 @@ allocator on WSL2, so `cudf.pandas` is limited to the physical size of GPU memor
 Other memory allocators can be used by changing the environment
 variable `CUDF_PANDAS_RMM_MODE` to one of the following:
 
-1. `"managed_pool"` (default, if supported): CUDA Unified Memory (managed memory) with RMM's asynchronous pool allocator.
+1. `"managed_pool"` (default, if supported): CUDA Unified Memory (managed memory) with CUDA's native asynchronous pool on CUDA 13 or newer, or RMM's pool on CUDA 12.
 2. `"managed"`: CUDA Unified Memory, (managed memory) with no pool allocator.
 3. `"async"`: CUDA's built-in pool asynchronous pool allocator with normal CUDA device memory.
 4. `"pool"` (default if `"managed_pool"` is not supported): RMM's asynchronous pool allocator with normal CUDA device memory.

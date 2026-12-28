@@ -63,7 +63,7 @@ set +e
 
 rapids-logger "Run libcudf gtests (Debug)"
 # Debug host code is unoptimized, so allow more time than ci/test_cpp.sh does.
-timeout 2h ctest --test-dir cpp/build --output-on-failure --no-tests=error -j20
+timeout 30m ctest --test-dir cpp/build --output-on-failure --no-tests=error -j20
 
 rapids-logger "Test script exiting with value: $EXITCODE"
 exit ${EXITCODE}

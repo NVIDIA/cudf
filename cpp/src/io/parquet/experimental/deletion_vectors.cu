@@ -15,14 +15,15 @@
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/tuple>
 #include <cuda/stream>
 
+#include <algorithm>
 #include <numeric>
+#include <stdexcept>
 
 namespace cudf::io::parquet::experimental {
 
@@ -48,6 +49,9 @@ namespace detail {
   CUDF_EXPECTS(
     row_group_offsets.size() == row_group_num_rows.size(),
     "Encountered a mismatch in the number of row group offsets and row group row counts");
+  CUDF_EXPECTS(std::ranges::all_of(row_group_num_rows, [](auto n) { return n >= 0; }),
+               "Encountered a negative row group row count",
+               std::invalid_argument);
   CUDF_EXPECTS(
     not options.get_filter().has_value(),
     "Encountered a non-empty AST filter expression. Use a roaring64 bitmap deletion vector to "
@@ -139,6 +143,9 @@ namespace detail {
   CUDF_EXPECTS(
     row_group_offsets.size() == row_group_num_rows.size(),
     "Encountered a mismatch in the number of row group offsets and row group row counts");
+  CUDF_EXPECTS(std::ranges::all_of(row_group_num_rows, [](auto n) { return n >= 0; }),
+               "Encountered a negative row group row count",
+               std::invalid_argument);
   CUDF_EXPECTS(max_chunk_rows > 0, "Encountered an invalid chunk size");
 
   auto const is_row_group_data_unspecified = row_group_offsets.empty();
@@ -224,6 +231,9 @@ chunked_parquet_reader::chunked_parquet_reader(std::size_t chunk_read_limit,
   CUDF_EXPECTS(
     row_group_offsets.size() == row_group_num_rows.size(),
     "Encountered a mismatch in the number of row group offsets and row group row counts");
+  CUDF_EXPECTS(std::ranges::all_of(row_group_num_rows, [](auto n) { return n >= 0; }),
+               "Encountered a negative row group row count",
+               std::invalid_argument);
   CUDF_EXPECTS(
     not options.get_filter().has_value(),
     "Encountered a non-empty AST filter expression. Use a roaring64 bitmap deletion vector to "

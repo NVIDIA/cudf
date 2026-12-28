@@ -319,15 +319,12 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
         value: plc.Column,
         *,
         stream: Stream,
-        br: BufferResource,
     ) -> int:
         """Copy a single-row ordering value to host."""
         if plc.traits.is_chrono(value.type()):
             value = plc.unary.bit_cast(
                 value,
                 cls._chrono_storage_dtype(value.type()),
-                stream=stream,
-                mr=br.device_mr,
             )
         result = value.to_scalar(stream=stream).to_py(stream=stream)
         assert isinstance(result, int)
@@ -340,11 +337,10 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
         row: int,
         *,
         stream: Stream,
-        br: BufferResource,
     ) -> int:
         """Copy one ordering value from a device column to host."""
         (value,) = plc.copying.slice(column, [row, row + 1], stream=stream)
-        return cls._host_ordering_value(value, stream=stream, br=br)
+        return cls._host_ordering_value(value, stream=stream)
 
     @staticmethod
     async def _insertion_point(
@@ -407,8 +403,6 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
             needle = plc.unary.bit_cast(
                 needle,
                 self.index_dtype,
-                stream=stream,
-                mr=context.br().device_mr,
             )
         return await self._insertion_point(
             context,
@@ -550,23 +544,20 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
                 ):
                     host_values = RangeValues(
                         self._host_ordering_value_at(
-                            index_column, 0, stream=chunk.stream, br=context.br()
+                            index_column, 0, stream=chunk.stream
                         ),
                         self._host_ordering_value_at(
                             index_column,
                             nrows - 1,
                             stream=chunk.stream,
-                            br=context.br(),
                         ),
                         self._host_ordering_value(
                             first_needed_boundary,
                             stream=chunk.stream,
-                            br=context.br(),
                         ),
                         self._host_ordering_value(
                             last_needed_boundary,
                             stream=chunk.stream,
-                            br=context.br(),
                         ),
                     )
                 overlap = RangeOverlap(

@@ -20,6 +20,7 @@ import pyarrow as pa
 import pylibcudf as plc
 
 import cudf
+from cudf.api.types import is_scalar
 from cudf.core._internals import binaryop
 from cudf.core._internals.timezones import (
     get_compatible_timezone,
@@ -38,6 +39,7 @@ from cudf.core.column.temporal_base import (
     _raise_on_invalid_ordering_scalar,
 )
 from cudf.core.dtype.validators import is_dtype_obj_datetime_tz
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.dtypes import (
     _get_base_dtype,
     cudf_dtype_from_pa_type,
@@ -59,6 +61,7 @@ if TYPE_CHECKING:
 
     from cudf._typing import (
         ColumnBinaryOperand,
+        ColumnLike,
         DtypeObj,
         ScalarLike,
     )
@@ -1063,6 +1066,17 @@ class DatetimeTZColumn(DatetimeColumn):
         )
         return rounded_local.tz_localize(str(self.tz))
 
+    def element_indexing(self, index: int) -> ScalarLike:
+        value = super().element_indexing(index)
+        if (
+            isinstance(value, pd.Timestamp)
+            and isinstance(self.dtype, pd.DatetimeTZDtype)
+            and value.tz is not self.dtype.tz
+        ):
+            # Arrow timestamps carry a zone name, not the column's tzinfo object.
+            return value.tz_convert(self.dtype.tz)
+        return value
+
     def to_pandas(
         self,
         *,
@@ -1215,6 +1229,47 @@ class DatetimeTZColumn(DatetimeColumn):
                 get_dtype_of_same_kind(self.dtype, np.dtype("int32"))
             )
             return result
+
+    def fillna(
+        self,
+        fill_value: ScalarLike | ColumnLike,
+        method: plc.replace.ReplacePolicy | None = None,
+    ) -> Self:
+        if not self.null_count or method is not None or is_scalar(fill_value):
+            return super().fillna(fill_value, method)
+        # DataFrame.fillna(other_frame) passes aligned Series. pandas uses
+        # where for that case, so it promotes without the Series warning.
+        frame_fill = isinstance(fill_value, cudf.Series)
+        fill_value = as_column(fill_value)
+        if (
+            isinstance(self.dtype, pd.DatetimeTZDtype)
+            and isinstance(fill_value, DatetimeTZColumn)
+            and isinstance(fill_value.dtype, pd.DatetimeTZDtype)
+            and self.tz == fill_value.tz
+            and self.time_unit != fill_value.time_unit
+        ):
+            ratio = (
+                unit_to_nanoseconds_conversion[self.time_unit]
+                // unit_to_nanoseconds_conversion[fill_value.time_unit]
+            )
+            if (
+                ratio > 1
+                and (
+                    fill_value._utc_time.astype(np.dtype(np.int64)) % ratio
+                    != 0
+                ).any()
+            ):
+                if not frame_fill:
+                    _warn_pandas_31_deprecation(
+                        f"'DatetimeArray' is not supported as a fill value for "
+                        f"{self.dtype} dtype. In a future version, calling "
+                        "fillna with an incompatible value will raise. "
+                        "Explicitly cast to a common dtype before filling."
+                    )
+                return cast("Self", self.astype(fill_value.dtype)).fillna(
+                    fill_value, method
+                )
+        return super().fillna(fill_value, method)
 
     def __repr__(self) -> str:
         # Arrow prints the UTC timestamps, but we want to print the

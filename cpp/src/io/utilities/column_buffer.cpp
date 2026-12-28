@@ -395,18 +395,14 @@ std::unique_ptr<column> empty_like(column_buffer_base<string_policy>& buffer,
     case type_id::STRUCT: {
       std::vector<std::unique_ptr<cudf::column>> output_children;
       output_children.reserve(buffer.children.size());
-      std::transform(buffer.children.begin(),
-                     buffer.children.end(),
-                     std::back_inserter(output_children),
-                     [&](auto& col) {
-                       column_name_info* child_info = nullptr;
-                       if (schema_info != nullptr) {
-                         schema_info->children.emplace_back("");
-                         child_info = &schema_info->children.back();
-                       }
-                       return cudf::io::detail::empty_like<string_policy>(
-                         col, child_info, stream, mr);
-                     });
+      std::ranges::transform(buffer.children, std::back_inserter(output_children), [&](auto& col) {
+        column_name_info* child_info = nullptr;
+        if (schema_info != nullptr) {
+          schema_info->children.emplace_back("");
+          child_info = &schema_info->children.back();
+        }
+        return cudf::io::detail::empty_like<string_policy>(col, child_info, stream, mr);
+      });
 
       return make_structs_column(
         0,

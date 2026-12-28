@@ -64,6 +64,7 @@ class ReservationSite(StrEnum):
     PREFILTER_PROJECT_KEYS = "prefilter.project.keys"
     PREFILTER_SAMPLE_INPUTS = "prefilter.sample.inputs"
     PYTHON_SCAN = "python.scan"
+    RESULT_MATERIALIZE = "result.materialize"
     SAMPLE_STATISTICS = "sample.statistics"
     SCAN_READ = "scan.read"
     SHUFFLE_DATA = "shuffle.data"

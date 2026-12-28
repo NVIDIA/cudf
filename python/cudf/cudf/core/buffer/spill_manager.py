@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -335,6 +335,9 @@ class SpillManager:
         int
             Number of actually bytes spilled.
         """
+        if nbytes <= 0:
+            return 0
+
         spilled = 0
         for buf in self.buffers(order_by_access_time=True):
             if buf.lock.acquire(blocking=False):

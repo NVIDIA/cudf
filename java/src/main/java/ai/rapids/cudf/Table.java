@@ -74,13 +74,8 @@ public final class Table implements AutoCloseable {
       // This validates the row count against the columns
       nativeHandle = createCudfTableView(viewPointers, rowCount);
     } catch (Throwable t) {
-      for (int i = 0; i < referenced; i++) {
-        try {
-          this.columns[i].close();
-        } catch (Throwable s) {
-          t.addSuppressed(s);
-        }
-      }
+      // The slots from referenced on are still null.
+      CleanupHelpers.closeAllAndSuppress(this.columns, t);
       throw t;
     }
     rows = rowCount;
@@ -123,13 +118,7 @@ public final class Table implements AutoCloseable {
       this.rows = rowCount.isPresent() ? rowCount.getAsLong() : columns[0].getRowCount();
       nativeHandle = createCudfTableView(views, rows);
     } catch (Throwable t) {
-      for (ColumnVector column : columns) {
-        try {
-          column.close();
-        } catch (Throwable s) {
-          t.addSuppressed(s);
-        }
-      }
+      CleanupHelpers.closeAllAndSuppress(columns, t);
       throw t;
     }
   }
@@ -368,12 +357,15 @@ public final class Table implements AutoCloseable {
    * @param filePath           the path of the file to read, or null if no path should be read.
    * @param addrsAndSizes      the address and size pairs for every buffer or null for no buffers.
    * @param timeUnit           return type of TimeStamp in units
+   * @param overflowPolicy     native id of the policy for timestamps that overflow the output type
    */
   private static native long[] readParquet(String[] filterColumnNames, boolean[] binaryToString, String filePath,
-                                           long[] addrsAndSizes, int timeUnit) throws CudfException;
+                                           long[] addrsAndSizes, int timeUnit,
+                                           int overflowPolicy) throws CudfException;
 
   private static native long[] readParquetFromDataSource(String[] filterColumnNames,
                                                          boolean[] binaryToString, int timeUnit,
+                                                         int overflowPolicy,
                                                          long dataSourceHandle) throws CudfException;
 
   /**
@@ -1385,7 +1377,7 @@ public final class Table implements AutoCloseable {
    */
   public static Table readParquet(ParquetOptions opts, File path) {
     return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
-        path.getAbsolutePath(), null, opts.timeUnit().typeId.getNativeId()));
+        path.getAbsolutePath(), null, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy()));
   }
 
   /**
@@ -1461,7 +1453,8 @@ public final class Table implements AutoCloseable {
     long[] addrsSizes = new long[]{ buffer.getAddress() + offset, len };
     try {
       return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
-          null, addrsSizes, opts.timeUnit().typeId.getNativeId()));
+          null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
+          opts.timestampOverflowPolicy()));
     } finally {
       reachabilityFence(buffer);
     }
@@ -1483,7 +1476,8 @@ public final class Table implements AutoCloseable {
     }
     try {
       return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
-          null, addrsSizes, opts.timeUnit().typeId.getNativeId()));
+          null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
+          opts.timestampOverflowPolicy()));
     } finally {
       reachabilityFence(buffers);
     }
@@ -1500,7 +1494,7 @@ public final class Table implements AutoCloseable {
     try {
       return fromRowCountAndColumns(readParquetFromDataSource(opts.getIncludeColumnNames(),
               opts.getReadBinaryAsString(), opts.timeUnit().typeId.getNativeId(),
-              dataSourceHandle));
+              opts.timestampOverflowPolicy(), dataSourceHandle));
     } finally {
       DataSourceHelper.destroyWrapperDataSource(dataSourceHandle);
     }

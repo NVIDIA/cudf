@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from libc.stdint cimport uint8_t
 from libc.stddef cimport size_t
 from libcpp cimport bool
 from cython.operator cimport dereference
@@ -15,7 +14,11 @@ from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from rmm.pylibrmm.stream cimport Stream
 
 from pylibcudf.column cimport Column
-from pylibcudf.io.experimental.hybrid_scan cimport _get_device_span
+from pylibcudf.io.experimental.hybrid_scan cimport (
+    HybridScanMetadata,
+    _byte_spans,
+    _get_device_span,
+)
 from pylibcudf.io.parquet cimport ParquetReaderOptions
 from pylibcudf.io.parquet_metadata cimport FileMetaData as c_FileMetaData
 from pylibcudf.io.text cimport ByteRangeInfo
@@ -24,13 +27,13 @@ from pylibcudf.libcudf.column.column cimport column
 from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.io.hybrid_scan cimport (
     const_device_span_const_uint8_t,
+    const_std_span_const_uint8_t,
     const_uint8_t,
     read_columns_mode as cpp_read_columns_mode,
+    std_span_const_uint8_t,
 )
 from pylibcudf.libcudf.io.hybrid_scan_multifile cimport (
-    const_host_span_const_uint8_t,
     const_vector_size_type,
-    host_span_const_uint8_t,
     hybrid_scan_multifile as cpp_hybrid_scan_multifile,
 )
 from pylibcudf.libcudf.io.parquet_metadata cimport const_FileMetaData
@@ -121,7 +124,7 @@ cdef class HybridScanMultiFile:
     def __init__(self):
         raise ValueError(
             "HybridScanMultiFile cannot be constructed directly. "
-            "Use from_parquet_metadatas()."
+            "Use from_parquet_metadatas() or from_metadata()."
         )
 
     @staticmethod
@@ -155,6 +158,38 @@ cdef class HybridScanMultiFile:
                     <const_FileMetaData*>metadatas.data(), metadatas.size()
                 ),
                 options.c_obj
+            )
+        return reader
+
+    @staticmethod
+    def from_metadata(
+        HybridScanMetadata metadata not None,
+        ParquetReaderOptions options not None,
+    ) -> HybridScanMultiFile:
+        """Create a HybridScanMultiFile that shares pre-parsed metadata.
+
+        The reader shares the pre-parsed metadata instead of copying it, and
+        validates and interprets it with the given options. See
+        :class:`HybridScanMetadata` for thread safety when setting up the page
+        index after construction.
+
+        Parameters
+        ----------
+        metadata : HybridScanMetadata
+            Shared metadata of all sources to read
+        options : ParquetReaderOptions
+            Parquet reader options
+
+        Returns
+        -------
+        HybridScanMultiFile
+        """
+        cdef HybridScanMultiFile reader = HybridScanMultiFile.__new__(
+            HybridScanMultiFile
+        )
+        with nogil:
+            reader.c_obj = make_unique[cpp_hybrid_scan_multifile](
+                metadata.c_obj.get()[0], options.c_obj
             )
         return reader
 
@@ -204,20 +239,13 @@ cdef class HybridScanMultiFile:
         page_index_bytes : Sequence[Buffer]
             Parquet page index buffer bytes, one per source
         """
-        cdef vector[host_span_const_uint8_t] spans
-        cdef const uint8_t[::1] page_index
-        # The spans point into page_index_bytes, which outlives this call
-        for page_index in page_index_bytes:
-            if len(page_index) == 0:
-                spans.push_back(host_span[const_uint8_t](<const_uint8_t*>0, 0))
-            else:
-                spans.push_back(
-                    host_span[const_uint8_t](&page_index[0], len(page_index))
-                )
+        # Hold a buffer view on each page index so its memory stays valid while parsing
+        page_index_bytes = [memoryview(buf) for buf in page_index_bytes]
+        cdef vector[std_span_const_uint8_t] spans = _byte_spans(page_index_bytes)
         with nogil:
             self.c_obj.get()[0].setup_page_indexes(
-                host_span[const_host_span_const_uint8_t](
-                    <const_host_span_const_uint8_t*>spans.data(), spans.size()
+                std_span[const_std_span_const_uint8_t](
+                    <const_std_span_const_uint8_t*>spans.data(), spans.size()
                 )
             )
 

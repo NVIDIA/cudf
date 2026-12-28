@@ -20,9 +20,8 @@ import kvikio
 import polars as pl
 
 import pylibcudf as plc
-from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.coll import AllGather
-from rapidsmpf.config import Options, get_environment_variables
+from rapidsmpf.config import Options
 from rapidsmpf.memory.packed_data import PackedData
 from rapidsmpf.memory.pinned_memory_resource import (
     is_pinned_memory_resources_supported,
@@ -36,6 +35,7 @@ from cudf_polars.dsl.utils.io import (
     attach_cached_parquet_metadata,
     prefetch_parquet_file_metadata_for_ir,
 )
+from cudf_polars.engine.options import _forward_rapidsmpf_env, _read_rapidsmpf_env
 from cudf_polars.quent._plan import build_quent_operator_map, emit_plan
 from cudf_polars.streaming.actor_graph.collectives import (
     ReserveOpIDs,
@@ -43,11 +43,9 @@ from cudf_polars.streaming.actor_graph.collectives import (
 )
 from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id
 from cudf_polars.streaming.actor_graph.core import generate_network
-from cudf_polars.streaming.actor_graph.utils import chunk_to_frame, empty_table_chunk
 from cudf_polars.streaming.base import StatsCollector
 from cudf_polars.streaming.parallel import lower_ir_graph_with_node_map
 from cudf_polars.streaming.statistics import collect_statistics
-from cudf_polars.streaming.utils import _concat
 from cudf_polars.utils.config import RankLocalCPUComputeMode, get_total_device_memory
 
 if TYPE_CHECKING:
@@ -206,9 +204,11 @@ def resolve_rapidsmpf_options(rapidsmpf_options: Options | None) -> Options:
     """
     Resolve ``rapidsmpf_options`` and apply cross-frontend defaults.
 
-    If ``None`` is passed, constructs an ``Options`` instance from
-    environment variables. Then applies defaults that should be consistent
-    across SPMD, Ray, and Dask. Defaults are set via
+    If ``None`` is passed, constructs an ``Options`` instance from the
+    ``RAPIDSMPF_*`` environment variables. Variables that rapidsmpf does not
+    recognize are handled as ``CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE`` says,
+    see ``StreamingOptions.unknown_rapidsmpf_env_mode``. Then applies defaults
+    that should be consistent across SPMD, Ray, and Dask. Defaults are set via
     ``Options.insert_if_absent``, so explicit values or environment
     variables always take precedence.
 
@@ -229,10 +229,13 @@ def resolve_rapidsmpf_options(rapidsmpf_options: Options | None) -> Options:
     Returns
     -------
     Options
-        Resolved options with cross-frontend defaults applied.
+        New options with cross-frontend defaults applied. The passed
+        ``rapidsmpf_options`` is not modified.
     """
     if rapidsmpf_options is None:
-        rapidsmpf_options = Options(get_environment_variables())
+        rapidsmpf_options = Options(_forward_rapidsmpf_env(_read_rapidsmpf_env()))
+    else:
+        rapidsmpf_options = Options(rapidsmpf_options.get_strings())
 
     pinned_memory_default = (
         "true" if is_pinned_memory_resources_supported() else "false"
@@ -685,9 +688,7 @@ def execute_ir_on_rank(
     metadata
         Collected channel metadata.
     """
-    metadata_collector: list[ChannelMetadata] = []
-
-    nodes, output = generate_network(
+    nodes, result = generate_network(
         ctx,
         comm,
         ir,
@@ -696,7 +697,6 @@ def execute_ir_on_rank(
         stats,
         ir_context=ir_context,
         collective_id_map=collective_id_map,
-        metadata_collector=metadata_collector,
         quent_operator_map=quent_operator_map,
         quent_query_worker_state=quent_query_worker_state,
     )
@@ -725,21 +725,9 @@ def execute_ir_on_rank(
         else:
             raise
 
-    messages = output.release()
-    chunks = [
-        TableChunk.from_message(msg, br=ctx.br()).make_available_and_spill(
-            ctx.br(), allow_overbooking=True
-        )
-        for msg in messages
-    ]
-    if chunks:
-        dfs = [chunk_to_frame(chunk, ir) for chunk in chunks]
-        df = _concat(*dfs, context=ir_context)
-    else:
-        stream = ir_context.get_cuda_stream()
-        chunk = empty_table_chunk(ir, ctx, stream)
-        df = chunk_to_frame(chunk, ir)
-    return df, metadata_collector
+    if result.df is None:
+        raise RuntimeError("The streaming network finished without a result.")
+    return result.df, result.metadata
 
 
 _RESERVED_EXECUTOR_KEYS: frozenset[str] = frozenset(

@@ -247,8 +247,8 @@ void BM_parquet_read_filter(nvbench::state& state)
     cudf::io::parquet_reader_options::builder(
       cudf::io::source_info{cudf::host_span<char>{parquet_buffer.data(), parquet_buffer.size()}})
       .filter(filter_func())
-      .use_jit_filter(use_jit)
-      .output_dict_columns(output_dict);
+      .use_jit_filter(use_jit);
+  if (output_dict) { read_opts.set_dict32_encoded_columns({}); }
 
   // pre-warm JIT cache
   if (use_jit) { cudf::io::read_parquet(read_opts); }

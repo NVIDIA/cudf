@@ -19,6 +19,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/buffer>
+#include <cuda/memory_resource>
 #include <cuda/std/bit>
 #include <cuda/std/cstdint>
 #include <cuda/stream>
@@ -221,7 +222,7 @@ struct resolve_group_ids {
  */
 struct aggregate_state {
   std::vector<streaming_aggregation_request> _requests_clone;
-  cuda::mr::any_resource<cuda::mr::device_accessible> _mr;
+  cuda::mr::any_device_resource _mr;
 
   /*
    * Serializes host insertion, result-capacity changes, and completion bookkeeping.
@@ -273,7 +274,7 @@ struct aggregate_state {
   }
 
   aggregate_state(host_span<streaming_aggregation_request const> requests,
-                  cuda::mr::any_resource<cuda::mr::device_accessible> mr);
+                  cuda::mr::any_device_resource mr);
 
   // `data` is the table that the requests' column indices refer to.
   void initialize_aggregates(table_view const& data,
@@ -350,7 +351,7 @@ struct streaming_groupby::impl : aggregate_state {
        host_span<streaming_aggregation_request const> requests,
        size_type max_distinct_keys,
        null_policy null_handling,
-       cuda::mr::any_resource<cuda::mr::device_accessible> mr);
+       cuda::mr::any_device_resource mr);
 
   void initialize(table_view const& data, cuda::stream_ref stream, cudf::memory_resources temp_mr);
   void create_key_set(cuda::stream_ref stream);

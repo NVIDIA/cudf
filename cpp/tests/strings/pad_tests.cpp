@@ -6,6 +6,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/iterator_utilities.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -243,6 +244,29 @@ TEST_F(StringsPadTest, Wrap2)
     h_expected.end(),
     cuda::transform_iterator(h_expected.begin(), [](auto str) { return str != nullptr; }));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+}
+
+TEST_F(StringsPadTest, WrapSliced)
+{
+  auto const input = cudf::test::strings_column_wrapper(
+    {"12345", "thesé", "", "ARE THE", "tést strings", "", "the end"},
+    cudf::test::iterators::null_at(2));
+  cudf::size_type const width = 3;
+
+  {
+    auto const sliced   = cudf::slice(input, {2, 5}).front();
+    auto const results  = cudf::strings::wrap(cudf::strings_column_view(sliced), width);
+    auto const expected = cudf::test::strings_column_wrapper({"", "ARE\nTHE", "tést\nstrings"},
+                                                             cudf::test::iterators::null_at(0));
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  }
+  {
+    auto const sliced  = cudf::slice(input, {3, 7}).front();
+    auto const results = cudf::strings::wrap(cudf::strings_column_view(sliced), width);
+    auto const expected =
+      cudf::test::strings_column_wrapper({"ARE\nTHE", "tést\nstrings", "", "the\nend"});
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  }
 }
 
 TEST_F(StringsPadTest, WrapExpectFailure)

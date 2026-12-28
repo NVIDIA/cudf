@@ -82,3 +82,19 @@ def test_dataframe_nlargest_nsmallest_keep_last_with_nulls(op):
         getattr(gdf, op)(2, "a", keep="last"),
         getattr(pdf, op)(2, "a", keep="last"),
     )
+
+
+def test_dataframe_nlargest_with_nan():
+    pdf = pd.DataFrame(
+        {"a": [0.4, np.nan, 2.5, np.nan, -1.0], "b": [1, 1, 1, 1, 1]}
+    )
+    gdf = cudf.DataFrame(
+        {
+            "a": cudf.Series(pdf["a"], nan_as_null=False),
+            "b": cudf.Series(pdf["b"]),
+        }
+    )
+    assert_eq(
+        gdf.nlargest(2, ["b", "a"]),
+        pdf.nlargest(2, ["b", "a"]),
+    )

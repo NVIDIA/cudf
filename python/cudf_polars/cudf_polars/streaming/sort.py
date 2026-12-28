@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from cudf_polars.dsl.expr import Col
 from cudf_polars.dsl.ir import Slice, Sort
 from cudf_polars.dsl.traversal import traversal
+from cudf_polars.streaming.base import PartitionInfo
 from cudf_polars.streaming.dispatch import lower_ir_node
 from cudf_polars.streaming.utils import (
     _lower_ir_fallback,
@@ -18,7 +19,6 @@ if TYPE_CHECKING:
     from collections.abc import MutableMapping
 
     from cudf_polars.dsl.ir import IR
-    from cudf_polars.streaming.base import PartitionInfo
     from cudf_polars.streaming.dispatch import LowerIRTransformer
 
 
@@ -68,5 +68,5 @@ def _(
     child, partition_info = rec(ir.children[0])
 
     sort_node = ir.reconstruct([child])
-    partition_info[sort_node] = partition_info[child]
+    partition_info[sort_node] = PartitionInfo(count=partition_info[child].count)
     return sort_node, partition_info

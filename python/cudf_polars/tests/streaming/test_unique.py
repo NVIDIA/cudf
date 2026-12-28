@@ -6,7 +6,6 @@ from __future__ import annotations
 import pytest
 
 import polars as pl
-from polars.testing import assert_frame_equal
 
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.explain import explain_query
@@ -16,11 +15,12 @@ from cudf_polars.testing.engine_utils import warns_on_spmd
 
 @pytest.fixture(scope="module")
 def df():
+    # Repeat every key across the default SPMD partition boundary.
     return pl.LazyFrame(
         {
-            "x": range(150),
-            "y": list(range(30)) * 5,
-            "z": [1.0, 2.0, 3.0, 4.0, 5.0] * 30,
+            "x": range(80),
+            "y": [i % 30 for i in range(80)],
+            "z": [1.0, 2.0, 3.0, 4.0, 5.0] * 16,
         }
     )
 
@@ -115,13 +115,7 @@ def test_unique_head_tail(keep, zlice, streaming_engine_factory):
     data = [0, 1, 2, 3, 4, 5, 6, 7, 3, 4, 5, 6, 7, 8, 9, 10]
     df = pl.LazyFrame({"x": data})
     q = df.unique(subset=None, keep=keep, maintain_order=True)
-    expect = pl.LazyFrame({"x": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]})
-    # Cannot use assert_gpu_result_equal until CPU bug is fixed
-    # See: https://github.com/pola-rs/polars/issues/22470
-    assert_frame_equal(
-        getattr(q, zlice)().collect(engine=engine),
-        getattr(expect, zlice)().collect(engine=engine),
-    )
+    assert_gpu_result_equal(getattr(q, zlice)(), engine=engine)
 
 
 def test_unique_complex_slice_fallback(df, streaming_engine_factory):

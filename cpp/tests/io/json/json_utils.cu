@@ -46,12 +46,14 @@ std::vector<cudf::io::table_with_metadata> split_byte_range_reading(
       cudf::io::json_reader_options const& reader_opts) -> IndexType {
     cuda::device_buffer<char> buffer(
       stream, cudf::get_current_device_resource_ref(), total_source_size, cuda::no_init);
-    auto readbufspan = cudf::io::json::detail::ingest_raw_input(buffer,
-                                                                sources,
-                                                                reader_opts.get_byte_range_offset(),
-                                                                reader_opts.get_byte_range_size(),
-                                                                reader_opts.get_delimiter(),
-                                                                stream);
+    auto readbufspan =
+      cudf::io::json::detail::ingest_raw_input(buffer,
+                                               sources,
+                                               reader_opts.get_byte_range_offset(),
+                                               reader_opts.get_byte_range_size(),
+                                               reader_opts.get_delimiter(),
+                                               stream,
+                                               cudf::get_current_device_resource_ref());
     // Note: we cannot reuse cudf::io::json::detail::find_first_delimiter since the
     // return type of that function is size_type. However, when the chunk_size is
     // larger than INT_MAX, the position of the delimiter can also be larger than

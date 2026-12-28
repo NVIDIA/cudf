@@ -97,7 +97,7 @@ template <cudf::concepts::timestamp TypeParam, typename T>
 thrust::host_vector<TypeParam> make_type_param_vector(std::initializer_list<T> const& init_list)
 {
   thrust::host_vector<TypeParam> vec(init_list.size());
-  std::transform(std::cbegin(init_list), std::cend(init_list), std::begin(vec), [](auto const& e) {
+  std::ranges::transform(init_list, vec.begin(), [](auto const& e) {
     return TypeParam{typename TypeParam::duration{e}};
   });
   return vec;
@@ -114,9 +114,7 @@ template <cuda::std::same_as<std::string> TypeParam, typename T>
 thrust::host_vector<std::string> make_type_param_vector(std::initializer_list<T> const& init_list)
 {
   thrust::host_vector<std::string> vec(init_list.size());
-  std::transform(std::cbegin(init_list), std::cend(init_list), std::begin(vec), [](auto const& e) {
-    return std::to_string(e);
-  });
+  std::ranges::transform(init_list, vec.begin(), [](auto const& e) { return std::to_string(e); });
   return vec;
 }
 

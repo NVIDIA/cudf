@@ -13,6 +13,7 @@
 #include <cudf/errc.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
+#include <cudf/utilities/concepts.hpp>
 
 #include <cuda/std/algorithm.min.h>
 
@@ -22,14 +23,10 @@
 
 namespace cudf::detail {
 
-template <typename T>
-inline constexpr bool is_fixed_width_repr_compatible =
-  cudf::is_fixed_width<T>() && cudf::is_rep_layout_compatible<T>();
-
 /**
  * @brief Applies a row operation using transform input and output accessors.
  *
- * `operation` is invoked as `operation(row, output_pointers..., input_values...)`.
+ * `operation` is invoked as `operation(output_pointers..., input_values...)`.
  */
 template <bool IsNullAware,
           typename InputAccessors,
@@ -42,11 +39,11 @@ __device__ void transform_kernel(size_type row_size,
                                  packed_evaluation_status* __restrict__ status,
                                  RowOperation&& operation)
 {
-  constexpr auto all_fixed_width_repr_compatible = []<typename... A>() {
-    return (is_fixed_width_repr_compatible<typename A::element_type> && ...);
+  constexpr auto rep_layout_compatible = [&]<typename A>() {
+    return concepts::rep_layout_compatible<typename A::element_type>;
   };
-  constexpr bool direct_access = InputAccessors::map(all_fixed_width_repr_compatible) &&
-                                 OutputAccessors::map(all_fixed_width_repr_compatible);
+  constexpr bool direct_access =
+    InputAccessors::all(rep_layout_compatible) && OutputAccessors::all(rep_layout_compatible);
 
   auto const start   = grid_1d::global_thread_id();
   auto const stride  = grid_1d::grid_stride();
@@ -64,7 +61,6 @@ __device__ void transform_kernel(size_type row_size,
         InputAccessors::map([&]<typename... In> {
           OutputAccessors::map([&]<typename... Out> {
             auto const status = operation(
-              row_index,
               (Out::column(output_cols).template data<typename Out::element_type>() + row_index)...,
               In::column(input_cols)
                 .template data<typename In::element_type>()[In::map_index(row_index)]...);
@@ -76,8 +72,7 @@ __device__ void transform_kernel(size_type row_size,
         OutputAccessors::map([&]<typename... Out> {
           [&](auto... outs) {
             InputAccessors::map([&]<typename... In> {
-              auto const status =
-                operation(row_index, &outs..., In::element(input_cols, row_index)...);
+              auto const status = operation(&outs..., In::element(input_cols, row_index)...);
               (Out::assign(output_cols, row_index, outs), ...);
 
               thread_status =
@@ -98,8 +93,7 @@ __device__ void transform_kernel(size_type row_size,
       OutputAccessors::map([&]<typename... Out> {
         [&](auto... outs) {
           InputAccessors::map([&]<typename... In> {
-            auto const status =
-              operation(row_index, &outs..., In::nullable_element(input_cols, row_index)...);
+            auto const status = operation(&outs..., In::nullable_element(input_cols, row_index)...);
             // Null outputs are disengaged; the value written for those rows is undefined.
             (Out::assign(
                output_cols, row_index, outs.value_or(typename decltype(outs)::value_type{})),
@@ -116,7 +110,7 @@ __device__ void transform_kernel(size_type row_size,
 
   if (thread_status == evaluation_status::success) { return; }
 
-  atomicMin(reinterpret_cast<unsigned long long*>(status), thread_status);
+  atomicMin(status, thread_status);
 }
 
 }  // namespace cudf::detail

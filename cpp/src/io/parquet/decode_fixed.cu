@@ -294,8 +294,13 @@ __device__ inline void decode_fixed_width_split_values(
         // zero out most significant bytes
         cuda::std::memset(dst + sizeof(int32_t), 0, sizeof(int32_t));
       } else if (s->output_cvt.ts_scale) {
-        gpuOutputSplitInt64Timestamp(
-          reinterpret_cast<int64_t*>(dst), src, num_values, s->output_cvt.ts_scale);
+        if (gpuOutputSplitInt64Timestamp(reinterpret_cast<int64_t*>(dst),
+                                         src,
+                                         num_values,
+                                         s->output_cvt.ts_scale,
+                                         s->setup.col.ts_overflow_policy)) {
+          s->set_error_code(decode_error::TIMESTAMP_OVERFLOW);
+        }
       } else {
         gpuOutputByteStreamSplit<int64_t>(dst, src, num_values);
       }
@@ -874,12 +879,10 @@ inline __device__ void bool_plain_decode(auto* s,
 template <int rolling_buf_size, typename stream_type>
 __device__ int skip_decode(stream_type& parquet_stream, int num_to_skip, int t)
 {
-  // it could be that (e.g.) we skip 5000 but starting at row 4000 we have a run of length 2000:
-  // in that case skip_decode() only skips 4000, and we have to process the remaining 1000 up front
-  // modulo 2 * block_size of course, since that's as many as we process at once
+  // skip_decode() skips whole runs, and starts decoding partway through the run holding the
+  // first value to decode. Only decode here if the stream ends early
   int num_skipped = parquet_stream.skip_decode(t, num_to_skip);
   while (num_skipped < num_to_skip) {
-    // TODO: Instead of decoding, skip within the run to the appropriate location
     auto const to_decode = min(rolling_buf_size, num_to_skip - num_skipped);
     num_skipped += parquet_stream.decode_next(t, to_decode);
     __syncthreads();
@@ -1203,8 +1206,17 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
   // For chunked reads we may not process all of the rows on the page; if not stop early
   int const first_row = s->setup.first_row;
   int const last_row  = first_row + s->setup.num_rows;
+  // Without lists, rows are values: stop once the last row is decoded, rather than at the end of
+  // the page. Lists may still have values of the last row to decode
+  auto const has_rows_to_decode = [&] {
+    if constexpr (has_lists_t) {
+      return s->progress.input_row_count <= last_row;
+    } else {
+      return s->progress.input_row_count < last_row;
+    }
+  };
   while ((s->setup.error == 0) && (processed_count < s->setup.page.num_input_values) &&
-         (s->progress.input_row_count <= last_row)) {
+         has_rows_to_decode()) {
     int next_valid_count;
     block.sync();
     processed_count += min(rolling_buf_size, s->setup.page.num_input_values - processed_count);
@@ -1287,6 +1299,10 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
         decode_values.template operator()<copy_mode::DIRECT>();
       }
     }
+
+    // A timestamp overflow under THROW is reported per thread from decode_values. Make every thread
+    // agree on setup.error before the loop test. The branch is uniform across the block
+    if (s->setup.col.ts_overflow_policy == overflow_policy::THROW) { block.sync(); }
 
     valid_count = next_valid_count;
   }

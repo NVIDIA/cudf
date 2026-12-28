@@ -12,6 +12,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <memory>
@@ -27,7 +28,7 @@ struct direct_groupby::impl : aggregate_state {
 
   impl(size_type num_groups,
        host_span<streaming_aggregation_request const> requests,
-       cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+       cuda::mr::any_device_resource mr)
     : aggregate_state{requests, std::move(mr)}, _num_groups{num_groups}
   {
     CUDF_EXPECTS(num_groups > 0, "num_groups must be positive.", std::invalid_argument);
@@ -52,9 +53,9 @@ struct direct_groupby::impl : aggregate_state {
     try {
       auto const state_mr = cudf::memory_resources{_mr, mr.get_temporary_mr()};
       if (!_initialized) { initialize_aggregates(values, stream, state_mr); }
-      update_partial_budget(values.num_rows());
       _insert_done.wait(stream);
       reshape_started = true;
+      update_partial_budget(values.num_rows());
       reshape_aggregate_results(_num_groups, _num_groups, stream, state_mr);
       _insert_done.record(stream);
       // Only now does finalize() have storage to read.
@@ -88,7 +89,7 @@ struct direct_groupby::impl : aggregate_state {
 
 direct_groupby::direct_groupby(size_type num_groups,
                                host_span<streaming_aggregation_request const> requests,
-                               cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+                               cuda::mr::any_device_resource mr)
   : _impl{std::make_unique<impl>(num_groups, requests, std::move(mr))}
 {
 }

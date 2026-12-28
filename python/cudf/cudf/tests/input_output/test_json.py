@@ -1282,6 +1282,9 @@ def test_json_round_trip_gzip():
            [7, 8, [{}]]""",
     ],
 )
+@pytest.mark.filterwarnings(
+    "ignore:Constructing a DataFrame from a list of sequences with mismatched lengths is deprecated:pandas.errors.Pandas4Warning"
+)
 def test_json_array_of_arrays(data, lines):
     data = data if lines else "[" + data.replace("\n", ",") + "]"
     pdf = pd.read_json(StringIO(data), orient="values", lines=lines)
@@ -1300,7 +1303,7 @@ def test_json_array_of_arrays(data, lines):
         )
     # TODO: Replace string column names with integer column names
     # for values orient in cudf json reader
-    pdf.rename(columns={name: str(name) for name in pdf.columns}, inplace=True)
+    pdf = pdf.rename(columns={name: str(name) for name in pdf.columns})
     # assert_eq(pdf, df)
     pa_table_pdf = pa.Table.from_pandas(
         pdf, schema=df.to_arrow().schema, safe=False

@@ -39,6 +39,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <thread>
 #include <tuple>
 #include <unordered_set>
@@ -2272,6 +2273,23 @@ TEST_F(StreamingGroupbyTest, SharedM2DependenciesPreserveRequestOrder)
   }
 }
 
+TEST_F(StreamingGroupbyTest, TotallyOrderedNotSupported)
+{
+  std::vector<cudf::groupby::streaming_aggregation_request> reqs;
+  reqs.push_back(make_req(
+    1,
+    cudf::make_min_aggregation<cudf::groupby_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED)));
+  EXPECT_THROW(cudf::groupby::streaming_groupby(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS),
+               std::invalid_argument);
+
+  reqs.clear();
+  reqs.push_back(make_req(
+    1,
+    cudf::make_max_aggregation<cudf::groupby_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED)));
+  EXPECT_THROW(cudf::groupby::streaming_groupby(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS),
+               std::invalid_argument);
+}
+
 struct DirectGroupbyTest : public cudf::test::BaseFixture {};
 
 TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
@@ -2354,16 +2372,22 @@ TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
   // -2 rows in a block of the second partial land in group 2 of the first partial.
   constexpr std::array<cudf::size_type, 4> id_cycle{
     0, 2, -2, std::numeric_limits<cudf::size_type>::min()};
-  std::vector<cudf::size_type> id_data(num_rows);
-  std::vector<int32_t> value_data(num_rows, 3);
-  std::vector<bool> validity(num_rows);
+  // The batch is a slice that skips a leading row of group 1, so its columns have an offset.
+  std::vector<cudf::size_type> id_data(num_rows + 1, 1);
+  std::vector<int32_t> value_data(num_rows + 1, 3);
+  std::vector<bool> validity(num_rows + 1, true);
+  value_data.front() = 100;
   for (cudf::size_type i = 0; i < num_rows; ++i) {
-    id_data[i]  = id_cycle[i % 4];
-    validity[i] = i % 8 != 0;
+    id_data[i + 1]  = id_cycle[i % 4];
+    validity[i + 1] = i % 8 != 0;
   }
-  cudf::test::fixed_width_column_wrapper<cudf::size_type> ids(id_data.begin(), id_data.end());
-  cudf::test::fixed_width_column_wrapper<int32_t> values(
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> full_ids(id_data.begin(), id_data.end());
+  cudf::test::fixed_width_column_wrapper<int32_t> full_values(
     value_data.begin(), value_data.end(), validity.begin());
+  auto const sliced =
+    cudf::slice(cudf::table_view{{full_ids, full_values}}, {1, num_rows + 1}).front();
+  auto const ids    = sliced.column(0);
+  auto const values = sliced.column(1);
 
   EXPECT_THROW(direct.aggregate(cudf::column_view{small_ids}, cudf::table_view{{values}}),
                std::invalid_argument);
@@ -2385,6 +2409,13 @@ TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(count_all, *results[0].results[0]);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(count_valid, *results[1].results[0]);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(sum, *results[2].results[0]);
+
+  // finalize() leaves the state unchanged, so a second call returns the same results.
+  auto const repeated_results = direct.finalize();
+  for (std::size_t i = 0; i < results.size(); ++i) {
+    SCOPED_TRACE(::testing::Message() << "request=" << i);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results[i].results[0], *repeated_results[i].results[0]);
+  }
 
   // An INT64 count changes its own type and nothing else, also when only one count has it.
   for (auto const count_valid_type : {int64_type, cudf::data_type{cudf::type_id::INT32}}) {

@@ -36,6 +36,7 @@
 #include <cuda/atomic>
 #include <cuda/buffer>
 #include <cuda/cmath>
+#include <cuda/memory_resource>
 #include <cuda/ptx>
 #include <cuda/std/array>
 #include <cuda/std/bit>
@@ -568,7 +569,7 @@ using join_indices = std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
 
 join_indices make_join_indices(std::size_t size,
                                cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr)
+                               cuda::mr::device_resource_ref mr)
 {
   auto make_indices = [&] {
     return std::make_unique<cuda::device_buffer<size_type>>(stream, mr, size, cuda::no_init);

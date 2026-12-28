@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cudf/io/experimental/parquet_footer.hpp>
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/utilities/error.hpp>
 
@@ -14,6 +15,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -25,12 +27,12 @@
 // the column values plus the DELTA block geometry (block_size, mini_block_count) and get back
 // the complete file bytes.
 //
-// Both the page header and the file footer are serialized with cudf's production
-// CompactProtocolWriter (the same CompactProtocolWriter::write() overloads the writer uses), so
-// only the DELTA-encoded page body -- the part under test, which no stock writer emits -- is built
-// by hand.
+// The page header is serialized with cudf's production CompactProtocolWriter (the same
+// CompactProtocolWriter::write() overloads the writer uses) and the footer with
+// `write_parquet_footer_bytes`, so only the DELTA-encoded page body -- the part under test, which
+// no stock writer emits -- is built by hand.
 
-// Parquet metadata (page header + footer) serialization via the production compact protocol writer
+// Page header serialization via the production compact protocol writer
 namespace parquet_delta_test {
 
 // serialize a V1 data page header for a flat REQUIRED column (no repetition/definition levels)
@@ -76,15 +78,6 @@ inline std::vector<uint8_t> serialize_data_page_header_v2(int num_values,
   v2.is_compressed                 = false;
   std::vector<uint8_t> out;
   pq::detail::CompactProtocolWriter{&out}.write(ph);
-  return out;
-}
-
-// serialize a FileMetaData footer with the production CompactProtocolWriter
-inline std::vector<uint8_t> serialize_footer(cudf::io::parquet::FileMetaData const& file_metadata)
-{
-  std::vector<uint8_t> out;
-  cudf::io::parquet::detail::CompactProtocolWriter writer(&out);
-  writer.write(file_metadata);
   return out;
 }
 
@@ -203,6 +196,36 @@ inline std::vector<uint8_t> encode_delta_binary_header(uint64_t block_size,
 
 // single-page file assembly
 
+/**
+ * @brief Assembles a complete Parquet file from its column chunk bytes and its footer
+ *
+ * The file starts with the "PAR1" magic. The `sections` follow in order, then the serialized
+ * footer, its length and the closing magic.
+ *
+ * @param sections Bytes between the leading magic and the footer, such as page headers and bodies
+ * @param file_metadata The file's footer
+ * @return The file's bytes
+ */
+inline std::vector<uint8_t> assemble_single_page_file(
+  std::initializer_list<std::vector<uint8_t> const*> sections,
+  cudf::io::parquet::FileMetaData const& file_metadata)
+{
+  auto const footer = cudf::io::parquet::experimental::write_parquet_footer_bytes(file_metadata);
+  std::vector<uint8_t> out;
+  auto append = [&out](auto const& bytes) { out.insert(out.end(), bytes.begin(), bytes.end()); };
+  out.insert(out.end(), {'P', 'A', 'R', '1'});
+  for (auto const* section : sections) {
+    append(*section);
+  }
+  append(footer);
+  auto const flen = static_cast<uint32_t>(footer.size());
+  for (int i = 0; i < 4; i++) {
+    out.push_back((flen >> (8 * i)) & 0xff);
+  }
+  out.insert(out.end(), {'P', 'A', 'R', '1'});
+  return out;
+}
+
 // V1 data page + footer around `body` for a single REQUIRED flat column "a", optionally preceded
 // by a PLAIN dictionary page holding `dict_num_values` entries in `dict_body`. `type_length` is
 // the byte width of a FIXED_LEN_BYTE_ARRAY column.
@@ -289,22 +312,7 @@ inline std::vector<uint8_t> wrap_single_page_parquet(std::vector<uint8_t> const&
     chunk.offset_index_length = static_cast<int32_t>(offset_index.size());
   }
 
-  auto const footer = parquet_delta_test::serialize_footer(file_metadata);
-
-  std::vector<uint8_t> out;
-  auto append = [&out](auto const& bytes) { out.insert(out.end(), bytes.begin(), bytes.end()); };
-  out.insert(out.end(), {'P', 'A', 'R', '1'});
-  append(dict_page);
-  append(page_header);
-  append(body);
-  append(offset_index);
-  append(footer);
-  auto const flen = static_cast<uint32_t>(footer.size());
-  for (int i = 0; i < 4; i++) {
-    out.push_back((flen >> (8 * i)) & 0xff);
-  }
-  out.insert(out.end(), {'P', 'A', 'R', '1'});
-  return out;
+  return assemble_single_page_file({&dict_page, &page_header, &body, &offset_index}, file_metadata);
 }
 
 // complete file: one DELTA_BINARY_PACKED INT64 column "a"
@@ -368,8 +376,12 @@ inline std::vector<std::string> delta_test_strings(int n,
     auto const length = 1 + static_cast<size_t>(delta_test_rand(seed) % max_length);
     std::string s;
     if (shared_prefixes && !prev.empty()) {
-      auto const keep = delta_test_rand(seed) % (std::min(prev.size(), length) + 1);
-      s               = prev.substr(0, keep);
+      auto keep = delta_test_rand(seed) % (std::min(prev.size(), length) + 1);
+      // Back up to a code point boundary so the prefix stays valid UTF-8.
+      while (keep > 0 && (static_cast<unsigned char>(prev[keep]) & 0xc0) == 0x80) {
+        --keep;
+      }
+      s = prev.substr(0, keep);
     }
     while (s.size() < length) {
       auto const r         = delta_test_rand(seed);
@@ -391,10 +403,19 @@ inline std::vector<std::string> delta_test_strings(int n,
   return out;
 }
 
-// complete file: one DELTA_LENGTH_BYTE_ARRAY string column "a" (delta-encoded lengths followed
-// by the concatenated string bytes)
-inline std::vector<uint8_t> build_delta_length_byte_array_parquet(
-  std::vector<std::string> const& strings, int block_size, int mini_block_count)
+/**
+ * @brief Encodes a DELTA_LENGTH_BYTE_ARRAY page body
+ *
+ * The body holds the DELTA_BINARY_PACKED string lengths. The concatenated strings follow them.
+ *
+ * @param strings The values to encode
+ * @param block_size Values per DELTA_BINARY_PACKED block
+ * @param mini_block_count Mini-blocks per DELTA_BINARY_PACKED block
+ * @return The encoded page body
+ */
+inline std::vector<uint8_t> encode_delta_length_byte_array(std::vector<std::string> const& strings,
+                                                           int block_size,
+                                                           int mini_block_count)
 {
   std::vector<int64_t> lengths(strings.size());
   std::transform(strings.begin(), strings.end(), lengths.begin(), [](auto const& s) {
@@ -404,18 +425,24 @@ inline std::vector<uint8_t> build_delta_length_byte_array_parquet(
   for (auto const& s : strings) {
     body.insert(body.end(), s.begin(), s.end());
   }
-  return wrap_single_page_parquet(body,
-                                  strings.size(),
-                                  cudf::io::parquet::Type::BYTE_ARRAY,
-                                  cudf::io::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY,
-                                  true);
+  return body;
 }
 
-// complete file: one DELTA_BYTE_ARRAY string column "a" (front compression: delta-encoded
-// shared-prefix lengths, then delta-encoded suffix lengths, then the concatenated suffixes)
-inline std::vector<uint8_t> build_delta_byte_array_parquet(std::vector<std::string> const& strings,
-                                                           int block_size,
-                                                           int mini_block_count)
+/**
+ * @brief Encodes a DELTA_BYTE_ARRAY page body
+ *
+ * Each string is stored as the length of the prefix it shares with the previous string plus the
+ * remaining suffix. The body holds the DELTA_BINARY_PACKED prefix lengths, then the
+ * DELTA_BINARY_PACKED suffix lengths, then the concatenated suffixes.
+ *
+ * @param strings The values to encode
+ * @param block_size Values per DELTA_BINARY_PACKED block
+ * @param mini_block_count Mini-blocks per DELTA_BINARY_PACKED block
+ * @return The encoded page body
+ */
+inline std::vector<uint8_t> encode_delta_byte_array(std::vector<std::string> const& strings,
+                                                    int block_size,
+                                                    int mini_block_count)
 {
   std::vector<int64_t> prefix_lens, suffix_lens;
   std::string suffix_bytes;
@@ -435,6 +462,41 @@ inline std::vector<uint8_t> build_delta_byte_array_parquet(std::vector<std::stri
   auto const suffix_stream = encode_delta_binary_packed(suffix_lens, block_size, mini_block_count);
   body.insert(body.end(), suffix_stream.begin(), suffix_stream.end());
   body.insert(body.end(), suffix_bytes.begin(), suffix_bytes.end());
+  return body;
+}
+
+/**
+ * @brief Builds a Parquet file with one DELTA_LENGTH_BYTE_ARRAY string column "a"
+ *
+ * @param strings The column's values
+ * @param block_size Values per DELTA_BINARY_PACKED block
+ * @param mini_block_count Mini-blocks per DELTA_BINARY_PACKED block
+ * @return The file's bytes
+ */
+inline std::vector<uint8_t> build_delta_length_byte_array_parquet(
+  std::vector<std::string> const& strings, int block_size, int mini_block_count)
+{
+  auto const body = encode_delta_length_byte_array(strings, block_size, mini_block_count);
+  return wrap_single_page_parquet(body,
+                                  strings.size(),
+                                  cudf::io::parquet::Type::BYTE_ARRAY,
+                                  cudf::io::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                                  true);
+}
+
+/**
+ * @brief Builds a Parquet file with one DELTA_BYTE_ARRAY string column "a"
+ *
+ * @param strings The column's values
+ * @param block_size Values per DELTA_BINARY_PACKED block
+ * @param mini_block_count Mini-blocks per DELTA_BINARY_PACKED block
+ * @return The file's bytes
+ */
+inline std::vector<uint8_t> build_delta_byte_array_parquet(std::vector<std::string> const& strings,
+                                                           int block_size,
+                                                           int mini_block_count)
+{
+  auto const body = encode_delta_byte_array(strings, block_size, mini_block_count);
   return wrap_single_page_parquet(body,
                                   strings.size(),
                                   cudf::io::parquet::Type::BYTE_ARRAY,
@@ -456,6 +518,78 @@ inline std::vector<uint8_t> encode_levels_bit_packed(std::vector<int> const& lev
   std::vector<uint64_t> vals(levels.begin(), levels.end());
   bitpack_into(out, vals, width, groups * 8);
   return out;
+}
+
+/**
+ * @brief Builds a Parquet file with an optional struct column "s" of one required leaf "a"
+ *
+ * The file holds one V2 data page. Its definition levels have a maximum of 1 and there are no
+ * repetition levels.
+ *
+ * @param struct_valid Whether each row's struct is valid
+ * @param values The encoded leaf values of the valid rows only
+ * @param leaf_type The leaf's physical type
+ * @param encoding The encoding of `values`
+ * @param utf8 Whether to annotate the leaf as UTF8
+ * @return The file's bytes
+ */
+inline std::vector<uint8_t> wrap_single_page_struct_parquet(std::vector<bool> const& struct_valid,
+                                                            std::vector<uint8_t> const& values,
+                                                            cudf::io::parquet::Type leaf_type,
+                                                            cudf::io::parquet::Encoding encoding,
+                                                            bool utf8)
+{
+  namespace pq = cudf::io::parquet;
+
+  auto const num_rows = static_cast<int>(struct_valid.size());
+  auto const num_nulls =
+    static_cast<int>(std::count(struct_valid.begin(), struct_valid.end(), false));
+  auto const dfn =
+    encode_levels_bit_packed(std::vector<int>(struct_valid.begin(), struct_valid.end()), 1);
+  auto const page_size   = static_cast<int64_t>(dfn.size() + values.size());
+  auto const page_header = parquet_delta_test::serialize_data_page_header_v2(
+    num_rows, num_nulls, num_rows, encoding, dfn.size(), 0, page_size);
+
+  int const data_page_offset = 4;
+  auto const chunk_size      = static_cast<int64_t>(page_header.size()) + page_size;
+
+  pq::FileMetaData file_metadata;
+  file_metadata.version  = 2;
+  file_metadata.num_rows = num_rows;
+
+  // schema: root -> optional group "s" -> required leaf "a", built in place for the same reason as
+  // in `wrap_single_page_list_parquet`.
+  file_metadata.schema.reserve(3);
+  auto& root            = file_metadata.schema.emplace_back();
+  root.name             = "schema";
+  root.num_children     = 1;
+  root.repetition_type  = pq::FieldRepetitionType::UNSPECIFIED;
+  auto& group           = file_metadata.schema.emplace_back();
+  group.repetition_type = pq::FieldRepetitionType::OPTIONAL;
+  group.name            = "s";
+  group.num_children    = 1;
+  auto& leaf            = file_metadata.schema.emplace_back();
+  leaf.type             = leaf_type;
+  leaf.repetition_type  = pq::FieldRepetitionType::REQUIRED;
+  leaf.name             = "a";
+  if (utf8) { leaf.converted_type = pq::ConvertedType::UTF8; }
+
+  auto& row_group              = file_metadata.row_groups.emplace_back();
+  row_group.total_byte_size    = chunk_size;
+  row_group.num_rows           = num_rows;
+  auto& chunk                  = row_group.columns.emplace_back();
+  chunk.file_offset            = data_page_offset;
+  auto& meta                   = chunk.meta_data;
+  meta.type                    = leaf_type;
+  meta.encodings               = {pq::Encoding::RLE, encoding};
+  meta.path_in_schema          = {"s", "a"};
+  meta.codec                   = pq::Compression::UNCOMPRESSED;
+  meta.num_values              = num_rows;
+  meta.total_uncompressed_size = chunk_size;
+  meta.total_compressed_size   = chunk_size;
+  meta.data_page_offset        = data_page_offset;
+
+  return assemble_single_page_file({&page_header, &dfn, &values}, file_metadata);
 }
 
 // per-value repetition/definition levels for a list column with the shape given by `sizes`
@@ -551,22 +685,7 @@ inline std::vector<uint8_t> wrap_single_page_list_parquet(
   meta.total_compressed_size   = chunk_size;
   meta.data_page_offset        = data_page_offset;
 
-  auto const footer = parquet_delta_test::serialize_footer(file_metadata);
-
-  std::vector<uint8_t> out;
-  auto append = [&out](auto const& bytes) { out.insert(out.end(), bytes.begin(), bytes.end()); };
-  out.insert(out.end(), {'P', 'A', 'R', '1'});
-  append(page_header);
-  append(rep);
-  append(dfn);
-  append(values);
-  append(footer);
-  auto const flen = static_cast<uint32_t>(footer.size());
-  for (int i = 0; i < 4; i++) {
-    out.push_back((flen >> (8 * i)) & 0xff);
-  }
-  out.insert(out.end(), {'P', 'A', 'R', '1'});
-  return out;
+  return assemble_single_page_file({&page_header, &rep, &dfn, &values}, file_metadata);
 }
 
 inline std::vector<uint8_t> build_delta_binary_list_parquet(

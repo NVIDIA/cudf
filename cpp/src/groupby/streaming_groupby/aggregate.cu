@@ -74,12 +74,12 @@ void streaming_groupby::impl::do_aggregate(table_view const& data,
   bool insertion_started = false;
   try {
     if (!_initialized) { initialize(data, stream, mr); }
-    update_partial_budget(batch_size);
     auto const batch_keys = data.select(_key_indices);
     update_nullable_state(batch_keys);
     if (!_key_set) { create_key_set(stream); }
     _insert_done.wait(stream);
-    insertion_started    = true;
+    insertion_started = true;
+    update_partial_budget(batch_size);
     auto const group_ids = probe_and_insert(batch_keys, stream, mr);
     _insert_done.record(stream);
     aggregate_values(data, {group_ids.data(), group_ids.size()}, stream, mr);

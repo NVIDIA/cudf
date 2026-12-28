@@ -465,9 +465,7 @@ struct column_gatherer_impl<struct_view> {
                    });
 
     auto const nullable =
-      nullify_out_of_bounds || std::any_of(sliced_children.begin(),
-                                           sliced_children.end(),
-                                           [](auto const& col) { return col.nullable(); });
+      nullify_out_of_bounds || std::ranges::any_of(sliced_children, &column_view::nullable);
 
     if (nullable) {
       gather_bitmask(

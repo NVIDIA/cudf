@@ -21,12 +21,7 @@ namespace CUDF_EXPORT cudf {
  *
  * Referenced device memory must remain alive until the operation completes on its stream.
  */
-using udf_input = std::variant<column_view,
-                               scalar_column_view,
-                               user_data,
-                               row_index,
-                               left_row_index,
-                               right_row_index,
-                               segment_index>;
+using udf_input = std::
+  variant<column_view, scalar_column_view, user_data, row_index, left_row_index, right_row_index>;
 
 }  // namespace CUDF_EXPORT cudf

@@ -6,6 +6,7 @@
 #include "groupby/hash/compute_single_pass_aggs.hpp"
 #include "groupby/hash/group_keys.hpp"
 #include "groupby_helper_group_offsets.cuh"
+#include "reductions/segmented_reduction_schedule.cuh"
 
 #include <cudf/detail/algorithms/copy_if.cuh>
 #include <cudf/detail/copy.hpp>
@@ -265,9 +266,15 @@ hash::grouped_rows const& groupby_helper::reduction_groups(cuda::stream_ref stre
 {
   if (!_reduction_groups) {
     // Build the grouped rows before reading offsets, which a counts-only grouping rebuild changes.
-    auto const rows   = unordered_grouped_order(stream, mr);
-    _reduction_groups = std::make_unique<hash::grouped_rows>(
-      hash::make_grouped_rows(rows, group_offsets(stream, mr), stream, mr.as_temporary()));
+    auto const rows    = unordered_grouped_order(stream, mr);
+    auto const offsets = group_offsets(stream, mr);
+    // Native groups are nonempty. Equal row and group counts imply singleton groups.
+    auto const max_size =
+      offsets.size() - 1 == rows.size() ? std::optional<size_type>{1} : std::nullopt;
+    auto schedule =
+      cudf::detail::make_grouped_rows(rows.begin(), offsets, max_size, stream, mr.as_temporary());
+    _reduction_groups =
+      std::make_unique<hash::grouped_rows>(hash::grouped_rows{rows, offsets, std::move(schedule)});
   }
   return *_reduction_groups;
 }

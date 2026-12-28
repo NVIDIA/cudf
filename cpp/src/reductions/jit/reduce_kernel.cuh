@@ -21,7 +21,7 @@
 #include <cuda/std/type_traits>
 #include <cuda/warp>
 
-namespace cudf {
+namespace cudf::detail {
 
 enum class reduce_phase : int8_t {
   REDUCE     = 0,  ///< Update input rows and reduce them into block partials.
@@ -30,8 +30,6 @@ enum class reduce_phase : int8_t {
 
 template <typename... T>
 using reduce_state = cuda::std::tuple<T...>;
-
-namespace detail {
 
 template <bool NullAware,
           typename Inputs,
@@ -42,8 +40,7 @@ template <bool NullAware,
 __device__ errc update_row(State& state,
                            column_device_view_core const* inputs,
                            column_device_view_core const* filter_inputs,
-                           size_type row,
-                           size_type segment,
+                           int64_t row,
                            Filter&& filter,
                            Update&& update)
 {
@@ -57,7 +54,7 @@ __device__ errc update_row(State& state,
 
   bool selected     = false;
   auto filter_error = FilterInputs::map([&]<typename... A> {
-    return filter(&selected, A::template get<NullAware>(filter_inputs, row, segment)...);
+    return filter(&selected, A::template get<NullAware>(filter_inputs, row)...);
   });
 
   if (!selected || filter_error != errc::SUCCESS) { return filter_error; }
@@ -65,7 +62,7 @@ __device__ errc update_row(State& state,
   return Inputs::map([&]<typename... A> {
     return cuda::std::apply(
       [&](auto&... fields) {
-        return update(&fields..., A::template get<NullAware>(inputs, row, segment)...);
+        return update(&fields..., A::template get<NullAware>(inputs, row)...);
       },
       state);
   });
@@ -123,11 +120,33 @@ __device__ State block_combine(State local, Merge&& merge)
   return local;
 }
 
+/// Combines one state per thread and returns the result in thread zero.
+/// With scratch storage, callers must synchronize before the block reuses it.
+template <int BlockSize, bool UseWarpReduce, typename State, typename Merge>
+__device__ State block_combine(State local, State* __restrict__ scratch, Merge&& merge)
+{
+  if constexpr (UseWarpReduce) {
+    return block_combine<BlockSize>(local, merge);
+  } else {
+    // Wide states spill registers with shuffles, so each block reduces in its own scratch slots.
+    auto* states        = scratch + static_cast<size_t>(blockIdx.x) * BlockSize;
+    states[threadIdx.x] = local;
+    for (int offset = BlockSize / 2; offset != 0; offset /= 2) {
+      __syncthreads();
+      if (threadIdx.x < offset) {
+        states[threadIdx.x] = merge(states[threadIdx.x], states[threadIdx.x + offset]);
+      }
+    }
+    if (threadIdx.x == 0) { local = states[0]; }
+    return local;
+  }
+}
+
 template <bool Segmented, bool NullAware, typename Outputs, typename State, typename Finalize>
 __device__ errc finalize(State const& state,
                          mutable_column_device_view_core const* __restrict__ outputs,
-                         size_type* null_counts,
-                         size_type row,
+                         size_type* __restrict__ null_counts,
+                         int64_t row,
                          Finalize&& finalize)
 {
   return Outputs::map([&]<typename... A> {
@@ -160,16 +179,16 @@ __device__ errc finalize(State const& state,
   });
 }
 
-template <typename Outputs>
-__device__ void accumulate_null_counts(size_type* totals, size_type const* counts)
+__device__ inline void flush_null_count(size_type* total, size_type count)
 {
-  Outputs::for_each([&]<typename Out> {
-    auto const count = counts[Out::index];
-    if (count != 0) { atomicAdd(totals + Out::index, count); }
-  });
+  if (count != 0) { atomicAdd(total, count); }
 }
 
-}  // namespace detail
+__device__ inline void flush_status(packed_evaluation_status* status,
+                                    packed_evaluation_status thread_status)
+{
+  if (thread_status != evaluation_status::success) { atomicMin(status, thread_status); }
+}
 
 /**
  * @brief Executes one phase of a user-defined scalar reduction.
@@ -192,7 +211,7 @@ template <bool NullAware,
           typename Finalize>
 __device__ void reduce_kernel(reduce_phase phase,
                               bool finalize_inline,
-                              size_type num_rows,
+                              int64_t num_rows,
                               column_device_view_core const* __restrict__ inputs,
                               column_device_view_core const* __restrict__ filter_inputs,
                               mutable_column_device_view_core const* __restrict__ outputs,
@@ -209,15 +228,17 @@ __device__ void reduce_kernel(reduce_phase phase,
 {
   State local{};
 
-  auto init_error    = cuda::std::apply([&](auto&... fields) { return init(&fields...); }, local);
-  auto thread_status = detail::evaluation_status::make(init_error, -1);
+  auto init_error = cuda::std::apply([&](auto&... fields) { return init(&fields...); }, local);
+  auto thread_status =
+    detail::evaluation_status::make(init_error, detail::evaluation_status::no_row);
 
   auto start  = detail::grid_1d::global_thread_id();
   auto stride = detail::grid_1d::grid_stride();
 
   auto do_merge = [&](auto a, auto const& b) {
     auto error    = detail::merge(a, b, merge);
-    thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, -1));
+    thread_status = cuda::std::min(
+      thread_status, detail::evaluation_status::make(error, detail::evaluation_status::no_row));
     return a;
   };
 
@@ -228,42 +249,23 @@ __device__ void reduce_kernel(reduce_phase phase,
     }
 
     auto error = detail::update_row<NullAware, Inputs, FilterInputs>(
-      local, inputs, filter_inputs, row, 0, filter, update);
-    thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, row));
+      local, inputs, filter_inputs, row, filter, update);
+    thread_status = cuda::std::min(
+      thread_status, detail::evaluation_status::make(error, static_cast<size_type>(row)));
   }
 
-  if constexpr (UseWarpReduce) {
-    auto result = detail::block_combine<BlockSize>(local, do_merge);
-
-    if (threadIdx.x == 0) { results[blockIdx.x] = result; }
-  } else {
-    // Wide states spill registers with shuffles, so each block reduces in its own scratch slots.
-    auto* block        = scratch + static_cast<size_t>(blockIdx.x) * BlockSize;
-    block[threadIdx.x] = local;
-
-    __syncthreads();
-
-    for (int offset = BlockSize / 2; offset != 0; offset /= 2) {
-      if (threadIdx.x < offset) {
-        block[threadIdx.x] = do_merge(block[threadIdx.x], block[threadIdx.x + offset]);
-      }
-
-      __syncthreads();
-    }
-
-    if (threadIdx.x == 0) { results[blockIdx.x] = block[0]; }
-  }
+  auto result = detail::block_combine<BlockSize, UseWarpReduce>(local, scratch, do_merge);
+  if (threadIdx.x == 0) { results[blockIdx.x] = result; }
 
   // Thread zero wrote results[0] itself, so finalization needs no barrier.
   if (finalize_inline && threadIdx.x == 0) {
     auto error =
       detail::finalize<false, NullAware, Outputs>(results[0], outputs, null_counts, 0, finalize);
-    thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, -1));
+    thread_status = cuda::std::min(
+      thread_status, detail::evaluation_status::make(error, detail::evaluation_status::no_row));
   }
 
-  if (thread_status == detail::evaluation_status::success) { return; }
-
-  atomicMin(status, thread_status);
+  flush_status(status, thread_status);
 }
 
-}  // namespace cudf
+}  // namespace cudf::detail

@@ -51,11 +51,14 @@ struct evaluation_status {
    */
   static constexpr packed_evaluation_status success = ~packed_evaluation_status{0};
 
+  /// Logical row for failures that cannot be associated with an input row.
+  static constexpr size_type no_row = -1;
+
   static_assert(sizeof(size_type) == sizeof(uint32_t),
                 "Evaluation status packing requires a 32-bit size_type");
 
   errc error_code     = errc::SUCCESS;  ///< Raw error code without operator or row context.
-  size_type row_index = -1;             ///< Logical row index, or -1 if unspecified.
+  size_type row_index = no_row;         ///< Logical row index, or `no_row`.
   uint16_t op_index   = 0;              ///< Row-program operator index; 0 if none was attached.
 
   /**
@@ -80,7 +83,7 @@ struct evaluation_status {
    * A zero raw error code produces `success`, discarding any operator context.
    *
    * @param status ABI-valid raw status, optionally carrying row-IR operator context
-   * @param row Logical row index, or -1 if unspecified; joins use the left row index
+   * @param row Logical row index, or `no_row` when unavailable. Joins use the left row index.
    * @return Packed failure status, or `success` when the raw error code is zero
    */
   [[nodiscard]] CUDF_HOST_DEVICE static constexpr packed_evaluation_status make(errc status,

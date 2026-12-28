@@ -1158,8 +1158,7 @@ TEST_F(TransformUdfTest, RowIndexWithoutColumnData)
   cudf::test::fixed_width_column_wrapper<int32_t> expected(values.begin(), values.end());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->get_column(0), expected);
 
-  cudf::transform_input unsupported[]{
-    cudf::left_row_index{}, cudf::right_row_index{}, cudf::segment_index{}};
+  cudf::transform_input unsupported[]{cudf::left_row_index{}, cudf::right_row_index{}};
   for (auto const& input : unsupported) {
     inputs[0] = input;
     EXPECT_THROW(cudf::transform(cudf::test::get_udf("copy_row_index"), inputs, outputs, {}, 65),

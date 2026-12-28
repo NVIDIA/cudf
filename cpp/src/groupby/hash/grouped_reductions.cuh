@@ -6,6 +6,7 @@
 #pragma once
 
 #include "compute_single_pass_aggs.hpp"
+#include "reductions/segment_chunk.hpp"
 
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
@@ -20,7 +21,6 @@
 #include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/algorithm.min.h>
-#include <cuda/std/array>
 #include <cuda/std/cstdint>
 #include <cuda/std/type_traits>
 #include <cuda/stream>
@@ -52,8 +52,6 @@ struct reduction_columns {
   CUDF_HOST_DEVICE auto operator[](size_type column) const { return columns[column]; }
 };
 
-/// Maximum rows per chunk, independent of the distribution of group sizes.
-constexpr size_type rows_per_chunk               = 1 << 10;
 constexpr thread_index_type reduction_block_size = 256;
 
 /// Fold groups no wider than a warp in one thread, using only their actual values.
@@ -196,12 +194,10 @@ void reduce_group_columns(grouped_rows const& grouped,
                           cudf::memory_resources mr)
 {
   auto const num_groups        = static_cast<size_type>(grouped.offsets.size() - 1);
-  auto const num_warp_groups   = static_cast<size_type>(grouped.warp_groups.size());
-  auto const num_long_groups   = grouped.group_chunks.empty()
-                                   ? size_type{0}
-                                   : static_cast<size_type>(grouped.group_chunks.size() - 1);
-  auto const num_direct_groups = num_warp_groups - num_long_groups;
-  auto const num_chunks        = static_cast<size_type>(grouped.chunk_ranges.size());
+  auto const& schedule         = grouped.schedule;
+  auto const num_long_groups   = schedule.num_long_groups();
+  auto const num_direct_groups = schedule.num_direct_groups();
+  auto const num_chunks        = static_cast<size_type>(schedule.chunk_ranges.size());
   using Column                 = decltype(columns[size_type{0}]);
   if constexpr (!cuda::std::is_same_v<Columns, Column>) {
     // Split only when a stage would exceed CUDA's maximum one-dimensional grid size.
@@ -212,7 +208,8 @@ void reduce_group_columns(grouped_rows const& grouped,
         max_columns = std::min(max_columns, max_grid_x * segments_per_block / segments);
       }
     };
-    limit_columns(num_warp_groups < num_groups ? num_groups : 0, reduction_block_size);
+    limit_columns(schedule.warp_groups.size() < static_cast<size_t>(num_groups) ? num_groups : 0,
+                  reduction_block_size);
     limit_columns(num_direct_groups, reduction_block_size / cudf::detail::warp_size);
     limit_columns(num_long_groups > 0 ? num_chunks : 0, 1);
     limit_columns(num_long_groups, 1);
@@ -227,7 +224,7 @@ void reduce_group_columns(grouped_rows const& grouped,
       return;
     }
   }
-  if (num_warp_groups < num_groups) {
+  if (schedule.warp_groups.size() < static_cast<size_t>(num_groups)) {
     auto const config = cudf::detail::grid_1d{
       static_cast<thread_index_type>(num_groups) * columns.size(), reduction_block_size};
     reduce_small_groups_kernel<<<config.num_blocks,
@@ -236,7 +233,7 @@ void reduce_group_columns(grouped_rows const& grouped,
                                  stream.get()>>>(grouped.offsets, columns, op, init);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
-  auto const group_ids = grouped.warp_groups.data();
+  auto const group_ids = schedule.warp_groups.data();
   if (num_direct_groups > 0) {
     reduce_segments<cudf::detail::warp_size>(
       num_direct_groups,
@@ -254,24 +251,24 @@ void reduce_group_columns(grouped_rows const& grouped,
                                   static_cast<std::size_t>(num_chunks) * columns.size(),
                                   cuda::no_init);
   auto const begins = cuda::transform_iterator{
-    grouped.chunk_ranges.data(),
-    [] __device__(cuda::std::array<size_type, 2> const& range) -> size_type { return range[0]; }};
+    schedule.chunk_ranges.data(),
+    [] __device__(cudf::detail::segment_chunk const& range) -> size_type { return range.begin; }};
   auto const ends = cuda::transform_iterator{
-    grouped.chunk_ranges.data(),
-    [] __device__(cuda::std::array<size_type, 2> const& range) -> size_type { return range[1]; }};
+    schedule.chunk_ranges.data(),
+    [] __device__(cudf::detail::segment_chunk const& range) -> size_type { return range.end; }};
   auto const reduce_partials = [&](auto first_columns, auto final_columns) {
     reduce_segments<reduction_block_size>(
       num_chunks,
-      cuda::make_permutation_iterator(begins, grouped.chunk_order.data()),
-      cuda::make_permutation_iterator(ends, grouped.chunk_order.data()),
+      cuda::make_permutation_iterator(begins, schedule.chunk_order.data()),
+      cuda::make_permutation_iterator(ends, schedule.chunk_order.data()),
       first_columns,
-      grouped.chunk_order.data(),
+      schedule.chunk_order.data(),
       op,
       init,
       stream);
     reduce_segments<reduction_block_size>(num_long_groups,
-                                          grouped.group_chunks.data(),
-                                          grouped.group_chunks.data() + 1,
+                                          schedule.group_chunks.data(),
+                                          schedule.group_chunks.data() + 1,
                                           final_columns,
                                           group_ids + num_direct_groups,
                                           op,

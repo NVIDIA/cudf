@@ -8,8 +8,8 @@
 #include <cudf/column/column_device_view_base.cuh>
 #include <cudf/types.hpp>
 
+#include <cuda/std/cstdint>
 #include <cuda/std/optional>
-#include <cuda/std/type_traits>
 
 namespace cudf {
 namespace jit {
@@ -24,7 +24,7 @@ struct column_accessor {
   static constexpr bool is_inplace_output = concepts::mutable_string_view<element_type>;
   static constexpr bool is_index_input    = concepts::index_input<element_type>;
 
-  static __device__ constexpr size_type map_index(size_type row)
+  static __device__ constexpr size_type map_index(int64_t row)
   {
     if constexpr (as_scalar) {
       return 0;
@@ -35,20 +35,16 @@ struct column_accessor {
 
   static __device__ auto& column(auto const* __restrict__ columns) { return columns[index]; }
 
-  static __device__ auto element(auto const* __restrict__ columns,
-                                 size_type row,
-                                 size_type segment = 0)
+  static __device__ auto element(auto const* __restrict__ columns, int64_t row)
   {
-    if constexpr (cuda::std::is_same_v<element_type, cudf::segment_index>) {
-      return segment;
-    } else if constexpr (is_index_input) {
-      return row;
+    if constexpr (is_index_input) {
+      return static_cast<size_type>(row);
     } else {
       return columns[index].template element<element_type>(map_index(row));
     }
   }
 
-  static __device__ bool is_null(auto const* __restrict__ columns, size_type row)
+  static __device__ bool is_null(auto const* __restrict__ columns, int64_t row)
   {
     if constexpr (is_index_input) {
       return false;
@@ -57,17 +53,15 @@ struct column_accessor {
     }
   }
 
-  static __device__ bool is_valid(auto const* __restrict__ columns, size_type row)
+  static __device__ bool is_valid(auto const* __restrict__ columns, int64_t row)
   {
     return !is_null(columns, row);
   }
 
-  static __device__ auto nullable_element(auto const* __restrict__ columns,
-                                          size_type row,
-                                          size_type segment = 0)
+  static __device__ auto nullable_element(auto const* __restrict__ columns, int64_t row)
   {
     if constexpr (is_index_input) {
-      return element(columns, row, segment);
+      return element(columns, row);
     } else {
       return columns[index].template nullable_element<element_type>(map_index(row));
     }
@@ -86,22 +80,22 @@ struct column_accessor {
   }
 
   template <bool Nullable>
-  static __device__ auto get(auto const* __restrict__ columns, size_type row, size_type segment = 0)
+  static __device__ auto get(auto const* __restrict__ columns, int64_t row)
   {
     if constexpr (Nullable) {
-      return nullable_element(columns, row, segment);
+      return nullable_element(columns, row);
     } else {
-      return element(columns, row, segment);
+      return element(columns, row);
     }
   }
 
-  static __device__ void assign(auto const* __restrict__ columns, size_type row, auto value)
+  static __device__ void assign(auto const* __restrict__ columns, int64_t row, auto value)
     requires(!as_scalar)
   {
     columns[index].template assign<element_type>(row, value);
   }
 
-  static __device__ auto output_arg(auto const* __restrict__ columns, size_type row)
+  static __device__ auto output_arg(auto const* __restrict__ columns, int64_t row)
     requires(!as_scalar)
   {
     if constexpr (is_inplace_output) {
@@ -113,7 +107,7 @@ struct column_accessor {
     }
   }
 
-  static __device__ auto nullable_output_arg(auto const* __restrict__ columns, size_type row)
+  static __device__ auto nullable_output_arg(auto const* __restrict__ columns, int64_t row)
     requires(!as_scalar)
   {
     if constexpr (is_inplace_output) {
@@ -126,7 +120,7 @@ struct column_accessor {
   }
 
   template <bool Nullable>
-  static __device__ auto get_output_arg(auto const* __restrict__ columns, size_type row)
+  static __device__ auto get_output_arg(auto const* __restrict__ columns, int64_t row)
     requires(!as_scalar)
   {
     if constexpr (Nullable) {

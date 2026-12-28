@@ -466,6 +466,19 @@ rtcx_embed_includes(
   cudf/cpp/src/reductions/jit INCLUDE_DIRECTORIES cudf/cpp/src
 )
 
+rtcx_embed_includes(
+  cudf_cuda_embed
+  SOURCE_DIRECTORY
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/reductions
+  DEST_DIRECTORY
+  cudf/cpp/src/reductions
+  INCLUDE_DIRECTORIES
+  cudf/cpp/src
+  FILES
+  segment_chunk.hpp
+  sort_tile_by_segment.cuh
+)
+
 get_target_property(LIBCUDACXX_RAW_INCLUDE_DIRS CCCL::libcudacxx INTERFACE_INCLUDE_DIRECTORIES)
 
 foreach(INC_DIR IN LISTS LIBCUDACXX_RAW_INCLUDE_DIRS)
@@ -475,6 +488,18 @@ foreach(INC_DIR IN LISTS LIBCUDACXX_RAW_INCLUDE_DIRS)
     cudf_cuda_embed SOURCE_DIRECTORY ${INC_DIR} DEST_DIRECTORY CCCL/libcudacxx/${INC_DIR_NAME}
     INCLUDE_DIRECTORIES CCCL/libcudacxx/${INC_DIR_NAME}
   )
+endforeach()
+
+# The JIT keyed reduction uses CUB's block radix sort, which also includes Thrust headers.
+foreach(PACKAGE IN ITEMS CUB Thrust)
+  string(TOLOWER "${PACKAGE}" HEADER_DIRECTORY)
+  get_target_property(PACKAGE_INCLUDE_DIRS ${PACKAGE}::${PACKAGE} INTERFACE_INCLUDE_DIRECTORIES)
+  foreach(INC_DIR IN LISTS PACKAGE_INCLUDE_DIRS)
+    rtcx_embed_includes(
+      cudf_cuda_embed SOURCE_DIRECTORY ${INC_DIR}/${HEADER_DIRECTORY} DEST_DIRECTORY
+      CCCL/${HEADER_DIRECTORY} INCLUDE_DIRECTORIES CCCL
+    )
+  endforeach()
 endforeach()
 
 if(BUILD_TESTS AND BUILD_DOCS_TESTS)

@@ -21,6 +21,7 @@
 
 #include <cuda/iterator>
 
+#include <iterator>
 #include <stdexcept>
 
 using namespace cudf::test::iterators;
@@ -194,7 +195,7 @@ TYPED_TEST(DictionaryGetValueTest, GetFromSliced)
 
   using ScalarType              = cudf::scalar_type_t<TypeParam>;
   int32_t const expected_keys[] = {8, 7, 9};
-  for (cudf::size_type i = 0; i < 3; ++i) {
+  for (cudf::size_type i = 0; i < std::ssize(expected_keys); ++i) {
     auto s       = cudf::get_element(sliced, i);
     auto typed_s = static_cast<ScalarType const*>(s.get());
     EXPECT_TRUE(s->is_valid());

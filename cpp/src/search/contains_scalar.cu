@@ -153,13 +153,11 @@ bool contains_scalar_dispatch::operator()<cudf::dictionary32>(column_view const&
   // first, find the needle in the dictionary's key set
   auto const index =
     cudf::dictionary::detail::get_index(dict_col, needle, stream, mr.as_temporary());
-  // if found, check the index is actually in the indices column
-  return index->is_valid(stream) && cudf::type_dispatcher(dict_col.indices().type(),
-                                                          contains_scalar_dispatch{},
-                                                          dict_col.indices(),
-                                                          *index,
-                                                          stream,
-                                                          mr);
+  // if found, check the index is actually in the indices of the dictionary's valid rows
+  auto const indices = dict_col.get_indices_annotated();
+  return index->is_valid(stream) &&
+         cudf::type_dispatcher(
+           indices.type(), contains_scalar_dispatch{}, indices, *index, stream, mr);
 }
 
 }  // namespace

@@ -328,9 +328,10 @@ public final class HostColumnVector extends HostColumnVectorCore {
    * Create a new Builder to hold the specified number of rows.  Be sure to close the builder when
    * done with it. Please try to use {@see #build(int, Consumer)} instead to avoid needing to
    * close the builder.
-   * @param type the type of vector to build.
+   * @param type the type of vector to build; must not be LIST or DICTIONARY32
    * @param rows the number of rows this builder can hold
    * @return the builder to use.
+   * @throws IllegalArgumentException if type is LIST or DICTIONARY32
    */
   public static Builder builder(DType type, int rows) {
     return new Builder(type, rows, 0);
@@ -350,10 +351,11 @@ public final class HostColumnVector extends HostColumnVectorCore {
 
   /**
    * Create a new vector.
-   * @param type       the type of vector to build.
+   * @param type       the type of vector to build; must not be LIST or DICTIONARY32
    * @param rows       maximum number of rows that the vector can hold.
    * @param init       what will initialize the vector.
    * @return the created vector.
+   * @throws IllegalArgumentException if type is LIST or DICTIONARY32
    */
   public static HostColumnVector build(DType type, int rows, Consumer<Builder> init) {
     try (HostColumnVector.Builder builder = builder(type, rows)) {
@@ -979,6 +981,10 @@ public final class HostColumnVector extends HostColumnVectorCore {
     private static final int bitShiftByOffset = (int)(Math.log(OFFSET_SIZE) / Math.log(2));
 
     public ColumnBuilder(HostColumnVector.DataType type, long estimatedRows) {
+      if (DType.DICTIONARY32.equals(type.getType())) {
+        throw new IllegalArgumentException("ColumnBuilder does not support DICTIONARY32; build " +
+            "a STRING column and call ColumnView.dictionaryEncode()");
+      }
       this.type = type.getType();
       this.nullable = type.isNullable();
       this.rows = 0;
@@ -1575,6 +1581,9 @@ public final class HostColumnVector extends HostColumnVectorCore {
      *                         working with Strings.  It is ignored otherwise.
      */
     Builder(DType type, long rows, long stringBufferSize) {
+      if (DType.LIST.equals(type) || DType.DICTIONARY32.equals(type)) {
+        throw new IllegalArgumentException("Builder does not support " + type + " columns");
+      }
       this.type = type;
       this.rows = rows;
       if (type.equals(DType.STRING)) {

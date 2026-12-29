@@ -300,6 +300,48 @@ public class DictionaryColumnVectorTest extends CudfTestBase {
     }
   }
 
+  /** A view from splitAsViews has an offset; each element must still come from its own row. */
+  @Test
+  void testGetScalarElementOfSplitViews() {
+    try (ColumnVector strings = ColumnVector.fromStrings(VALUES);
+         ColumnVector dict = strings.dictionaryEncode()) {
+      ColumnView[] stringPieces = strings.splitAsViews(3, 5);
+      ColumnView[] dictPieces = dict.splitAsViews(3, 5);
+      try {
+        for (int p = 0; p < dictPieces.length; p++) {
+          for (int i = 0; i < dictPieces[p].getRowCount(); i++) {
+            try (Scalar expected = stringPieces[p].getScalarElement(i);
+                 Scalar actual = dictPieces[p].getScalarElement(i)) {
+              assertEquals(expected, actual, "piece " + p + ", row " + i);
+            }
+          }
+        }
+      } finally {
+        for (ColumnView piece : stringPieces) {
+          piece.close();
+        }
+        for (ColumnView piece : dictPieces) {
+          piece.close();
+        }
+      }
+    }
+  }
+
+  @Test
+  void testBuildersRejectDictionaries() {
+    assertThrows(IllegalArgumentException.class,
+        () -> HostColumnVector.builder(DType.DICTIONARY32, 1));
+    assertThrows(IllegalArgumentException.class,
+        () -> ColumnVector.build(DType.DICTIONARY32, 1, b -> {}));
+    HostColumnVector.BasicType dictType =
+        new HostColumnVector.BasicType(true, DType.DICTIONARY32);
+    assertThrows(IllegalArgumentException.class,
+        () -> new HostColumnVector.ColumnBuilder(dictType, 1));
+    assertThrows(IllegalArgumentException.class,
+        () -> new HostColumnVector.ColumnBuilder(
+            new HostColumnVector.StructType(true, dictType), 1));
+  }
+
   @Test
   void testConcatenateDifferentKeys() {
     try (ColumnVector a = ColumnVector.fromStrings("x", "y", null);
@@ -522,6 +564,34 @@ public class DictionaryColumnVectorTest extends CudfTestBase {
                Table.writeParquetChunked(structOptions, new File("/dev/null"))) {
         assertThrows(IllegalArgumentException.class, () -> writer.write(structTable));
       }
+      // The writers that hand their output to a HostBufferConsumer check too.
+      HostBufferConsumer discard = (buffer, len) -> buffer.close();
+      assertThrows(IllegalArgumentException.class,
+          () -> Table.writeColumnViewsToParquet(parquetOptions, discard, dict));
+      try (TableWriter writer = Table.getCSVBufferWriter(csvOptions, discard)) {
+        assertThrows(IllegalArgumentException.class, () -> writer.write(dictTable));
+      }
+    }
+  }
+
+  @Test
+  void testFileWritersRejectDictionariesInLists() {
+    try (ColumnVector strings = ColumnVector.fromStrings(VALUES);
+         ColumnVector dict = strings.dictionaryEncode();
+         ColumnVector offsets = ColumnVector.fromInts(0, 3, 3, 8);
+         ColumnVector list = dict.makeListFromOffsets(3, offsets);
+         Table listTable = new Table(list)) {
+      assertEquals(DType.LIST, list.getType());
+      ParquetWriterOptions listOptions = ParquetWriterOptions.builder()
+          .withListColumn(ColumnWriterOptions.listBuilder("l").withNullableColumns("d").build())
+          .build();
+      try (TableWriter writer =
+               Table.writeParquetChunked(listOptions, new File("/dev/null"))) {
+        assertThrows(IllegalArgumentException.class, () -> writer.write(listTable));
+      }
+      HostBufferConsumer discard = (buffer, len) -> buffer.close();
+      assertThrows(IllegalArgumentException.class,
+          () -> Table.writeColumnViewsToParquet(listOptions, discard, list));
     }
   }
 

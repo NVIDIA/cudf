@@ -339,8 +339,23 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_getElement(JNIEnv* env,
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    auto from_vec = reinterpret_cast<cudf::column_view*>(from);
-    return release_as_jlong(cudf::get_element(*from_vec, index));
+    auto const& from_view = *reinterpret_cast<cudf::column_view*>(from);
+    if (from_view.type().id() == cudf::type_id::DICTIONARY32 && from_view.offset() != 0) {
+      // libcudf's get_element reads a sliced dictionary's indices without the parent's offset.
+      // Pass it indices that carry that offset. This stays correct once libcudf applies the
+      // offset itself, because it then reads the indices from the child's head.
+      cudf::column_view const dictionary{
+        from_view.type(),
+        from_view.size(),
+        nullptr,
+        from_view.null_mask(),
+        from_view.null_count(),
+        from_view.offset(),
+        {dictionary_indices_for_parent(from_view),
+         from_view.child(cudf::dictionary_column_view::keys_column_index)}};
+      return release_as_jlong(cudf::get_element(dictionary, index));
+    }
+    return release_as_jlong(cudf::get_element(from_view, index));
   }
   JNI_CATCH(env, 0);
 }

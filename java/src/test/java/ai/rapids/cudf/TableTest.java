@@ -2253,6 +2253,82 @@ public class TableTest extends CudfTestBase {
     }
   }
 
+  /** The buffer and DataSource readers pass the dictionary option on like the File readers. */
+  @Test
+  void testReadParquetDict32EncodedColumnsFromBuffersAndDataSource() throws IOException {
+    ParquetOptions dictOpts = ParquetOptions.builder().withDict32EncodedColumns("s").build();
+    try (TempFile tempFile = TempFile.create("test-output-dict-buffers", ".parquet")) {
+      File file = tempFile.getFile();
+      writeDict32EncodedColumnsTestFile(file);
+      byte[] bytes = TableTestUtils.arrayFrom(file);
+      int half = bytes.length / 2;
+      try (Table expected = Table.readParquet(file);
+           HostMemoryBuffer whole = HostMemoryBuffer.allocate(bytes.length);
+           HostMemoryBuffer first = HostMemoryBuffer.allocate(half);
+           HostMemoryBuffer second = HostMemoryBuffer.allocate(bytes.length - half)) {
+        whole.setBytes(0, bytes, 0, bytes.length);
+        first.setBytes(0, bytes, 0, half);
+        second.setBytes(0, bytes, half, bytes.length - half);
+
+        try (Table actual = Table.readParquet(dictOpts, whole, 0, bytes.length)) {
+          assertDict32EncodedS(expected, actual);
+        }
+        try (Table actual = Table.readParquet(dictOpts, first, second)) {
+          assertDict32EncodedS(expected, actual);
+        }
+        try (MultiBufferDataSource source = sourceFrom(bytes);
+             Table actual = Table.readParquet(dictOpts, source)) {
+          assertDict32EncodedS(expected, actual);
+        }
+        try (ParquetChunkedReader reader =
+                 new ParquetChunkedReader(0, dictOpts, whole, 0, bytes.length)) {
+          assertDict32EncodedSChunks(expected, reader);
+        }
+        try (ParquetChunkedReader reader = new ParquetChunkedReader(0, 0, dictOpts, first, second)) {
+          assertDict32EncodedSChunks(expected, reader);
+        }
+        try (MultiBufferDataSource source = sourceFrom(bytes);
+             ParquetChunkedReader reader = new ParquetChunkedReader(0, dictOpts, source)) {
+          assertDict32EncodedSChunks(expected, reader);
+        }
+      }
+    }
+  }
+
+  /** Checks a read of the dictionary test file in which only column "s" is DICTIONARY32. */
+  private static void assertDict32EncodedS(Table expected, Table actual) {
+    assertEquals(DType.DICTIONARY32, actual.getColumn(0).getType());
+    try (ColumnVector decoded = actual.getColumn(0).dictionaryDecode();
+         Table decodedTable = new Table(decoded, actual.getColumn(1), actual.getColumn(2))) {
+      assertTablesAreEqual(expected, decodedTable);
+    }
+  }
+
+  /** Like {@link #assertDict32EncodedS}, for every chunk the reader returns, put together. */
+  private static void assertDict32EncodedSChunks(Table expected, ParquetChunkedReader reader) {
+    List<Table> decodedChunks = new ArrayList<>();
+    try {
+      while (reader.hasNext()) {
+        try (Table chunk = reader.readChunk()) {
+          assertEquals(DType.DICTIONARY32, chunk.getColumn(0).getType());
+          try (ColumnVector decoded = chunk.getColumn(0).dictionaryDecode()) {
+            decodedChunks.add(new Table(decoded, chunk.getColumn(1), chunk.getColumn(2)));
+          }
+        }
+      }
+      assertFalse(decodedChunks.isEmpty());
+      if (decodedChunks.size() == 1) {
+        assertTablesAreEqual(expected, decodedChunks.get(0));
+      } else {
+        try (Table all = Table.concatenate(decodedChunks.toArray(new Table[0]))) {
+          assertTablesAreEqual(expected, all);
+        }
+      }
+    } finally {
+      decodedChunks.forEach(Table::close);
+    }
+  }
+
   @Test
   void testReadAvro() {
     AvroOptions opts = AvroOptions.builder()

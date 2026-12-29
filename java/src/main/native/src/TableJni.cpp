@@ -1150,7 +1150,8 @@ bool has_non_string_dictionary(arrow::DataType const& type)
 {
   if (type.id() == arrow::Type::DICTIONARY) {
     auto const value_type = static_cast<arrow::DictionaryType const&>(type).value_type()->id();
-    if (value_type != arrow::Type::STRING && value_type != arrow::Type::LARGE_STRING) {
+    if (value_type != arrow::Type::STRING && value_type != arrow::Type::LARGE_STRING &&
+        value_type != arrow::Type::STRING_VIEW) {
       return true;
     }
   }

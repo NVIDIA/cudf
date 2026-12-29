@@ -1177,10 +1177,11 @@ public final class ColumnVector extends ColumnView {
 
   /**
    * Create a new vector.
-   * @param type       the type of vector to build.
+   * @param type       the type of vector to build; must not be LIST or DICTIONARY32
    * @param rows       maximum number of rows that the vector can hold.
    * @param init       what will initialize the vector.
    * @return the created vector.
+   * @throws IllegalArgumentException if type is LIST or DICTIONARY32
    */
   public static ColumnVector build(DType type, int rows, Consumer<Builder> init) {
     try (Builder builder = HostColumnVector.builder(type, rows)) {

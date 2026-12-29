@@ -57,8 +57,6 @@ struct result_column_creator {
                                      bool is_agg_intermediate,
                                      data_type output_type) const
   {
-    auto const col_type =
-      is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type();
     auto const nullable = !is_agg_intermediate && agg != aggregation::COUNT_VALID &&
                           agg != aggregation::COUNT_ALL && col.has_nulls();
     // TODO: Remove adjusted buffer size workaround once https://github.com/NVIDIA/cccl/issues/6430
@@ -84,6 +82,8 @@ struct result_column_creator {
       auto const mask_flag = nullable ? mask_state::ALL_NULL : mask_state::UNALLOCATED;
       return make_uninitialized_column(output_type, output_size, mask_flag);
     }
+    auto const col_type =
+      is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type();
     auto make_children = [&make_uninitialized_column, col_type](size_type size) {
       std::vector<std::unique_ptr<column>> children;
       // Create sum child column - no null mask needed, struct-level mask handles nullability
@@ -121,6 +121,8 @@ std::unique_ptr<table> create_results_table(size_type output_size,
   CUDF_EXPECTS(
     values.num_columns() == static_cast<size_type>(is_agg_intermediate.size()),
     "The number of values columns and size of is_agg_intermediate vector must be the same.");
+  CUDF_EXPECTS(values.num_columns() == static_cast<size_type>(output_types.size()),
+               "The number of values columns and size of output_types must be the same.");
 
   auto const column_creator = result_column_creator{output_size, stream, mr};
   std::vector<std::unique_ptr<column>> output_cols;

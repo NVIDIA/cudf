@@ -23,7 +23,8 @@ namespace cudf::detail {
  * @brief Kernel to evaluate predicate on join index pairs and store results
  *
  * This kernel evaluates a predicate on matched pairs from the join indices.
- * Non-match indices from outer joins are always included without predicate evaluation.
+ * Unmatched left rows of outer joins are always included without predicate evaluation. Unmatched
+ * right rows are excluded because `finalize_full_join` appends them after filtering.
  *
  * @tparam max_block_size The size of the thread block, used to set launch bounds
  * @tparam has_nulls Indicates whether the expression may evaluate to null
@@ -52,19 +53,13 @@ CUDF_KERNEL __launch_bounds__(max_block_size) void filter_join_indices_kernel(
   auto evaluator = cudf::ast::detail::expression_evaluator<has_nulls, has_complex_type>{
     left_table, right_table, device_expression_data};
 
-  for (cudf::size_type i = tid; i < left_indices.size(); i += stride) {
+  for (auto i = tid; i < static_cast<cudf::thread_index_type>(left_indices.size()); i += stride) {
     auto const left_row_index  = left_indices[i];
     auto const right_row_index = right_indices[i];
 
     auto result = cudf::ast::detail::value_expression_result<bool, has_nulls>{};
 
-    // Check for non-match sentinels (used by outer joins for unmatched rows)
-    bool const has_non_match =
-      (left_row_index == cudf::JoinNoMatch || right_row_index == cudf::JoinNoMatch);
-
-    // Mixed join behavior: preserve unmatched rows, filter only matched rows
-    if (has_non_match) {
-      // Always include unmatched rows (non-match indices) without predicate evaluation
+    if (right_row_index == cudf::JoinNoMatch) {
       predicate_results[i] = true;
     } else if (left_row_index >= 0 && left_row_index < left_table.num_rows() &&
                right_row_index >= 0 && right_row_index < right_table.num_rows()) {
@@ -72,7 +67,7 @@ CUDF_KERNEL __launch_bounds__(max_block_size) void filter_join_indices_kernel(
       evaluator.evaluate(result, left_row_index, right_row_index, 0, thread_intermediate_storage);
       predicate_results[i] = result.is_valid() && result.value();
     } else {
-      // Invalid indices (out of bounds - shouldn't happen in normal mixed join workflow)
+      // Unmatched right row, or indices out of bounds (shouldn't happen in normal join workflow)
       predicate_results[i] = false;
     }
   }

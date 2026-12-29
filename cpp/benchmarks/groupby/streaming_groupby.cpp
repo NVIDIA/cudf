@@ -94,6 +94,7 @@ void run_direct_groupby(nvbench::state& state,
       direct.aggregate(batch.column(0), batch, stream);
     }
     [[maybe_unused]] auto const result = direct.finalize(stream);
+    stream.sync();  // The object must outlive the work enqueued on its state.
   });
 }
 
@@ -155,6 +156,9 @@ void bench_dense_keys(nvbench::state& state, bool direct)
     add_request(requests, 1, cudf::make_min_aggregation<cudf::groupby_aggregation>());
     add_request(requests, 2, cudf::make_max_aggregation<cudf::groupby_aggregation>());
     add_request(requests, 2, cudf::make_mean_aggregation<cudf::groupby_aggregation>());
+  } else if (aggs == "int64_count") {
+    add_request(requests, 1, cudf::make_count_aggregation<cudf::groupby_aggregation>());
+    requests.back().output_type = cudf::data_type{cudf::type_id::INT64};
   }
 
   state.add_element_count(num_rows);
@@ -351,8 +355,8 @@ NVBENCH_BENCH(bench_direct_groupby)
   .add_int64_axis("num_rows", {100'000'000})
   .add_int64_axis("batch_size", {1'000'000, 100'000'000})
   .add_int64_axis("cardinality", {32, 1'048'576})
-  .add_string_axis("key_order", {"uniform_random"})
-  .add_string_axis("aggs", {"sum", "mixed"});
+  .add_string_axis("key_order", {"uniform_random", "sorted"})
+  .add_string_axis("aggs", {"sum", "mixed", "int64_count"});
 
 NVBENCH_BENCH(bench_streaming_groupby_cardinality)
   .set_name("streaming_groupby_cardinality")

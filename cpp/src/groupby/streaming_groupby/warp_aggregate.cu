@@ -9,6 +9,7 @@
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/utilities/device_atomics.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
+#include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/traits.cuh>

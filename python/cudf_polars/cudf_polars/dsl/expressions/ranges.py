@@ -110,11 +110,6 @@ class IntRanges(Expr):
             stream=stream,
         )
         sizes = plc.copying.copy_if_else(sizes, uzero, nonempty, stream=stream)
-        max_size = plc.reduce.reduce(
-            sizes, plc.aggregation.max(), unsigned, stream=stream
-        ).to_py(stream=stream)
-        if max_size is not None and int(max_size) > 2**31 - 1:
-            raise OverflowError("int_ranges exceeds the libcudf column size limit")
         sizes = plc.unary.cast(sizes, plc.DataType(plc.TypeId.INT32), stream=stream)
         result = plc.lists.sequences(start, sizes, step, stream=stream)
         if mask is not None:

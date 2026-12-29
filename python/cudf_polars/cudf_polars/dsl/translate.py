@@ -2166,7 +2166,19 @@ def _(
     schema: Schema,
 ) -> expr.Expr:
     if isinstance(node.value, plrs.PySeries):
-        return expr.LiteralColumn(dtype, pl.Series._from_pyseries(node.value))
+        value = pl.Series._from_pyseries(node.value)
+        executor = translator.config_options.executor
+        if (
+            isinstance(executor, config.StreamingExecutor)
+            and executor.spmd_context is not None
+            and executor.spmd_context.comm.nranks > 1
+        ):
+            # Each SPMD rank has its own Series, and the lengths can differ. Check
+            # this before the length, so that all ranks make the same choice.
+            return expr.LiteralColumn(dtype, value, row_scope="rank_local")
+        return expr.LiteralColumn(
+            dtype, value, row_scope="independent" if len(value) == 1 else "full_frame"
+        )
     if dtype.id() == plc.TypeId.LIST:
         # TODO: Remove once pylibcudf.Scalar supports lists
         if translator.scope.list_literals_as_elements and not _contains_nested_lists(

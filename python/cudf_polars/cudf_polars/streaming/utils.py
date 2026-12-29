@@ -14,6 +14,7 @@ from cudf_polars.dsl.expr import (
     Col,
     FixedSizeRollingWindow,
     GroupedWindow,
+    LiteralColumn,
     UnaryFunction,
 )
 from cudf_polars.dsl.ir import Union
@@ -127,6 +128,14 @@ def _leaf_column_names(expr: Expr) -> tuple[str, ...]:
 def _contains_over(exprs: Sequence[Expr]) -> bool:
     """Return True if any expression contains a window expression."""
     return any(isinstance(e, GroupedWindow) for e in traversal(exprs))
+
+
+def _contains_full_frame_literal(exprs: Sequence[Expr]) -> bool:
+    """Return True if any expression contains a Series that needs the full frame."""
+    return any(
+        isinstance(e, LiteralColumn) and e.row_scope == "full_frame"
+        for e in traversal(exprs)
+    )
 
 
 def _contains_unsupported_fill_strategy(exprs: Sequence[Expr]) -> bool:

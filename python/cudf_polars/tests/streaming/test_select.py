@@ -115,6 +115,27 @@ def test_select_fill_null_with_zero_limit_stays_streaming(
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize("method", ["select", "with_columns"])
+def test_select_series_literal_fallback(df, engine, method):
+    q = getattr(df, method)(pl.col("a") + pl.Series(range(7)))
+    with warns_on_spmd(
+        engine, UserWarning, match="not supported for multiple partitions"
+    ):
+        assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [pl.col("a").sum().is_in([3, 28]), pl.col("a").sum() + pl.Series([1])],
+    ids=["lookup_values", "single_value"],
+)
+def test_select_agg_with_constant_series_literal(df, streaming_engine_factory, expr):
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=3, fallback_mode="raise"),
+    )
+    assert_gpu_result_equal(df.select(expr), engine=engine)
+
+
 def test_select_scan_fill_null_with_strategy_fallback(tmp_path, spmd_engine_factory):
     engine = spmd_engine_factory(
         StreamingOptions(target_partition_size=1, fallback_mode="warn"),

@@ -45,6 +45,13 @@ def test_filter_non_pointwise(df, engine):
         assert_gpu_result_equal(query, engine=engine)
 
 
+@pytest.mark.engine_params(["ray"])
+def test_filter_series_literal_idle_rank(df, streaming_engine):
+    # The frame fits in one chunk, so one of the ranks has no rows.
+    q = df.filter(pl.Series([True, False, False, True, False, True, True]))
+    assert_gpu_result_equal(q, engine=streaming_engine)
+
+
 @pytest.mark.parametrize("strategy", ["forward", "zero"])
 def test_filter_fill_null_with_strategy(engine, strategy):
     df = pl.LazyFrame({"a": [1, 2, None, None, 5, None, None]})

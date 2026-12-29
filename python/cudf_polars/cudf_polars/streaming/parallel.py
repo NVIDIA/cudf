@@ -47,6 +47,7 @@ from cudf_polars.streaming.plan_metadata import PlanMetadata
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.streaming.utils import (
+    _contains_full_frame_literal,
     _contains_over,
     _lower_ir_fallback,
 )
@@ -414,8 +415,9 @@ def _(
             ),
         )
 
-    if partition_info[child].count > 1 and not all(
-        expr.is_pointwise for expr in traversal([ir.mask.value])
+    # Even with one partition, some ranks may have no rows to match a Series mask.
+    if not ir.mask.all_pointwise() and (
+        partition_info[child].count > 1 or _contains_full_frame_literal([ir.mask.value])
     ):
         # TODO: Use expression decomposition to lower Filter
         # See: https://github.com/NVIDIA/cudf/issues/20076
@@ -468,7 +470,14 @@ def _add_anchor_column(ir: HStack) -> tuple[HStack, str, DataType]:
 def _(
     ir: HStack, rec: LowerIRTransformer
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    if not all(e.is_pointwise for e in traversal([ne.value for ne in ir.columns])):
+    values = [ne.value for ne in ir.columns]
+    if not all(e.is_pointwise for e in traversal(values)):
+        if ir.should_broadcast and _contains_full_frame_literal(values):
+            # Select would repeat a one-row frame to match a longer Series.
+            # HStack raises an error for that, so don't redirect to Select.
+            return _lower_ir_fallback(
+                ir, rec, msg="This HStack is not supported for multiple partitions."
+            )
         # Redirect non-pointwise HStack to Select so the Select handler can
         # attempt decomposition (or fall back gracefully via decompose_select).
         child: IR = ir.children[0]

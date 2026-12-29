@@ -9,6 +9,8 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
 
+#include <kvikio/shim/cufile_h_wrapper.hpp>
+
 #include <rmm/cuda_device.hpp>
 #include <rmm/mr/arena_memory_resource.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
@@ -19,6 +21,8 @@
 #include <rmm/mr/pool_memory_resource.hpp>
 
 #include <cuda/memory_resource>
+
+#include <dlfcn.h>
 
 #include <set>
 #include <string>
@@ -118,8 +122,21 @@ struct nvbench_base_fixture {
     device_ids = devices;
   }
 
+  // If the cuFile driver is still open when main returns, cuFile closes it in an exit handler,
+  // after nvbench's cudaDeviceReset(), and segfaults (#17121). RTLD_NOLOAD: never load libcufile.
+  static void close_cufile_driver() noexcept
+  {
+    void* lib = dlopen("libcufile.so.0", RTLD_NOW | RTLD_NOLOAD);
+    if (lib == nullptr) { return; }
+    auto close = reinterpret_cast<decltype(&cuFileDriverClose)>(dlsym(lib, "cuFileDriverClose"));
+    if (close != nullptr) { close(); }
+    dlclose(lib);
+  }
+
   ~nvbench_base_fixture()
   {
+    close_cufile_driver();
+
     // Ensure the pools are freed before the CUDA contexts are destroyed
     for (auto device : device_ids) {
       rmm::cuda_set_device_raii dev{rmm::cuda_device_id{device}};

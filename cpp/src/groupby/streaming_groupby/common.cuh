@@ -308,6 +308,23 @@ struct aggregate_state {
     record_aggregate_completion(stream);
     _results_read_done.record(stream);
   }
+  // Runs `change`, which enqueues changes to the state on `stream`, while the caller holds
+  // `_insert_mutex`. `change` sets its argument once a failure can leave the state changed; a
+  // failure after that invalidates the object.
+  template <typename Change>
+  void change_state(cuda::stream_ref stream, Change change)
+  {
+    bool state_changed = false;
+    try {
+      change(state_changed);
+    } catch (...) {
+      if (state_changed) { _invalidated = true; }
+      // Partially enqueued uses must finish before the caller unlocks the bookkeeping, so that
+      // none escapes tracking before a subsequent resize/read.
+      synchronize_on_error(stream);
+      throw;
+    }
+  }
   // Runs `read`, which enqueues reads of the aggregate state on `stream`, after every enqueued
   // aggregation and with host bookkeeping locked.
   template <typename Read>
@@ -367,8 +384,6 @@ struct streaming_groupby::impl : aggregate_state {
   std::unique_ptr<cuda::device_buffer<size_type>> _key_batch_ids;
 
   std::unique_ptr<cuda::device_buffer<size_type>> _key_set;
-
-  [[nodiscard]] size_type num_keys() const { return static_cast<size_type>(_key_indices.size()); }
 
   impl(host_span<size_type const> key_indices,
        host_span<streaming_aggregation_request const> requests,

@@ -349,7 +349,8 @@ void aggregate_state::initialize_aggregates(table_view const& data,
                "Unsupported combination of value type and aggregation kind.",
                std::invalid_argument);
 
-  // A first call that failed below leaves these filled.
+  // A failed first call leaves these set.
+  _partial_budget = 0;
   _aggregate_input_types.clear();
   _aggregate_output_types.clear();
   _request_first_agg_offset.clear();

@@ -647,9 +647,7 @@ class streaming_groupby {
  * Memory use depends on `num_groups`, the requested aggregations, and the batch size, not on
  * the cumulative number of input rows.
  *
- * The supported aggregation kinds and value types are those of `streaming_groupby`; use
- * `is_streaming_groupby_supported()` to query a specific (value type, aggregation kind)
- * combination.
+ * The supported aggregation kinds and value types are those of `streaming_groupby`.
  *
  * Destroying the object, or move-assigning to it, releases its aggregate state without waiting
  * for any stream. Do either only after the work enqueued by `aggregate()` and `finalize()` on
@@ -708,7 +706,8 @@ class direct_groupby {
    *
    * If a call fails while it changes the aggregate state, later `aggregate()` calls throw.
    * `finalize()` can still be called and returns the state accumulated so far, which may
-   * include part of the failed batch. It throws if the first allocation of that state failed.
+   * include part of the failed batch. If the first allocation of that state fails, nothing has
+   * changed and the call can be repeated.
    *
    * @param group_ids Group ID of each row of `values`
    * @param values Table containing the value columns

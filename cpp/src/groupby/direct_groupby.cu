@@ -49,24 +49,20 @@ struct direct_groupby::impl : aggregate_state {
     // Keep host bookkeeping locked until every result use is enqueued and registered.
     std::lock_guard const lock{_insert_mutex};
     ensure_not_invalidated();
-    bool reshape_started = false;
-    try {
+    change_state(stream, [&](bool& state_changed) {
       auto const state_mr = cudf::memory_resources{_mr, mr.get_temporary_mr()};
       if (!_initialized) { initialize_aggregates(values, stream, state_mr); }
       _insert_done.wait(stream);
-      reshape_started = true;
+      // A failed first allocation leaves nothing behind, so the call can be repeated.
+      state_changed = _initialized;
       update_partial_budget(values.num_rows());
       reshape_aggregate_results(_num_groups, _num_groups, stream, state_mr);
+      state_changed = true;
       _insert_done.record(stream);
       // Only now does finalize() have storage to read.
       _initialized = true;
       aggregate_values(values, group_ids, stream, mr);
-    } catch (...) {
-      if (reshape_started) { _invalidated = true; }
-      // Do not let partially enqueued writes escape tracking before a subsequent resize/read.
-      synchronize_on_error(stream);
-      throw;
-    }
+    });
   }
 
   [[nodiscard]] std::vector<aggregation_result> do_finalize(cuda::stream_ref stream,

@@ -71,24 +71,18 @@ void streaming_groupby::impl::do_aggregate(table_view const& data,
   // Keep host bookkeeping locked until every result use is enqueued and registered.
   std::lock_guard const lock{_insert_mutex};
   ensure_not_invalidated();
-  bool insertion_started = false;
-  try {
+  change_state(stream, [&](bool& state_changed) {
     if (!_initialized) { initialize(data, stream, mr); }
     auto const batch_keys = data.select(_key_indices);
     update_nullable_state(batch_keys);
     if (!_key_set) { create_key_set(stream); }
     _insert_done.wait(stream);
-    insertion_started = true;
+    state_changed = true;
     update_partial_budget(batch_size);
     auto const group_ids = probe_and_insert(batch_keys, stream, mr);
     _insert_done.record(stream);
     aggregate_values(data, {group_ids.data(), group_ids.size()}, stream, mr);
-  } catch (...) {
-    if (insertion_started) { _invalidated = true; }
-    // Do not let partially enqueued writes escape tracking before a subsequent resize/read.
-    synchronize_on_error(stream);
-    throw;
-  }
+  });
 }
 
 }  // namespace cudf::groupby

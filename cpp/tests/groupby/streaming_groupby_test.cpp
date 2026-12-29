@@ -1058,12 +1058,18 @@ TYPED_TEST(StreamingGroupbySumTypedTest, TwoBatches)
   verify_against_groupby(keys, results, {batch1, batch2}, KEY_COL, reqs);
 }
 
-TEST_F(StreamingGroupbyTest, Decimal128SupportedAggregations)
+TEST_F(StreamingGroupbyTest, SupportedAggregations)
 {
   auto const type = cudf::data_type{cudf::type_id::DECIMAL128, -2};
   EXPECT_TRUE(cudf::groupby::is_streaming_groupby_supported(type, cudf::aggregation::SUM));
   EXPECT_FALSE(cudf::groupby::is_streaming_groupby_supported(type, cudf::aggregation::MIN));
   EXPECT_FALSE(cudf::groupby::is_streaming_groupby_supported(type, cudf::aggregation::MAX));
+
+  auto const string_type = cudf::data_type{cudf::type_id::STRING};
+  EXPECT_FALSE(cudf::groupby::is_streaming_groupby_supported(string_type, cudf::aggregation::SUM));
+  EXPECT_FALSE(cudf::groupby::is_streaming_groupby_supported(string_type, cudf::aggregation::MEAN));
+  EXPECT_TRUE(cudf::groupby::is_streaming_groupby_supported(
+    cudf::data_type{cudf::type_id::DICTIONARY32}, cudf::aggregation::MIN));
 }
 
 struct StreamingGroupbyDecimal128Test

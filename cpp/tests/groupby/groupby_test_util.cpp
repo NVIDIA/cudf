@@ -12,11 +12,13 @@
 
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/groupby.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/traits.hpp>
 
 void test_single_agg(cudf::column_view const& keys,
                      cudf::column_view const& values,
@@ -85,13 +87,14 @@ void test_single_agg(cudf::column_view const& keys,
   }
 
   // --- Streaming groupby path (single-batch, validates against same expected output) ---
-  // Skip streaming for: empty input (finalize throws), dictionary values (unsupported by
-  // streaming's row operators), unsupported aggregations, or pre-sorted keys (streaming
-  // doesn't support sorted mode).
+  // Skip streaming for: empty input (finalize throws), unsupported aggregations, or pre-sorted
+  // keys (streaming doesn't support sorted mode).
+  auto const values_type = cudf::is_dictionary(values.type())
+                             ? cudf::dictionary_column_view(values).keys().type()
+                             : values.type();
   auto const skip_streaming =
     keys.size() == 0 || expect_keys.size() == 0 ||
-    values.type().id() == cudf::type_id::DICTIONARY32 ||
-    !cudf::groupby::is_streaming_groupby_supported(values.type(), agg->kind) ||
+    !cudf::groupby::is_streaming_groupby_supported(values_type, agg->kind) ||
     keys_are_sorted == cudf::sorted::YES;
 
   if (use_streaming == test_streaming::YES && !skip_streaming) {

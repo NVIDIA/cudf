@@ -11,7 +11,6 @@
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/groupby.hpp>
 #include <cudf/types.hpp>
-#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 
@@ -65,10 +64,8 @@ simple_aggregation_collector::operator()<aggregation::MAX>(data_type col_type,
 // Specialization for MEAN aggregation
 template <>
 std::vector<std::unique_ptr<aggregation>>
-simple_aggregation_collector::operator()<aggregation::MEAN>(data_type col_type,
-                                                            aggregation const&) const
+simple_aggregation_collector::operator()<aggregation::MEAN>(data_type, aggregation const&) const
 {
-  CUDF_EXPECTS(is_fixed_width(col_type), "MEAN aggregation expects fixed width type");
   std::vector<std::unique_ptr<aggregation>> aggs;
   // Sums the values in the MEAN result type, e.g. integers in double so their sum cannot wrap.
   aggs.push_back(make_mean_aggregation());

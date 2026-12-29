@@ -620,6 +620,10 @@ class streaming_groupby {
  * return implies that an `aggregate()` call with a value column of `values_type` and
  * an aggregation of `kind` will not be rejected on type/kind grounds.
  *
+ * For DICTIONARY32, `aggregate()` checks the type of the dictionary keys, which this function does
+ * not receive. It returns true for every kind that streaming supports; pass the type of the keys
+ * to query a specific combination.
+ *
  * @param values_type Type of the value column the aggregation would run on
  * @param kind Aggregation kind
  * @return True if the combination is supported, false otherwise

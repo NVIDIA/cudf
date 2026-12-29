@@ -270,7 +270,7 @@ def _decompose_unique(
         plc.stream_compaction.DuplicateKeepOption.KEEP_ANY,
         None,
         None,
-        maintain_order,
+        maintain_order,  # ty: ignore[invalid-argument-type]
         input_ir,
     )
     # Expr.unique() always lowers to KEEP_ANY with no subset or slice,

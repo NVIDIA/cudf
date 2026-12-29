@@ -65,7 +65,8 @@ def lower_join_with_prefilters(
         strict=True,
     )
     partition_info: MutableMapping[IR, PartitionInfo] = reduce(
-        operator.or_, target_partition_info
+        operator.or_,  # ty: ignore[invalid-argument-type]
+        target_partition_info,
     )
 
     if all(isinstance(target, Repartition) for target in lowered_targets):
@@ -205,7 +206,7 @@ def _(
 
     # Reconstruct and return
     new_node = ir.reconstruct([left, right])
-    partition_info = reduce(operator.or_, (pi_left, pi_right))
+    partition_info = reduce(operator.or_, (pi_left, pi_right))  # ty: ignore[invalid-argument-type]
     partition_info[new_node] = PartitionInfo(count=output_count)
     return new_node, partition_info
 

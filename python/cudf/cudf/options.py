@@ -154,7 +154,7 @@ def _make_contains_validator(valid_options: Container) -> Callable:
         if val not in valid_options:
             raise ValueError(
                 f"{val} is not a valid option. "
-                f"Must be one of {set(valid_options)}."
+                f"Must be one of {set(valid_options)}."  # ty: ignore[invalid-argument-type]
             )
 
     return _validator

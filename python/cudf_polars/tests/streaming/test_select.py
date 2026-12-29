@@ -369,8 +369,8 @@ def test_inline_hstack_false_inlines_hstack_false_chain():
     )
     out = _inline_hstack_false(ir)
     assert out.children[0] is base
-    assert isinstance(out.exprs[0].value, expr.Col)
-    assert out.exprs[0].value.name == "a"
+    assert isinstance(out.exprs[0].value, expr.Col)  # ty: ignore[missing-attribute]
+    assert out.exprs[0].value.name == "a"  # ty: ignore[missing-attribute]
 
 
 def test_inline_hstack_false_non_select_hstack_parent_unchanged():

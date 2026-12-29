@@ -251,7 +251,7 @@ def test_nested_memory_resource_config():
         ),
     )
     config = ConfigOptions.from_polars_engine(engine)
-    mr = config.memory_resource_config.create_memory_resource()
+    mr = config.memory_resource_config.create_memory_resource()  # ty: ignore[missing-union-attribute]
     assert isinstance(mr, rmm.mr.PrefetchResourceAdaptor)
     assert isinstance(mr.upstream_mr, rmm.mr.PoolMemoryResource)
     assert mr.upstream_mr.pool_size() == 256

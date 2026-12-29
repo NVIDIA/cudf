@@ -1071,7 +1071,7 @@ class Index(SingleColumnFrame):
             if promote_dtype is not None:
                 res = res.astype(promote_dtype)
             if sort:
-                return res.sort_values()  # type: ignore[return-value]
+                return res.sort_values()  # ty: ignore[invalid-explicit-return]
             return res
         elif self.equals(other):
             common_dtype = find_common_type([self.dtype, other.dtype])
@@ -1084,7 +1084,7 @@ class Index(SingleColumnFrame):
             if promote_dtype is not None:
                 res = res.astype(promote_dtype)
             if sort:
-                return res.sort_values()
+                return res.sort_values()  # ty: ignore[invalid-explicit-return]
             return res
 
         result = self._union(other, sort=sort)
@@ -1203,8 +1203,8 @@ class Index(SingleColumnFrame):
             else:
                 result = self._get_reconciled_name_object(other)
             if sort is True:
-                result = result.sort_values()  # type: ignore[assignment]
-            return result
+                result = result.sort_values()
+            return result  # ty: ignore[invalid-explicit-return]
         if not len(self) or not len(other):
             if not len(self) and isinstance(other.dtype, CategoricalDtype):
                 # Preserve categorical dtype when self is empty,
@@ -1303,7 +1303,7 @@ class Index(SingleColumnFrame):
         if not len(other):
             res = self._get_reconciled_name_object(other).unique()
             if sort:
-                return res.sort_values()  # type: ignore[return-value]
+                return res.sort_values()  # ty: ignore[invalid-explicit-return]
             return res
         elif self.equals(other):
             res = self[:0]._get_reconciled_name_object(other).unique()
@@ -1317,7 +1317,7 @@ class Index(SingleColumnFrame):
             difference = self.unique()
             difference.name = res_name
             if sort is True:
-                return difference.sort_values()  # type: ignore[return-value]
+                return difference.sort_values()  # ty: ignore[invalid-explicit-return]
         else:
             other = other.copy(deep=False)
             difference = _index_from_data(
@@ -1335,7 +1335,7 @@ class Index(SingleColumnFrame):
                 difference = difference.astype(self.dtype)
 
         if sort in {None, True} and len(other):
-            return difference.sort_values()  # type: ignore[return-value]
+            return difference.sort_values()  # ty: ignore[invalid-explicit-return]
 
         return difference
 
@@ -1347,7 +1347,7 @@ class Index(SingleColumnFrame):
         """
         name = _get_result_name(self.name, other.name)
         if not _is_same_name(self.name, name):
-            return self.rename(name)  # type: ignore[return-value]
+            return self.rename(name)  # ty: ignore[invalid-explicit-return]
         return self
 
     def sort_values(
@@ -1448,7 +1448,7 @@ class Index(SingleColumnFrame):
     def join(
         self,
         other,
-        how: str = "left",
+        how: str = "left",  # ty: ignore[invalid-type-form]
         level=None,
         return_indexers: bool = False,
         sort: bool = False,
@@ -1561,7 +1561,7 @@ class Index(SingleColumnFrame):
             return idx
 
     @_performance_tracking
-    def _join_same_level_multi(self, other, how: str, sort: bool):
+    def _join_same_level_multi(self, other, how: str, sort: bool):  # ty: ignore[invalid-type-form]
         """Join two MultiIndexes that share the same level names.
 
         With identical level names the join behaves like a set operation over
@@ -1584,7 +1584,7 @@ class Index(SingleColumnFrame):
         return result.sort_values() if sort else result
 
     @_performance_tracking
-    def _join_multi(self, other, how: str):
+    def _join_multi(self, other, how: str):  # ty: ignore[invalid-type-form]
         """Join two MultiIndexes with differing level names.
 
         The join is performed on the levels the two indexes have in common and
@@ -1818,7 +1818,7 @@ class Index(SingleColumnFrame):
             [
                 ColumnBase.create(col, dtype)
                 for col, dtype in zip(
-                    copying.gather(self._columns, gather_map, nullify=nullify),
+                    copying.gather(self._columns, gather_map, nullify=nullify),  # ty: ignore[invalid-argument-type]
                     original_dtypes,
                     strict=True,
                 )
@@ -1882,7 +1882,7 @@ class Index(SingleColumnFrame):
     def _binaryop(
         self,
         other: Any,
-        op: str,
+        op: str,  # ty: ignore[invalid-type-form]
         fill_value: Any = None,
         *args,
         **kwargs,
@@ -1946,7 +1946,7 @@ class Index(SingleColumnFrame):
         return result
 
     @cached_property
-    def inferred_type(self) -> str:
+    def inferred_type(self) -> str:  # ty: ignore[invalid-type-form]
         """
         Return a string of the type inferred from the values.
 
@@ -2133,7 +2133,7 @@ class Index(SingleColumnFrame):
             indices = ColumnBase.create(
                 right_plc, dtype=dtype_from_pylibcudf_column(right_plc)
             )
-        result = result._scatter_by_column(scatter_map, indices)
+        result = result._scatter_by_column(scatter_map, indices)  # ty: ignore[invalid-argument-type]
         unmatched_nulls = (
             needle.isnull() & (result == -1)
             if (
@@ -2158,7 +2158,7 @@ class Index(SingleColumnFrame):
                 index=self,
                 positions=result_series,
                 target_col=cudf.Series._from_column(needle),
-                tolerance=tolerance,
+                tolerance=tolerance,  # ty: ignore[invalid-argument-type]
             )
         elif method is not None:
             raise ValueError(
@@ -2193,7 +2193,7 @@ class Index(SingleColumnFrame):
             return (
                 lower_bound
                 if is_sorted
-                else sort_inds.element_indexing(lower_bound)  # type: ignore[union-attr]
+                else sort_inds.element_indexing(lower_bound)  # ty: ignore[missing-union-attribute]
             )
 
         if is_sorted:
@@ -2203,12 +2203,12 @@ class Index(SingleColumnFrame):
 
         # Not sorted and not unique. Return a boolean mask
         mask = cupy.full(len(self), False)
-        true_inds = sort_inds.slice(lower_bound, upper_bound).values  # type: ignore[union-attr]
+        true_inds = sort_inds.slice(lower_bound, upper_bound).values  # ty: ignore[missing-union-attribute]
         mask[true_inds] = True
         return mask
 
     @_performance_tracking
-    def __repr__(self) -> str:
+    def __repr__(self) -> str:  # ty: ignore[invalid-type-form]
         max_seq_items = pd.get_option("max_seq_items") or len(self)
         mr = 0
         if 2 * max_seq_items < len(self):
@@ -2776,7 +2776,7 @@ class RangeIndex(Index):
 
     @property
     @_performance_tracking
-    def _data(self) -> ColumnAccessor:  # type: ignore[override]  # (RangeIndex materializes data lazily)
+    def _data(self) -> ColumnAccessor:
         return ColumnAccessor({self.name: self._column}, verify=False)
 
     @property
@@ -2824,7 +2824,7 @@ class RangeIndex(Index):
 
     @property
     @_performance_tracking
-    def hasnans(self) -> bool:
+    def hasnans(self) -> bool:  # ty: ignore[incompatible-property-override]
         return False
 
     def _pandas_repr_compatible(self, nan_rep=None) -> Self:
@@ -2862,7 +2862,7 @@ class RangeIndex(Index):
 
         name = self.name if name is None else name
 
-        return RangeIndex(self, name=name)
+        return RangeIndex(self, name=name)  # ty: ignore[invalid-explicit-return]
 
     @_performance_tracking
     def astype(self, dtype: Dtype, copy: bool = True) -> Self:
@@ -3098,7 +3098,7 @@ class RangeIndex(Index):
         return self._as_int_index().to_frame(index=index, name=name)
 
     @property
-    def is_unique(self) -> bool:
+    def is_unique(self) -> bool:  # ty: ignore[incompatible-property-override]
         return True
 
     @cached_property
@@ -3480,7 +3480,7 @@ class RangeIndex(Index):
     def _split(self, splits: list[int]) -> list[Index]:
         return self._as_int_index()._split(splits)
 
-    def _binaryop(self, other, op: str):  # type: ignore[override]
+    def _binaryop(self, other, op: str):  # ty: ignore[incompatible-method-override]
         # Ops with a raw int that shift or exactly rescale the range return
         # a RangeIndex to match pandas (RangeIndex._arith_method and
         # RangeIndex.__floordiv__); everything else materializes.
@@ -3565,7 +3565,7 @@ class RangeIndex(Index):
                 if return_indexers:
                     return tuple(
                         cudf.from_pandas(result[0]), result[1], result[2]
-                    )
+                    )  # ty: ignore[no-matching-overload]
                 else:
                     return cudf.from_pandas(result)
         return self._as_int_index().join(
@@ -3663,7 +3663,7 @@ class RangeIndex(Index):
             return cupy.asarray(
                 [
                     integer_position(key) if is_integer(key) else null_position
-                    for key in value
+                    for key in value  # ty: ignore[not-iterable]
                 ],
                 dtype=np.int64,
             )
@@ -3791,9 +3791,9 @@ class RangeIndex(Index):
         try:
             return as_column(
                 self._range.index(value), length=1, dtype=SIZE_TYPE_DTYPE
-            )  # type: ignore[return-value]
+            )  # ty: ignore[invalid-explicit-return]
         except ValueError:
-            return column_empty(0, dtype=SIZE_TYPE_DTYPE)  # type: ignore[return-value]
+            return column_empty(0, dtype=SIZE_TYPE_DTYPE)  # ty: ignore[invalid-explicit-return]
 
     @_performance_tracking
     def nans_to_nulls(self) -> Self:
@@ -4005,7 +4005,7 @@ class DatetimeIndex(Index):
                     # interpreted as UTC epoch values)
                     data = data.astype(
                         np.dtype(f"datetime64[{dtype.unit}]")
-                    ).tz_localize(str(dtype.tz))
+                    ).tz_localize(str(dtype.tz))  # ty: ignore[missing-attribute]
                 else:
                     data = data.astype(dtype)
         elif data.dtype.kind != "M":
@@ -4351,7 +4351,7 @@ class DatetimeIndex(Index):
             # match pandas: slicing an index without a cached freq
             # produces a result with freq=None
             return None
-        if slc.step in (1, None):
+        if slc.step in (1, None):  # ty: ignore[missing-union-attribute]
             # no change in freq
             return self._freq
         if slc == slice(None, None, None):
@@ -4418,7 +4418,7 @@ class DatetimeIndex(Index):
         return self._column.time_unit
 
     @property
-    def tz(self) -> tzinfo | None:
+    def tz(self) -> tzinfo | None:  # ty: ignore[invalid-type-form]
         """
         Return the timezone.
 
@@ -4430,7 +4430,7 @@ class DatetimeIndex(Index):
         return self._column.tz
 
     @property
-    def tzinfo(self) -> tzinfo | None:
+    def tzinfo(self) -> tzinfo | None:  # ty: ignore[invalid-type-form]
         """
         Alias for tz attribute
         """
@@ -5552,13 +5552,13 @@ class CategoricalIndex(Index):
                 dtype = None
 
         if categories is not None:
-            data = data.set_categories(categories, ordered=ordered)
+            data = data.set_categories(categories, ordered=ordered)  # ty: ignore[missing-union-attribute]
         elif isinstance(dtype, CategoricalDtype):
-            data = data.set_categories(dtype.categories, ordered=ordered)
-        elif ordered is True and data.ordered is False:
-            data = data.as_ordered(ordered=True)
-        elif ordered is False and data.ordered is True:
-            data = data.as_ordered(ordered=False)
+            data = data.set_categories(dtype.categories, ordered=ordered)  # ty: ignore[missing-union-attribute]
+        elif ordered is True and data.ordered is False:  # ty: ignore[missing-union-attribute]
+            data = data.as_ordered(ordered=True)  # ty: ignore[missing-union-attribute]
+        elif ordered is False and data.ordered is True:  # ty: ignore[missing-union-attribute]
+            data = data.as_ordered(ordered=False)  # ty: ignore[missing-union-attribute]
         SingleColumnFrame.__init__(
             self, ColumnAccessor({name: data}, verify=False)
         )
@@ -5810,7 +5810,7 @@ def interval_range(
     have_all_sef = all(x is not None for x in (start, end, freq))
 
     if start is None:
-        start = end - freq * periods
+        start = end - freq * periods  # ty: ignore[unsupported-operator]
     elif freq is None:
         quotient, remainder = divmod(end - start, periods)
         if remainder:
@@ -5823,14 +5823,14 @@ def interval_range(
         end = start + periods * freq
 
     pa_start = pa.scalar(start)
-    pa_end = pa.scalar(end)
-    pa_freq = pa.scalar(freq)
+    pa_end = pa.scalar(end)  # ty: ignore[no-matching-overload]
+    pa_freq = pa.scalar(freq)  # ty: ignore[no-matching-overload]
 
     if any(
         not is_dtype_obj_numeric(
             cudf_dtype_from_pa_type(x.type), include_decimal=False
         )
-        for x in (pa_start, pa.scalar(periods), pa_freq, pa_end)
+        for x in (pa_start, pa.scalar(periods), pa_freq, pa_end)  # ty: ignore[no-matching-overload]
     ):
         raise ValueError("start, end, periods, freq must be numeric values.")
 
@@ -5864,7 +5864,7 @@ def interval_range(
     pa_freq = pa_freq.cast(cudf_dtype_to_pa_type(common_dtype))
 
     plc_result = plc.filling.sequence(
-        size=periods + 1,
+        size=periods + 1,  # ty: ignore[unsupported-operator]
         init=pa_scalar_to_plc_scalar(pa_start),
         step=pa_scalar_to_plc_scalar(pa_freq),
     )
@@ -5966,7 +5966,7 @@ class IntervalIndex(Index):
                 col = col.copy()
             interval_col = ColumnBase.create(
                 col.plc_column,
-                IntervalDtype(col.dtype.subtype, closed),  # type: ignore[union-attr]
+                IntervalDtype(col.dtype.subtype, closed),  # ty: ignore[missing-union-attribute]
             )
 
         if dtype:

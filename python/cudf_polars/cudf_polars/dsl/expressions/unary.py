@@ -824,7 +824,7 @@ class UnaryFunction(Expr):
                 dtype=DataType(pl.Int32()),
             ).astype(self.dtype, stream=df.stream)
         if self.name == "arg_sort":
-            (descending, nulls_last) = self.options
+            (descending, nulls_last) = self.options  # ty: ignore[invalid-assignment]
             (column,) = (child.evaluate(df, context=context) for child in self.children)
             arg_order, arg_null_order = sorting.sort_order(
                 [descending], nulls_last=[nulls_last], num_keys=1
@@ -898,7 +898,7 @@ class UnaryFunction(Expr):
                 dtype=self.dtype,
             )
         if self.name == "entropy":
-            base, normalize = self.options
+            base, normalize = self.options  # ty: ignore[invalid-assignment]
             column = self.children[0].evaluate(df, context=context)
             if column.null_count == column.size or (
                 POLARS_VERSION_LT_22 and column.size == 1 and normalize
@@ -1002,7 +1002,7 @@ class UnaryFunction(Expr):
                 dtype=self.dtype,
             )
         if self.name == "hist":
-            bin_count, _, _ = self.options
+            bin_count, _, _ = self.options  # ty: ignore[invalid-assignment]
             (column,) = (child.evaluate(df, context=context) for child in self.children)
             if column.null_count > 0:
                 column = Column(
@@ -1191,7 +1191,7 @@ class UnaryFunction(Expr):
             (
                 decimal_places,
                 round_mode,
-            ) = self.options
+            ) = self.options  # ty: ignore[invalid-assignment]
             (values,) = (child.evaluate(df, context=context) for child in self.children)
             rounded = plc.round.round(
                 values.obj,
@@ -1242,7 +1242,9 @@ class UnaryFunction(Expr):
                     plc.expressions.ASTOperator.SUB,
                     plc.expressions.Literal(
                         plc.Scalar.from_py(
-                            float(digits - 1), work_type, stream=df.stream
+                            float(digits - 1),  # ty: ignore[unsupported-operator]
+                            work_type,
+                            stream=df.stream,
                         )
                     ),
                     plc.expressions.Operation(plc.expressions.ASTOperator.FLOOR, log10),
@@ -1298,7 +1300,7 @@ class UnaryFunction(Expr):
                 )
             else:
                 scale = plc.expressions.Literal(
-                    plc.Scalar.from_py(10.0**decimals, out_type, stream=df.stream)
+                    plc.Scalar.from_py(10.0**decimals, out_type, stream=df.stream)  # ty: ignore[unsupported-operator]
                 )
                 scaled = plc.expressions.Operation(
                     plc.expressions.ASTOperator.MUL, col_ref, scale
@@ -1450,7 +1452,7 @@ class UnaryFunction(Expr):
             if isinstance(self.options[0], str):
                 descending = self.options[0] == "descending"  # pragma: no cover
             else:
-                descending, _ = self.options
+                descending, _ = self.options  # ty: ignore[invalid-assignment]
             order = (
                 plc.types.Order.DESCENDING if descending else plc.types.Order.ASCENDING
             )
@@ -1490,7 +1492,7 @@ class UnaryFunction(Expr):
                 dtype=self.dtype,
             )
         elif self.name == "value_counts":
-            (sort, _, _, normalize) = self.options
+            (sort, _, _, normalize) = self.options  # ty: ignore[invalid-assignment]
             count_agg = [plc.aggregation.count(plc.types.NullPolicy.INCLUDE)]
             keys = tuple(child.evaluate(df, context=context) for child in self.children)
             gb_requests = [
@@ -1607,7 +1609,7 @@ class UnaryFunction(Expr):
             )[0].columns()
             return Column(first, dtype=self.dtype)
         elif self.name == "search_sorted":
-            side, descending = self.options
+            side, descending = self.options  # ty: ignore[invalid-assignment]
             column = self.children[0].evaluate(df, context=context)
             needles = self.children[1].evaluate(df, context=context)
             order = (
@@ -1702,7 +1704,7 @@ class UnaryFunction(Expr):
             )
         elif self.name == "fill_null_with_strategy":
             column = self.children[0].evaluate(df, context=context)
-            strategy, limit = self.options
+            strategy, limit = self.options  # ty: ignore[invalid-assignment]
             if (
                 column.null_count == 0
                 or limit == 0
@@ -1750,7 +1752,7 @@ class UnaryFunction(Expr):
                     1, dtype=column.dtype.plc_type, stream=df.stream
                 )
             else:
-                assert_never(strategy)
+                assert_never(strategy)  # ty: ignore[type-assertion-failure]
 
             if strategy == "mean":
                 return Column(
@@ -1870,7 +1872,7 @@ class UnaryFunction(Expr):
             return Column(result, dtype=self.dtype)
         elif self.name == "rank":
             (column,) = (child.evaluate(df, context=context) for child in self.children)
-            method_str, descending, _ = self.options
+            method_str, descending, _ = self.options  # ty: ignore[invalid-assignment]
 
             method = {
                 "average": plc.aggregation.RankMethod.AVERAGE,
@@ -2085,7 +2087,7 @@ class UnaryFunction(Expr):
             return column.astype(self.dtype, stream=df.stream)
         elif self.name == "clip":
             column = self.children[0].evaluate(df, context=context)
-            has_min, has_max = self.options
+            has_min, has_max = self.options  # ty: ignore[invalid-assignment]
             bound_children = iter(self.children[1:])
             lower = (
                 self._bound_clip_operand(next(bound_children), self.dtype, df, context)
@@ -2295,7 +2297,7 @@ class UnaryFunction(Expr):
                     .obj_scalar(stream=df.stream)
                     .to_py(stream=df.stream)
                 )
-            if count < 0:
+            if count < 0:  # ty: ignore[unsupported-operator]
                 # Polars raises during runtime
                 raise pl.exceptions.InvalidOperationError("n must not be negative")
             elif count == 0:
@@ -2308,14 +2310,14 @@ class UnaryFunction(Expr):
                 fill = value_expr.evaluate(df, context=context).obj_scalar(
                     stream=df.stream
                 )
-            extension = plc.Column.from_scalar(fill, count, stream=df.stream)
+            extension = plc.Column.from_scalar(fill, count, stream=df.stream)  # ty: ignore[invalid-argument-type]
             return Column(
                 plc.concatenate.concatenate([column.obj, extension], stream=df.stream),
                 dtype=self.dtype,
             )
         elif self.name == "gather_every":
             (column,) = (child.evaluate(df, context=context) for child in self.children)
-            offset, n = self.options
+            offset, n = self.options  # ty: ignore[invalid-assignment]
             size = column.obj.size()
             if size == 0 or (offset == 0 and n == 1):
                 return column

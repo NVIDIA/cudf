@@ -250,7 +250,7 @@ class GroupByApplyKernel(ApplyKernelBase):
                 for c in consteval(range(num_columns)):
                     arr = columns[c][offset[block_id] : offset[block_id + 1]]
                     dataframe_group[consteval(column_names[c])] = (
-                        CooperativeArray(arr, size, index_slice)
+                        CooperativeArray(arr, size, index_slice)  # ty: ignore[too-many-positional-arguments]
                     )
                 result = device_func(dataframe_group, *consteval(extra))
                 if cuda.threadIdx.x == 0:

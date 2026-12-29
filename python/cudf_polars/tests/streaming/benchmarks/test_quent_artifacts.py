@@ -106,7 +106,7 @@ def test_bundle_failure_is_returned_and_zip_is_kept(
     monkeypatch.setattr(utils, "write_quent_browser_bundle", broken_bundle)
 
     error = utils._write_quent_traces(
-        engine=engine,  # type: ignore[arg-type]
+        engine=engine,  # ty: ignore[invalid-argument-type]
         run_id=run_id,
         quent_archive=archive,
         serializable_engine_config=config,
@@ -142,7 +142,7 @@ def test_bundle_success_records_role_and_path(
     monkeypatch.setattr(utils, "write_quent_browser_bundle", fake_bundle)
 
     error = utils._write_quent_traces(
-        engine=engine,  # type: ignore[arg-type]
+        engine=engine,  # ty: ignore[invalid-argument-type]
         run_id=run_id,
         quent_archive=archive,
         serializable_engine_config=config,
@@ -162,7 +162,7 @@ def test_run_id_mismatch_is_reported_not_raised(tmp_path: Path) -> None:
     engine = SimpleNamespace(_quent_output_root=export_root)
 
     error = utils._write_quent_traces(
-        engine=engine,  # type: ignore[arg-type]
+        engine=engine,  # ty: ignore[invalid-argument-type]
         run_id=uuid.uuid4(),
         quent_archive=tmp_path / "logs" / "x.zip",
         serializable_engine_config={"roles": [], "extra_info": {}},

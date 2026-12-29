@@ -244,4 +244,4 @@ def _iceberg_positions(
             f"iceberg: deletion vector file {puffin} has no deletion vector "
             f"for data file {path}"
         )
-    return plc.Column.from_arrow(vector.cast("int64"), stream=stream)
+    return plc.Column.from_arrow(vector.cast("int64"), stream=stream)  # ty: ignore[no-matching-overload]

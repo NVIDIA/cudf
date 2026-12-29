@@ -1628,7 +1628,7 @@ def generate_pandas_metadata(
                 index_levels.append(idx)
             index_descriptors.append(descr)
 
-    metadata = pa.pandas_compat.construct_metadata(  # type: ignore[attr-defined]
+    metadata = pa.pandas_compat.construct_metadata(
         columns_to_convert=columns_to_convert,
         # It is OKAY to do `.to_pandas()` because
         # this method will extract `.columns` metadata only
@@ -2265,14 +2265,14 @@ def _fsspec_data_transfer(
             # If we cannot find the size of path_or_fob
             # just read it.
             return path_or_fob.read()
-    file_size = file_size or fs.size(path_or_fob)
+    file_size = file_size or fs.size(path_or_fob)  # ty: ignore[missing-union-attribute]
 
     # Check if a direct read makes the most sense
     if bytes_per_thread >= file_size:
         if file_like:
             return path_or_fob.read()
         else:
-            return fs.open(path_or_fob, mode=mode, cache_type="all").read()
+            return fs.open(path_or_fob, mode=mode, cache_type="all").read()  # ty: ignore[missing-union-attribute]
 
     # Threaded read into "local" buffer
     buf = np.zeros(file_size, dtype="b")

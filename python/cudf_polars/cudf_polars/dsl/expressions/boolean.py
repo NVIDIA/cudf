@@ -27,8 +27,8 @@ from cudf_polars.dsl.expressions.literal import LiteralColumn
 if TYPE_CHECKING:
     from typing import Self
 
+    import polars._plr as polars
     import polars.type_aliases as pl_types
-    from polars import _plr as polars
 
     from rmm.pylibrmm.stream import Stream
 

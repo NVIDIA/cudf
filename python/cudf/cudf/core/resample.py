@@ -166,7 +166,7 @@ class _ResampleGrouping(_Grouping):
         return result
 
     @property
-    def keys(self):
+    def keys(self):  # ty: ignore[incompatible-property-override]
         index = super().keys
         if self._freq is not None and isinstance(index, cudf.DatetimeIndex):
             return cudf.DatetimeIndex._from_column(

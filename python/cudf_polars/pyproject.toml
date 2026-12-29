@@ -159,6 +159,13 @@ select = [
   "TD", # flake8-todos
   "TRY", # tryceratops
   "FBT", # flake8-boolean-trap
+  "ANN001", # missing-type-function-argument
+  "ANN002", # missing-type-args
+  "ANN003", # missing-type-kwargs
+  "ANN201", # missing-return-type-undocumented-public-function
+  "ANN202", # missing-return-type-private-function
+  "ANN205", # missing-return-type-static-method
+  "ANN206", # missing-return-type-class-method
 ]
 
 ignore = [
@@ -199,7 +206,7 @@ fixable = ["ALL"]
 typing-modules = ["cudf_polars.typing"]
 
 [tool.ruff.lint.per-file-ignores]
-"**/tests/**/*.py" = ["D"]
+"**/tests/**/*.py" = ["ANN", "D"]
 "**/cudf_polars/typing/__init__.py" = [
   # pyupgrade
   "UP007", # Use `X | Y` for type annotations

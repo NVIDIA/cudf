@@ -551,7 +551,7 @@ def _concat_impl(
     # If we get here, we are always concatenating along axis 0 (the rows).
     typ = type(objs[0])
     if len({type(o) for o in objs}) > 1:
-        _normalize_series_and_dataframe(objs, axis=axis)
+        _normalize_series_and_dataframe(objs, axis=axis)  # ty: ignore[invalid-argument-type]
         typ = cudf.DataFrame
 
     if typ is cudf.DataFrame:
@@ -1041,7 +1041,7 @@ def _unstack_encode_by_codes(
     def encode_side(sel: list[int]) -> tuple[Index | MultiIndex, ColumnBase]:
         code_cols = []
         for i in sel:
-            code = mi._codes[i].astype(np.dtype(np.int64)).copy()  # type: ignore[index]
+            code = mi._codes[i].astype(np.dtype(np.int64)).copy()  # ty: ignore[not-subscriptable]
             # Normalize the NA sentinel (``MultiIndex.__init__`` stores
             # ``iinfo(SIZE_TYPE_DTYPE).min``, lazy factorization stores -1)
             # so the missing-key group encodes as one key that sorts first.
@@ -1056,12 +1056,12 @@ def _unstack_encode_by_codes(
         out_codes = []
         for j, i in enumerate(sel):
             kc = key_codes._columns[j].astype(np.dtype(np.int64))
-            out_levels.append(mi._levels[i])  # type: ignore[index]
+            out_levels.append(mi._levels[i])  # ty: ignore[not-subscriptable]
             out_codes.append(kc)
             gather_codes = kc.copy()
             gather_codes[gather_codes == -1] = np.iinfo(SIZE_TYPE_DTYPE).min
             # key by position: level names may be duplicated or None
-            labels_data[j] = mi._levels[i]._column.take(  # type: ignore[index]
+            labels_data[j] = mi._levels[i]._column.take(  # ty: ignore[not-subscriptable]
                 gather_codes, nullify=True
             )
         if len(labels_data) == 1:
@@ -1142,7 +1142,7 @@ def pivot(
         already_selected = set(
             itertools.chain(
                 [index] if is_scalar(index) else index,
-                [columns] if is_scalar(columns) else columns,
+                [columns] if is_scalar(columns) else columns,  # ty: ignore[invalid-argument-type]
             )
         )
         cols_to_select = [
@@ -1152,7 +1152,7 @@ def pivot(
         cols_to_select = [values]
         values_is_list = False
     else:
-        cols_to_select = values  # type: ignore[assignment]
+        cols_to_select = values
     if index is no_default:
         index_data = data.index
     else:
@@ -1474,7 +1474,7 @@ def _one_hot_encode_column(
     columns maybe coerced into `dtype`.
     """
     if isinstance(column.dtype, CategoricalDtype):
-        categories = column.categories  # type: ignore[attr-defined]
+        categories = column.categories  # ty: ignore[missing-attribute]
     else:
         categories = column.unique().sort_values()
     if not dummy_na:
@@ -1486,7 +1486,7 @@ def _one_hot_encode_column(
                 row_count=column.size, dtype=categories.dtype
             )
         else:
-            column = column._get_decategorized_column()  # type: ignore[attr-defined]
+            column = column._get_decategorized_column()  # ty: ignore[missing-attribute]
 
     if column.size * categories.size >= np.iinfo(SIZE_TYPE_DTYPE).max:
         raise ValueError(
@@ -1716,7 +1716,7 @@ def pivot_table(
     if is_scalar(columns):
         columns = [columns]
 
-    keys = index + columns
+    keys = index + columns  # ty: ignore[unsupported-operator]
 
     values_passed = values is not None
     if values_passed:
@@ -1782,7 +1782,7 @@ def pivot_table(
     # discard the top level
     if values_passed and not values_multi and table._data.nlevels > 1:
         table.columns = table._data.to_pandas_index.droplevel(0)
-    if len(index) == 0 and len(columns) > 0:
+    if len(index) == 0 and len(columns) > 0:  # ty: ignore[invalid-argument-type]
         table = table.T
     table._attrs = data.attrs
     return table

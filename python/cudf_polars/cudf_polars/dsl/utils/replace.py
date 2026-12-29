@@ -58,5 +58,5 @@ def replace(nodes: Sequence[NodeT], replacements: Mapping[NodeT, NodeT]) -> list
     """
     mapper: GenericTransformer[NodeT, NodeT, State] = CachingVisitor(
         _replace, state={"replacements": replacements}
-    )
+    )  # ty: ignore[invalid-assignment]
     return [mapper(node) for node in nodes]

@@ -128,7 +128,7 @@ class Aggregation:
             "linear", "lower", "higher", "midpoint", "nearest"
         ] = "linear",
     ) -> Self:
-        q_list: list[float] = [q] if is_scalar(q) else q  # type: ignore[assignment,list-item]
+        q_list: list[float] = [q] if is_scalar(q) else q  # ty: ignore[invalid-assignment]
         return cls(
             plc.aggregation.quantile(
                 q_list,

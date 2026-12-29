@@ -82,7 +82,9 @@ def read_orc_statistics(
             stripe_statistics = {
                 column_name: column_stats
                 for column_name, column_stats in zip(
-                    column_names, parsed_stripe_statistics, strict=True
+                    column_names,
+                    parsed_stripe_statistics,  # ty: ignore[invalid-argument-type]
+                    strict=True,
                 )
                 if columns is None or column_name in columns
             }
@@ -477,8 +479,8 @@ def _plc_write_orc(
                     ioutils._index_level_name(
                         idx_name,
                         level,
-                        table._column_names,  # type: ignore[arg-type]
-                    )
+                        table._column_names,  # ty: ignore[invalid-argument-type]
+                    )  # ty: ignore[invalid-argument-type]
                 )
             num_index_cols_meta = table.index.nlevels
         else:
@@ -495,11 +497,11 @@ def _plc_write_orc(
             table._column_labels_and_values, start=num_index_cols_meta
         ):
             # generate_pandas_metadata will reject tables with non-string column names
-            tbl_meta.column_metadata[i].set_name(name)  # type: ignore[arg-type]
+            tbl_meta.column_metadata[i].set_name(name)  # ty: ignore[invalid-argument-type]
             _set_col_children_metadata(
                 col.dtype,
                 tbl_meta.column_metadata[i],
-                has_map_type and name in cols_as_map_type,
+                has_map_type and name in cols_as_map_type,  # ty: ignore[unsupported-operator]
             )
 
         options = (
@@ -581,12 +583,12 @@ class ORCWriter:
         else:
             cols_to_write = table._columns
 
-        self.writer.write(plc.Table([col.plc_column for col in cols_to_write]))
+        self.writer.write(plc.Table([col.plc_column for col in cols_to_write]))  # ty: ignore[missing-union-attribute]
 
     def close(self):
         if not self.initialized:
             return
-        self.writer.close()
+        self.writer.close()  # ty: ignore[missing-union-attribute]
 
     def _initialize_chunked_state(self, table):
         """

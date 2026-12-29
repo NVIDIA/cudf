@@ -143,7 +143,7 @@ class VarCudf(Reduction):
         if numeric_only:
             # Workaround for cudf bug
             # (see: https://github.com/NVIDIA/cudf/issues/13731)
-            x = x[n.index]
+            x = x[n.index]  # ty: ignore[missing-union-attribute]
         m2 = ((x - avg) ** 2).sum(**kwargs)
         return n, avg, m2
 

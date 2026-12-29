@@ -198,7 +198,7 @@ class NumericalColumn(NumericalBaseColumn):
                 )
             elif dtype.kind != "f":
                 dtype = np.dtype(np.float64)
-                col = col.astype(dtype)  # type: ignore[assignment]
+                col = col.astype(dtype)
             col = col.fillna(np.nan)
 
         return cp.asarray(col).view(dtype)
@@ -833,7 +833,7 @@ class NumericalColumn(NumericalBaseColumn):
                 common_dtype = np.result_type(self.dtype, other)  # noqa: TID251
             if common_dtype.kind in {"b", "i", "u", "f"}:
                 if self.dtype.kind == "b" and not isinstance(other, bool):
-                    common_dtype = min_signed_type(other)
+                    common_dtype = min_signed_type(other)  # ty: ignore[invalid-argument-type]
                 return pa.scalar(
                     other, type=cudf_dtype_to_pa_type(common_dtype)
                 )
@@ -926,7 +926,7 @@ class NumericalColumn(NumericalBaseColumn):
         )
 
     def as_decimal_column(self, dtype: DecimalDtype) -> DecimalColumn:
-        return self.cast(dtype=dtype)  # type: ignore[return-value]
+        return self.cast(dtype=dtype)  # ty: ignore[invalid-explicit-return]
 
     def as_numerical_column(self, dtype: DtypeObj) -> NumericalColumn:
         if dtype == self.dtype:
@@ -950,7 +950,7 @@ class NumericalColumn(NumericalBaseColumn):
             ):
                 res = self.nans_to_nulls().cast(dtype=dtype)
                 res._dtype = dtype
-                return res  # type: ignore[return-value]
+                return res  # ty: ignore[invalid-explicit-return]
 
             if (
                 self.dtype.kind == "f"
@@ -958,7 +958,7 @@ class NumericalColumn(NumericalBaseColumn):
                 and not is_pandas_nullable_extension_dtype(dtype)
                 and self.has_nulls()
             ):
-                return self.fillna(np.nan).cast(dtype=dtype)  # type: ignore[return-value]
+                return self.fillna(np.nan).cast(dtype=dtype)  # ty: ignore[invalid-explicit-return]
 
             if dtype_to_pylibcudf_type(dtype) == dtype_to_pylibcudf_type(
                 self.dtype
@@ -993,9 +993,9 @@ class NumericalColumn(NumericalBaseColumn):
                 # If casting from float to int, we need to convert nans to nulls
                 res = self.nans_to_nulls().cast(dtype=dtype)
                 res._dtype = dtype
-                return res  # type: ignore[return-value]
+                return res  # ty: ignore[invalid-explicit-return]
 
-        return self.cast(dtype=dtype)  # type: ignore[return-value]
+        return self.cast(dtype=dtype)  # ty: ignore[invalid-explicit-return]
 
     @functools.cached_property
     def nan_count(self) -> int:
@@ -1309,7 +1309,7 @@ class NumericalColumn(NumericalBaseColumn):
                     lower_: int | float
                     upper_: int | float
                     # assignment ignore not needed for numpy>=2.4.0
-                    lower_, upper_ = finfo.min, finfo.max  # type: ignore[assignment,unused-ignore]
+                    lower_, upper_ = finfo.min, finfo.max  # ty: ignore[invalid-assignment]
 
                     # Check specifically for np.pi values when casting to lower precision
                     if self_dtype_numpy.itemsize > to_dtype_numpy.itemsize:
@@ -1460,7 +1460,7 @@ def _normalize_find_and_replace_input(
             )
         if normalized_column.can_cast_safely(input_column_dtype):
             return normalized_column.astype(input_column_dtype)
-        col_to_normalize_dtype = normalized_column._min_column_type(  # type: ignore[attr-defined]
+        col_to_normalize_dtype = normalized_column._min_column_type(  # ty: ignore[missing-attribute]
             input_column_dtype
         )
         # Scalar case

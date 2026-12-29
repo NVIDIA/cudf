@@ -292,7 +292,7 @@ def cut(
         if labels is not ordered and len(set(labels)) != len(labels):
             # when we have duplicate labels and ordered is False, we
             # should allow duplicate categories.
-            return interval_labels[index_labels]
+            return interval_labels[index_labels]  # ty: ignore[not-subscriptable]
 
     categorical_index = cudf.CategoricalIndex.from_codes(
         categories=interval_labels,

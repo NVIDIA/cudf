@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
@@ -47,12 +47,12 @@ class Operation:
 
         # Required attributes that will exist.
         retfunc.__name__ = self._name
-        retfunc.__qualname__ = ".".join([owner.__name__, self._name])
+        retfunc.__qualname__ = ".".join([owner.__name__, self._name])  # ty: ignore[missing-union-attribute]
         retfunc.__module__ = self._base_operation.__module__
 
         if self._base_operation.__doc__ is not None:
             retfunc.__doc__ = self._base_operation.__doc__.format(
-                cls=owner.__name__,
+                cls=owner.__name__,  # ty: ignore[missing-union-attribute]
                 op=self._name,
                 **self._docstring_format_args,
             )

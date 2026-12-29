@@ -311,7 +311,7 @@ def _write_parquet(
             )
         elif not len(paths) == len(partitions_info):
             raise ValueError("partitions_info and paths must be of same size")
-    if is_list_like(partitions_info) and len(partitions_info) > 1:
+    if is_list_like(partitions_info) and len(partitions_info) > 1:  # ty: ignore[invalid-argument-type]
         if not is_list_like(paths):
             raise ValueError(
                 "paths must be list-like when partitions_info provided"
@@ -866,7 +866,7 @@ def _process_dataset(
                 "partitioning": "hive",
             }
         ),
-    )
+    )  # ty: ignore[no-matching-overload]
 
     file_list = dataset.files
     if len(file_list) == 0:
@@ -877,7 +877,7 @@ def _process_dataset(
     partition_categories = defaultdict(list)
     file_fragment = None
     for file_fragment in dataset.get_fragments():
-        keys = ds._get_partition_keys(file_fragment.partition_expression)
+        keys = ds._get_partition_keys(file_fragment.partition_expression)  # ty: ignore[missing-attribute]
         if not (keys or partition_categories):
             # Bail - This is not a directory-partitioned dataset
             break
@@ -936,7 +936,7 @@ def _process_dataset(
             # Extract hive-partition keys, and make sure they
             # are ordered the same as they are in `partition_categories`
             if partition_categories:
-                raw_keys = ds._get_partition_keys(
+                raw_keys = ds._get_partition_keys(  # ty: ignore[missing-attribute]
                     file_fragment.partition_expression
                 )
                 partition_keys.append(
@@ -960,9 +960,9 @@ def _process_dataset(
             file_list.append(path)
             if filters is not None:
                 if selection is None:
-                    row_groups.append(filtered_row_groups)
+                    row_groups.append(filtered_row_groups)  # ty: ignore[missing-union-attribute]
                 else:
-                    row_groups.append(
+                    row_groups.append(  # ty: ignore[missing-union-attribute]
                         [
                             rg_id
                             for rg_id in filtered_row_groups
@@ -1347,7 +1347,7 @@ def _parquet_to_frame(
         if tkeys in plan:
             plan[tkeys][0].append(path)
             if rgs is not None:
-                plan[tkeys][1].append(rgs)
+                plan[tkeys][1].append(rgs)  # ty: ignore[missing-union-attribute]
         else:
             plan[tkeys] = ([path], None if rgs is None else [rgs])
 
@@ -1449,7 +1449,7 @@ def _read_parquet(
                 plc.io.parquet.ParquetReaderOptions.builder(
                     plc.io.SourceInfo(filepaths_or_buffers)
                 )
-                .use_pandas_metadata(use_pandas_metadata)
+                .use_pandas_metadata(use_pandas_metadata)  # ty: ignore[invalid-argument-type]
                 .allow_mismatched_pq_schemas(allow_mismatched_pq_schemas)
                 .ignore_missing_columns(ignore_missing_columns)
                 .case_sensitive_names(case_sensitive_names)
@@ -1504,7 +1504,7 @@ def _read_parquet(
                 row_groups,
                 filepaths_or_buffers,
                 allow_range_index,
-                use_pandas_metadata,
+                use_pandas_metadata,  # ty: ignore[invalid-argument-type]
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
@@ -1531,7 +1531,7 @@ def _read_parquet(
                 plc.io.parquet.ParquetReaderOptions.builder(
                     plc.io.SourceInfo(filepaths_or_buffers)
                 )
-                .use_pandas_metadata(use_pandas_metadata)
+                .use_pandas_metadata(use_pandas_metadata)  # ty: ignore[invalid-argument-type]
                 .allow_mismatched_pq_schemas(allow_mismatched_pq_schemas)
                 .ignore_missing_columns(ignore_missing_columns)
                 .case_sensitive_names(case_sensitive_names)
@@ -1557,7 +1557,7 @@ def _read_parquet(
                 row_groups,
                 filepaths_or_buffers,
                 allow_range_index,
-                use_pandas_metadata,
+                use_pandas_metadata,  # ty: ignore[invalid-argument-type]
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
@@ -1759,12 +1759,10 @@ def to_parquet(
             raise ValueError(
                 "'partition_cols' should be passed directly to to_parquet(), not in kwargs"
             )
-        # Type ignore: mypy complains about potential duplicate arguments from *args
-        # but our API design allows passing additional args/kwargs to pyarrow
         # pyarrow accepts both native pyarrow and fsspec filesystems.
         if filesystem is not None:
             kwargs["filesystem"] = filesystem
-        return pq.write_to_dataset(  # type: ignore[misc]
+        return pq.write_to_dataset(
             pa_table,
             root_path=path,
             partition_cols=partition_cols,
@@ -2416,15 +2414,15 @@ class ParquetDatasetWriter:
             new_paths, part_info, meta_paths = zip(*new_cw_paths, strict=True)
             self._chunked_writers.append(
                 (
-                    ParquetWriter(new_paths, **self.common_args),
+                    ParquetWriter(new_paths, **self.common_args),  # ty: ignore[invalid-argument-type]
                     new_paths,
                     meta_paths,
-                )
+                )  # ty: ignore[invalid-argument-type]
             )
             new_cw_idx = len(self._chunked_writers) - 1
             self._live_paths.append(set(new_paths))
             self.path_cw_map.update({k: new_cw_idx for k in new_paths})
-            self._chunked_writers[-1][0].write_table(grouped_df, part_info)
+            self._chunked_writers[-1][0].write_table(grouped_df, part_info)  # ty: ignore[not-subscriptable]
 
     def _release_rotated_writers(self, rotated_paths) -> None:
         """Close writers whose files have all been rotated out."""
@@ -2725,7 +2723,7 @@ def _process_metadata(
         # update the decimal precision of each column
         for col in names:
             if isinstance(df._data[col].dtype, DecimalDtype):
-                df._data[col].dtype.precision = meta_data_per_column[col][  # type: ignore[union-attr]
+                df._data[col].dtype.precision = meta_data_per_column[col][  # ty: ignore[invalid-assignment]
                     "metadata"
                 ]["precision"]
             elif (
@@ -2804,7 +2802,7 @@ def _process_metadata(
             df.index = idx
         elif set(index_col).issubset(names):
             index_data = df[index_col]
-            actual_index_names = iter(index_col_names.values())
+            actual_index_names = iter(index_col_names.values())  # ty: ignore[missing-union-attribute]
             if index_data._num_columns == 1:
                 idx = Index._from_column(
                     index_data._columns[0], name=next(actual_index_names)

@@ -112,7 +112,7 @@ def test_reverse_post_traversal_shared_child():
     positions = {node: index for index, node in enumerate(nodes)}
     for parent in nodes:
         for child in parent.children:
-            assert positions[parent] < positions[child]
+            assert positions[parent] < positions[child]  # ty: ignore[invalid-argument-type]
     assert list(reverse_post_traversal([])) == []
 
 
@@ -259,7 +259,7 @@ def test_rewrite_names_and_ops():
     @_transform.register
     def _(e: expr.Col, fn: ExprTransformer):
         # We've added an extra key to the state, so ignore this type error.
-        mapping = fn.state["mapping"]  # type: ignore[typeddict-item]
+        mapping = fn.state["mapping"]  # ty: ignore[invalid-typed-dict-key]
         if e.name in mapping:
             return type(e)(e.dtype, mapping[e.name])
         return e

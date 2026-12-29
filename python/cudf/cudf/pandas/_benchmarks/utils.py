@@ -310,7 +310,7 @@ class PackageVersions:
 
         versions["python"] = ".".join(str(v) for v in sys.version_info[:3])
         # we manually ensure that only cudf and pandas have a VersionInfo
-        return cls(**versions)  # type: ignore[arg-type]
+        return cls(**versions)  # ty: ignore[invalid-argument-type]
 
 
 @dataclasses.dataclass
@@ -326,23 +326,23 @@ class GPUInfo:
     @classmethod
     def from_index(cls, index: int) -> GPUInfo:
         """Create a GPUInfo from an index."""
-        pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+        pynvml.nvmlInit()  # ty: ignore[missing-union-attribute]
+        handle = pynvml.nvmlDeviceGetHandleByIndex(index)  # ty: ignore[missing-union-attribute]
         try:
-            memory = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            memory = pynvml.nvmlDeviceGetMemoryInfo(handle)  # ty: ignore[missing-union-attribute]
             return cls(
-                name=pynvml.nvmlDeviceGetName(handle),
+                name=pynvml.nvmlDeviceGetName(handle),  # ty: ignore[missing-union-attribute]
                 index=index,
                 free_memory=memory.free,
                 used_memory=memory.used,
                 total_memory=memory.total,
             )
-        except pynvml.NVMLError_NotSupported:
+        except pynvml.NVMLError_NotSupported:  # ty: ignore[missing-union-attribute]
             # Happens on systems without traditional GPU memory (e.g., Grace Hopper),
             # where nvmlDeviceGetMemoryInfo is not supported.
             # See: https://github.com/NVIDIA/cudf/issues/19427
             return cls(
-                name=pynvml.nvmlDeviceGetName(handle),
+                name=pynvml.nvmlDeviceGetName(handle),  # ty: ignore[missing-union-attribute]
                 index=index,
                 free_memory=None,
                 used_memory=None,
@@ -620,7 +620,7 @@ class RunConfig:
             engine_name=engine_name,
             queries=args.query,
             frontend=frontend,
-            dataset_path=path,
+            dataset_path=path,  # ty: ignore[invalid-argument-type]
             scale_factor=scale_factor,
             iterations=args.iterations,
             io_mode=args.io_mode,

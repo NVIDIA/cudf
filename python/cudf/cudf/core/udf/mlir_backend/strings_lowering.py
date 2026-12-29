@@ -775,7 +775,7 @@ def _make_lower_binary(impl_fn: object) -> object:
         true_val = arith.constant(valid_ty, 1)
         recv, vr = _view_and_valid(builder, args[0], true_val)
         other, vo = _view_and_valid(builder, args[1], true_val)
-        result = impl_fn(recv, other)
+        result = impl_fn(recv, other)  # ty: ignore[not-callable]
         _store_maybe_masked(builder, target, result, arith.andi(vr, vo))
 
     def _getattr(context, builder, target, value, attr=None):
@@ -814,7 +814,7 @@ def _make_lower_is(impl_fn: object) -> object:
         valid_ty = builder.get_mlir_type(types.boolean)
         true_val = arith.constant(valid_ty, 1)
         view, valid = _view_and_valid(builder, args[0], true_val)
-        result = impl_fn(view, _flags_table_ptr_const())
+        result = impl_fn(view, _flags_table_ptr_const())  # ty: ignore[not-callable]
         _store_maybe_masked(builder, target, result, valid)
 
     def _getattr(context, builder, target, value, attr=None):
@@ -841,7 +841,7 @@ def _make_lower_strip(impl_fn: object) -> object:
         else:
             strip_view = _impl._empty_view()
             valid = vr
-        result = impl_fn(builder.mlir_gpu_module, recv, strip_view)
+        result = impl_fn(builder.mlir_gpu_module, recv, strip_view)  # ty: ignore[not-callable]
         _store_maybe_masked(builder, target, result, valid)
 
     def _getattr(context, builder, target, value, attr=None):
@@ -892,7 +892,7 @@ def _make_lower_case(impl_fn: object) -> object:
             _flags_table_ptr_const(),
             _cases_table_ptr_const(),
             _special_table_ptr_const(),
-        )
+        )  # ty: ignore[not-callable]
         _store_maybe_masked(builder, target, result, valid)
 
     def _getattr(context, builder, target, value, attr=None):

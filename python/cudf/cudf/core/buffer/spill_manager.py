@@ -55,7 +55,7 @@ def get_rmm_memory_resource_stack(
     """
 
     if hasattr(mr, "upstream_mr"):
-        return [mr, *get_rmm_memory_resource_stack(mr.upstream_mr)]
+        return [mr, *get_rmm_memory_resource_stack(mr.upstream_mr)]  # ty: ignore[invalid-argument-type]
     return [mr]
 
 

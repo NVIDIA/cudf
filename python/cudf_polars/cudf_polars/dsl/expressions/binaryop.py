@@ -10,7 +10,7 @@ from decimal import Decimal, localcontext
 from typing import TYPE_CHECKING, ClassVar
 
 import polars as pl
-from polars import _plr as polars
+import polars._plr as polars
 from polars.exceptions import ComputeError
 
 import pylibcudf as plc

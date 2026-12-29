@@ -418,7 +418,7 @@ class PackageVersions:
 
         versions["python"] = ".".join(str(v) for v in sys.version_info[:3])
         # we manually ensure that only cudf-polars and rapidsmpf have a VersionInfo
-        return cls(**versions)  # type: ignore[arg-type]
+        return cls(**versions)  # ty: ignore[invalid-argument-type]
 
 
 @dataclasses.dataclass
@@ -434,23 +434,23 @@ class GPUInfo:
     @classmethod
     def from_index(cls, index: int) -> GPUInfo:
         """Create a GPUInfo from an index."""
-        pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+        pynvml.nvmlInit()  # ty: ignore[missing-union-attribute]
+        handle = pynvml.nvmlDeviceGetHandleByIndex(index)  # ty: ignore[missing-union-attribute]
         try:
-            memory = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            memory = pynvml.nvmlDeviceGetMemoryInfo(handle)  # ty: ignore[missing-union-attribute]
             return cls(
-                name=pynvml.nvmlDeviceGetName(handle),
+                name=pynvml.nvmlDeviceGetName(handle),  # ty: ignore[missing-union-attribute]
                 index=index,
                 free_memory=memory.free,
                 used_memory=memory.used,
                 total_memory=memory.total,
             )
-        except pynvml.NVMLError_NotSupported:
+        except pynvml.NVMLError_NotSupported:  # ty: ignore[missing-union-attribute]
             # Happens on systems without traditional GPU memory (e.g., Grace Hopper),
             # where nvmlDeviceGetMemoryInfo is not supported.
             # See: https://github.com/NVIDIA/cudf/issues/19427
             return cls(
-                name=pynvml.nvmlDeviceGetName(handle),
+                name=pynvml.nvmlDeviceGetName(handle),  # ty: ignore[missing-union-attribute]
                 index=index,
                 free_memory=None,
                 used_memory=None,
@@ -1292,7 +1292,7 @@ def run_polars_query(
     date_type: str,
     prepare_validation_result: Callable[[pl.DataFrame], pl.DataFrame] | None = None,
     *,
-    duckdb_connection: duckdb.DuckDBPyConnection | None = None,
+    duckdb_connection: duckdb.DuckDBPyConnection | None = None,  # ty: ignore[missing-union-attribute]
 ) -> QueryRunResult:
     """Run all iterations for a single query. Caller must wrap in try/except."""
     q = query_result.frame
@@ -1648,7 +1648,7 @@ def run_polars_in_memory(
     start_time_begin = time.monotonic()
     engine = pl.GPUEngine(
         executor="in-memory",
-        **engine_options,
+        **engine_options,  # ty: ignore[invalid-argument-type]
     )
     startup_duration_ms = _elapsed_ms(start_time_begin)
     records, validation_failures, query_failures = _run_query_loop(
@@ -2022,7 +2022,7 @@ def _make_duckdb_config(run_config: RunConfig | None) -> dict[str, Any]:
 
 
 def _duckdb_register_views(
-    conn: duckdb.DuckDBPyConnection,
+    conn: duckdb.DuckDBPyConnection,  # ty: ignore[missing-union-attribute]
     dataset_path: str | Path,
     suffix: str,
     query_set: str,
@@ -2077,7 +2077,7 @@ def duckdb_query_connection(
     suffix: str = ".parquet",
     query_set: str = "pdsh",
     run_config: RunConfig | None = None,
-) -> Iterator[duckdb.DuckDBPyConnection]:
+) -> Iterator[duckdb.DuckDBPyConnection]:  # ty: ignore[missing-union-attribute]
     """Open a DuckDB connection with views over the dataset."""
     if duckdb is None:
         raise ImportError(duckdb_err)
@@ -2093,7 +2093,7 @@ def execute_duckdb_query(
     suffix: str = ".parquet",
     query_set: str = "pdsh",
     run_config: RunConfig | None = None,
-    connection: duckdb.DuckDBPyConnection | None = None,
+    connection: duckdb.DuckDBPyConnection | None = None,  # ty: ignore[missing-union-attribute]
 ) -> pl.DataFrame:
     """Execute a query, optionally borrowing a connection with dataset views."""
     with (

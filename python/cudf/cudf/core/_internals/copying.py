@@ -62,9 +62,9 @@ def scatter(
                 f"index out of bounds for column of size {n_rows}"
             )
 
-    with access_columns(  # type: ignore[assignment]
+    with access_columns(
         *target_columns, mode="write", scope="internal"
-    ) as target_columns:
+    ) as target_columns:  # ty: ignore[invalid-assignment]
         plc_tbl = plc.copying.scatter(
             cast("list[plc.Scalar]", sources)
             if isinstance(sources[0], plc.Scalar)

@@ -476,7 +476,7 @@ class GroupedWindow(Expr):
                     stream=df.stream,
                 ).columns()[0]
             assert isinstance(rank_expr, expr.UnaryFunction)
-            method_str, descending, _ = rank_expr.options
+            method_str, descending, _ = rank_expr.options  # ty: ignore[invalid-assignment]
 
             rank_method = {
                 "average": plc.aggregation.RankMethod.AVERAGE,
@@ -515,11 +515,11 @@ class GroupedWindow(Expr):
         return rank_out_names, rank_out_dtypes, rank_tables
 
     @_apply_unary_op.register
-    def _(  # type: ignore[no-untyped-def]
+    def _(
         self,
         op: FillNullWithStrategyOp,
         df: DataFrame,
-        _,
+        _,  # noqa: ANN001
     ) -> tuple[list[str], list[DataType], list[plc.Table]]:
         named_exprs = op.named_exprs
 
@@ -576,7 +576,7 @@ class GroupedWindow(Expr):
             max_scans.append(is_max)
 
             policy = None
-            if value is not cumulative and value.options[1] != 0:
+            if value is not cumulative and value.options[1] != 0:  # ty: ignore[index-out-of-bounds]
                 # Reverse scans also reverse the direction of the subsequent fill.
                 forward = value.options[0] == "forward"
                 policy = (
@@ -1377,7 +1377,7 @@ class GroupedWindow(Expr):
                     rank_expr = ne.value
                     assert isinstance(rank_expr, expr.UnaryFunction)
                     (child,) = rank_expr.children
-                    desc = rank_expr.options[1]
+                    desc = rank_expr.options[1]  # ty: ignore[index-out-of-bounds]
 
                     order_index = self._build_window_order_index(
                         by_cols,
@@ -1460,7 +1460,7 @@ class GroupedWindow(Expr):
             for ne in fill_named:
                 fill_null_expr = ne.value
                 assert isinstance(fill_null_expr, expr.UnaryFunction)
-                strategy_exprs[fill_null_expr.options[0]].append(ne)
+                strategy_exprs[fill_null_expr.options[0]].append(ne)  # ty: ignore[invalid-argument-type]
 
             for strategy, fill_exprs in strategy_exprs.items():
                 names, dtypes, tables = self._apply_unary_op(

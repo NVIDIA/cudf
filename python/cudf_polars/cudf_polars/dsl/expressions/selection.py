@@ -43,7 +43,7 @@ class Gather(Expr):
         if indices.size == 0:
             return Column(make_empty_column(self.dtype, df.stream), dtype=self.dtype)
         lo, hi = plc.reduce.minmax(indices.obj, stream=df.stream)
-        if hi.to_py(stream=df.stream) >= n or lo.to_py(stream=df.stream) < -n:  # type: ignore[operator]
+        if hi.to_py(stream=df.stream) >= n or lo.to_py(stream=df.stream) < -n:  # ty: ignore[unsupported-operator]
             raise ValueError("gather indices are out of bounds")
         if indices.null_count:
             bounds_policy = plc.copying.OutOfBoundsPolicy.NULLIFY

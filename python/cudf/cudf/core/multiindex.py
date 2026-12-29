@@ -643,7 +643,7 @@ class MultiIndex(Index):
         self._maybe_materialize_codes_and_levels()
         return pd.core.indexes.frozen.FrozenList(
             col.values
-            for col in self._codes  # type: ignore[union-attr]
+            for col in self._codes  # ty: ignore[not-iterable]
         )
 
     def get_slice_bound(self, label, side):
@@ -681,9 +681,9 @@ class MultiIndex(Index):
         """
         self._maybe_materialize_codes_and_levels()
         return [
-            idx.rename(name)  # type: ignore[misc]
-            for idx, name in zip(self._levels, self.names, strict=True)  # type: ignore[arg-type]
-        ]
+            idx.rename(name)
+            for idx, name in zip(self._levels, self.names, strict=True)  # ty: ignore[invalid-argument-type]
+        ]  # ty: ignore[invalid-explicit-return]
 
     @property
     @_performance_tracking
@@ -893,7 +893,7 @@ class MultiIndex(Index):
                     ),
                     SIZE_TYPE_DTYPE,
                 )
-                indices = positions.apply_retention_mask(mask)
+                indices = positions.apply_retention_mask(mask)  # ty: ignore[invalid-argument-type]
                 if len(indices):
                     return indices
                 # Distinguish an absent label from an absent combination.
@@ -1905,13 +1905,14 @@ class MultiIndex(Index):
         """
         if is_scalar(level):
             level = (level,)
-        elif len(level) == 0:
+        elif len(level) == 0:  # ty: ignore[invalid-argument-type]
             return self
 
         new_names = list(self.names)
         new_data = self._data.copy(deep=False)
         for i in sorted(
-            (self._level_index_from_level(lev) for lev in level), reverse=True
+            (self._level_index_from_level(lev) for lev in level),  # ty: ignore[not-iterable]
+            reverse=True,
         ):
             new_names.pop(i)
             new_data.pop(self._data.names[i])
@@ -1937,7 +1938,7 @@ class MultiIndex(Index):
         # Translate the missing code in the host copy destined for pandas.
         missing_code = np.iinfo(SIZE_TYPE_DTYPE).min
         pd_codes = []
-        for code in self._codes:  # type: ignore[union-attr]
+        for code in self._codes:  # ty: ignore[not-iterable]
             values = code.to_numpy()
             np.putmask(values, values == missing_code, -1)
             pd_codes.append(values)
@@ -2274,7 +2275,7 @@ class MultiIndex(Index):
                 right_plc, dtype=dtype_from_pylibcudf_column(right_plc)
             )
         result_series = cudf.Series._from_column(
-            result._scatter_by_column(scatter_map, indices)
+            result._scatter_by_column(scatter_map, indices)  # ty: ignore[invalid-argument-type]
         )
 
         if method in {"ffill", "bfill", "pad", "backfill"}:
@@ -2343,7 +2344,7 @@ class MultiIndex(Index):
             return (
                 lower_bound
                 if is_sorted
-                else sort_inds.element_indexing(lower_bound)
+                else sort_inds.element_indexing(lower_bound)  # ty: ignore[missing-union-attribute]
             )
 
         if is_sorted:
@@ -2351,7 +2352,7 @@ class MultiIndex(Index):
             # the range is returned.
             return slice(lower_bound, upper_bound)
 
-        true_inds = sort_inds.slice(lower_bound, upper_bound).values
+        true_inds = sort_inds.slice(lower_bound, upper_bound).values  # ty: ignore[missing-union-attribute]
         true_inds = _maybe_indices_to_slice(true_inds)
         if isinstance(true_inds, slice):
             return true_inds

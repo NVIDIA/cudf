@@ -148,7 +148,7 @@ class CudfEngine(ArrowDatasetEngine):
             if frag:
                 # Extract hive-partition keys, and make sure they
                 # are ordered the same as they are in `partitions`
-                raw_keys = pa_ds._get_partition_keys(frag.partition_expression)
+                raw_keys = pa_ds._get_partition_keys(frag.partition_expression)  # ty: ignore[missing-attribute]
                 partition_keys = [
                     (hive_part.name, raw_keys[hive_part.name])
                     for hive_part in partitions
@@ -321,9 +321,9 @@ class CudfEngine(ArrowDatasetEngine):
         **kwargs,
     ):
         preserve_index = False
-        if len(index_cols) and set(index_cols).issubset(set(df.columns)):
+        if len(index_cols) and set(index_cols).issubset(set(df.columns)):  # ty: ignore[invalid-argument-type]
             df = df.copy(deep=False)
-            keys = [df.pop(name) for name in index_cols]
+            keys = [df.pop(name) for name in index_cols]  # ty: ignore[not-iterable]
             if len(keys) == 1:
                 df.index = keys[0]
             else:

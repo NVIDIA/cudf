@@ -572,17 +572,17 @@ class DatetimeColumn(TemporalBaseColumn):
             )
             offender = None
             if hi > bound:
-                offender = np.datetime64(int(hi), self.time_unit)  # type: ignore[call-overload]
+                offender = np.datetime64(int(hi), self.time_unit)  # ty: ignore[no-matching-overload]
             elif lo < -bound:
-                offender = np.datetime64(int(lo), self.time_unit)  # type: ignore[call-overload]
+                offender = np.datetime64(int(lo), self.time_unit)  # ty: ignore[no-matching-overload]
             if offender is not None:
                 raise pd.errors.OutOfBoundsDatetime(
                     f"Out of bounds {_unit_to_name[target_unit]} "
                     f"timestamp: {str(offender).replace('T', ' ')}"
                 )
-        return self.cast(dtype=dtype)  # type: ignore[return-value]
+        return self.cast(dtype=dtype)  # ty: ignore[invalid-explicit-return]
 
-    def as_timedelta_column(self, dtype: np.dtype) -> None:  # type: ignore[override]
+    def as_timedelta_column(self, dtype: np.dtype) -> None:  # ty: ignore[incompatible-method-override]
         raise TypeError(
             f"cannot astype a datetimelike from {self.dtype} to {dtype}"
         )
@@ -790,7 +790,7 @@ class DatetimeColumn(TemporalBaseColumn):
             rhs_unit = getattr(rhs, "time_unit", None)
         else:
             lhs = self
-            rhs = other  # type: ignore[assignment]
+            rhs = other
             if isinstance(rhs, pa.Scalar):
                 rhs_unit = rhs.type.unit
                 other_dtype = cudf_dtype_from_pa_type(rhs.type)
@@ -864,7 +864,7 @@ class DatetimeColumn(TemporalBaseColumn):
                 self.dtype,
                 _preserve_tz(
                     np.dtype(
-                        f"datetime64[{_resolve_binop_resolution(lhs_unit, rhs_unit)}]"  # type: ignore[arg-type]
+                        f"datetime64[{_resolve_binop_resolution(lhs_unit, rhs_unit)}]"  # ty: ignore[invalid-argument-type]
                     )
                 ),
             )
@@ -877,7 +877,7 @@ class DatetimeColumn(TemporalBaseColumn):
                 out_dtype = get_dtype_of_same_kind(
                     self.dtype,
                     np.dtype(
-                        f"timedelta64[{_resolve_binop_resolution(lhs_unit, rhs_unit)}]"  # type: ignore[arg-type]
+                        f"timedelta64[{_resolve_binop_resolution(lhs_unit, rhs_unit)}]"  # ty: ignore[invalid-argument-type]
                     ),
                 )
                 if other_is_null_scalar:
@@ -891,7 +891,7 @@ class DatetimeColumn(TemporalBaseColumn):
                     self.dtype,
                     _preserve_tz(
                         np.dtype(
-                            f"datetime64[{_resolve_binop_resolution(lhs_unit, rhs_unit)}]"  # type: ignore[arg-type]
+                            f"datetime64[{_resolve_binop_resolution(lhs_unit, rhs_unit)}]"  # ty: ignore[invalid-argument-type]
                         )
                     ),
                 )
@@ -999,7 +999,7 @@ class DatetimeColumn(TemporalBaseColumn):
             right_inclusive=False,
         ).notnull()
 
-        return ambiguous, nonexistent  # type: ignore[return-value]
+        return ambiguous, nonexistent  # ty: ignore[invalid-explicit-return]
 
     def tz_localize(
         self,
@@ -1037,7 +1037,7 @@ class DatetimeColumn(TemporalBaseColumn):
         offsets_to_utc = offsets.take(indices, nullify=True)
         gmt_data = localized - offsets_to_utc
         if is_arrow:
-            dtype = pd.ArrowDtype(pa.timestamp(self.time_unit, tz))  # type: ignore[call-overload]
+            dtype = pd.ArrowDtype(pa.timestamp(self.time_unit, tz))  # ty: ignore[invalid-argument-type]
         result = cast(
             "DatetimeTZColumn", ColumnBase.create(gmt_data.plc_column, dtype)
         )
@@ -1120,7 +1120,7 @@ class DatetimeTZColumn(DatetimeColumn):
         """Return UTC time as naive timestamps."""
         if isinstance(self.dtype, pd.ArrowDtype):
             target_dtype: DtypeObj = pd.ArrowDtype(
-                pa.timestamp(self.time_unit)  # type: ignore[call-overload]
+                pa.timestamp(self.time_unit)  # ty: ignore[invalid-argument-type]
             )
         else:
             target_dtype = _get_base_dtype(self.dtype)
@@ -1275,7 +1275,7 @@ class DatetimeTZColumn(DatetimeColumn):
         # Arrow prints the UTC timestamps, but we want to print the
         # local timestamps:
         arr = self._local_time.to_arrow().cast(
-            pa.timestamp(self.time_unit, str(self.tz))
+            pa.timestamp(self.time_unit, str(self.tz))  # ty: ignore[invalid-argument-type]
         )
         return (
             f"{object.__repr__(self)}\n{arr.to_string()}\ndtype: {self.dtype}"
@@ -1305,7 +1305,7 @@ class DatetimeTZColumn(DatetimeColumn):
 
         if isinstance(self.dtype, pd.ArrowDtype):
             target_dtype: DtypeObj = pd.ArrowDtype(
-                pa.timestamp(self.time_unit, tz)  # type: ignore[call-overload]
+                pa.timestamp(self.time_unit, tz)  # ty: ignore[invalid-argument-type]
             )
         else:
             target_dtype = get_compatible_timezone(

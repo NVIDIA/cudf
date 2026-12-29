@@ -186,12 +186,12 @@ def test_deserialize_ctor_kwargs_invalid_dtype_and_kind():
         "dtype": {"kind": "scalar", "name": "foo"},
     }
     with pytest.raises(NotImplementedError, match="Unknown scalar dtype name"):
-        Column.deserialize_ctor_kwargs(column_kwargs)
+        Column.deserialize_ctor_kwargs(column_kwargs)  # ty: ignore[invalid-argument-type]
 
     column_kwargs["dtype"]["kind"] = "bar"
 
     with pytest.raises(NotImplementedError, match="Unsupported kind"):
-        Column.deserialize_ctor_kwargs(column_kwargs)
+        Column.deserialize_ctor_kwargs(column_kwargs)  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.parametrize(
@@ -207,7 +207,7 @@ def test_deserialize_ctor_kwargs_nested_dtype(pl_type):
         "name": "test",
         "dtype": cudf_polars.containers.datatype._dtype_to_header(pl_type),
     }
-    result = Column.deserialize_ctor_kwargs(column_kwargs)
+    result = Column.deserialize_ctor_kwargs(column_kwargs)  # ty: ignore[invalid-argument-type]
     expected = {
         "is_sorted": plc.types.Sorted.NO,
         "order": plc.types.Order.ASCENDING,

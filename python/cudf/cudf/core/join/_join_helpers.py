@@ -86,7 +86,7 @@ def _match_join_keys(
     left_is_categorical = isinstance(ltype, CategoricalDtype)
     right_is_categorical = isinstance(rtype, CategoricalDtype)
     if left_is_categorical and right_is_categorical:
-        return _match_categorical_dtypes_both(lcol, rcol, how)  # type: ignore[arg-type]
+        return _match_categorical_dtypes_both(lcol, rcol, how)  # ty: ignore[invalid-argument-type]
     elif left_is_categorical or right_is_categorical:
         if left_is_categorical:
             if how in {"leftsemi", "leftanti"}:
@@ -94,15 +94,13 @@ def _match_join_keys(
                 # instead of casting right to left's categorical
                 # type, which would introduce spurious nulls for
                 # right values not in the left categories.
-                common_type = find_common_type(
-                    (ltype.categories.dtype, rtype)  # type: ignore[union-attr]
-                )
+                common_type = find_common_type((ltype.categories.dtype, rtype))
                 return lcol.astype(common_type), rcol.astype(common_type)
             # pandas decategorizes the key when only one side is categorical,
             # regardless of the join type.
-            common_type = get_dtype_of_same_kind(rtype, ltype.categories.dtype)  # type: ignore[union-attr]
+            common_type = get_dtype_of_same_kind(rtype, ltype.categories.dtype)
         else:
-            common_type = get_dtype_of_same_kind(ltype, rtype.categories.dtype)  # type: ignore[union-attr]
+            common_type = get_dtype_of_same_kind(ltype, rtype.categories.dtype)  # ty: ignore[missing-union-attribute]
         return lcol.astype(common_type), rcol.astype(common_type)
 
     if is_dtype_equal(ltype, rtype):

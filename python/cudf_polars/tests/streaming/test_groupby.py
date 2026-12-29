@@ -113,7 +113,7 @@ def test_dynamic_groupby_strategy_avoids_row_limit_allgather(
             1_000_000_000,
             False,  # noqa: FBT003
             False,  # noqa: FBT003
-            tracer,
+            tracer,  # ty: ignore[invalid-argument-type]
             ReservationContext(),
         )
     )

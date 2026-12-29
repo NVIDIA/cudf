@@ -812,7 +812,7 @@ class GroupBy(Serializable, Reducible, Scannable):
         0  A  1
         2  A  3
         """
-        if is_list_like(self._by) and len(self._by) == 1:
+        if is_list_like(self._by) and len(self._by) == 1:  # ty: ignore[invalid-argument-type]
             if isinstance(name, tuple) and len(name) == 1:
                 name = name[0]
             else:
@@ -1056,7 +1056,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             reordered = [
                 ColumnBase.create(col, original.dtype)
                 for col, original in zip(
-                    copying.gather(columns, row_order),  # type: ignore[arg-type]
+                    copying.gather(columns, row_order),  # ty: ignore[invalid-argument-type]
                     columns,
                     strict=True,
                 )
@@ -1276,7 +1276,8 @@ class GroupBy(Serializable, Reducible, Scannable):
         from cudf.core.dataframe import DataFrame
 
         column_names, columns, normalized_aggs = self._normalize_aggs(
-            func, **kwargs
+            func,  # ty: ignore[invalid-argument-type]
+            **kwargs,
         )
         orig_dtypes = tuple(c.dtype for c in columns)
 
@@ -1294,7 +1295,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             grouped_key_cols,
         )
 
-        is_scan = _is_all_scan_aggregate(normalized_aggs)
+        is_scan = _is_all_scan_aggregate(normalized_aggs)  # ty: ignore[invalid-argument-type]
         multilevel = _is_multi_agg(func)
         # Only results reindexed to all bins need promotion. The internal
         # min/max for all/any must stay boolean until empty groups are filled.
@@ -1317,7 +1318,7 @@ class GroupBy(Serializable, Reducible, Scannable):
         ):
             for agg_tuple, plc_result in zip(aggs, cols, strict=True):
                 agg, agg_kind = agg_tuple
-                agg_name = agg.__name__ if callable(agg) else agg
+                agg_name = agg.__name__ if callable(agg) else agg  # ty: ignore[missing-attribute]
                 if multilevel:
                     key = (col_name, agg_name)
                 else:
@@ -1552,7 +1553,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                         ColumnBase.create(
                             plc_right_order,
                             dtype=dtype_from_pylibcudf_column(plc_right_order),
-                        ),
+                        ),  # ty: ignore[invalid-argument-type]
                         len(result),
                         nullify=False,
                     )
@@ -2466,7 +2467,7 @@ class GroupBy(Serializable, Reducible, Scannable):
         if aggs or isinstance(aggs, dict):
             if isinstance(aggs, dict):
                 if any(
-                    is_list_like(values) and len(set(values)) != len(values)  # type: ignore[arg-type]
+                    is_list_like(values) and len(set(values)) != len(values)  # ty: ignore[invalid-argument-type]
                     for values in aggs.values()
                 ):
                     if get_option("mode.pandas_compatible"):
@@ -2516,10 +2517,14 @@ class GroupBy(Serializable, Reducible, Scannable):
         # seems because unlike the builtin narrowings it only performs
         # narrowing in the positive case.
         normalized_aggs = [
-            list(agg) if is_list_like(agg) else [agg]  # type: ignore[arg-type]
+            list(agg) if is_list_like(agg) else [agg]  # ty: ignore[invalid-argument-type]
             for agg in aggs_per_column
         ]
-        return column_names, columns, normalized_aggs  # type: ignore[return-value]  # (list-like narrowing is not represented)
+        return (
+            column_names,
+            columns,
+            normalized_aggs,
+        )  # (list-like narrowing is not represented)  # ty: ignore[invalid-explicit-return]
 
     @_performance_tracking
     def pipe(self, func, *args, **kwargs):
@@ -2691,7 +2696,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                     for i, col in enumerate(group_names._columns)
                 }
                 inner_name = result.index.name
-                index_data[None] = result.index._column
+                index_data[None] = result.index._column  # ty: ignore[invalid-assignment]
                 mi = MultiIndex._from_data(index_data)
                 mi.names = [*self.grouping.names, inner_name]
                 result.index = mi
@@ -3322,7 +3327,7 @@ class GroupBy(Serializable, Reducible, Scannable):
         if len(gb_cov_corr):
             # TO-DO: Should the operation below be done on the CPU instead?
             sorted_idx._data[None] = as_column(
-                np.tile(column_names, len(gb_cov_corr.index))
+                np.tile(column_names, len(gb_cov_corr.index))  # ty: ignore[no-matching-overload]
             )
         res.index = MultiIndex._from_data(sorted_idx._data)
 
@@ -3435,7 +3440,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
 
         if is_list_like(q):
-            return self._quantile_array(list(q), interpolation=interpolation)
+            return self._quantile_array(list(q), interpolation=interpolation)  # ty: ignore[invalid-argument-type]
 
         def func(x):
             return getattr(x, "quantile")(q=q, interpolation=interpolation)
@@ -3733,7 +3738,7 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         values = self.grouping.values
         if is_list_like(fill_value):
-            if len(fill_value) != values._num_columns:
+            if len(fill_value) != values._num_columns:  # ty: ignore[invalid-argument-type]
                 raise ValueError(
                     "Mismatched number of columns and values to fill."
                 )
@@ -3744,7 +3749,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             dict(
                 zip(
                     values._column_names,
-                    self._shift(values._columns, periods, fill_value),
+                    self._shift(values._columns, periods, fill_value),  # ty: ignore[invalid-argument-type]
                     strict=True,
                 )
             )

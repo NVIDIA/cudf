@@ -144,7 +144,7 @@ def test_evaluated_chunk_owns_shared_output_columns(
         if evaluated == 0:
             fresh = DataFrame.from_polars(pl.DataFrame({"y": [4, 5, 6]}), stream)
             new_column = fresh.table.columns()[0]
-            fresh_ptr = new_column.data().ptr
+            fresh_ptr = new_column.data().ptr  # ty: ignore[missing-union-attribute]
             original = source.table.columns()[0]
             if alias_kind == "mask":
                 data = DataFrame.from_polars(
@@ -188,7 +188,7 @@ def test_evaluated_chunk_owns_shared_output_columns(
     assert evaluated == chain_length
     copied, fresh = result.table_view().columns()
     assert aliased_ptr(copied) != original_ptr
-    assert (fresh.data().ptr != fresh_ptr) == (stream_change not in (None, 0))
+    assert (fresh.data().ptr != fresh_ptr) == (stream_change not in (None, 0))  # ty: ignore[missing-union-attribute]
     result.stream.synchronize()
     if alias_kind == "mask":
         assert copied.to_pylist() == [True, None, True]
@@ -359,7 +359,7 @@ def test_consume_transfers_and_spills_allocations(
         del reservation
     assert TableChunk.is_available(chunk)
     inherited = {
-        name: col.data().ptr
+        name: col.data().ptr  # ty: ignore[missing-union-attribute]
         for name, col in zip(host.columns, chunk.table_view().columns(), strict=True)
     }
     chunk = TableChunk.from_message(Message(0, chunk), br=br)
@@ -486,7 +486,13 @@ def test_borrowed_gpu_scan_can_spill_after_chunkwise_evaluation(
 
         async def send():
             await io._process_and_send_chunk(
-                context, ch_in, scan, ir_context, None, external, 0
+                context,
+                ch_in,
+                scan,  # ty: ignore[invalid-argument-type]
+                ir_context,
+                None,
+                external,
+                0,
             )
             await ch_in.drain(context)
 

@@ -52,8 +52,8 @@ def test_select_decimal_precision_none_result_max_precision():
     gpu_result = query.collect(engine=pl.GPUEngine(executor="in-memory"))
     # See github.com/pola-rs/polars/issues/19784
     # for context on the decimal changes.
-    assert cpu_result.schema["a"].precision == 38
-    assert gpu_result.schema["a"].precision == 38
+    assert cpu_result.schema["a"].precision == 38  # ty: ignore[missing-attribute]
+    assert gpu_result.schema["a"].precision == 38  # ty: ignore[missing-attribute]
 
 
 def test_select_reduce(engine: pl.GPUEngine):

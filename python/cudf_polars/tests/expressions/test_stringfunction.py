@@ -227,7 +227,7 @@ def test_contains_invalid(ldf):
     with pytest.raises(pl.exceptions.ComputeError):
         q.collect()
     with pytest.raises(pl.exceptions.ComputeError):
-        q.collect(post_opt_callback=partial(execute_with_cudf, raise_on_fail=True))
+        q.collect(post_opt_callback=partial(execute_with_cudf, raise_on_fail=True))  # ty: ignore[unknown-argument]
 
 
 @pytest.mark.parametrize("offset", [1, -1, 0, 100, -100])

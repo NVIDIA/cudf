@@ -80,7 +80,7 @@ class CudfFrameBase(FrameBase):
         )
 
 
-class DataFrame(DXDataFrame, CudfFrameBase):
+class DataFrame(DXDataFrame, CudfFrameBase):  # ty: ignore[inconsistent-mro]
     @classmethod
     def from_dict(cls, *args, **kwargs):
         with config.set({"dataframe.backend": "cudf"}):
@@ -159,7 +159,7 @@ class DataFrame(DXDataFrame, CudfFrameBase):
         return new_collection(self.expr.clip(lower, upper, 1))
 
 
-class Series(DXSeries, CudfFrameBase):
+class Series(DXSeries, CudfFrameBase):  # ty: ignore[inconsistent-mro]
     def groupby(self, by, **kwargs):
         from dask_cudf._expr.groupby import SeriesGroupBy
 
@@ -183,7 +183,7 @@ class Series(DXSeries, CudfFrameBase):
         return new_collection(self.expr.clip(lower, upper, 1))
 
 
-class Index(DXIndex, CudfFrameBase):
+class Index(DXIndex, CudfFrameBase):  # ty: ignore[inconsistent-mro]
     pass  # Same as pandas (for now)
 
 

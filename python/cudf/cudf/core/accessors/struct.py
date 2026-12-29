@@ -95,7 +95,7 @@ class StructMethods(BaseAccessor):
         }
         rangeindex = len(data) == 0
         return DataFrame._from_data(
-            ColumnAccessor(data, rangeindex=rangeindex),  # type: ignore[arg-type]
+            ColumnAccessor(data, rangeindex=rangeindex),  # ty: ignore[invalid-argument-type]
             index=self._parent.index
             if isinstance(self._parent, Series)
             else None,

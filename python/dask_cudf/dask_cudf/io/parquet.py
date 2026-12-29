@@ -535,7 +535,7 @@ class CudfFusedParquetIOHost(CudfFusedParquetIO):
             pa.concat_tables,
             [list(dsk.keys())],
             {"promote_options": "permissive"},
-        )
+        )  # ty: ignore[invalid-assignment]
 
         return CudfReadParquetPyarrowFS._table_to_pandas(
             get(dsk, name),

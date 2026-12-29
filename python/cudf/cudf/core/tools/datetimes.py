@@ -395,7 +395,7 @@ def to_datetime(
         elif errors == "coerce":
             if is_scalar(arg):
                 return pd.NaT
-            return np.datetime64("nat", "ns" if unit is None else unit)  # type: ignore[call-overload]
+            return np.datetime64("nat", "ns" if unit is None else unit)  # ty: ignore[no-matching-overload]
         return arg
 
 
@@ -509,13 +509,13 @@ def _process_col(
                         target_unit = "ns"
                 col = col.strptime(
                     dtype=np.dtype(
-                        _unit_dtype_map.get(target_unit, _unit_dtype_map["us"])  # type: ignore[arg-type]
+                        _unit_dtype_map.get(target_unit, _unit_dtype_map["us"])
                     ),
                     format=format,
                 )
     elif col.dtype.kind != "M":
         raise TypeError(
-            f"dtype {col.dtype} cannot be converted to {_unit_dtype_map.get(unit, _unit_dtype_map['us'])}"  # type: ignore[arg-type]
+            f"dtype {col.dtype} cannot be converted to {_unit_dtype_map.get(unit, _unit_dtype_map['us'])}"
         )
     if utc and not isinstance(col.dtype, pd.DatetimeTZDtype):
         return col.tz_localize("UTC")
@@ -740,7 +740,7 @@ class DateOffset:
                     scalars[k] = np.int32(v)
                 else:
                     unit = self._UNITS_TO_CODES[k]
-                    scalars[k] = np.timedelta64(v, unit)
+                    scalars[k] = np.timedelta64(v, unit)  # ty: ignore[no-matching-overload]
 
         self._scalars = scalars
 
@@ -819,9 +819,9 @@ class DateOffset:
                 # arithmetic already preserves tz (e.g. datetime+timedelta),
                 # the column is already tz-aware and another tz_localize
                 # would raise "Already tz-aware".
-                datetime_col = datetime_col.tz_localize("UTC").tz_convert(tz)
+                datetime_col = datetime_col.tz_localize("UTC").tz_convert(tz)  # ty: ignore[missing-union-attribute]
 
-        return datetime_col
+        return datetime_col  # ty: ignore[invalid-explicit-return]
 
     @property
     def _is_no_op(self) -> bool:
@@ -1027,7 +1027,7 @@ def date_range(
             .to_numpy()
             .astype(np.dtype(np.int64))
         )
-        arr = np.linspace(start=start, stop=end, num=periods).astype(dtype)
+        arr = np.linspace(start=start, stop=end, num=periods).astype(dtype)  # ty: ignore[no-matching-overload]
         result = as_column(arr)
         return DatetimeIndex._from_column(result, name=name).tz_localize(tz)
 
@@ -1065,7 +1065,7 @@ def date_range(
         end = pd.Timestamp(end).as_unit(_unit).to_numpy()
         start = (
             pd.Timestamp(end)
-            - (periods - 1) * offset._maybe_as_fast_pandas_offset()
+            - (periods - 1) * offset._maybe_as_fast_pandas_offset()  # ty: ignore[unsupported-operator]
         ).to_numpy()
     elif end is None:
         start = pd.Timestamp(start).as_unit(_unit).to_numpy()
@@ -1116,7 +1116,7 @@ def date_range(
         )
         # No columns to access here - calendrical_month_sequence creates new data
         plc_column = plc.filling.calendrical_month_sequence(
-            periods,
+            periods,  # ty: ignore[invalid-argument-type]
             pa_scalar_to_plc_scalar(pa.scalar(start)),
             months,
         )

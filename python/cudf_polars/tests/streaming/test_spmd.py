@@ -15,7 +15,7 @@ import pytest
 from cuda.bindings.driver import CUresult
 
 import polars as pl
-from polars import _plr as plrs
+import polars._plr as plrs
 from polars.testing import assert_frame_equal
 
 import rmm.mr

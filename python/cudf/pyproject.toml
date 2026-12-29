@@ -140,6 +140,17 @@ cudf = ["VERSION", "GIT_COMMIT"]
 [tool.ruff]
 extend = "../../pyproject.toml"
 
+[tool.ruff.lint]
+extend-select = [
+    "ANN001",
+    "ANN002",
+    "ANN003",
+    "ANN201",
+    "ANN202",
+    "ANN205",
+    "ANN206",
+]
+
 [tool.ruff.lint.isort]
 combine-as-imports = true
 known-first-party = ["cudf"]
@@ -151,6 +162,7 @@ rapids = ["rmm", "pylibcudf"]
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["E402", "F401"]
+"!cudf/core/column/**" = ["ANN"]
 
 [tool.numpydoc_validation]
 checks = [

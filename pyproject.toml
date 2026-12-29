@@ -1,6 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+[dependency-groups]
+ty = [
+    "polars>=2.0,<2.3",
+    "numpy>=1.26",
+    "pyarrow-stubs>=19.0",
+    "pyarrow>=19.0.0,<24.0.0",  # https://github.com/NVIDIA/cudf/issues/22229
+    "pytest>=8.0.0,<9.1.0",
+    "typing_extensions>=4.12.0",
+    # rapids-pre-commit-hooks: disable-next-line
+    "rmm-cu12==27.2.*,>=0.0.0a0; sys_platform=='linux'",
+]
+
+[[tool.uv.index]]
+name = "rapidsai-nightly"
+url = "https://pypi.anaconda.org/rapidsai-wheels-nightly/simple/"
+
+[tool.uv]
+index-strategy = "unsafe-best-match"
+
 [tool.ty.environment]
 python-version = "3.12"
 root = [

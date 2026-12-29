@@ -115,7 +115,7 @@ All the places that carry the range (edit the exact same string everywhere):
 | `dependencies.yaml` | `test_cudf_polars_compat`: the `polars_compat_version` list under `files:` and the matching `polars==X.*` entries under `dependencies:` (one block per supported minor, plus the fallback entry). CI scripts read this matrix, so they usually do not need edits |
 | `python/cudf_polars/pyproject.toml` | **generated** from `dependencies.yaml` by `rapids-dependency-file-generator` (the list carries a "generated" marker); do not hand-edit, confirm it changed after the generator run |
 | `conda/recipes/cudf-polars/recipe.yaml` | `polars >=X,<Y` |
-| `.pre-commit-config.yaml` | ty hook `additional_dependencies` |
+| `pyproject.toml` | `[dependency-groups].ty` |
 | `conda/environments/all_cuda-*_arch-*.yaml` | **generated** by the same hook; run `pre-commit run --all-files rapids-dependency-file-generator` rather than hand-editing |
 | `python/cudf_polars/cudf_polars/utils/versions.py` | `POLARS_LOWER_BOUND` only if the minimum moves |
 
@@ -257,7 +257,7 @@ cudf and cudf.pandas variants test cudf and pandas, not polars. If Narwhals itse
 ## Step 7. Final checks
 
 - `pre-commit run --all-files` (ty, ruff, the dependency-file generator, `ci/check_cudf_polars_ir.py`). The ty hook installs
-  its own polars from `.pre-commit-config.yaml`, so confirm that pin was updated.
+  its own polars from `[dependency-groups].ty` in `pyproject.toml`, so confirm that pin was updated.
 - `git diff --stat` after any merge (an earlier PR accidentally pulled in unrelated Java changes).
 - Run the sync check from "Resuming work on an open PR" before every push.
 - Run the cudf-polars unit tests on the oldest supported polars (`references/unit-tests-oldest-and-coverage.md`) and confirm the upstream suites ran on the newest.
@@ -274,7 +274,7 @@ issues only when asked. Follow `references/drafting-issues.md` for the structure
 
 ## Reference: where things live
 
-- Pins: `dependencies.yaml`, `python/cudf_polars/pyproject.toml`, `conda/recipes/cudf-polars/recipe.yaml`, `.pre-commit-config.yaml`
+- Pins: `dependencies.yaml`, `python/cudf_polars/pyproject.toml`, `conda/recipes/cudf-polars/recipe.yaml`, `pyproject.toml`
 - Version helpers: `python/cudf_polars/cudf_polars/utils/versions.py`
 - Translator: `python/cudf_polars/cudf_polars/dsl/translate.py`; IR in `dsl/ir.py`; expressions in `dsl/expressions/`
 - Test helpers: `cudf_polars/testing/asserts.py` (`assert_gpu_result_equal`, `assert_ir_translation_raises`, `assert_sink_result_equal`)

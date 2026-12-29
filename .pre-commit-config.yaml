@@ -45,6 +45,12 @@ repos:
     hooks:
       - id: cython-lint
         additional_dependencies: ["cython>=3.2.2,<3.3.0a0"]
+  - repo: https://github.com/astral-sh/ty-pre-commit
+    rev: v1.5.0
+    hooks:
+      - id: ty
+        args: ["--isolated", "--no-default-groups", "--group=ty", "--python=3.12"]
+        always_run: false
   - repo: https://github.com/pre-commit/mirrors-clang-format
     rev: v20.1.8
     hooks:
@@ -210,27 +216,6 @@ repos:
         language: system
         pass_filenames: false
         verbose: true
-      - id: ty
-        name: ty
-        entry: >-
-          python -c "import subprocess, sys;
-          sys.exit(subprocess.call([sys.executable, '-m', 'ty', 'check',
-          '--python', sys.executable, *sys.argv[1:]]))"
-        language: python
-        types_or: [python, pyi]
-        pass_filenames: false
-        require_serial: true
-        additional_dependencies: [
-          "ty==1.5.0",
-          "polars>=2.0,<2.3",
-          "numpy>=1.26",
-          "pyarrow-stubs>=19.0",
-          "pyarrow>=19.0.0,<24.0.0",  # https://github.com/NVIDIA/cudf/issues/22229
-          "pytest>=8.0.0,<9.1.0",
-          "typing_extensions>=4.12.0",
-          "rmm-cu12==27.2.*,>=0.0.0a0; sys_platform=='linux'",
-          "--extra-index-url=https://pypi.anaconda.org/rapidsai-wheels-nightly/simple/"
-        ]
   - repo: https://github.com/codespell-project/codespell
     rev: v2.4.3
     hooks:

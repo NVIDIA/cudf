@@ -118,7 +118,7 @@ class mark_join {
    * @param right The right table; probed against the hash table built from the left table
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the returned device memory
-   * @return Device vector of left row indices
+   * @return Device buffer of left row indices
    */
   [[nodiscard]] std::unique_ptr<cuda::device_buffer<size_type>> semi_join(
     cudf::table_view const& right,
@@ -131,7 +131,7 @@ class mark_join {
    * @param right The right table; probed against the hash table built from the left table
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the returned device memory
-   * @return Device vector of left row indices
+   * @return Device buffer of left row indices
    */
   [[nodiscard]] std::unique_ptr<cuda::device_buffer<size_type>> anti_join(
     cudf::table_view const& right,

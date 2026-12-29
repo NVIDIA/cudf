@@ -64,7 +64,7 @@ namespace CUDF_EXPORT cudf {
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *
- * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
+ * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a conditional inner join between two tables `left` and `right` .
  */
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
@@ -111,7 +111,7 @@ conditional_inner_join(table_view const& left,
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *
- * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
+ * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a conditional left join between two tables `left` and `right` .
  */
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
@@ -156,7 +156,7 @@ conditional_left_join(table_view const& left,
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *
- * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
+ * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a conditional full join between two tables `left` and `right` .
  */
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
@@ -196,7 +196,7 @@ conditional_full_join(table_view const& left,
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *
- * @return A vector `left_indices` that can be used to construct the result of
+ * @return A device buffer `left_indices` that can be used to construct the result of
  * performing a conditional left semi join between two tables `left` and
  * `right` .
  */
@@ -237,7 +237,7 @@ std::unique_ptr<cuda::device_buffer<size_type>> conditional_left_semi_join(
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *
- * @return A vector `left_indices` that can be used to construct the result of
+ * @return A device buffer `left_indices` that can be used to construct the result of
  * performing a conditional left anti join between two tables `left` and
  * `right` .
  */

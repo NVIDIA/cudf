@@ -84,7 +84,7 @@ using output_size_data_type = std::optional<std::pair<std::size_t, device_span<s
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *
- * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
+ * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a mixed inner join between the four input tables.
  */
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
@@ -145,7 +145,7 @@ mixed_inner_join(table_view const& left_equality,
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *
- * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
+ * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a mixed left join between the four input tables.
  */
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
@@ -206,7 +206,7 @@ mixed_left_join(table_view const& left_equality,
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *
- * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
+ * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a mixed full join between the four input tables.
  */
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,

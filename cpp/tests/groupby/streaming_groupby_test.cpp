@@ -909,6 +909,31 @@ TEST_F(StreamingGroupbyTest, MultipleRequestsOnDifferentColumns)
   verify_against_groupby(keys, results, {batch1, batch2}, KEY_COL, reqs);
 }
 
+TEST_F(StreamingGroupbyTest, RequestsOnAliasedColumns)
+{
+  // Both value positions hold one view in the first batch and different columns in the second.
+  cudf::test::fixed_width_column_wrapper<int32_t> keys1{1, 2, 1};
+  cudf::test::fixed_width_column_wrapper<double> vals1{1.0, 2.0, 3.0};
+  cudf::test::fixed_width_column_wrapper<int32_t> keys2{2, 1};
+  cudf::test::fixed_width_column_wrapper<double> vals_a2{4.0, 5.0};
+  cudf::test::fixed_width_column_wrapper<double> vals_b2{40.0, 50.0};
+  cudf::table_view aliased_batch{{keys1, vals1, vals1}};
+  cudf::table_view distinct_batch{{keys2, vals_a2, vals_b2}};
+
+  std::vector<cudf::groupby::streaming_aggregation_request> reqs;
+  reqs.push_back(make_req(1, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
+  reqs.push_back(make_req(2, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
+  reqs.push_back(make_req(1, cudf::make_mean_aggregation<cudf::groupby_aggregation>()));
+  reqs.push_back(make_req(2, cudf::make_variance_aggregation<cudf::groupby_aggregation>()));
+
+  cudf::groupby::streaming_groupby streaming_agg(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS);
+  streaming_agg.aggregate(aliased_batch);
+  streaming_agg.aggregate(distinct_batch);
+  auto [keys, results] = streaming_agg.finalize();
+
+  verify_against_groupby(keys, results, {aliased_batch, distinct_batch}, KEY_COL, reqs);
+}
+
 TEST_F(StreamingGroupbyTest, FinalizeDoesNotModifyState)
 {
   using K = int32_t;
@@ -2327,26 +2352,23 @@ TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
     conflicting.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values}}),
     std::invalid_argument);
 
-  // The same two requests on two columns conflict only when both columns are one view. A call
-  // that fails this way changes nothing, so the next call starts from a clean state.
+  // Requests on two columns stay independent when both columns are one view in the first batch.
   std::vector<cudf::groupby::streaming_aggregation_request> two_counts;
   two_counts.push_back(make_req(
     0, cudf::make_count_aggregation<cudf::groupby_aggregation>(cudf::null_policy::EXCLUDE)));
   two_counts.push_back(make_req(
     1, cudf::make_count_aggregation<cudf::groupby_aggregation>(cudf::null_policy::EXCLUDE)));
   two_counts[0].output_type = int64_type;
-  cudf::groupby::direct_groupby retried(num_groups, two_counts);
-  EXPECT_THROW(
-    retried.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values, small_values}}),
-    std::invalid_argument);
+  cudf::groupby::direct_groupby aliased(num_groups, two_counts);
+  aliased.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values, small_values}});
   cudf::test::fixed_width_column_wrapper<int32_t> other_values{{1, 1, 1}, {true, false, true}};
-  retried.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values, other_values}});
-  auto const retried_results = retried.finalize();
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::test::fixed_width_column_wrapper<int64_t>({1, 0, 1, 0}),
-                                 *retried_results[0].results[0]);
+  aliased.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values, other_values}});
+  auto const aliased_results = aliased.finalize();
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::test::fixed_width_column_wrapper<int64_t>({2, 0, 2, 0}),
+                                 *aliased_results[0].results[0]);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
-    cudf::test::fixed_width_column_wrapper<cudf::size_type>({1, 0, 0, 0}),
-    *retried_results[1].results[0]);
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({2, 0, 1, 0}),
+    *aliased_results[1].results[0]);
 
   // The first non-empty batch decides whether the value types are supported.
   cudf::test::strings_column_wrapper strings{"a", "b", "c"};
@@ -2359,11 +2381,11 @@ TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
   EXPECT_THROW(string_mean.aggregate(cudf::column_view{small_ids}, cudf::table_view{{strings}}),
                cudf::logic_error);
 
-  auto const moved_to = std::move(retried);
+  auto const moved_to = std::move(aliased);
   EXPECT_THROW(
-    retried.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values, other_values}}),
+    aliased.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values, other_values}}),
     cudf::logic_error);
-  EXPECT_THROW(static_cast<void>(retried.finalize()), cudf::logic_error);
+  EXPECT_THROW(static_cast<void>(aliased.finalize()), cudf::logic_error);
 
   // 2,048 rows over four groups raise the state to two partials per group. Unless skipped, the
   // -2 rows in a block of the second partial land in group 2 of the first partial.

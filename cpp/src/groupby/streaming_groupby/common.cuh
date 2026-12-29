@@ -11,10 +11,13 @@
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/hashing.cuh>
 #include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/host_vector.hpp>
+#include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/groupby.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_device_view.cuh>
 #include <cudf/types.hpp>
+#include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -245,7 +248,9 @@ struct aggregate_state {
   std::atomic<bool> _invalidated{false};
 
   std::vector<size_type> _request_first_agg_offset;
-  std::vector<aggregation::Kind> _agg_kinds;
+  // Pinned for the copies to the device. `initialize_aggregates` replaces this empty vector.
+  cudf::detail::host_vector<aggregation::Kind> _agg_kinds{
+    cudf::detail::make_empty_pinned_vector<aggregation::Kind>(0, cudf::get_default_stream())};
   std::vector<std::unique_ptr<aggregation>> _agg_objects;
   std::vector<int8_t> _is_agg_intermediate;
   bool _has_compound_aggs{false};

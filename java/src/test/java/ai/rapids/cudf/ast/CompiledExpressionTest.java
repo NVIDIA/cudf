@@ -949,6 +949,11 @@ public class CompiledExpressionTest extends CudfTestBase {
         Assertions.assertEquals("ADD_OVERFLOW", error.getOperatorName());
         Assertions.assertNull(error.getExpressionId());
       }
+      try (CompiledExpression tagged = propagateExpr.withExpressionId(0).compileJit()) {
+        CudfEvaluationException error = Assertions.assertThrows(CudfEvaluationException.class,
+            () -> tagged.computeColumn(t).close());
+        Assertions.assertEquals(Integer.valueOf(0), error.getExpressionId());
+      }
 
       JitOperation nullifyExpr = new JitOperation(JitOperator.ADD_OVERFLOW,
           JitErrorPolicy.NULLIFY,

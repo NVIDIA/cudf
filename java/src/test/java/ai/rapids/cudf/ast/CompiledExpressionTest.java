@@ -7,6 +7,7 @@ package ai.rapids.cudf.ast;
 
 import ai.rapids.cudf.ColumnVector;
 import ai.rapids.cudf.ColumnView;
+import ai.rapids.cudf.CudfEvaluationException;
 import ai.rapids.cudf.CudfException;
 import ai.rapids.cudf.CudfTestBase;
 import ai.rapids.cudf.DType;
@@ -700,9 +701,10 @@ public class CompiledExpressionTest extends CudfTestBase {
     try (Table input = new Table.TestBuilder().column(1, 2, 3).build();
          CompiledExpression validCompiled = valid.compileJit();
          CompiledExpression invalidCompiled = invalid.compileJit()) {
-      Assertions.assertThrows(CudfException.class,
+      CudfException error = Assertions.assertThrows(CudfException.class,
           () -> CompiledExpression.computeTableJit(
               input, validCompiled, invalidCompiled).close());
+      Assertions.assertFalse(error instanceof CudfEvaluationException);
       try (ColumnVector actual = validCompiled.computeColumn(input);
            ColumnVector expected = ColumnVector.fromInts(2, 3, 4)) {
         assertColumnsAreEqual(expected, actual);
@@ -940,8 +942,12 @@ public class CompiledExpressionTest extends CudfTestBase {
       JitOperation propagateExpr = new JitOperation(JitOperator.ADD_OVERFLOW,
           new ColumnReference(0), new ColumnReference(2));
       try (CompiledExpression compiledExpr = propagateExpr.compileJit()) {
-        Assertions.assertThrows(CudfException.class,
+        CudfEvaluationException error = Assertions.assertThrows(CudfEvaluationException.class,
             () -> compiledExpr.computeColumn(t).close());
+        Assertions.assertEquals(CudfEvaluationException.ARITHMETIC_OVERFLOW, error.getErrorCode());
+        Assertions.assertEquals(1, error.getRowIndex());
+        Assertions.assertEquals("ADD_OVERFLOW", error.getOperatorName());
+        Assertions.assertNull(error.getExpressionId());
       }
 
       JitOperation nullifyExpr = new JitOperation(JitOperator.ADD_OVERFLOW,
@@ -952,6 +958,24 @@ public class CompiledExpressionTest extends CudfTestBase {
            ColumnVector expected = ColumnVector.fromBoxedInts(11, null)) {
         assertColumnsAreEqual(expected, actual);
       }
+    }
+  }
+
+  @Test
+  void testJitMultipleOutputErrorContext() {
+    ColumnReference x = new ColumnReference(0);
+    JitOperation sum = new JitOperation(JitOperator.ADD_OVERFLOW, x, x).withExpressionId(0);
+    JitOperation square = new JitOperation(JitOperator.MUL_OVERFLOW, x, x).withExpressionId(-7);
+    try (Table input = new Table.TestBuilder().column(3, 4, 50000).build();
+         CompiledExpression a = sum.compileJit();
+         CompiledExpression b = square.compileJit();
+         AstJitProgram program = AstJitProgram.compile(input, a, b)) {
+      CudfEvaluationException error = Assertions.assertThrows(CudfEvaluationException.class,
+          () -> program.computeTable(input).close());
+      Assertions.assertEquals(CudfEvaluationException.ARITHMETIC_OVERFLOW, error.getErrorCode());
+      Assertions.assertEquals(2, error.getRowIndex());
+      Assertions.assertEquals("MUL_OVERFLOW", error.getOperatorName());
+      Assertions.assertEquals(Integer.valueOf(-7), error.getExpressionId());
     }
   }
 

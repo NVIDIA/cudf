@@ -1,11 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/evaluation_error.hpp>
 
 #include <rmm/error.hpp>
 
@@ -20,6 +21,7 @@ namespace cudf::jni {
 JNI_EXP_TYPE CUDA_EXCEPTION_CLASS          = "ai/rapids/cudf/CudaException";
 JNI_EXP_TYPE CUDA_FATAL_EXCEPTION_CLASS    = "ai/rapids/cudf/CudaFatalException";
 JNI_EXP_TYPE CUDF_EXCEPTION_CLASS          = "ai/rapids/cudf/CudfException";
+JNI_EXP_TYPE EVALUATION_EXCEPTION_CLASS    = "ai/rapids/cudf/CudfEvaluationException";
 JNI_EXP_TYPE CUDF_OVERFLOW_EXCEPTION_CLASS = "ai/rapids/cudf/CudfColumnSizeOverflowException";
 JNI_EXP_TYPE NVCOMP_EXCEPTION_CLASS        = "ai/rapids/cudf/nvcomp/NvcompException";
 JNI_EXP_TYPE NVCOMP_CUDA_EXCEPTION_CLASS   = "ai/rapids/cudf/nvcomp/NvcompCudaException";
@@ -66,6 +68,28 @@ inline void check_java_exception(JNIEnv* const env)
     // might fail.
     throw jni_exception("JNI Exception...");
   }
+}
+
+inline void throw_evaluation_exception(JNIEnv* env, cudf::evaluation_error const& error)
+{
+  if (env->ExceptionCheck()) { return; }
+  auto const cls = env->FindClass(EVALUATION_EXCEPTION_CLASS);
+  if (cls == nullptr) { return; }
+  auto const ctor = env->GetMethodID(cls, "<init>", "(Ljava/lang/String;IILjava/lang/String;ZI)V");
+  if (ctor == nullptr) { return; }
+  auto const message = env->NewStringUTF(error.what());
+  if (message == nullptr) { return; }
+  auto const op = error.op_name() ? env->NewStringUTF(error.op_name()->c_str()) : nullptr;
+  if (env->ExceptionCheck()) { return; }
+  auto const exception = env->NewObject(cls,
+                                        ctor,
+                                        message,
+                                        static_cast<jint>(error.error_code()),
+                                        error.row_index().value_or(-1),
+                                        op,
+                                        static_cast<jboolean>(error.expression_id().has_value()),
+                                        error.expression_id().value_or(0));
+  if (exception != nullptr) { env->Throw(static_cast<jthrowable>(exception)); }
 }
 
 /**
@@ -179,6 +203,11 @@ inline void jni_cuda_check(JNIEnv* const env, cudaError_t cuda_status)
 
 // Catch the commonly known exceptions.
 #define CATCH_SPECIAL_EXCEPTION(env, ret_val)                                                    \
+  catch (cudf::evaluation_error const& e)                                                        \
+  {                                                                                              \
+    cudf::jni::throw_evaluation_exception(env, e);                                               \
+    return ret_val;                                                                              \
+  }                                                                                              \
   catch (rmm::out_of_memory const& e)                                                            \
   {                                                                                              \
     JNI_EXCEPTION_OCCURRED_CHECK(env, ret_val);                                                  \

@@ -29,8 +29,11 @@
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/algorithm>
 #include <cuda/std/concepts>
 #include <cuda/std/execution>
+#include <cuda/std/functional>
+#include <cuda/std/iterator>
 #include <cuda/std/optional>
 #include <cuda/std/type_traits>
 #include <cuda/stream>
@@ -92,14 +95,16 @@ struct common_prefix_with_previous {
   __device__ size_type operator()(size_type position) const
   {
     if (position == 0 or prefixes[position - 1] != prefixes[position]) { return no_tie; }
-    auto const lhs  = d_column.element<string_view>(rows[position - 1]);
-    auto const rhs  = d_column.element<string_view>(rows[position]);
+    auto const lhs = d_column.element<string_view>(rows[position - 1]);
+    auto const rhs = d_column.element<string_view>(rows[position]);
+    if (lhs == rhs) { return no_tie; }
     auto const size = cuda::std::min(lhs.size_bytes(), rhs.size_bytes());
-    auto common     = size_type{0};
+    // Equal prefixes cover the first bytes.
+    auto common = cuda::std::min(size, static_cast<size_type>(sizeof(PrefixKey)));
     while (common < size and lhs.data()[common] == rhs.data()[common]) {
       ++common;
     }
-    return common == size and lhs.size_bytes() == rhs.size_bytes() ? no_tie : common;
+    return common;
   }
 
   column_device_view const d_column;
@@ -114,6 +119,9 @@ struct common_prefix_with_previous {
  * to one run and are compared after the bytes the whole run has in common: first by the cached
  * key holding the next bytes, then by length when either string ends inside that key, since the
  * zero-padded keys tie, then by the remaining bytes.
+ *
+ * Caching keys next to the sorted positions was inspired by Eiger
+ * (https://arxiv.org/abs/2607.04489).
  */
 template <typename PrefixKey>
 struct tied_prefix_comparator {
@@ -224,34 +232,34 @@ struct column_sorted_order_fn {
     auto* const valid_out  = indices.begin<size_type>() + (nulls_first ? input.null_count() : 0);
     auto* const null_out   = indices.begin<size_type>() + (nulls_first ? 0 : num_valid);
 
-    // Radix sort the valid rows by prefix.
+    // Radix sort the valid rows by prefix, with the output as one of the two row buffers.
     auto prefixes     = cuda::device_buffer<PrefixKey>(stream, temp_mr, num_valid, cuda::no_init);
     auto prefixes_alt = cuda::device_buffer<PrefixKey>(stream, temp_mr, num_valid, cuda::no_init);
-    auto sorted       = cuda::device_buffer<size_type>(stream, temp_mr, num_valid, cuda::no_init);
-    auto sorted_alt   = cuda::device_buffer<size_type>(stream, temp_mr, num_valid, cuda::no_init);
+    auto rows_alt     = cuda::device_buffer<size_type>(stream, temp_mr, num_valid, cuda::no_init);
     thrust::stable_partition_copy(exec,
                                   rows,
                                   rows + size,
                                   cudf::detail::make_validity_iterator<true>(*keys),
-                                  sorted.begin(),
+                                  valid_out,
                                   null_out,
                                   cuda::std::identity{});
     thrust::transform(exec,
-                      sorted.begin(),
-                      sorted.end(),
+                      valid_out,
+                      valid_out + num_valid,
                       cuda::constant_iterator<size_type>{0},
                       prefixes.begin(),
                       string_prefix_extractor<PrefixKey>{*keys});
     auto prefix_buffers = cub::DoubleBuffer<PrefixKey>{prefixes.data(), prefixes_alt.data()};
-    auto row_buffers    = cub::DoubleBuffer<size_type>{sorted.data(), sorted_alt.data()};
+    auto row_buffers    = cub::DoubleBuffer<size_type>{valid_out, rows_alt.data()};
     auto const bits     = std::numeric_limits<PrefixKey>::digits;
     CUDF_CUDA_TRY(ascending ? cub::DeviceRadixSort::SortPairs(
                                 prefix_buffers, row_buffers, num_valid, 0, bits, env)
                             : cub::DeviceRadixSort::SortPairsDescending(
                                 prefix_buffers, row_buffers, num_valid, 0, bits, env));
     auto const* sorted_prefixes = prefix_buffers.Current();
-    auto const* sorted_rows     = row_buffers.Current();
-    thrust::copy_n(exec, sorted_rows, num_valid, valid_out);
+    if (row_buffers.Current() != valid_out) {
+      thrust::copy_n(exec, row_buffers.Current(), num_valid, valid_out);
+    }
 
     // A run of tied prefixes that holds different strings is not ordered yet. Both scans give
     // every position of such a run the number of bytes the whole run has in common.
@@ -260,7 +268,7 @@ struct column_sorted_order_fn {
                       rows,
                       rows + num_valid,
                       common.begin(),
-                      common_prefix_with_previous<PrefixKey>{*keys, sorted_prefixes, sorted_rows});
+                      common_prefix_with_previous<PrefixKey>{*keys, sorted_prefixes, valid_out});
     thrust::inclusive_scan_by_key(exec,
                                   sorted_prefixes,
                                   sorted_prefixes + num_valid,
@@ -280,29 +288,27 @@ struct column_sorted_order_fn {
     // comparison says which row each position takes.
     auto const num_tied = num_valid - thrust::count(exec, common.begin(), common.end(), no_tie);
     auto tied           = cuda::device_buffer<size_type>(stream, temp_mr, num_tied, cuda::no_init);
-    auto tied_sorted    = cuda::device_buffer<size_type>(stream, temp_mr, num_tied, cuda::no_init);
     thrust::remove_copy_if(
       exec, rows, rows + num_valid, common.begin(), tied.begin(), cuda::equal_to_value{no_tie});
     // The radix sort's spare prefix buffer caches each tied row's key after the common prefix.
     auto* const tied_keys = prefix_buffers.Alternate();
     thrust::transform(exec,
-                      cuda::make_permutation_iterator(sorted_rows, tied.begin()),
-                      cuda::make_permutation_iterator(sorted_rows, tied.end()),
+                      cuda::make_permutation_iterator(valid_out, tied.begin()),
+                      cuda::make_permutation_iterator(valid_out, tied.end()),
                       cuda::make_permutation_iterator(common.begin(), tied.begin()),
                       cuda::make_permutation_iterator(tied_keys, tied.begin()),
                       string_prefix_extractor<PrefixKey>{*keys});
     CUDF_CUDA_TRY(cub::DeviceMergeSort::StableSortKeysCopy(
       tied.begin(),
-      tied_sorted.begin(),
+      rows_alt.begin(),
       num_tied,
       tied_prefix_comparator<PrefixKey>{
-        *keys, sorted_prefixes, sorted_rows, common.data(), tied_keys, ascending},
+        *keys, sorted_prefixes, valid_out, common.data(), tied_keys, ascending},
       env));
-    thrust::scatter(exec,
-                    cuda::make_permutation_iterator(sorted_rows, tied_sorted.begin()),
-                    cuda::make_permutation_iterator(sorted_rows, tied_sorted.end()),
-                    tied.begin(),
-                    valid_out);
+    // The rows are read from the output, so gather them all, into a buffer no longer needed,
+    // before writing any.
+    thrust::gather(exec, rows_alt.begin(), rows_alt.begin() + num_tied, valid_out, common.begin());
+    thrust::scatter(exec, common.begin(), common.begin() + num_tied, tied.begin(), valid_out);
   }
 
  public:

@@ -171,6 +171,7 @@ struct typed_statistics_chunk<T, true> {
     if (chunk.has_minmax) {
       minimum_value = cuda::std::min<E>(minimum_value, union_member::get<E>(chunk.min_value));
       maximum_value = cuda::std::max<E>(maximum_value, union_member::get<E>(chunk.max_value));
+      has_minmax    = true;
     }
     aggregate =
       detail::sum_op<A>{}(aggregate, detail::to_sum<A>{}(union_member::get<A>(chunk.sum)));
@@ -284,22 +285,35 @@ get_untyped_chunk(typed_statistics_chunk<T, include_aggregate> const& chunk)
   stat.null_count = chunk.null_count;
   stat.has_minmax = chunk.has_minmax;
   stat.nan_count  = chunk.nan_count;
-  if (chunk.has_minmax) {
-    if constexpr (std::is_floating_point_v<E>) {
+  if constexpr (std::is_floating_point_v<E>) {
+    // All non-null values are NaN when the NaN count matches the non-null count. NaN never
+    // updates the extrema, so has_minmax may be false (or the extrema may remain at the
+    // +Inf/-Inf identities).
+    if (chunk.non_nulls > 0 and chunk.nan_count == chunk.non_nulls) {
+      if constexpr (include_aggregate) {
+        // ORC: publish NaN bounds like Apache ORC writers.
+        stat.has_minmax                      = 1;
+        union_member::get<E>(stat.min_value) = cuda::std::numeric_limits<E>::quiet_NaN();
+        union_member::get<E>(stat.max_value) = cuda::std::numeric_limits<E>::quiet_NaN();
+      } else {
+        // Parquet: omit min/max when all values are NaN (PARQUET-1246).
+        stat.has_minmax = 0;
+      }
+    } else if (chunk.has_minmax) {
       union_member::get<E>(stat.min_value) =
         (chunk.minimum_value != 0.0) ? chunk.minimum_value : CUDART_NEG_ZERO;
       union_member::get<E>(stat.max_value) =
         (chunk.maximum_value != 0.0) ? chunk.maximum_value : CUDART_ZERO;
-    } else {
-      union_member::get<E>(stat.min_value) = chunk.minimum_value;
-      union_member::get<E>(stat.max_value) = chunk.maximum_value;
     }
+  } else if (chunk.has_minmax) {
+    union_member::get<E>(stat.min_value) = chunk.minimum_value;
+    union_member::get<E>(stat.max_value) = chunk.maximum_value;
   }
   if constexpr (include_aggregate) {
     // invalidate the sum if it overflowed
     using A = typename detail::aggregation_type<T>::type;
     if constexpr (cuda::std::is_floating_point_v<A>) {
-      stat.has_sum                   = chunk.has_sum and cuda::std::isfinite(chunk.aggregate);
+      stat.has_sum                   = chunk.has_sum;
       union_member::get<A>(stat.sum) = chunk.aggregate;
     } else {
       stat.has_sum                   = chunk.has_sum and chunk.aggregate.wraps == 0;

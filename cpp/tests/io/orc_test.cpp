@@ -40,9 +40,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
 #include <numeric>
+#include <optional>
 #include <ranges>
 #include <type_traits>
+#include <vector>
 
 template <typename T, typename SourceElementT = T>
 using column_wrapper =
@@ -1934,8 +1938,10 @@ TEST_F(OrcStatisticsTest, Overflow)
   };
 
   auto const stats = cudf::io::read_parsed_orc_statistics(cudf::io::source_info{filepath});
+  // Floating-point sums are always published, including +/-Infinity and NaN (column 6 overflows
+  // to +Infinity); integer and decimal sums are omitted when they overflow.
   auto const expected_has_sum =
-    std::array{false, false, true, true, true, true, false, true, false, false};
+    std::array{false, false, true, true, true, true, true, true, false, false};
   for (auto const idx : std::views::iota(size_t{0}, expected_has_sum.size())) {
     EXPECT_EQ(has_sum(stats.file_stats[idx + 1]), expected_has_sum[idx]) << "column " << idx;
   }
@@ -3137,7 +3143,7 @@ struct orc_stripe {
   }
 };
 
-orc_stripe read_only_stripe(std::vector<char> const& file)
+std::vector<orc_stripe> read_orc_stripes(std::vector<char> const& file)
 {
   using namespace cudf::io::orc::detail;
   auto const data    = reinterpret_cast<uint8_t const*>(file.data());
@@ -3148,51 +3154,117 @@ orc_stripe read_only_stripe(std::vector<char> const& file)
   CUDF_EXPECTS(ps.compression == cudf::io::orc::NONE, "File must be uncompressed");
   Footer footer;
   protobuf_reader(ps_data - ps.footerLength, ps.footerLength).read(footer);
-  CUDF_EXPECTS(footer.stripes.size() == 1, "File must have a single stripe");
-  orc_stripe stripe{footer.stripes[0], {}};
-  protobuf_reader(data + stripe.footer_offset(), stripe.info.footerLength).read(stripe.footer);
-  return stripe;
+  std::vector<orc_stripe> stripes;
+  stripes.reserve(footer.stripes.size());
+  for (auto const& info : footer.stripes) {
+    orc_stripe stripe{info, {}};
+    protobuf_reader(data + stripe.footer_offset(), stripe.info.footerLength).read(stripe.footer);
+    stripes.push_back(std::move(stripe));
+  }
+  return stripes;
 }
 
-// Reads the row index min/max of the first column in the only stripe of an uncompressed ORC file
-std::vector<cudf::io::minmax_statistics<double>> read_row_index_double_minmax(
-  std::vector<char> const& file)
+orc_stripe read_only_stripe(std::vector<char> const& file)
+{
+  auto stripes = read_orc_stripes(file);
+  CUDF_EXPECTS(stripes.size() == 1, "File must have a single stripe");
+  return std::move(stripes.front());
+}
+
+struct double_stats_summary {
+  std::optional<uint64_t> number_of_values;
+  std::optional<bool> has_null;
+  std::optional<double> minimum;
+  std::optional<double> maximum;
+  std::optional<double> sum;
+};
+
+double_stats_summary summarize(cudf::io::column_statistics const& cs)
+{
+  auto const& s = std::get<cudf::io::double_statistics>(cs.type_specific_stats);
+  return {cs.number_of_values, cs.has_null, s.minimum, s.maximum, s.sum};
+}
+
+struct row_index_double_stats : double_stats_summary {
+  bool statistics_empty = true;
+};
+
+// Reads the row index statistics of a double column in the given stripe of an uncompressed file
+std::vector<row_index_double_stats> read_row_index_double_stats(std::vector<char> const& file,
+                                                                uint32_t const stripe_idx,
+                                                                uint32_t const column_id)
 {
   using namespace cudf::io::orc::detail;
-  auto const [offset, length] = read_only_stripe(file).find_stream(cudf::io::orc::ROW_INDEX, 1);
-  auto const stream_data      = reinterpret_cast<uint8_t const*>(file.data()) + offset;
+  auto const stripes = read_orc_stripes(file);
+  CUDF_EXPECTS(stripe_idx < stripes.size(), "Stripe index out of range");
+  auto const [offset, length] =
+    stripes[stripe_idx].find_stream(cudf::io::orc::ROW_INDEX, column_id);
+  auto const stream_data = reinterpret_cast<uint8_t const*>(file.data()) + offset;
+  auto const stream_end  = stream_data + length;
 
+  auto read_varint = [](uint8_t const*& cur, uint8_t const* end) {
+    uint64_t value = 0;
+    for (int shift = 0; cur < end; shift += 7) {
+      auto const byte = *cur++;
+      value |= static_cast<uint64_t>(byte & 0x7f) << shift;
+      if ((byte & 0x80) == 0) { break; }
+    }
+    CUDF_EXPECTS(cur <= end, "Truncated varint in row index");
+    return value;
+  };
+
+  std::vector<row_index_double_stats> result;
   // RowIndex { repeated RowIndexEntry entry = 1; }
   // RowIndexEntry { repeated uint64 positions = 1 [packed]; ColumnStatistics statistics = 2; }
-  // All are length-delimited fields with one-byte keys
-  auto const next_field = [](uint8_t const*& cur) {
-    // Protobuf varint: 7 payload bits per byte, high bit means more bytes follow
-    auto constexpr payload_bits = 7;
-    auto constexpr payload_mask = 0x7f;
-    auto constexpr more_bytes   = 0x80;
-    uint64_t len                = 0;
-    ++cur;
-    for (int shift = 0;; shift += payload_bits) {
-      len |= static_cast<uint64_t>(*cur & payload_mask) << shift;
-      if ((*cur++ & more_bytes) == 0) { break; }
+  for (auto cur = stream_data; cur < stream_end;) {
+    auto const key = read_varint(cur, stream_end);
+    CUDF_EXPECTS((key >> 3) == 1 and (key & 0x7) == 2, "Unexpected row index field");
+    auto const entry_len = read_varint(cur, stream_end);
+    auto const entry_end = cur + entry_len;
+    auto entry           = cur;
+    cur                  = entry_end;
+
+    row_index_double_stats stats;
+    while (entry < entry_end) {
+      auto const field_key = read_varint(entry, entry_end);
+      auto const field_num = field_key >> 3;
+      auto const wire_type = field_key & 0x7;
+      if (wire_type == 2) {
+        auto const field_len  = read_varint(entry, entry_end);
+        auto const field_data = entry;
+        entry += field_len;
+        if (field_num == 2) {
+          stats.statistics_empty = (field_len == 0);
+          cudf::io::orc::detail::column_statistics col_stats;
+          cudf::io::orc::detail::protobuf_reader(field_data, field_len).read(col_stats);
+          stats.number_of_values = col_stats.number_of_values;
+          stats.has_null         = col_stats.has_null;
+          if (col_stats.double_stats) {
+            stats.minimum = col_stats.double_stats->minimum;
+            stats.maximum = col_stats.double_stats->maximum;
+            stats.sum     = col_stats.double_stats->sum;
+          }
+        }
+      } else if (wire_type == 0) {
+        static_cast<void>(read_varint(entry, entry_end));
+      } else if (wire_type == 1) {
+        entry += 8;
+      } else if (wire_type == 5) {
+        entry += 4;
+      } else {
+        CUDF_FAIL("Unsupported protobuf wire type in row index");
+      }
     }
-    cur += len;
-    return std::pair{cur - len, static_cast<size_t>(len)};
-  };
-  std::vector<cudf::io::minmax_statistics<double>> result;
-  for (auto cur = stream_data; cur < stream_data + length;) {
-    auto entry = next_field(cur).first;
-    next_field(entry);  // positions
-    auto const [stats, stats_len] = next_field(entry);
-    column_statistics col_stats;
-    protobuf_reader(stats, stats_len).read(col_stats);
-    auto& minmax = result.emplace_back();
-    if (col_stats.double_stats) {
-      minmax.minimum = col_stats.double_stats->minimum;
-      minmax.maximum = col_stats.double_stats->maximum;
-    }
+    result.push_back(std::move(stats));
   }
   return result;
+}
+
+cudf::io::parsed_orc_statistics parse_orc_stats(std::vector<char> const& buffer)
+{
+  return cudf::io::read_parsed_orc_statistics(
+    cudf::io::source_info{cudf::host_span<std::byte const>{
+      reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}});
 }
 
 }  // namespace
@@ -3215,14 +3287,489 @@ TEST_F(OrcStatisticsTest, RowGroupNaN)
                         .compression(cudf::io::compression_type::NONE)
                         .row_index_stride(stride));
 
-  auto const row_groups = read_row_index_double_minmax(out_buffer);
+  auto const row_groups = read_row_index_double_stats(out_buffer, 0, 1);
   ASSERT_EQ(row_groups.size(), 3ul);
-  EXPECT_EQ(row_groups[0].minimum, 0.);
-  EXPECT_EQ(row_groups[0].maximum, stride - 1.);
-  EXPECT_EQ(row_groups[1].minimum, -(2 * stride - 1.));
-  EXPECT_EQ(row_groups[1].maximum, -(stride + 1.));
-  EXPECT_FALSE(row_groups[2].minimum.has_value());
-  EXPECT_FALSE(row_groups[2].maximum.has_value());
+  ASSERT_TRUE(row_groups[0].minimum.has_value());
+  ASSERT_TRUE(row_groups[0].maximum.has_value());
+  EXPECT_EQ(*row_groups[0].minimum, 0.);
+  EXPECT_EQ(*row_groups[0].maximum, stride - 1.);
+  ASSERT_TRUE(row_groups[1].minimum.has_value());
+  ASSERT_TRUE(row_groups[1].maximum.has_value());
+  EXPECT_EQ(*row_groups[1].minimum, -(2 * stride - 1.));
+  EXPECT_EQ(*row_groups[1].maximum, -(stride + 1.));
+  // All-NaN row group publishes NaN bounds like Apache ORC writers
+  ASSERT_TRUE(row_groups[2].minimum.has_value());
+  ASSERT_TRUE(row_groups[2].maximum.has_value());
+  EXPECT_TRUE(std::isnan(*row_groups[2].minimum));
+  EXPECT_TRUE(std::isnan(*row_groups[2].maximum));
+}
+
+TEST_F(OrcStatisticsTest, NaNStatisticsRowGroupStripeFile)
+{
+  // Three row groups (stride 512): finite, mixed NaN + finite ([1, NaN, 3] at the start), and
+  // all NaN. Every level must carry the NaN signal (sum == NaN); an all-NaN group publishes
+  // NaN bounds like Apache ORC writers, and a mixed group keeps the finite extrema plus a NaN
+  // sum.
+  auto constexpr stride = 512;
+  auto const nan        = std::numeric_limits<double>::quiet_NaN();
+  auto const nan_f      = std::numeric_limits<float>::quiet_NaN();
+  auto const num_rows   = 3 * stride;
+
+  std::vector<double> dvals(num_rows);
+  std::vector<float> fvals(num_rows);
+  for (int i = 0; i < num_rows; ++i) {
+    if (i < stride) {
+      dvals[i] = static_cast<double>(i);
+      fvals[i] = static_cast<float>(i);
+    } else if (i < 2 * stride) {
+      auto const j = i - stride;
+      dvals[i]     = (j == 0) ? 1.0 : (j == 1) ? nan : (j == 2) ? 3.0 : nan;
+      fvals[i]     = (j == 0) ? 1.0f : (j == 1) ? nan_f : (j == 2) ? 3.0f : nan_f;
+    } else {
+      dvals[i] = nan;
+      fvals[i] = nan_f;
+    }
+  }
+  float64_col dcol(dvals.begin(), dvals.end());
+  float32_col fcol(fvals.begin(), fvals.end());
+  std::vector<double> all_nan_vals(num_rows, nan);
+  float64_col all_nan_col(all_nan_vals.begin(), all_nan_vals.end());
+  table_view const expected({static_cast<cudf::column_view>(dcol),
+                             static_cast<cudf::column_view>(fcol),
+                             static_cast<cudf::column_view>(all_nan_col)});
+
+  std::vector<char> out_buffer;
+  cudf::io::write_orc(
+    cudf::io::orc_writer_options::builder(cudf::io::sink_info{&out_buffer}, expected)
+      .compression(cudf::io::compression_type::NONE)
+      .row_index_stride(stride));
+
+  auto const stats = parse_orc_stats(out_buffer);
+  ASSERT_EQ(stats.stripes_stats.size(), 1u);
+
+  auto check_summary = [](double_stats_summary const& s) {
+    ASSERT_TRUE(s.minimum.has_value());
+    ASSERT_TRUE(s.maximum.has_value());
+    EXPECT_EQ(*s.minimum, 0.0);
+    EXPECT_EQ(*s.maximum, 511.0);
+    ASSERT_TRUE(s.sum.has_value());
+    EXPECT_TRUE(std::isnan(*s.sum));
+    ASSERT_TRUE(s.number_of_values.has_value());
+    EXPECT_EQ(*s.number_of_values, 3ul * 512ul);
+  };
+  // File level and stripe level for both float and double
+  check_summary(summarize(stats.file_stats[1]));
+  check_summary(summarize(stats.file_stats[2]));
+  check_summary(summarize(stats.stripes_stats[0][1]));
+  check_summary(summarize(stats.stripes_stats[0][2]));
+
+  // All-NaN column: file and stripe levels must emit NaN bounds and NaN sum
+  auto check_all_nan = [](double_stats_summary const& s) {
+    ASSERT_TRUE(s.minimum.has_value());
+    ASSERT_TRUE(s.maximum.has_value());
+    EXPECT_TRUE(std::isnan(*s.minimum));
+    EXPECT_TRUE(std::isnan(*s.maximum));
+    ASSERT_TRUE(s.sum.has_value());
+    EXPECT_TRUE(std::isnan(*s.sum));
+    ASSERT_TRUE(s.number_of_values.has_value());
+    EXPECT_EQ(*s.number_of_values, 3ul * 512ul);
+  };
+  check_all_nan(summarize(stats.file_stats[3]));
+  check_all_nan(summarize(stats.stripes_stats[0][3]));
+
+  for (uint32_t col_id : {1u, 2u}) {
+    auto const entries = read_row_index_double_stats(out_buffer, 0, col_id);
+    ASSERT_EQ(entries.size(), 3ul);
+
+    // Row group 0: only finite values -> finite sum, no NaN signal
+    auto const& s0 = entries[0];
+    ASSERT_TRUE(s0.minimum.has_value());
+    ASSERT_TRUE(s0.maximum.has_value());
+    EXPECT_EQ(*s0.minimum, 0.0);
+    EXPECT_EQ(*s0.maximum, 511.0);
+    ASSERT_TRUE(s0.sum.has_value());
+    EXPECT_DOUBLE_EQ(*s0.sum, 512.0 * 511.0 / 2.0);
+
+    // Row group 1: mixed [1, NaN, 3] -> finite bounds and NaN sum
+    auto const& s1 = entries[1];
+    ASSERT_TRUE(s1.minimum.has_value());
+    ASSERT_TRUE(s1.maximum.has_value());
+    EXPECT_EQ(*s1.minimum, 1.0);
+    EXPECT_EQ(*s1.maximum, 3.0);
+    ASSERT_TRUE(s1.sum.has_value());
+    EXPECT_TRUE(std::isnan(*s1.sum));
+
+    // Row group 2: all NaN -> NaN bounds and NaN sum (matches Apache ORC writers)
+    auto const& s2 = entries[2];
+    ASSERT_TRUE(s2.minimum.has_value());
+    ASSERT_TRUE(s2.maximum.has_value());
+    EXPECT_TRUE(std::isnan(*s2.minimum));
+    EXPECT_TRUE(std::isnan(*s2.maximum));
+    ASSERT_TRUE(s2.sum.has_value());
+    EXPECT_TRUE(std::isnan(*s2.sum));
+    ASSERT_TRUE(s2.number_of_values.has_value());
+    EXPECT_EQ(*s2.number_of_values, 512ul);
+  }
+}
+
+TEST_F(OrcStatisticsTest, NaNStatisticsMergedAcrossStripesAndChunks)
+{
+  auto constexpr num_rows = 512;
+  auto const nan          = std::numeric_limits<double>::quiet_NaN();
+  auto const finite_sum   = 512.0 * 513.0 / 2.0;  // 1..512
+
+  std::vector<double> finite(num_rows);
+  std::iota(finite.begin(), finite.end(), 1.0);
+  std::vector<double> with_nan(num_rows, nan);
+  with_nan[0] = 1.0;
+  with_nan[1] = nan;
+  with_nan[2] = 3.0;
+
+  auto check_stats = [&](cudf::io::parsed_orc_statistics const& stats) {
+    ASSERT_EQ(stats.stripes_stats.size(), 2u);
+
+    auto const& stripe0 = summarize(stats.stripes_stats[0][1]);
+    ASSERT_TRUE(stripe0.minimum.has_value());
+    ASSERT_TRUE(stripe0.maximum.has_value());
+    EXPECT_EQ(*stripe0.minimum, 1.0);
+    EXPECT_EQ(*stripe0.maximum, 512.0);
+    ASSERT_TRUE(stripe0.sum.has_value());
+    EXPECT_DOUBLE_EQ(*stripe0.sum, finite_sum);
+
+    auto const& stripe1 = summarize(stats.stripes_stats[1][1]);
+    ASSERT_TRUE(stripe1.minimum.has_value());
+    ASSERT_TRUE(stripe1.maximum.has_value());
+    EXPECT_EQ(*stripe1.minimum, 1.0);
+    EXPECT_EQ(*stripe1.maximum, 3.0);
+    ASSERT_TRUE(stripe1.sum.has_value());
+    EXPECT_TRUE(std::isnan(*stripe1.sum));
+
+    auto const& file_stats = summarize(stats.file_stats[1]);
+    ASSERT_TRUE(file_stats.minimum.has_value());
+    ASSERT_TRUE(file_stats.maximum.has_value());
+    EXPECT_EQ(*file_stats.minimum, 1.0);
+    EXPECT_EQ(*file_stats.maximum, 512.0);
+    ASSERT_TRUE(file_stats.sum.has_value());
+    EXPECT_TRUE(std::isnan(*file_stats.sum));
+  };
+
+  // 1) A single write spanning two stripes: stripe 0 finite, stripe 1 contains NaN.
+  //    The file-level merge must keep the NaN signal from stripe 1.
+  std::vector<double> all;
+  all.reserve(2 * num_rows);
+  all.insert(all.end(), finite.begin(), finite.end());
+  all.insert(all.end(), with_nan.begin(), with_nan.end());
+  float64_col multi_col(all.begin(), all.end());
+  std::vector<char> multi_buffer;
+  cudf::io::write_orc(cudf::io::orc_writer_options::builder(
+                        cudf::io::sink_info{&multi_buffer},
+                        cudf::table_view{{static_cast<cudf::column_view>(multi_col)}})
+                        .compression(cudf::io::compression_type::NONE)
+                        .stripe_size_rows(num_rows));
+  check_stats(parse_orc_stats(multi_buffer));
+
+  // 2) Chunked writer: two half-full stripes (stripe_size_rows=1000; write 512 finite rows
+  //    then 488 rows containing NaN). The persisted stripe statistics must merge across
+  //    write() calls into a NaN-bearing file-level sum.
+  auto constexpr nan_chunk_rows = 488;
+  std::vector<double> nan_chunk(with_nan.begin(), with_nan.begin() + nan_chunk_rows);
+  float64_col finite_col(finite.begin(), finite.end());
+  float64_col nan_col(nan_chunk.begin(), nan_chunk.end());
+  std::vector<char> chunked_buffer;
+  cudf::io::chunked_orc_writer_options chunked_opts =
+    cudf::io::chunked_orc_writer_options::builder(cudf::io::sink_info{&chunked_buffer})
+      .compression(cudf::io::compression_type::NONE)
+      .stripe_size_rows(1000);
+  cudf::io::orc_chunked_writer(chunked_opts)
+    .write(cudf::table_view{{static_cast<cudf::column_view>(finite_col)}})
+    .write(cudf::table_view{{static_cast<cudf::column_view>(nan_col)}})
+    .close();
+  check_stats(parse_orc_stats(chunked_buffer));
+}
+
+TEST_F(OrcStatisticsTest, FloatingPointStatisticsLevels)
+{
+  // Three stripes/row groups (stride 512) covering floating point edge cases at file, stripe
+  // and row-group levels:
+  //   1: +Inf only            2: -Inf only            3: all NaN (double)
+  //   4: all NULL             5: mixed +/-Inf/NaN/0   6: all NaN (float)
+  //   7: NaN + Inf only       8: NaN + null           9: DBL_MAX overflow + NaN
+  //  10: +/-Inf mixed (no NaN)
+  auto constexpr stride = 512;
+  auto const num_rows   = 3 * stride;
+  auto const inf        = std::numeric_limits<double>::infinity();
+  auto const nan        = std::numeric_limits<double>::quiet_NaN();
+  auto const nan_f      = std::numeric_limits<float>::quiet_NaN();
+  auto const dmax       = std::numeric_limits<double>::max();
+
+  std::vector<double> pos_inf_vals(num_rows, inf);
+  std::vector<double> neg_inf_vals(num_rows, -inf);
+  std::vector<double> all_nan_vals(num_rows, nan);
+  std::vector<double> null_vals(num_rows, 1.0);
+  std::vector<double> mixed_vals(num_rows);
+  std::vector<float> all_nan_f_vals(num_rows, nan_f);
+  std::vector<double> nan_plus_inf(num_rows);
+  std::vector<double> nan_plus_null(num_rows, nan);
+  std::vector<double> overflow_nan(num_rows);
+  std::vector<double> pos_neg_inf(num_rows);
+  for (int i = 0; i < num_rows; ++i) {
+    switch (i % 5) {
+      case 0: mixed_vals[i] = 5.0; break;
+      case 1: mixed_vals[i] = inf; break;
+      case 2: mixed_vals[i] = -inf; break;
+      case 3: mixed_vals[i] = 0.0; break;
+      default: mixed_vals[i] = nan; break;
+    }
+    nan_plus_inf[i] = (i % 2 == 0) ? nan : inf;
+    pos_neg_inf[i]  = (i % 2 == 0) ? inf : -inf;
+    overflow_nan[i] = (i % 3 == 2) ? nan : dmax;
+  }
+  auto const valid_even =
+    cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i % 2 == 0; });
+
+  float64_col pos_inf_col(pos_inf_vals.begin(), pos_inf_vals.end());
+  float64_col neg_inf_col(neg_inf_vals.begin(), neg_inf_vals.end());
+  float64_col all_nan_col(all_nan_vals.begin(), all_nan_vals.end());
+  float64_col null_col(null_vals.begin(), null_vals.end(), cudf::test::iterators::all_nulls());
+  float64_col mixed_col(mixed_vals.begin(), mixed_vals.end());
+  float32_col all_nan_f_col(all_nan_f_vals.begin(), all_nan_f_vals.end());
+  float64_col nan_plus_inf_col(nan_plus_inf.begin(), nan_plus_inf.end());
+  float64_col nan_plus_null_col(nan_plus_null.begin(), nan_plus_null.end(), valid_even);
+  float64_col overflow_nan_col(overflow_nan.begin(), overflow_nan.end());
+  float64_col pos_neg_inf_col(pos_neg_inf.begin(), pos_neg_inf.end());
+  table_view const expected({static_cast<cudf::column_view>(pos_inf_col),
+                             static_cast<cudf::column_view>(neg_inf_col),
+                             static_cast<cudf::column_view>(all_nan_col),
+                             static_cast<cudf::column_view>(null_col),
+                             static_cast<cudf::column_view>(mixed_col),
+                             static_cast<cudf::column_view>(all_nan_f_col),
+                             static_cast<cudf::column_view>(nan_plus_inf_col),
+                             static_cast<cudf::column_view>(nan_plus_null_col),
+                             static_cast<cudf::column_view>(overflow_nan_col),
+                             static_cast<cudf::column_view>(pos_neg_inf_col)});
+
+  std::vector<char> out_buffer;
+  cudf::io::write_orc(
+    cudf::io::orc_writer_options::builder(cudf::io::sink_info{&out_buffer}, expected)
+      .compression(cudf::io::compression_type::NONE)
+      .row_index_stride(stride)
+      .stripe_size_rows(stride));
+
+  auto const stats = parse_orc_stats(out_buffer);
+  ASSERT_EQ(stats.stripes_stats.size(), 3u);
+  ASSERT_EQ(read_orc_stripes(out_buffer).size(), 3ul);
+
+  auto check_levels = [&](uint32_t col_id, auto validate) {
+    validate(summarize(stats.file_stats[col_id]), static_cast<uint64_t>(num_rows));
+    for (std::size_t stripe = 0; stripe < 3; ++stripe) {
+      validate(summarize(stats.stripes_stats[stripe][col_id]), static_cast<uint64_t>(stride));
+      auto const entries = read_row_index_double_stats(out_buffer, stripe, col_id);
+      ASSERT_EQ(entries.size(), 1ul);
+      validate(entries[0], static_cast<uint64_t>(stride));
+    }
+  };
+
+  auto check_infinity = [](double_stats_summary const& cs, uint64_t count, double expected) {
+    ASSERT_TRUE(cs.number_of_values.has_value());
+    EXPECT_EQ(*cs.number_of_values, count);
+    ASSERT_TRUE(cs.minimum.has_value());
+    ASSERT_TRUE(cs.maximum.has_value());
+    EXPECT_EQ(*cs.minimum, expected);
+    EXPECT_EQ(*cs.maximum, expected);
+    ASSERT_TRUE(cs.sum.has_value());
+    EXPECT_EQ(*cs.sum, expected);
+  };
+  check_levels(
+    1, [&](double_stats_summary const& cs, uint64_t count) { check_infinity(cs, count, inf); });
+  check_levels(
+    2, [&](double_stats_summary const& cs, uint64_t count) { check_infinity(cs, count, -inf); });
+
+  auto check_nan_bounds = [](double_stats_summary const& cs, uint64_t count) {
+    ASSERT_TRUE(cs.number_of_values.has_value());
+    EXPECT_EQ(*cs.number_of_values, count);
+    ASSERT_TRUE(cs.minimum.has_value());
+    ASSERT_TRUE(cs.maximum.has_value());
+    EXPECT_TRUE(std::isnan(*cs.minimum));
+    EXPECT_TRUE(std::isnan(*cs.maximum));
+    ASSERT_TRUE(cs.sum.has_value());
+    EXPECT_TRUE(std::isnan(*cs.sum));
+  };
+  check_levels(3, check_nan_bounds);
+  check_levels(6, check_nan_bounds);
+
+  check_levels(4, [](double_stats_summary const& cs, uint64_t) {
+    ASSERT_TRUE(cs.number_of_values.has_value());
+    EXPECT_EQ(*cs.number_of_values, 0ul);
+    ASSERT_TRUE(cs.has_null.has_value());
+    EXPECT_TRUE(*cs.has_null);
+    EXPECT_FALSE(cs.minimum.has_value());
+    EXPECT_FALSE(cs.maximum.has_value());
+    ASSERT_TRUE(cs.sum.has_value());
+    EXPECT_EQ(*cs.sum, 0.0);
+  });
+
+  check_levels(5, [](double_stats_summary const& cs, uint64_t count) {
+    ASSERT_TRUE(cs.number_of_values.has_value());
+    EXPECT_EQ(*cs.number_of_values, count);
+    ASSERT_TRUE(cs.minimum.has_value());
+    ASSERT_TRUE(cs.maximum.has_value());
+    EXPECT_EQ(*cs.minimum, -std::numeric_limits<double>::infinity());
+    EXPECT_EQ(*cs.maximum, std::numeric_limits<double>::infinity());
+    ASSERT_TRUE(cs.sum.has_value());
+    EXPECT_TRUE(std::isnan(*cs.sum));
+  });
+
+  check_levels(7, [&](double_stats_summary const& cs, uint64_t count) {
+    ASSERT_TRUE(cs.number_of_values.has_value());
+    EXPECT_EQ(*cs.number_of_values, count);
+    ASSERT_TRUE(cs.minimum.has_value());
+    ASSERT_TRUE(cs.maximum.has_value());
+    EXPECT_EQ(*cs.minimum, inf);
+    EXPECT_EQ(*cs.maximum, inf);
+    ASSERT_TRUE(cs.sum.has_value());
+    EXPECT_TRUE(std::isnan(*cs.sum));
+  });
+
+  check_levels(8, [&](double_stats_summary const& cs, uint64_t count) {
+    ASSERT_TRUE(cs.has_null.has_value());
+    EXPECT_TRUE(*cs.has_null);
+    check_nan_bounds(cs, count / 2);
+  });
+
+  check_levels(9, [&](double_stats_summary const& cs, uint64_t count) {
+    ASSERT_TRUE(cs.number_of_values.has_value());
+    EXPECT_EQ(*cs.number_of_values, count);
+    ASSERT_TRUE(cs.minimum.has_value());
+    ASSERT_TRUE(cs.maximum.has_value());
+    EXPECT_EQ(*cs.minimum, dmax);
+    EXPECT_EQ(*cs.maximum, dmax);
+    ASSERT_TRUE(cs.sum.has_value());
+    EXPECT_TRUE(std::isnan(*cs.sum));
+  });
+
+  // +/-Inf mixed without NaN: min=-Inf, max=+Inf, and the IEEE NaN sum is still published
+  check_levels(10, [](double_stats_summary const& cs, uint64_t count) {
+    ASSERT_TRUE(cs.number_of_values.has_value());
+    EXPECT_EQ(*cs.number_of_values, count);
+    ASSERT_TRUE(cs.minimum.has_value());
+    ASSERT_TRUE(cs.maximum.has_value());
+    EXPECT_EQ(*cs.minimum, -std::numeric_limits<double>::infinity());
+    EXPECT_EQ(*cs.maximum, std::numeric_limits<double>::infinity());
+    ASSERT_TRUE(cs.sum.has_value());
+    EXPECT_TRUE(std::isnan(*cs.sum));
+  });
+}
+
+TEST_F(OrcStatisticsTest, InfinitySumGroupingInvariant)
+{
+  // +Inf and -Inf blocks in separate or identical row groups must produce the same file-level
+  // and stripe-level statistics: min=-Inf, max=+Inf and the IEEE NaN sum.
+  auto constexpr stride = 512;
+  auto const inf        = std::numeric_limits<double>::infinity();
+  std::vector<double> vals(2 * stride, inf);
+  std::fill(vals.begin() + stride, vals.end(), -inf);
+  float64_col col(vals.begin(), vals.end());
+  table_view const expected({static_cast<cudf::column_view>(col)});
+
+  for (auto const rowgroup_size : {stride, 2 * stride}) {
+    std::vector<char> out_buffer;
+    cudf::io::write_orc(
+      cudf::io::orc_writer_options::builder(cudf::io::sink_info{&out_buffer}, expected)
+        .compression(cudf::io::compression_type::NONE)
+        .row_index_stride(rowgroup_size));
+
+    auto const stats = parse_orc_stats(out_buffer);
+    ASSERT_EQ(stats.stripes_stats.size(), 1u);
+
+    auto const check = [&](double_stats_summary const& s) {
+      ASSERT_TRUE(s.minimum.has_value()) << "rowgroup_size=" << rowgroup_size;
+      ASSERT_TRUE(s.maximum.has_value()) << "rowgroup_size=" << rowgroup_size;
+      EXPECT_EQ(*s.minimum, -inf);
+      EXPECT_EQ(*s.maximum, inf);
+      ASSERT_TRUE(s.sum.has_value()) << "rowgroup_size=" << rowgroup_size;
+      EXPECT_TRUE(std::isnan(*s.sum)) << "rowgroup_size=" << rowgroup_size;
+    };
+    check(summarize(stats.file_stats[1]));
+    check(summarize(stats.stripes_stats[0][1]));
+  }
+}
+
+TEST_F(OrcStatisticsTest, StatisticsFreqStripeNaN)
+{
+  auto const nan = std::numeric_limits<double>::quiet_NaN();
+  int32_col col{1, 2, 3, 4, 5};
+  float64_col nan_col{{1.0, nan, 3.0, 4.0, 5.0}};
+  table_view const expected(
+    {static_cast<cudf::column_view>(col), static_cast<cudf::column_view>(nan_col)});
+
+  std::vector<char> out_buffer;
+  cudf::io::write_orc(
+    cudf::io::orc_writer_options::builder(cudf::io::sink_info{&out_buffer}, expected)
+      .compression(cudf::io::compression_type::NONE)
+      .enable_statistics(cudf::io::ORC_STATISTICS_STRIPE));
+
+  // Stripe granularity: no per-row-group statistics in the row index
+  for (uint32_t col_id : {1u, 2u}) {
+    auto const entries = read_row_index_double_stats(out_buffer, 0, col_id);
+    ASSERT_EQ(entries.size(), 1ul);
+    EXPECT_TRUE(entries[0].statistics_empty);
+  }
+
+  auto const stats = parse_orc_stats(out_buffer);
+  ASSERT_EQ(stats.stripes_stats.size(), 1u);
+  ASSERT_TRUE(stats.stripes_stats[0][1].number_of_values.has_value());
+  EXPECT_EQ(*stats.stripes_stats[0][1].number_of_values, 5ul);
+  auto const& int_stats =
+    std::get<cudf::io::integer_statistics>(stats.stripes_stats[0][1].type_specific_stats);
+  ASSERT_TRUE(int_stats.minimum.has_value());
+  ASSERT_TRUE(int_stats.maximum.has_value());
+  EXPECT_EQ(*int_stats.minimum, 1);
+  EXPECT_EQ(*int_stats.maximum, 5);
+
+  // NaN signal must still reach stripe and file statistics without row-group blobs
+  auto const& stripe_double = summarize(stats.stripes_stats[0][2]);
+  ASSERT_TRUE(stripe_double.minimum.has_value());
+  ASSERT_TRUE(stripe_double.maximum.has_value());
+  EXPECT_EQ(*stripe_double.minimum, 1.0);
+  EXPECT_EQ(*stripe_double.maximum, 5.0);
+  ASSERT_TRUE(stripe_double.sum.has_value());
+  EXPECT_TRUE(std::isnan(*stripe_double.sum));
+
+  auto const& file_double = summarize(stats.file_stats[2]);
+  ASSERT_TRUE(file_double.minimum.has_value());
+  ASSERT_TRUE(file_double.maximum.has_value());
+  EXPECT_EQ(*file_double.minimum, 1.0);
+  EXPECT_EQ(*file_double.maximum, 5.0);
+  ASSERT_TRUE(file_double.sum.has_value());
+  EXPECT_TRUE(std::isnan(*file_double.sum));
+}
+
+TEST_F(OrcStatisticsTest, StatisticsFreqColumnNaN)
+{
+  // Coarser (no row-group statistics blob) granularity: the NaN signal computed on device must
+  // still reach the file-level footer statistics.
+  auto const nan = std::numeric_limits<double>::quiet_NaN();
+  float64_col nan_col{{1.0, nan, 3.0, 4.0, 5.0}};
+  table_view const expected({static_cast<cudf::column_view>(nan_col)});
+
+  std::vector<char> out_buffer;
+  cudf::io::write_orc(
+    cudf::io::orc_writer_options::builder(cudf::io::sink_info{&out_buffer}, expected)
+      .compression(cudf::io::compression_type::NONE)
+      .enable_statistics(cudf::io::statistics_freq::STATISTICS_COLUMN));
+
+  auto const entries = read_row_index_double_stats(out_buffer, 0, 1);
+  ASSERT_EQ(entries.size(), 1ul);
+  EXPECT_TRUE(entries[0].statistics_empty);
+
+  auto const stats        = parse_orc_stats(out_buffer);
+  auto const& file_double = summarize(stats.file_stats[1]);
+  ASSERT_TRUE(file_double.minimum.has_value());
+  ASSERT_TRUE(file_double.maximum.has_value());
+  EXPECT_EQ(*file_double.minimum, 1.0);
+  EXPECT_EQ(*file_double.maximum, 5.0);
+  ASSERT_TRUE(file_double.sum.has_value());
+  EXPECT_TRUE(std::isnan(*file_double.sum));
 }
 
 TEST_F(OrcReaderTest, DictionaryLargerThanLengthStreamThrows)

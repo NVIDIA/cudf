@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -1033,6 +1034,131 @@ TEST_F(ParquetWriterTest, FloatingPointWithNaNStatsOmittedNested)
   auto const stats = get_statistics(fmd.row_groups[0].columns[0]);
   EXPECT_FALSE(stats.min_value.has_value());
   EXPECT_FALSE(stats.max_value.has_value());
+}
+
+TEST_F(ParquetWriterTest, FloatingPointNaNInfStatistics)
+{
+  auto const nan   = std::numeric_limits<double>::quiet_NaN();
+  auto const inf   = std::numeric_limits<double>::infinity();
+  auto const nan_f = std::numeric_limits<float>::quiet_NaN();
+  auto const inf_f = std::numeric_limits<float>::infinity();
+
+  column_wrapper<double> finite_col{{1.0, 2.0, 3.0, 4.0}};
+  column_wrapper<double> mixed_col{{1.0, nan, 3.0, 4.0}};
+  column_wrapper<double> all_nan_col{{nan, nan, nan, nan}};
+  column_wrapper<float> all_nan_f_col{{nan_f, nan_f, nan_f, nan_f}};
+  column_wrapper<double> pos_inf_col{{inf, inf, inf, inf}};
+  column_wrapper<double> neg_inf_col{{-inf, -inf, -inf, -inf}};
+  column_wrapper<float> pos_inf_f_col{{inf_f, inf_f, inf_f, inf_f}};
+  column_wrapper<double> null_col({1.0, 2.0, 3.0, 4.0}, cudf::test::iterators::all_nulls());
+  // Page 0 is all NaN, page 1 is +/-Inf (max_page_fragment_size=2, max_page_size_rows=2 below)
+  column_wrapper<double> page_mixed_col{{nan, nan, inf, -inf}};
+  table_view const expected({finite_col,
+                             mixed_col,
+                             all_nan_col,
+                             all_nan_f_col,
+                             pos_inf_col,
+                             neg_inf_col,
+                             pos_inf_f_col,
+                             null_col,
+                             page_mixed_col});
+
+  auto const filepath = temp_env->get_temp_filepath("FloatingPointNaNInfStats.parquet");
+  cudf::io::parquet_writer_options const out_opts =
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
+      .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
+      .max_page_fragment_size(2)
+      .max_page_size_rows(2);
+  cudf::io::write_parquet(out_opts);
+
+  auto const source = cudf::io::datasource::create(filepath);
+  cudf::io::parquet::FileMetaData fmd;
+  read_footer(source, &fmd);
+  ASSERT_EQ(fmd.row_groups.size(), 1ul);
+  ASSERT_EQ(fmd.row_groups[0].columns.size(), expected.num_columns());
+
+  auto expect_double = [](std::optional<std::vector<uint8_t>> const& bytes, double expected) {
+    ASSERT_TRUE(bytes.has_value());
+    ASSERT_EQ(bytes->size(), sizeof(double));
+    double value;
+    std::memcpy(&value, bytes->data(), sizeof(double));
+    EXPECT_EQ(value, expected);
+  };
+  auto expect_float = [](std::optional<std::vector<uint8_t>> const& bytes, float expected) {
+    ASSERT_TRUE(bytes.has_value());
+    ASSERT_EQ(bytes->size(), sizeof(float));
+    float value;
+    std::memcpy(&value, bytes->data(), sizeof(float));
+    EXPECT_EQ(value, expected);
+  };
+
+  // Pure finite values: exact bounds
+  auto const& finite_stats = get_statistics(fmd.row_groups[0].columns[0]);
+  expect_double(finite_stats.min_value, 1.0);
+  expect_double(finite_stats.max_value, 4.0);
+
+  // Any NaN in a Parquet column omits min/max (PARQUET-1246)
+  auto const& mixed_stats = get_statistics(fmd.row_groups[0].columns[1]);
+  EXPECT_FALSE(mixed_stats.min_value.has_value());
+  EXPECT_FALSE(mixed_stats.max_value.has_value());
+
+  // All NaN (double and float): min/max must be omitted
+  auto const& all_nan_stats = get_statistics(fmd.row_groups[0].columns[2]);
+  EXPECT_FALSE(all_nan_stats.min_value.has_value());
+  EXPECT_FALSE(all_nan_stats.max_value.has_value());
+  auto const& all_nan_f_stats = get_statistics(fmd.row_groups[0].columns[3]);
+  EXPECT_FALSE(all_nan_f_stats.min_value.has_value());
+  EXPECT_FALSE(all_nan_f_stats.max_value.has_value());
+
+  // Pure infinities: bounds must be the infinities, not the finite reduction identities
+  auto const& pos_inf_stats = get_statistics(fmd.row_groups[0].columns[4]);
+  expect_double(pos_inf_stats.min_value, inf);
+  expect_double(pos_inf_stats.max_value, inf);
+  auto const& neg_inf_stats = get_statistics(fmd.row_groups[0].columns[5]);
+  expect_double(neg_inf_stats.min_value, -inf);
+  expect_double(neg_inf_stats.max_value, -inf);
+  auto const& pos_inf_f_stats = get_statistics(fmd.row_groups[0].columns[6]);
+  expect_float(pos_inf_f_stats.min_value, inf_f);
+  expect_float(pos_inf_f_stats.max_value, inf_f);
+
+  // Pure infinities have no NaN, so unlike page_mixed_col below they still get a column index,
+  // with every page's bounds and nan_count reflecting the infinity rather than the finite
+  // reduction identity.
+  auto const expect_double_bytes = [](std::vector<uint8_t> const& bytes, double expected) {
+    ASSERT_EQ(bytes.size(), sizeof(double));
+    double value;
+    std::memcpy(&value, bytes.data(), sizeof(double));
+    EXPECT_EQ(value, expected);
+  };
+  auto const pos_inf_column_index = read_column_index(source, fmd.row_groups[0].columns[4]);
+  ASSERT_GT(pos_inf_column_index.min_values.size(), 0u);
+  ASSERT_EQ(pos_inf_column_index.min_values.size(), pos_inf_column_index.max_values.size());
+  for (std::size_t page = 0; page < pos_inf_column_index.min_values.size(); ++page) {
+    expect_double_bytes(pos_inf_column_index.min_values[page], inf);
+    expect_double_bytes(pos_inf_column_index.max_values[page], inf);
+  }
+  ASSERT_TRUE(pos_inf_column_index.nan_counts.has_value());
+  for (auto const nan_count : *pos_inf_column_index.nan_counts) {
+    EXPECT_EQ(nan_count, 0);
+  }
+
+  // All null: min/max omitted
+  auto const& null_stats = get_statistics(fmd.row_groups[0].columns[7]);
+  EXPECT_FALSE(null_stats.min_value.has_value());
+  EXPECT_FALSE(null_stats.max_value.has_value());
+
+  // Page 0 (all NaN) merged with page 1 (+/-Inf): NaN in the column omits chunk min/max
+  auto const& page_mixed_stats = get_statistics(fmd.row_groups[0].columns[8]);
+  EXPECT_FALSE(page_mixed_stats.min_value.has_value());
+  EXPECT_FALSE(page_mixed_stats.max_value.has_value());
+
+  // Verify the column actually spans two pages so the assertion above exercises a page merge.
+  auto const page_mixed_offset_index = read_offset_index(source, fmd.row_groups[0].columns[8]);
+  ASSERT_EQ(page_mixed_offset_index.page_locations.size(), 2u);
+
+  // A NaN-only page (page 0) disables the column index for the whole chunk, even though page 1
+  // (+/-Inf, no NaN) would otherwise have valid min/max/nan_count of its own.
+  EXPECT_EQ(fmd.row_groups[0].columns[8].column_index_length, 0);
 }
 
 TEST_F(ParquetWriterTest, CheckColumnIndexTruncation)

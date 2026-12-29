@@ -661,7 +661,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
                 col = col.fillna(na_value)
 
             if isinstance(col.dtype, cudf.CategoricalDtype):
-                col = col._get_decategorized_column()  # type: ignore[attr-defined]
+                col = col._get_decategorized_column()  # pyrefly: ignore[missing-attribute]
 
             if (
                 to_dtype is not None

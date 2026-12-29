@@ -41,7 +41,7 @@ def log_do_evaluate[IRType: ir.IR, **P](
     ) -> (
         cudf_polars.containers.DataFrame
     ):  # pragma: no cover; requires cudf_polars_quent
-        ir_execution_context: IRExecutionContext = kwargs["context"]  # type: ignore[assignment]
+        ir_execution_context: IRExecutionContext = kwargs["context"]  # pyrefly: ignore[bad-assignment]
         if (
             quent_state := ir_execution_context.actor_bound_quent_ir_execution_state
         ) is None:
@@ -51,9 +51,10 @@ def log_do_evaluate[IRType: ir.IR, **P](
 
         # By convention, all non-dataframe arguments (non-child) come first.
         # Anything remaining is a dataframe, except for 'context' kwarg.
+        # pyrefly: ignore[bad-assignment]
         frames: list[cudf_polars.containers.DataFrame] = (
             list(args) + [value for key, value in kwargs.items() if key != "context"]
-        )[cls._n_non_child_args :]  # type: ignore[assignment]
+        )[cls._n_non_child_args :]
         quent_evaluate_id = _quent.now_v7()
         runtime = quent_state.query_worker_state.runtime
         runtime.emit_evaluate_begin(

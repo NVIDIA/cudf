@@ -311,7 +311,7 @@ def _write_parquet(
             )
         elif not len(paths) == len(partitions_info):
             raise ValueError("partitions_info and paths must be of same size")
-    if is_list_like(partitions_info) and len(partitions_info) > 1:
+    if is_list_like(partitions_info) and len(partitions_info) > 1:  # pyrefly: ignore[bad-argument-type]
         if not is_list_like(paths):
             raise ValueError(
                 "paths must be list-like when partitions_info provided"
@@ -361,14 +361,18 @@ def _write_parquet(
                     for file in paths_or_bufs
                 ]
                 write_parquet_res = _plc_write_parquet(
-                    df, filepaths_or_buffers=file_objs, **common_args
+                    df,
+                    filepaths_or_buffers=file_objs,
+                    **common_args,  # pyrefly: ignore[bad-argument-type]
                 )
         else:
             # Closing fsspec files one by one issues a blocking upload per
             # file; buffer partitions in host memory and upload them together.
             host_bufs = [io.BytesIO() for _ in paths_or_bufs]
             write_parquet_res = _plc_write_parquet(
-                df, filepaths_or_buffers=host_bufs, **common_args
+                df,
+                filepaths_or_buffers=host_bufs,
+                **common_args,  # pyrefly: ignore[bad-argument-type]
             )
             files_by_fs: dict[Any, dict[str, bytes]] = defaultdict(dict)
             for file, buf in zip(paths_or_bufs, host_bufs, strict=True):
@@ -378,7 +382,9 @@ def _write_parquet(
                 fs.pipe(files)
     else:
         write_parquet_res = _plc_write_parquet(
-            df, filepaths_or_buffers=paths_or_bufs, **common_args
+            df,
+            filepaths_or_buffers=paths_or_bufs,
+            **common_args,  # pyrefly: ignore[bad-argument-type]
         )
 
     return write_parquet_res
@@ -1449,7 +1455,7 @@ def _read_parquet(
                 plc.io.parquet.ParquetReaderOptions.builder(
                     plc.io.SourceInfo(filepaths_or_buffers)
                 )
-                .use_pandas_metadata(use_pandas_metadata)
+                .use_pandas_metadata(use_pandas_metadata)  # pyrefly: ignore[bad-argument-type]
                 .allow_mismatched_pq_schemas(allow_mismatched_pq_schemas)
                 .ignore_missing_columns(ignore_missing_columns)
                 .case_sensitive_names(case_sensitive_names)
@@ -1504,7 +1510,7 @@ def _read_parquet(
                 row_groups,
                 filepaths_or_buffers,
                 allow_range_index,
-                use_pandas_metadata,
+                use_pandas_metadata,  # pyrefly: ignore[bad-argument-type]
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
@@ -1531,7 +1537,7 @@ def _read_parquet(
                 plc.io.parquet.ParquetReaderOptions.builder(
                     plc.io.SourceInfo(filepaths_or_buffers)
                 )
-                .use_pandas_metadata(use_pandas_metadata)
+                .use_pandas_metadata(use_pandas_metadata)  # pyrefly: ignore[bad-argument-type]
                 .allow_mismatched_pq_schemas(allow_mismatched_pq_schemas)
                 .ignore_missing_columns(ignore_missing_columns)
                 .case_sensitive_names(case_sensitive_names)
@@ -1557,7 +1563,7 @@ def _read_parquet(
                 row_groups,
                 filepaths_or_buffers,
                 allow_range_index,
-                use_pandas_metadata,
+                use_pandas_metadata,  # pyrefly: ignore[bad-argument-type]
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
@@ -1764,7 +1770,7 @@ def to_parquet(
         # pyarrow accepts both native pyarrow and fsspec filesystems.
         if filesystem is not None:
             kwargs["filesystem"] = filesystem
-        return pq.write_to_dataset(  # type: ignore[misc]
+        return pq.write_to_dataset(
             pa_table,
             root_path=path,
             partition_cols=partition_cols,
@@ -2725,7 +2731,7 @@ def _process_metadata(
         # update the decimal precision of each column
         for col in names:
             if isinstance(df._data[col].dtype, DecimalDtype):
-                df._data[col].dtype.precision = meta_data_per_column[col][  # type: ignore[union-attr]
+                df._data[col].dtype.precision = meta_data_per_column[col][
                     "metadata"
                 ]["precision"]
             elif (
@@ -2804,7 +2810,7 @@ def _process_metadata(
             df.index = idx
         elif set(index_col).issubset(names):
             index_data = df[index_col]
-            actual_index_names = iter(index_col_names.values())
+            actual_index_names = iter(index_col_names.values())  # pyrefly: ignore[missing-attribute]
             if index_data._num_columns == 1:
                 idx = Index._from_column(
                     index_data._columns[0], name=next(actual_index_names)

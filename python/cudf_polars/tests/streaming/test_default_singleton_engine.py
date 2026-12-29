@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """
 Tests for :class:`DefaultSingletonEngine`.
@@ -69,7 +69,7 @@ def _run(body: object, timeout_seconds: int) -> None:
     """
     _reset_singleton_module_state()
     try:
-        body(timeout_seconds)  # type: ignore[operator]
+        body(timeout_seconds)  # pyrefly: ignore[not-callable]
     finally:
         _reset_singleton_module_state()
 

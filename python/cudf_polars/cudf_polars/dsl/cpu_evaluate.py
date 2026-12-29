@@ -431,8 +431,8 @@ def _unary_function(e: expr.UnaryFunction) -> pl.Expr:
         return children[0].fill_nan(None)
     if name == "set_sorted":
         # options: descending, and a flag that do_evaluate ignores.
-        ((value,), (descending, _)) = children, e.options
-        return value.set_sorted(descending=descending)
+        ((value,), (descending, _)) = children, e.options  # pyrefly: ignore[bad-unpacking]
+        return value.set_sorted(descending=descending)  # pyrefly: ignore[bad-argument-type]
     if name == "drop_nulls":
         return children[0].drop_nulls()
     if name == "fill_null":
@@ -452,15 +452,15 @@ def _unary_function(e: expr.UnaryFunction) -> pl.Expr:
         return getattr(value, name)(reverse=reverse)
     if name == "round":
         (value,) = children
-        decimals, mode = e.options
-        return value.round(decimals, mode=mode)
+        decimals, mode = e.options  # pyrefly: ignore[bad-unpacking]
+        return value.round(decimals, mode=mode)  # pyrefly: ignore[bad-argument-type]
     if name in {"round_sig_figs", "truncate"}:
         # do_evaluate gives NaN for an infinite value, Polars keeps it.
         raise NotImplementedError(f"Unary function {name}")
     if name == "diff":
         # children: value, n. options: null_behavior.
         (null_behavior,) = e.options
-        return children[0].diff(_int_value(e.children[1]), null_behavior)
+        return children[0].diff(_int_value(e.children[1]), null_behavior)  # pyrefly: ignore[bad-argument-type]
     if name == "pct_change":
         # children: value, n.
         return children[0].pct_change(_int_value(e.children[1]))
@@ -477,46 +477,49 @@ def _unary_function(e: expr.UnaryFunction) -> pl.Expr:
     if name == "gather_every":
         # options: offset, n, the reverse of the Polars argument order.
         (value,) = children
-        offset, n = e.options
-        return value.gather_every(n, offset)
+        offset, n = e.options  # pyrefly: ignore[bad-unpacking]
+        return value.gather_every(n, offset)  # pyrefly: ignore[bad-argument-type]
     if name == "unique":
         if e.dtype != e.children[0].dtype:
             # The streaming planner gives the result the dtype of its count,
             # which do_evaluate ignores.
             raise NotImplementedError("unique with a different result dtype")
         ((value,), (maintain_order,)) = children, e.options
-        return value.unique(maintain_order=maintain_order)
+        return value.unique(maintain_order=maintain_order)  # pyrefly: ignore[bad-argument-type]
     if name == "arg_sort":
         (value,) = children
-        descending, nulls_last = e.options
-        return value.arg_sort(descending=descending, nulls_last=nulls_last)
+        descending, nulls_last = e.options  # pyrefly: ignore[bad-unpacking]
+        return value.arg_sort(descending=descending, nulls_last=nulls_last)  # pyrefly: ignore[bad-argument-type]
     if name == "argwhere":
         return pl.arg_where(children[0])
     if name == "entropy":
         (value,) = children
-        base, normalize = e.options
+        base, normalize = e.options  # pyrefly: ignore[bad-unpacking]
         if not normalize:
             # do_evaluate differs from Polars for a single value.
             raise NotImplementedError("entropy without normalization")
-        return value.entropy(base=base, normalize=normalize)
+        return value.entropy(base=base, normalize=normalize)  # pyrefly: ignore[bad-argument-type]
     if name == "value_counts":
         (value,) = children
-        sort, parallel, count_name, normalize = e.options
+        sort, parallel, count_name, normalize = e.options  # pyrefly: ignore[bad-unpacking]
         return value.value_counts(
-            sort=sort, parallel=parallel, name=count_name, normalize=normalize
+            sort=sort,  # pyrefly: ignore[bad-argument-type]
+            parallel=parallel,
+            name=count_name,
+            normalize=normalize,
         )
     if name == "search_sorted":
         value, needles = children
-        side, descending = e.options
-        return value.search_sorted(needles, side=side, descending=descending)
+        side, descending = e.options  # pyrefly: ignore[bad-unpacking]
+        return value.search_sorted(needles, side=side, descending=descending)  # pyrefly: ignore[bad-argument-type]
     if name == "fill_null_with_strategy":
         (value,) = children
-        strategy, limit = e.options
-        return value.fill_null(strategy=strategy, limit=limit)
+        strategy, limit = e.options  # pyrefly: ignore[bad-unpacking]
+        return value.fill_null(strategy=strategy, limit=limit)  # pyrefly: ignore[bad-argument-type]
     if name == "rank":
         (value,) = children
-        method, descending, seed = e.options
-        return value.rank(method, descending=descending, seed=seed)
+        method, descending, seed = e.options  # pyrefly: ignore[bad-unpacking]
+        return value.rank(method, descending=descending, seed=seed)  # pyrefly: ignore[bad-argument-type]
     if name == "top_k":
         # children: value, k. options: reverse, which makes it bottom_k.
         ((value, _), (reverse,)) = children, e.options
@@ -536,7 +539,7 @@ def _unary_function(e: expr.UnaryFunction) -> pl.Expr:
     if name == "clip":
         # options: whether a lower and an upper bound follow in children.
         value, *bounds = children
-        has_min, has_max = e.options
+        has_min, has_max = e.options  # pyrefly: ignore[bad-unpacking]
         it = iter(bounds)
         lower = next(it) if has_min else None
         upper = next(it) if has_max else None
@@ -703,7 +706,7 @@ def _(node: ir.Distinct) -> Callable[..., pl.LazyFrame]:
     zlice = node.zlice
 
     def apply(df: pl.LazyFrame) -> pl.LazyFrame:
-        result = df.unique(subset=subset, keep=keep, maintain_order=stable)  # type: ignore[arg-type]
+        result = df.unique(subset=subset, keep=keep, maintain_order=stable)  # pyrefly: ignore[bad-argument-type]
         return result if zlice is None else result.slice(*zlice)
 
     return apply

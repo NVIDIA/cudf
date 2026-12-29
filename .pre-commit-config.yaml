@@ -10,7 +10,7 @@ ci:
   # Lychee's hook script runs `git rev-parse` at run time, which exits 128 in
   # pre-commit.ci's differently-owned clone. Lychee still runs in rapids `checks`
   # CI via `pre-commit run --all-files` in ci/check_style.sh.
-  skip: ["mypy", "verify-alpha-spec", "verify-dependencies", "lychee"]
+  skip: ["pyrefly-check", "verify-alpha-spec", "verify-dependencies", "lychee"]
   submodules: false
 
 # Agent skill artifacts are validated and signed by the NVIDIA skills pipeline.
@@ -45,10 +45,10 @@ repos:
     hooks:
       - id: cython-lint
         additional_dependencies: ["cython>=3.2.2,<3.3.0a0"]
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: 'v2.4.0'
+  - repo: https://github.com/pyrefly-org/pyrefly-pre-commit
+    rev: 1.5.3
     hooks:
-      - id: mypy
+      - id: pyrefly-check
         additional_dependencies: [
           "polars>=2.0,<2.3",
           "numpy>=1.26",
@@ -59,12 +59,6 @@ repos:
           "rmm-cu12==27.2.*,>=0.0.0a0; sys_platform=='linux'",
           "--extra-index-url=https://pypi.anaconda.org/rapidsai-wheels-nightly/simple/"
         ]
-        args: ["--config-file=pyproject.toml",
-               "python/cudf/cudf",
-               "python/pylibcudf/pylibcudf",
-               "python/cudf_polars/cudf_polars",
-               "python/cudf_polars/tests",
-               "python/dask_cudf/dask_cudf"]
         pass_filenames: false
   - repo: https://github.com/pre-commit/mirrors-clang-format
     rev: v20.1.8

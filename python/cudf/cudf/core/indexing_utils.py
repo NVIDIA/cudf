@@ -396,7 +396,7 @@ def parse_row_iloc_indexer(key: Any, n: int) -> IndexingSpec:
     else:
         key = as_column(key)
         if isinstance(key.dtype, CategoricalDtype):
-            key = key.astype(key.codes.dtype)
+            key = key.astype(key.codes.dtype)  # pyrefly: ignore[missing-attribute]
         if key.dtype.kind == "b":
             return MaskIndexer(BooleanMask(key, n))
         elif len(key) == 0:

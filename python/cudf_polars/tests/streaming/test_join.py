@@ -280,7 +280,7 @@ def _set_sorted_join_metadata(
     q = (
         left.join(right, on="k", how="inner")
         if maintain_order == "none"
-        else left.join(right, how="cross", maintain_order=maintain_order)
+        else left.join(right, how="cross", maintain_order=maintain_order)  # pyrefly: ignore[bad-argument-type]
     )
 
     assert_gpu_result_equal(q, engine=engine, check_row_order=maintain_order != "none")

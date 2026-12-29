@@ -601,7 +601,7 @@ class Skew(Expr):
         dev3 = plc.expressions.Operation(mul, dev2, dev)
         d2 = plc.transform.compute_column(table, dev2, stream=stream)
         d3 = plc.transform.compute_column(table, dev3, stream=stream)
-        return (  # type: ignore[return-value]
+        return (  # pyrefly: ignore[bad-return]
             mean,
             plc.reduce.reduce(
                 d2, plc.aggregation.mean(), plc_type, stream=stream
@@ -720,7 +720,7 @@ class Kurtosis(Expr):
         dev4 = plc.expressions.Operation(mul, dev2, dev2)
         d2 = plc.transform.compute_column(table, dev2, stream=stream)
         d4 = plc.transform.compute_column(table, dev4, stream=stream)
-        return (  # type: ignore[return-value]
+        return (  # pyrefly: ignore[bad-return]
             mean,
             plc.reduce.reduce(
                 d2, plc.aggregation.mean(), plc_type, stream=stream

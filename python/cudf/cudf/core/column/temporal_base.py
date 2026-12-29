@@ -92,7 +92,7 @@ class TemporalBaseColumn(ColumnBase, Scannable):
         """
         Check if the column contains a given value.
         """
-        return item.view(self._UNDERLYING_DTYPE) in self.astype(  # type:ignore[operator]
+        return item.view(self._UNDERLYING_DTYPE) in self.astype(  # pyrefly: ignore[not-iterable]
             self._UNDERLYING_DTYPE
         )
 
@@ -114,7 +114,7 @@ class TemporalBaseColumn(ColumnBase, Scannable):
         elif isinstance(fill_value, str) and fill_value.lower() == "nat":
             # call-overload must be ignored because numpy stubs only accept literal
             # time unit strings, but we're passing self.time_unit which is valid at runtime
-            fill_value = self._NP_SCALAR(fill_value, self.time_unit)  # type: ignore[call-overload]
+            fill_value = self._NP_SCALAR(fill_value, self.time_unit)  # pyrefly: ignore[no-matching-overload]
         elif is_scalar(fill_value) and not isinstance(
             fill_value, (self._NP_SCALAR, self._PD_SCALAR)
         ):
@@ -237,7 +237,7 @@ class TemporalBaseColumn(ColumnBase, Scannable):
                         # for time units (e.g., "ns", "us") to allow compile-time validation,
                         # but we're passing a variable string (to_unit) with a time unit that
                         # we know is valid at runtime
-                        other = type(other)("NaT", to_unit)  # type: ignore[call-overload]
+                        other = type(other)("NaT", to_unit)  # pyrefly: ignore[no-matching-overload]
                     else:
                         other = other.astype(
                             np.dtype(f"{other.dtype.kind}8[{to_unit}]")
@@ -345,7 +345,7 @@ class TemporalBaseColumn(ColumnBase, Scannable):
 
     def strftime(self, format: str, dtype: DtypeObj) -> StringColumn:
         if len(self) == 0:
-            return column_empty(0, dtype=dtype)  # type:ignore[return-value]
+            return column_empty(0, dtype=dtype)  # pyrefly: ignore[bad-return]
         else:
             raise NotImplementedError("strftime is currently not implemented")
 
@@ -400,17 +400,17 @@ class TemporalBaseColumn(ColumnBase, Scannable):
             # for time units (e.g., "ns", "us") to allow compile-time validation,
             # but we're passing variables (self.time_unit) with time units that
             # we know are valid at runtime
-            max_dist = np.timedelta64(
+            max_dist = np.timedelta64(  # pyrefly: ignore[no-matching-overload]
                 max_val,
-                self.time_unit,  # type: ignore[call-overload]
+                self.time_unit,
             )
-            min_dist = np.timedelta64(
+            min_dist = np.timedelta64(  # pyrefly: ignore[no-matching-overload]
                 min_val,
-                self.time_unit,  # type: ignore[call-overload]
+                self.time_unit,
             )
-            max_to_res = np.timedelta64(
+            max_to_res = np.timedelta64(  # pyrefly: ignore[no-matching-overload]
                 np.iinfo(self._UNDERLYING_DTYPE).max,
-                to_res,  # type: ignore[call-overload]
+                to_res,
             ).astype(f"m8[{self.time_unit}]", copy=False)
             # The negative bound is symmetric: int64 min is the NaT
             # sentinel, so the valid range is +/-(2**63 - 1).
@@ -460,7 +460,7 @@ class TemporalBaseColumn(ColumnBase, Scannable):
             raise TypeError(
                 f"cannot perform cov with types {self.dtype}, {other.dtype}"
             )
-        return self.astype(self._UNDERLYING_DTYPE).cov(  # type:ignore[attr-defined]
+        return self.astype(self._UNDERLYING_DTYPE).cov(  # pyrefly: ignore[missing-attribute]
             other.astype(self._UNDERLYING_DTYPE)
         )
 
@@ -469,7 +469,7 @@ class TemporalBaseColumn(ColumnBase, Scannable):
             raise TypeError(
                 f"cannot perform corr with types {self.dtype}, {other.dtype}"
             )
-        return self.astype(self._UNDERLYING_DTYPE).corr(  # type:ignore[attr-defined]
+        return self.astype(self._UNDERLYING_DTYPE).corr(  # pyrefly: ignore[missing-attribute]
             other.astype(self._UNDERLYING_DTYPE)
         )
 

@@ -38,7 +38,7 @@ def _sort_ir():
 
 
 def _reserved_ids(ir) -> list[int]:
-    with ReserveOpIDs(ir) as collective_id_map:
+    with ReserveOpIDs(ir) as collective_id_map:  # pyrefly: ignore[bad-context-manager]
         return [i for ids in collective_id_map.values() for i in ids]
 
 
@@ -133,7 +133,7 @@ def test_evaluate_on_rank_uses_fresh_scope(monkeypatch) -> None:
 @pytest.mark.parametrize("nchildren", [2, 3])
 def test_union_reserves_one_id_per_child(nchildren) -> None:
     ir = union = Union({}, None, True, *(Empty({}) for _ in range(nchildren)))  # noqa: FBT003
-    with collective_id_scope(), ReserveOpIDs(ir) as collective_id_map:
+    with collective_id_scope(), ReserveOpIDs(ir) as collective_id_map:  # pyrefly: ignore[bad-context-manager]
         assert len(collective_id_map[union]) == nchildren
 
 
@@ -184,7 +184,7 @@ def test_required_collective_id_slots(kind, expected) -> None:
         )
     else:
         ir = Over({}, (0,), kind == "scalar-over", (), child)
-    with collective_id_scope(), ReserveOpIDs(ir) as collective_id_map:
+    with collective_id_scope(), ReserveOpIDs(ir) as collective_id_map:  # pyrefly: ignore[bad-context-manager]
         assert len(collective_id_map.get(ir, ())) == expected
         ids = [i for slots in collective_id_map.values() for i in slots]
         assert len(ids) == len(set(ids))

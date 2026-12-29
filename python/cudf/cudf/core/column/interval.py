@@ -158,7 +158,7 @@ class IntervalColumn(ColumnBase):
             )
 
         # If subtype is changing, cast children to match new subtype
-        if dtype.subtype != self.dtype.subtype:  # type: ignore[union-attr]
+        if dtype.subtype != self.dtype.subtype:  # pyrefly: ignore[missing-attribute]
             new_children = tuple(
                 ColumnBase.create(
                     child, dtype_from_pylibcudf_column(child)
@@ -178,7 +178,7 @@ class IntervalColumn(ColumnBase):
         else:
             plc_column = self.plc_column
 
-        return ColumnBase.create(plc_column, dtype)  # type: ignore[return-value]
+        return ColumnBase.create(plc_column, dtype)  # pyrefly: ignore[bad-return]
 
     def to_pandas(
         self,

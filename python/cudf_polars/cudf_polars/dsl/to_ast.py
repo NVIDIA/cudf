@@ -443,7 +443,8 @@ def to_parquet_filter(
         the caller must apply the full original predicate post-read.
     """
     mapper: Transformer = CachingVisitor(
-        _to_ast, state={"for_parquet": True, "stream": stream}
+        _to_ast,
+        state={"for_parquet": True, "stream": stream},  # pyrefly: ignore[bad-argument-type]
     )
     whole = _to_parquet_filter(node, mapper, unreadable_columns)
     if whole is not None:
@@ -493,7 +494,8 @@ def to_ast(node: expr.Expr, stream: Stream) -> plc_expr.Expression | None:
     pylibcudf Expression if conversion is possible, otherwise None.
     """
     mapper: Transformer = CachingVisitor(
-        _to_ast, state={"for_parquet": False, "stream": stream}
+        _to_ast,
+        state={"for_parquet": False, "stream": stream},  # pyrefly: ignore[bad-argument-type]
     )
     try:
         return mapper(node)
@@ -544,7 +546,7 @@ def insert_colrefs(
     """
     mapper: ExprTransformer = CachingVisitor(
         _insert_colrefs,
-        state={"name_to_index": name_to_index, "table_ref": table_ref},
+        state={"name_to_index": name_to_index, "table_ref": table_ref},  # pyrefly: ignore[bad-argument-type]
     )
     return mapper(node)
 
@@ -790,7 +792,7 @@ def split_join_predicate(
     extras: dict[plc_expr.TableReference, dict[expr.Expr, str]] = {left: {}, right: {}}
     mapper: JoinPredicateTransformer = CachingVisitor(
         _split_join_predicate,
-        state={
+        state={  # pyrefly: ignore[bad-argument-type]
             "columns": columns,
             "indices": {
                 left: {name: i for i, name in enumerate(left_names)},

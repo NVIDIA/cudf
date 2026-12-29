@@ -1071,7 +1071,7 @@ class Index(SingleColumnFrame):
             if promote_dtype is not None:
                 res = res.astype(promote_dtype)
             if sort:
-                return res.sort_values()  # type: ignore[return-value]
+                return res.sort_values()  # pyrefly: ignore[bad-return]
             return res
         elif self.equals(other):
             common_dtype = find_common_type([self.dtype, other.dtype])
@@ -1084,7 +1084,7 @@ class Index(SingleColumnFrame):
             if promote_dtype is not None:
                 res = res.astype(promote_dtype)
             if sort:
-                return res.sort_values()
+                return res.sort_values()  # pyrefly: ignore[bad-return]
             return res
 
         result = self._union(other, sort=sort)
@@ -1203,8 +1203,8 @@ class Index(SingleColumnFrame):
             else:
                 result = self._get_reconciled_name_object(other)
             if sort is True:
-                result = result.sort_values()  # type: ignore[assignment]
-            return result
+                result = result.sort_values()
+            return result  # pyrefly: ignore[bad-return]
         if not len(self) or not len(other):
             if not len(self) and isinstance(other.dtype, CategoricalDtype):
                 # Preserve categorical dtype when self is empty,
@@ -1303,7 +1303,7 @@ class Index(SingleColumnFrame):
         if not len(other):
             res = self._get_reconciled_name_object(other).unique()
             if sort:
-                return res.sort_values()  # type: ignore[return-value]
+                return res.sort_values()  # pyrefly: ignore[bad-return]
             return res
         elif self.equals(other):
             res = self[:0]._get_reconciled_name_object(other).unique()
@@ -1317,7 +1317,7 @@ class Index(SingleColumnFrame):
             difference = self.unique()
             difference.name = res_name
             if sort is True:
-                return difference.sort_values()  # type: ignore[return-value]
+                return difference.sort_values()  # pyrefly: ignore[bad-return]
         else:
             other = other.copy(deep=False)
             difference = _index_from_data(
@@ -1335,7 +1335,7 @@ class Index(SingleColumnFrame):
                 difference = difference.astype(self.dtype)
 
         if sort in {None, True} and len(other):
-            return difference.sort_values()  # type: ignore[return-value]
+            return difference.sort_values()  # pyrefly: ignore[bad-return]
 
         return difference
 
@@ -1347,7 +1347,7 @@ class Index(SingleColumnFrame):
         """
         name = _get_result_name(self.name, other.name)
         if not _is_same_name(self.name, name):
-            return self.rename(name)  # type: ignore[return-value]
+            return self.rename(name)  # pyrefly: ignore[bad-return]
         return self
 
     def sort_values(
@@ -1818,7 +1818,7 @@ class Index(SingleColumnFrame):
             [
                 ColumnBase.create(col, dtype)
                 for col, dtype in zip(
-                    copying.gather(self._columns, gather_map, nullify=nullify),
+                    copying.gather(self._columns, gather_map, nullify=nullify),  # pyrefly: ignore[bad-argument-type]
                     original_dtypes,
                     strict=True,
                 )
@@ -2193,7 +2193,7 @@ class Index(SingleColumnFrame):
             return (
                 lower_bound
                 if is_sorted
-                else sort_inds.element_indexing(lower_bound)  # type: ignore[union-attr]
+                else sort_inds.element_indexing(lower_bound)  # pyrefly: ignore[missing-attribute]
             )
 
         if is_sorted:
@@ -2203,7 +2203,7 @@ class Index(SingleColumnFrame):
 
         # Not sorted and not unique. Return a boolean mask
         mask = cupy.full(len(self), False)
-        true_inds = sort_inds.slice(lower_bound, upper_bound).values  # type: ignore[union-attr]
+        true_inds = sort_inds.slice(lower_bound, upper_bound).values  # pyrefly: ignore[missing-attribute]
         mask[true_inds] = True
         return mask
 
@@ -2776,7 +2776,7 @@ class RangeIndex(Index):
 
     @property
     @_performance_tracking
-    def _data(self) -> ColumnAccessor:  # type: ignore[override]  # (RangeIndex materializes data lazily)
+    def _data(self) -> ColumnAccessor:  # (RangeIndex materializes data lazily)
         return ColumnAccessor({self.name: self._column}, verify=False)
 
     @property
@@ -2862,7 +2862,7 @@ class RangeIndex(Index):
 
         name = self.name if name is None else name
 
-        return RangeIndex(self, name=name)
+        return RangeIndex(self, name=name)  # pyrefly: ignore[bad-return]
 
     @_performance_tracking
     def astype(self, dtype: Dtype, copy: bool = True) -> Self:
@@ -3098,7 +3098,7 @@ class RangeIndex(Index):
         return self._as_int_index().to_frame(index=index, name=name)
 
     @property
-    def is_unique(self) -> bool:
+    def is_unique(self) -> bool:  # pyrefly: ignore[bad-override]
         return True
 
     @cached_property
@@ -3480,7 +3480,7 @@ class RangeIndex(Index):
     def _split(self, splits: list[int]) -> list[Index]:
         return self._as_int_index()._split(splits)
 
-    def _binaryop(self, other, op: str):  # type: ignore[override]
+    def _binaryop(self, other, op: str):
         # Ops with a raw int that shift or exactly rescale the range return
         # a RangeIndex to match pandas (RangeIndex._arith_method and
         # RangeIndex.__floordiv__); everything else materializes.
@@ -3663,7 +3663,7 @@ class RangeIndex(Index):
             return cupy.asarray(
                 [
                     integer_position(key) if is_integer(key) else null_position
-                    for key in value
+                    for key in value  # pyrefly: ignore[not-iterable]
                 ],
                 dtype=np.int64,
             )
@@ -3789,11 +3789,11 @@ class RangeIndex(Index):
                 f"{type(self).__name__}."
             )
         try:
-            return as_column(
+            return as_column(  # pyrefly: ignore[bad-return]
                 self._range.index(value), length=1, dtype=SIZE_TYPE_DTYPE
-            )  # type: ignore[return-value]
+            )
         except ValueError:
-            return column_empty(0, dtype=SIZE_TYPE_DTYPE)  # type: ignore[return-value]
+            return column_empty(0, dtype=SIZE_TYPE_DTYPE)  # pyrefly: ignore[bad-return]
 
     @_performance_tracking
     def nans_to_nulls(self) -> Self:
@@ -4003,7 +4003,7 @@ class DatetimeIndex(Index):
                     # pandas interprets timezone-naive strings/datetimes as
                     # wall time in the target timezone (numeric data stays
                     # interpreted as UTC epoch values)
-                    data = data.astype(
+                    data = data.astype(  # pyrefly: ignore[missing-attribute]
                         np.dtype(f"datetime64[{dtype.unit}]")
                     ).tz_localize(str(dtype.tz))
                 else:
@@ -4418,7 +4418,7 @@ class DatetimeIndex(Index):
         return self._column.time_unit
 
     @property
-    def tz(self) -> tzinfo | None:
+    def tz(self) -> tzinfo | None:  # pyrefly: ignore[not-a-type]
         """
         Return the timezone.
 
@@ -4430,7 +4430,7 @@ class DatetimeIndex(Index):
         return self._column.tz
 
     @property
-    def tzinfo(self) -> tzinfo | None:
+    def tzinfo(self) -> tzinfo | None:  # pyrefly: ignore[not-a-type]
         """
         Alias for tz attribute
         """
@@ -5810,7 +5810,7 @@ def interval_range(
     have_all_sef = all(x is not None for x in (start, end, freq))
 
     if start is None:
-        start = end - freq * periods
+        start = end - freq * periods  # pyrefly: ignore[unsupported-operation]
     elif freq is None:
         quotient, remainder = divmod(end - start, periods)
         if remainder:
@@ -5823,14 +5823,14 @@ def interval_range(
         end = start + periods * freq
 
     pa_start = pa.scalar(start)
-    pa_end = pa.scalar(end)
-    pa_freq = pa.scalar(freq)
+    pa_end = pa.scalar(end)  # pyrefly: ignore[no-matching-overload]
+    pa_freq = pa.scalar(freq)  # pyrefly: ignore[no-matching-overload]
 
     if any(
         not is_dtype_obj_numeric(
             cudf_dtype_from_pa_type(x.type), include_decimal=False
         )
-        for x in (pa_start, pa.scalar(periods), pa_freq, pa_end)
+        for x in (pa_start, pa.scalar(periods), pa_freq, pa_end)  # pyrefly: ignore[no-matching-overload]
     ):
         raise ValueError("start, end, periods, freq must be numeric values.")
 
@@ -5864,7 +5864,7 @@ def interval_range(
     pa_freq = pa_freq.cast(cudf_dtype_to_pa_type(common_dtype))
 
     plc_result = plc.filling.sequence(
-        size=periods + 1,
+        size=periods + 1,  # pyrefly: ignore[unsupported-operation]
         init=pa_scalar_to_plc_scalar(pa_start),
         step=pa_scalar_to_plc_scalar(pa_freq),
     )
@@ -5966,7 +5966,7 @@ class IntervalIndex(Index):
                 col = col.copy()
             interval_col = ColumnBase.create(
                 col.plc_column,
-                IntervalDtype(col.dtype.subtype, closed),  # type: ignore[union-attr]
+                IntervalDtype(col.dtype.subtype, closed),  # pyrefly: ignore[missing-attribute]
             )
 
         if dtype:

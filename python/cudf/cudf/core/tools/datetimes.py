@@ -395,7 +395,7 @@ def to_datetime(
         elif errors == "coerce":
             if is_scalar(arg):
                 return pd.NaT
-            return np.datetime64("nat", "ns" if unit is None else unit)  # type: ignore[call-overload]
+            return np.datetime64("nat", "ns" if unit is None else unit)  # pyrefly: ignore[no-matching-overload]
         return arg
 
 
@@ -509,13 +509,13 @@ def _process_col(
                         target_unit = "ns"
                 col = col.strptime(
                     dtype=np.dtype(
-                        _unit_dtype_map.get(target_unit, _unit_dtype_map["us"])  # type: ignore[arg-type]
+                        _unit_dtype_map.get(target_unit, _unit_dtype_map["us"])  # pyrefly: ignore[no-matching-overload]
                     ),
                     format=format,
                 )
     elif col.dtype.kind != "M":
         raise TypeError(
-            f"dtype {col.dtype} cannot be converted to {_unit_dtype_map.get(unit, _unit_dtype_map['us'])}"  # type: ignore[arg-type]
+            f"dtype {col.dtype} cannot be converted to {_unit_dtype_map.get(unit, _unit_dtype_map['us'])}"  # pyrefly: ignore[no-matching-overload]
         )
     if utc and not isinstance(col.dtype, pd.DatetimeTZDtype):
         return col.tz_localize("UTC")
@@ -1027,7 +1027,7 @@ def date_range(
             .to_numpy()
             .astype(np.dtype(np.int64))
         )
-        arr = np.linspace(start=start, stop=end, num=periods).astype(dtype)
+        arr = np.linspace(start=start, stop=end, num=periods).astype(dtype)  # pyrefly: ignore[no-matching-overload]
         result = as_column(arr)
         return DatetimeIndex._from_column(result, name=name).tz_localize(tz)
 
@@ -1065,7 +1065,7 @@ def date_range(
         end = pd.Timestamp(end).as_unit(_unit).to_numpy()
         start = (
             pd.Timestamp(end)
-            - (periods - 1) * offset._maybe_as_fast_pandas_offset()
+            - (periods - 1) * offset._maybe_as_fast_pandas_offset()  # pyrefly: ignore[unsupported-operation]
         ).to_numpy()
     elif end is None:
         start = pd.Timestamp(start).as_unit(_unit).to_numpy()
@@ -1116,7 +1116,7 @@ def date_range(
         )
         # No columns to access here - calendrical_month_sequence creates new data
         plc_column = plc.filling.calendrical_month_sequence(
-            periods,
+            periods,  # pyrefly: ignore[bad-argument-type]
             pa_scalar_to_plc_scalar(pa.scalar(start)),
             months,
         )

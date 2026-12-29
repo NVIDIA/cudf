@@ -92,7 +92,7 @@ def unstable[**P, T]() -> Callable[[Callable[P, T]], Callable[P, T]]:
             return function(*args, **kwargs)
 
         wrapper.__doc__ = (function.__doc__ or "") + _UNSTABLE_DOCSTRING_BLOCK
-        wrapper.__signature__ = inspect.signature(function)  # type: ignore[attr-defined]
+        wrapper.__signature__ = inspect.signature(function)  # pyrefly: ignore[missing-attribute]
         return wrapper
 
     return decorate

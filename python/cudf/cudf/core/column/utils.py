@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Utility functions for column operations."""
 
@@ -43,7 +43,7 @@ class _AccessColumnsStack(ExitStack):
         super().__init__()
         self._objects_generator = objects_generator
 
-    def __enter__(self) -> tuple[Any, ...]:  # type: ignore[override]
+    def __enter__(self) -> tuple[Any, ...]:  # pyrefly: ignore[bad-override]
         super().__enter__()
         # Consume generator and enter contexts here, not in __init__
         # _flatten_and_access will call enter_context on this stack

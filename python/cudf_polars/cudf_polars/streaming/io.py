@@ -724,7 +724,7 @@ class ParquetScanTask(ScanTask):
         return indices or None
 
     @classmethod
-    def do_evaluate(  # type: ignore[override]
+    def do_evaluate(  # pyrefly: ignore[bad-override]
         cls,
         base_scan: Scan,
         paths: list[str],
@@ -1169,13 +1169,13 @@ def _sink_to_file(
             use_options["include_header"] = False
         with Path.open(Path(path), mode) as f:
             # Path.open returns IO[Any] but SinkInfo needs more specific IO types
-            sink = plc.io.types.SinkInfo([f])  # type: ignore[arg-type]
+            sink = plc.io.types.SinkInfo([f])  # pyrefly: ignore[bad-argument-type]
             Sink._write_csv(sink, use_options, df)
     elif kind == "NDJson":
         mode = "wb" if writer_state is None else "ab"
         with Path.open(Path(path), mode) as f:
             # Path.open returns IO[Any] but SinkInfo needs more specific IO types
-            sink = plc.io.types.SinkInfo([f])  # type: ignore[arg-type]
+            sink = plc.io.types.SinkInfo([f])  # pyrefly: ignore[bad-argument-type]
             Sink._write_json(sink, df)
     else:  # pragma: no cover; Shouldn't get here.
         raise NotImplementedError(f"{kind} not yet supported in _sink_to_file")

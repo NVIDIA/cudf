@@ -258,8 +258,8 @@ def pytest_configure(config: pytest.Config) -> None:
             injected_engine_lock.release()
 
     # https://github.com/python/mypy/issues/2427
-    polars.LazyFrame.collect = partialmethod(serialized_collect, engine=engine)  # type: ignore[method-assign, assignment]
-    config._inject_gpu_engine = engine  # type: ignore[attr-defined]
+    polars.LazyFrame.collect = partialmethod(serialized_collect, engine=engine)  # pyrefly: ignore[bad-assignment]
+    config._inject_gpu_engine = engine  # pyrefly: ignore[missing-attribute]
     _verify_collect_patch(engine)
 
     post_opt_callback = polars.GPUEngine._post_opt_callback
@@ -273,8 +273,8 @@ def pytest_configure(config: pytest.Config) -> None:
         # including after the originating item's observation has been retired.
         return None if callback is None else bind_observation(callback)
 
-    polars.GPUEngine._post_opt_callback = attributed_callback  # type: ignore[method-assign]
-    config._cudf_polars_post_opt_callback = post_opt_callback  # type: ignore[attr-defined]
+    polars.GPUEngine._post_opt_callback = attributed_callback
+    config._cudf_polars_post_opt_callback = post_opt_callback  # pyrefly: ignore[missing-attribute]
 
     config.addinivalue_line(
         "filterwarnings",
@@ -435,7 +435,7 @@ def pytest_unconfigure(config: pytest.Config) -> None:
     """Tear down the injected engine."""
     post_opt_callback = getattr(config, "_cudf_polars_post_opt_callback", None)
     if post_opt_callback is not None:
-        polars.GPUEngine._post_opt_callback = post_opt_callback  # type: ignore[method-assign]
+        polars.GPUEngine._post_opt_callback = post_opt_callback
     engine = getattr(config, "_inject_gpu_engine", None)
     if engine is None:
         return

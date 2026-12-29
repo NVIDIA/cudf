@@ -429,7 +429,7 @@ class MultiIndex(Index):
         )
 
     @property
-    def _num_columns(self) -> int:
+    def _num_columns(self) -> int:  # pyrefly: ignore[bad-override]
         return len(self._data)
 
     @_performance_tracking
@@ -643,7 +643,7 @@ class MultiIndex(Index):
         self._maybe_materialize_codes_and_levels()
         return pd.core.indexes.frozen.FrozenList(
             col.values
-            for col in self._codes  # type: ignore[union-attr]
+            for col in self._codes  # pyrefly: ignore[not-iterable]
         )
 
     def get_slice_bound(self, label, side):
@@ -680,9 +680,9 @@ class MultiIndex(Index):
         [Index([1, 2, 3], dtype='int64', name='a'), Index([10, 11, 12], dtype='int64', name='b')]
         """
         self._maybe_materialize_codes_and_levels()
-        return [
-            idx.rename(name)  # type: ignore[misc]
-            for idx, name in zip(self._levels, self.names, strict=True)  # type: ignore[arg-type]
+        return [  # pyrefly: ignore[bad-return]
+            idx.rename(name)
+            for idx, name in zip(self._levels, self.names, strict=True)  # pyrefly: ignore[bad-argument-type]
         ]
 
     @property
@@ -1905,13 +1905,14 @@ class MultiIndex(Index):
         """
         if is_scalar(level):
             level = (level,)
-        elif len(level) == 0:
+        elif len(level) == 0:  # pyrefly: ignore[bad-argument-type]
             return self
 
         new_names = list(self.names)
         new_data = self._data.copy(deep=False)
         for i in sorted(
-            (self._level_index_from_level(lev) for lev in level), reverse=True
+            (self._level_index_from_level(lev) for lev in level),  # pyrefly: ignore[not-iterable]
+            reverse=True,
         ):
             new_names.pop(i)
             new_data.pop(self._data.names[i])
@@ -1937,7 +1938,7 @@ class MultiIndex(Index):
         # Translate the missing code in the host copy destined for pandas.
         missing_code = np.iinfo(SIZE_TYPE_DTYPE).min
         pd_codes = []
-        for code in self._codes:  # type: ignore[union-attr]
+        for code in self._codes:  # pyrefly: ignore[not-iterable]
             values = code.to_numpy()
             np.putmask(values, values == missing_code, -1)
             pd_codes.append(values)
@@ -1953,7 +1954,7 @@ class MultiIndex(Index):
         return len(self) == self.nunique(dropna=False)
 
     @property
-    def dtype(self) -> np.dtype:
+    def dtype(self) -> np.dtype:  # pyrefly: ignore[bad-override]
         return np.dtype("O")
 
     @_performance_tracking

@@ -786,7 +786,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         return 0
 
     @cached_property
-    def count(self) -> int:  # type: ignore[override]
+    def count(self) -> int:  # pyrefly: ignore[bad-override]
         """Return the number non-NA and NaN values in the column for the public count API."""
         return self.valid_count - (
             self.nan_count
@@ -1551,7 +1551,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def _get_mask_as_column(self) -> ColumnBase:
         with self.access(mode="read", scope="internal"):
             plc_column = plc.transform.mask_to_bools(
-                self.mask.ptr,  # type: ignore[union-attr]
+                self.mask.ptr,  # pyrefly: ignore[missing-attribute]
                 self.offset,
                 self.offset + len(self),
             )
@@ -1564,7 +1564,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             try:
                 # Only count the actual data in use, not the entire base buffer
                 # For sliced columns, col.size() * itemsize gives actual usage
-                typestr: str = col.type().typestr  # type: ignore[assignment]
+                typestr: str = col.type().typestr  # pyrefly: ignore[bad-assignment]
                 itemsize = np.dtype(typestr).itemsize
                 n += col.size() * itemsize
             except NotImplementedError:
@@ -1761,10 +1761,10 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 key = key.astype(SIZE_TYPE_DTYPE)
             if not is_dtype_obj_numeric(key.dtype):
                 raise ValueError(f"Invalid scatter map type {key.dtype}.")
-            out = self._scatter_by_column(key, value_normalized)
+            out = self._scatter_by_column(key, value_normalized)  # pyrefly: ignore[bad-argument-type]
 
         if out:
-            self._mimic_inplace(out, inplace=True)
+            self._mimic_inplace(out, inplace=True)  # pyrefly: ignore[bad-argument-type]
 
     def _all_bools_with_nulls(
         self, other: ColumnBase | ScalarLike, bool_fill_value: bool
@@ -2099,7 +2099,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             value = as_column(value, dtype=self.dtype, length=1)
         mask = value.contains(self)
         return (
-            ColumnBase.from_range(range(len(self)))  # type: ignore[return-value]
+            ColumnBase.from_range(range(len(self)))  # pyrefly: ignore[bad-return]
             .astype(SIZE_TYPE_DTYPE)
             .apply_retention_mask(mask)
         )
@@ -2107,7 +2107,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def _find_first_and_last(self, value: ScalarLike) -> tuple[int, int]:
         indices = self.indices_of(value)
         if n := len(indices):
-            return (  # type: ignore[return-value]
+            return (  # pyrefly: ignore[bad-return]
                 indices.element_indexing(0),
                 indices.element_indexing(n - 1),
             )
@@ -2187,7 +2187,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         if indices.dtype.kind not in {"u", "i"}:
             indices = indices.astype(SIZE_TYPE_DTYPE)
         GatherMap(indices, len(self), nullify=not check_bounds or nullify)
-        gathered = copying.gather([self], indices, nullify=nullify)[0]  # type: ignore[arg-type]
+        gathered = copying.gather([self], indices, nullify=nullify)[0]  # pyrefly: ignore[bad-argument-type]
         return cast(
             "Self",
             ColumnBase.create(gathered, self.dtype),
@@ -2357,7 +2357,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             )
         else:
             if is_dtype_obj_interval(dtype):
-                result = self.as_interval_column(dtype)  # type: ignore[arg-type]
+                result = self.as_interval_column(dtype)
             elif is_dtype_obj_list(dtype) or is_dtype_obj_struct(dtype):
                 if isinstance(dtype, pd.ArrowDtype):
                     equiv_dtype = pyarrow_dtype_to_cudf_dtype(dtype)
@@ -2372,7 +2372,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 else:
                     result = self
             elif is_dtype_obj_decimal(dtype):
-                result = self.as_decimal_column(dtype)  # type: ignore[arg-type]
+                result = self.as_decimal_column(dtype)
             elif dtype.kind == "M":
                 result = self.as_datetime_column(dtype)
             elif dtype.kind == "m":
@@ -2415,7 +2415,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         codes_typed = cast(
             "cudf.core.column.numerical.NumericalColumn", codes_with_mask
         ).astype(dtype._codes_dtype)
-        return ColumnBase.create(codes_typed.plc_column, dtype)  # type: ignore[return-value]
+        return ColumnBase.create(codes_typed.plc_column, dtype)  # pyrefly: ignore[bad-return]
 
     def as_numerical_column(self, dtype: np.dtype) -> NumericalColumn:
         raise NotImplementedError()
@@ -2770,7 +2770,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         # Serialize dtype
         try:
             header["dtype"], dtype_frames = (
-                col_to_serialize.dtype.device_serialize()  # type: ignore[union-attr]
+                col_to_serialize.dtype.device_serialize()  # pyrefly: ignore[missing-attribute]
             )
             frames.extend(dtype_frames)
             header["dtype-is-cudf-serialized"] = True
@@ -3101,7 +3101,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 self, method, column_order, null_handling, null_precedence, pct
             ),
         )
-        return result.astype(_rank_out_dtype(self.dtype, method, pct))  # type: ignore[return-value]
+        return result.astype(_rank_out_dtype(self.dtype, method, pct))  # pyrefly: ignore[bad-return]
 
     def label_bins(
         self,
@@ -3229,7 +3229,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 [
                     self.dtype,
                     # can_cast_safely should imply this is safe
-                    np.min_scalar_type(other)  # type: ignore[arg-type]
+                    np.min_scalar_type(other)  # pyrefly: ignore[bad-argument-type]
                     if other_is_scalar
                     else other.dtype,
                 ]
@@ -3257,7 +3257,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         casted_col, casted_other = self._cast_self_and_other_for_where(
             other, inplace
         )
-        result = casted_col.copy_if_else(casted_other, cond)  # type: ignore[arg-type]
+        result = casted_col.copy_if_else(casted_other, cond)  # pyrefly: ignore[bad-argument-type]
         return ColumnBase.create(result.plc_column, casted_col.dtype)
 
 
@@ -3285,12 +3285,12 @@ def column_empty(
         if is_struct:
             children = tuple(
                 column_empty(row_count, field_dtype)
-                for field_dtype in dtype.fields.values()
+                for field_dtype in dtype.fields.values()  # pyrefly: ignore[missing-attribute]
             )
         else:
             children = (
                 as_column(0, length=row_count + 1, dtype=SIZE_TYPE_DTYPE),
-                column_empty(row_count, dtype=dtype.element_type),
+                column_empty(row_count, dtype=dtype.element_type),  # pyrefly: ignore[missing-attribute]
             )
         mask = (
             None
@@ -3520,7 +3520,7 @@ def as_column(
                         ordered=arbitrary.dtype.ordered,
                     )
             result = as_column(
-                pa.array(arbitrary, from_pandas=True),
+                pa.array(arbitrary, from_pandas=True),  # pyrefly: ignore[no-matching-overload]
                 nan_as_null=nan_as_null,
                 dtype=dtype,
                 length=length,
@@ -3600,7 +3600,9 @@ def as_column(
                 )
             elif inferred_dtype == "boolean":
                 if cudf.get_option("mode.pandas_compatible"):
-                    if dtype.kind != "b" or pd.isna(arbitrary).any():  # type: ignore[union-attr]  # (dtype is required for boolean compatibility)
+                    if (
+                        dtype.kind != "b" or pd.isna(arbitrary).any()  # pyrefly: ignore[missing-attribute]
+                    ):  # (dtype is required for boolean compatibility)
                         raise MixedTypeError(
                             f"Cannot have mixed values with {inferred_dtype}"
                         )
@@ -3684,7 +3686,10 @@ def as_column(
         if is_arrow_null_dtype(dtype):
             if is_na_like(arbitrary):
                 return column_empty(length, dtype=dtype)
-            pa.scalar(arbitrary, type=dtype.pyarrow_dtype)  # type: ignore[union-attr]  # (arrow null dtype has pyarrow_dtype)
+            pa.scalar(
+                arbitrary,
+                type=dtype.pyarrow_dtype,  # pyrefly: ignore[missing-attribute]
+            )  # (arrow null dtype has pyarrow_dtype)
 
         pa_type = None
         if isinstance(arbitrary, pd.Interval) or _is_categorical_dtype(dtype):
@@ -3731,10 +3736,14 @@ def as_column(
                     np.dtype(f"{arbitrary.dtype.kind}8[s]")
                 )
 
-        pa_scalar = pa.scalar(arbitrary, type=pa_type)  # type: ignore[type-var]  # (pyarrow accepts normalized scalar inputs)
+        pa_scalar = pa.scalar(  # pyrefly: ignore[no-matching-overload]
+            arbitrary, type=pa_type
+        )  # (pyarrow accepts normalized scalar inputs)
         if length == 0:
             if dtype is None:
-                dtype = cudf_dtype_from_pa_type(pa_scalar.type)  # type: ignore[arg-type]  # (pyarrow scalar exposes a DataType)
+                dtype = cudf_dtype_from_pa_type(
+                    pa_scalar.type
+                )  # (pyarrow scalar exposes a DataType)
             return column_empty(length, dtype=dtype)
         else:
             plc_col = plc.Column.from_scalar(
@@ -3742,7 +3751,9 @@ def as_column(
             )
             col = ColumnBase.create(
                 plc_col,
-                cudf_dtype_from_pa_type(pa_scalar.type),  # type: ignore[arg-type]  # (pyarrow scalar exposes a DataType)
+                cudf_dtype_from_pa_type(
+                    pa_scalar.type
+                ),  # (pyarrow scalar exposes a DataType)
             )
             if dtype is not None:
                 col = col.astype(dtype)
@@ -3914,23 +3925,29 @@ def as_column(
             else:
                 ser = pd.Series(
                     arbitrary,
-                    dtype=pd.CategoricalDtype(ordered=dtype.ordered),  # type: ignore[union-attr]  # (categorical dtype converted from cudf dtype)
+                    dtype=pd.CategoricalDtype(
+                        ordered=dtype.ordered
+                    ),  # (categorical dtype converted from cudf dtype)
                 )
-                if dtype.categories is not None:  # type: ignore[union-attr]  # (categorical dtype converted from cudf dtype)
+                if (
+                    dtype.categories is not None
+                ):  # (categorical dtype converted from cudf dtype)
                     ser = ser.cat.set_categories(
-                        dtype.categories,  # type: ignore[union-attr]  # (categorical dtype converted from cudf dtype)
-                        ordered=dtype.ordered,  # type: ignore[union-attr]  # (categorical dtype converted from cudf dtype)
+                        dtype.categories,  # (categorical dtype converted from cudf dtype)
+                        ordered=dtype.ordered,  # (categorical dtype converted from cudf dtype)
                     )
         else:
             ser = pd.Series(arbitrary, dtype=dtype)
         return as_column(ser, nan_as_null=nan_as_null)
     elif isinstance(dtype, (StructDtype, ListDtype)):
         try:
-            data = pa.array(arbitrary, type=dtype.to_arrow())  # type: ignore[arg-type]  # (cudf nested dtype converts to Arrow type)
+            data = pa.array(
+                arbitrary, type=dtype.to_arrow()
+            )  # (cudf nested dtype converts to Arrow type)
         except (pa.ArrowInvalid, pa.ArrowTypeError):
             if isinstance(dtype, ListDtype):
                 # e.g. test_cudf_list_struct_write
-                return cudf.core.column.ListColumn.from_sequences(arbitrary)
+                return cudf.core.column.ListColumn.from_sequences(arbitrary)  # pyrefly: ignore[bad-argument-type]
             raise
         return as_column(data, nan_as_null=nan_as_null)
 
@@ -3939,7 +3956,7 @@ def as_column(
         if is_arrow_null_dtype(dtype):
             arbitrary = pa.array(
                 arbitrary,
-                type=dtype.pyarrow_dtype,  # type: ignore[union-attr]  # (arrow null dtype has pyarrow_dtype)
+                type=dtype.pyarrow_dtype,  # (arrow null dtype has pyarrow_dtype)  # pyrefly: ignore[missing-attribute]
                 from_pandas=True,
             )
             return as_column(arbitrary, nan_as_null=nan_as_null, dtype=dtype)
@@ -3976,7 +3993,7 @@ def as_column(
             # Carve-outs that cannot be parsed by pyarrow/pandas
             if is_column_like(element):
                 # e.g. test_nested_series_from_sequence_data
-                return cudf.core.column.ListColumn.from_sequences(arbitrary)
+                return cudf.core.column.ListColumn.from_sequences(arbitrary)  # pyrefly: ignore[bad-argument-type]
             elif isinstance(element, cp.ndarray):
                 # e.g. test_series_from_cupy_scalars
                 return as_column(
@@ -4013,7 +4030,7 @@ def as_column(
                 # an element pyarrow/pandas might be able to parse
                 break
         try:
-            arbitrary = pa.array(arbitrary, from_pandas=from_pandas)
+            arbitrary = pa.array(arbitrary, from_pandas=from_pandas)  # pyrefly: ignore[no-matching-overload]
             if (
                 cudf.get_option("mode.pandas_compatible")
                 and pa.types.is_integer(arbitrary.type)
@@ -4023,13 +4040,13 @@ def as_column(
                 # calls while addressing the following issue:
                 # https://github.com/NVIDIA/cudf/issues/14149
                 arbitrary = arbitrary.cast(pa.float64())
-                arbitrary = pc.fill_null(arbitrary, np.nan)
+                arbitrary = pc.fill_null(arbitrary, np.nan)  # pyrefly: ignore[bad-specialization]
             if (
                 cudf.get_option("default_integer_bitwidth")
-                and pa.types.is_integer(arbitrary.type)
+                and pa.types.is_integer(arbitrary.type)  # pyrefly: ignore[missing-attribute]
             ) or (
                 cudf.get_option("default_float_bitwidth")
-                and pa.types.is_floating(arbitrary.type)
+                and pa.types.is_floating(arbitrary.type)  # pyrefly: ignore[missing-attribute]
             ):
                 dtype = _maybe_convert_to_default_type(
                     np.dtype(arbitrary.type.to_pandas_dtype())
@@ -4071,7 +4088,7 @@ def serialize_columns(columns: list[ColumnBase]) -> tuple[list[dict], list]:
         header_columns: list[tuple[dict, list]] = [
             c.device_serialize() for c in columns
         ]
-        headers, column_frames = zip(*header_columns, strict=True)
+        headers, column_frames = zip(*header_columns, strict=True)  # pyrefly: ignore[bad-assignment]
         for f in column_frames:
             frames.extend(f)
 
@@ -4160,7 +4177,7 @@ def concat_columns(objs: Sequence[ColumnBase]) -> ColumnBase:
 
     # Filter out inputs that have 0 length, then concatenate.
     objs_with_len = [o for o in new_objs if len(o)]
-    with access_columns(  # type: ignore[assignment]
+    with access_columns(
         *objs_with_len, mode="read", scope="internal"
     ) as objs_with_len:
         result = ColumnBase.create(
@@ -4179,9 +4196,9 @@ def concat_columns(objs: Sequence[ColumnBase]) -> ColumnBase:
         and "_local_time" in o.__dict__
         for o in objs_with_len
     ):
-        result._local_time = concat_columns(
-            [o._local_time for o in objs_with_len]  # type: ignore[attr-defined]
-        )  # type: ignore[assignment]
+        result._local_time = concat_columns(  # pyrefly: ignore[bad-assignment]
+            [o._local_time for o in objs_with_len]
+        )
     return result
 
 

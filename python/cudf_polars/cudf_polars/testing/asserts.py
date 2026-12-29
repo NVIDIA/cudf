@@ -91,8 +91,12 @@ def assert_gpu_result_equal(
 
     # These keywords are correct, but mypy doesn't see that.
     # the 'misc' is for 'error: Keywords must be strings'
-    expect = lazydf.collect(**cpu_kwargs)  # type: ignore[call-overload]  # (kwargs assembled dynamically)
-    got = lazydf.collect(**gpu_kwargs, engine=engine)  # type: ignore[call-overload]  # (kwargs assembled dynamically)
+    expect = lazydf.collect(  # pyrefly: ignore[no-matching-overload]
+        **cpu_kwargs
+    )  # (kwargs assembled dynamically)
+    got = lazydf.collect(  # pyrefly: ignore[no-matching-overload]
+        **gpu_kwargs, engine=engine
+    )  # (kwargs assembled dynamically)
     # In multi-rank SPMD mode each rank holds only its local slice; gather the
     # full result on every rank so each rank can compare against the CPU result.
     if (
@@ -120,7 +124,7 @@ def assert_gpu_result_equal(
     # the type checker errors with:
     # Argument 4 to "assert_frame_equal" has incompatible type "**dict[str, float]"; expected "bool"  [arg-type]
     # which seems to be a bug in the type checker / type annotations.
-    assert_frame_equal(expect, got, **assert_kwargs_bool, **tol_kwargs)  # type: ignore[arg-type]
+    assert_frame_equal(expect, got, **assert_kwargs_bool, **tol_kwargs)  # pyrefly: ignore[bad-argument-type]
 
 
 def assert_ir_translation_raises(

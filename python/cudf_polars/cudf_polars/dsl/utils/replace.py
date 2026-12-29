@@ -56,7 +56,8 @@ def replace(nodes: Sequence[NodeT], replacements: Mapping[NodeT, NodeT]) -> list
     list
         Of nodes with replacements performed.
     """
-    mapper: GenericTransformer[NodeT, NodeT, State] = CachingVisitor(
-        _replace, state={"replacements": replacements}
+    mapper: GenericTransformer[NodeT, NodeT, State] = CachingVisitor(  # pyrefly: ignore[bad-assignment]
+        _replace,
+        state={"replacements": replacements},  # pyrefly: ignore[bad-argument-type]
     )
     return [mapper(node) for node in nodes]

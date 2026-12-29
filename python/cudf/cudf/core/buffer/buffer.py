@@ -121,7 +121,7 @@ class BufferOwner(Serializable):
         return cls(ptr=ptr, size=size, owner=data)
 
     @classmethod
-    def from_host_memory(cls, data: memoryview) -> Self:
+    def from_host_memory(cls, data: memoryview) -> Self:  # pyrefly: ignore[not-a-type]
         """Create an owner from a buffer or array like object
 
         Data must implement `__array_interface__`, the buffer protocol, and/or
@@ -169,7 +169,7 @@ class BufferOwner(Serializable):
 
     def memoryview(
         self, *, offset: int = 0, size: int | None = None
-    ) -> memoryview:
+    ) -> memoryview:  # pyrefly: ignore[not-a-type]
         """Read-only access to the buffer through host memory."""
         size = self._size if size is None else size
         host_buf = host_memory_allocation(size)
@@ -307,7 +307,7 @@ class Buffer(Serializable):
             owner=self._owner, offset=self._offset + start, size=stop - start
         )
 
-    def memoryview(self) -> memoryview:
+    def memoryview(self) -> memoryview:  # pyrefly: ignore[not-a-type]
         return self._owner.memoryview(offset=self._offset, size=self._size)
 
     def copy(self, deep: bool = True) -> Self:

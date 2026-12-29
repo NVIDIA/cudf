@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -7,7 +7,7 @@ try:
     import nvtx
 except ImportError:
 
-    class nvtx:  # type: ignore[no-redef]
+    class nvtx:
         """Noop-stub with the same API as nvtx."""
 
         push_range = lambda *args, **kwargs: None  # noqa: E731

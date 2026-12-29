@@ -1056,7 +1056,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             reordered = [
                 ColumnBase.create(col, original.dtype)
                 for col, original in zip(
-                    copying.gather(columns, row_order),  # type: ignore[arg-type]
+                    copying.gather(columns, row_order),  # pyrefly: ignore[bad-argument-type]
                     columns,
                     strict=True,
                 )
@@ -1968,7 +1968,7 @@ class GroupBy(Serializable, Reducible, Scannable):
         )
 
     @property
-    def nth(self):
+    def nth(self):  # pyrefly: ignore[bad-override]
         """
         Take the nth row from each group if n is an int, otherwise a
         subset of rows.
@@ -2466,7 +2466,7 @@ class GroupBy(Serializable, Reducible, Scannable):
         if aggs or isinstance(aggs, dict):
             if isinstance(aggs, dict):
                 if any(
-                    is_list_like(values) and len(set(values)) != len(values)  # type: ignore[arg-type]
+                    is_list_like(values) and len(set(values)) != len(values)  # pyrefly: ignore[bad-argument-type]
                     for values in aggs.values()
                 ):
                     if get_option("mode.pandas_compatible"):
@@ -2516,10 +2516,14 @@ class GroupBy(Serializable, Reducible, Scannable):
         # seems because unlike the builtin narrowings it only performs
         # narrowing in the positive case.
         normalized_aggs = [
-            list(agg) if is_list_like(agg) else [agg]  # type: ignore[arg-type]
+            list(agg) if is_list_like(agg) else [agg]  # pyrefly: ignore[bad-argument-type]
             for agg in aggs_per_column
         ]
-        return column_names, columns, normalized_aggs  # type: ignore[return-value]  # (list-like narrowing is not represented)
+        return (  # pyrefly: ignore[bad-return]
+            column_names,
+            columns,
+            normalized_aggs,
+        )  # (list-like narrowing is not represented)
 
     @_performance_tracking
     def pipe(self, func, *args, **kwargs):
@@ -3435,7 +3439,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
 
         if is_list_like(q):
-            return self._quantile_array(list(q), interpolation=interpolation)
+            return self._quantile_array(list(q), interpolation=interpolation)  # pyrefly: ignore[bad-argument-type]
 
         def func(x):
             return getattr(x, "quantile")(q=q, interpolation=interpolation)
@@ -3733,7 +3737,7 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         values = self.grouping.values
         if is_list_like(fill_value):
-            if len(fill_value) != values._num_columns:
+            if len(fill_value) != values._num_columns:  # pyrefly: ignore[bad-argument-type]
                 raise ValueError(
                     "Mismatched number of columns and values to fill."
                 )
@@ -3744,7 +3748,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             dict(
                 zip(
                     values._column_names,
-                    self._shift(values._columns, periods, fill_value),
+                    self._shift(values._columns, periods, fill_value),  # pyrefly: ignore[bad-argument-type]
                     strict=True,
                 )
             )

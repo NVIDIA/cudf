@@ -158,9 +158,6 @@ ENV/
 # mkdocs documentation
 /site
 
-# mypy
-.mypy_cache/
-
 ## VSCode IDE
 .vscode
 

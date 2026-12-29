@@ -263,7 +263,7 @@ def make_final_proxy_type(
 
     @nvtx.annotate(
         "COPY_SLOW_TO_FAST",
-        color=_CUDF_PANDAS_NVTX_COLORS["COPY_SLOW_TO_FAST"],
+        color=_CUDF_PANDAS_NVTX_COLORS["COPY_SLOW_TO_FAST"],  # pyrefly: ignore[bad-argument-type]
         domain="cudf_pandas",
     )
     def _fsproxy_slow_to_fast(self):
@@ -275,7 +275,7 @@ def make_final_proxy_type(
 
     @nvtx.annotate(
         "COPY_FAST_TO_SLOW",
-        color=_CUDF_PANDAS_NVTX_COLORS["COPY_FAST_TO_SLOW"],
+        color=_CUDF_PANDAS_NVTX_COLORS["COPY_FAST_TO_SLOW"],  # pyrefly: ignore[bad-argument-type]
         domain="cudf_pandas",
     )
     def _fsproxy_fast_to_slow(self):
@@ -291,7 +291,7 @@ def make_final_proxy_type(
     def as_cpu_object(self):
         return self._fsproxy_fast_to_slow()
 
-    @property  # type: ignore[misc]
+    @property
     def _fsproxy_state(self) -> _State:
         return (
             _State.FAST
@@ -339,7 +339,7 @@ def make_final_proxy_type(
 
     metaclass = _FastSlowProxyMeta
     if metaclasses:
-        metaclass = types.new_class(  # type: ignore[assignment]
+        metaclass = types.new_class(
             f"{name}_Meta",
             (*metaclasses, _FastSlowProxyMeta),
             {},
@@ -411,7 +411,7 @@ def make_intermediate_proxy_type(
             f"Cannot directly instantiate object of type {type(self)}"
         )
 
-    @property  # type: ignore[misc]
+    @property
     def _fsproxy_state(self):
         return (
             _State.FAST
@@ -421,7 +421,7 @@ def make_intermediate_proxy_type(
 
     @nvtx.annotate(
         "COPY_SLOW_TO_FAST",
-        color=_CUDF_PANDAS_NVTX_COLORS["COPY_SLOW_TO_FAST"],
+        color=_CUDF_PANDAS_NVTX_COLORS["COPY_SLOW_TO_FAST"],  # pyrefly: ignore[bad-argument-type]
         domain="cudf_pandas",
     )
     def _fsproxy_slow_to_fast(self):
@@ -442,7 +442,7 @@ def make_intermediate_proxy_type(
 
     @nvtx.annotate(
         "COPY_FAST_TO_SLOW",
-        color=_CUDF_PANDAS_NVTX_COLORS["COPY_FAST_TO_SLOW"],
+        color=_CUDF_PANDAS_NVTX_COLORS["COPY_FAST_TO_SLOW"],  # pyrefly: ignore[bad-argument-type]
         domain="cudf_pandas",
     )
     def _fsproxy_fast_to_slow(self):
@@ -587,7 +587,7 @@ def _enable_fsproxy_mirroring(cls: type) -> None:
     ``monkeypatch``/``mock.patch`` save and re-assign on undo) translates
     to restoring the slow type's pristine attribute for ``name``.
     """
-    slow = cls._fsproxy_slow_type  # type: ignore[attr-defined]
+    slow = cls._fsproxy_slow_type
     pristine = {
         name: (value, slow.__dict__.get(name, _SLOW_ABSENT))
         for name, value in cls.__dict__.items()
@@ -613,8 +613,8 @@ def _setattr_fsproxy_no_mirror(cls: type, name: str, value: Any) -> None:
     """
     type.__setattr__(cls, name, value)
     if not name.startswith("_"):
-        slow = cls._fsproxy_slow_type  # type: ignore[attr-defined]
-        cls._fsproxy_pristine_attrs[name] = (  # type: ignore[attr-defined]
+        slow = cls._fsproxy_slow_type
+        cls._fsproxy_pristine_attrs[name] = (
             value,
             slow.__dict__.get(name, _SLOW_ABSENT),
         )
@@ -805,7 +805,7 @@ class _FastSlowProxyMeta(type):
         if super().__instancecheck__(__instance):
             return True
         if hasattr(type(__instance), "_fsproxy_slow"):
-            return issubclass(type(__instance), self)
+            return issubclass(type(__instance), self)  # pyrefly: ignore[invalid-argument]
         if self._is_proxy_base_class:
             # A raw (unproxied) slow object, e.g. produced by operations
             # on an unproxied pandas subclass, is an instance of the
@@ -855,7 +855,7 @@ class _FastSlowProxy:
         """
         transfer_block = self._fsproxy_transfer_block
         if (
-            transfer_block is not None and self._fsproxy_state is _State.SLOW  # type: ignore[attr-defined]
+            transfer_block is not None and self._fsproxy_state is _State.SLOW  # pyrefly: ignore[missing-attribute]
         ):
             if transfer_block is _BlockState.TO_FAST:
                 raise RuntimeError("Slow-to-fast transfer is blocked")
@@ -1149,7 +1149,7 @@ class _IntermediateProxy(_FastSlowProxy):
 
     @nvtx.annotate(
         "COPY_SLOW_TO_FAST",
-        color=_CUDF_PANDAS_NVTX_COLORS["COPY_SLOW_TO_FAST"],
+        color=_CUDF_PANDAS_NVTX_COLORS["COPY_SLOW_TO_FAST"],  # pyrefly: ignore[bad-argument-type]
         domain="cudf_pandas",
     )
     def _fsproxy_slow_to_fast(self) -> Any:
@@ -1166,7 +1166,7 @@ class _IntermediateProxy(_FastSlowProxy):
 
     @nvtx.annotate(
         "COPY_FAST_TO_SLOW",
-        color=_CUDF_PANDAS_NVTX_COLORS["COPY_FAST_TO_SLOW"],
+        color=_CUDF_PANDAS_NVTX_COLORS["COPY_FAST_TO_SLOW"],  # pyrefly: ignore[bad-argument-type]
         domain="cudf_pandas",
     )
     def _fsproxy_fast_to_slow(self) -> Any:
@@ -1216,7 +1216,7 @@ class _CallableProxyMixin:
     """
 
     # For wrapped callables isinstance(self, FunctionType) should return True
-    __class__ = types.FunctionType  # type: ignore[assignment]
+    __class__ = types.FunctionType
 
     def __call__(self, *args, **kwargs) -> Any:
         result, _ = _fast_slow_function_call(
@@ -1353,7 +1353,7 @@ class _FastSlowAttribute:
                 if instance is not None:
                     return _maybe_wrap_result(
                         getattr(instance._fsproxy_slow, self._name),
-                        None,  # type: ignore[arg-type]
+                        None,  # pyrefly: ignore[bad-argument-type]
                     )
                 else:
                     raise e
@@ -1391,7 +1391,7 @@ class _FastSlowAttribute:
                 if self._private:
                     return _maybe_wrap_result(
                         getattr(instance._fsproxy_slow, self._name),
-                        None,  # type: ignore[arg-type]
+                        None,  # pyrefly: ignore[bad-argument-type]
                     )
                 return _fast_slow_function_call(
                     getattr,
@@ -1436,7 +1436,7 @@ class _MethodProxy(_FunctionProxy):
         return self._fsproxy_slow.__dir__()
 
     @property
-    def __doc__(self):
+    def __doc__(self):  # pyrefly: ignore[bad-override]
         return self._fsproxy_slow.__doc__
 
     @property
@@ -1588,7 +1588,7 @@ def _fast_slow_function_call(
             args[0]._fsproxy_fast()
         with nvtx.annotate(
             "EXECUTE_FAST",
-            color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_FAST"],
+            color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_FAST"],  # pyrefly: ignore[bad-argument-type]
             domain="cudf_pandas",
         ):
             fast_args, fast_kwargs = _fast_arg(args), _fast_arg(kwargs)
@@ -1602,7 +1602,7 @@ def _fast_slow_function_call(
                 try:
                     with nvtx.annotate(
                         "EXECUTE_SLOW_DEBUG",
-                        color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],
+                        color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],  # pyrefly: ignore[bad-argument-type]
                         domain="cudf_pandas",
                     ):
                         slow_args, slow_kwargs = (
@@ -1634,7 +1634,7 @@ def _fast_slow_function_call(
             block_transfer_to_fast = True
         with nvtx.annotate(
             "EXECUTE_SLOW",
-            color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],
+            color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],  # pyrefly: ignore[bad-argument-type]
             domain="cudf_pandas",
         ):
             slow_args, slow_kwargs = _slow_arg(args), _slow_arg(kwargs)
@@ -1821,7 +1821,7 @@ def _transform_arg(
             order = "F"
         else:
             order = "C"
-        result = np.empty(  # type: ignore[call-overload]
+        result = np.empty(
             int(np.prod(arg.shape)), dtype=np.object_, order=order
         )
         result[...] = transformed
@@ -1955,7 +1955,7 @@ def _maybe_wrap_result(result: Any, func: Callable, /, *args, **kwargs) -> Any:
         )
         if hasattr(result, "_make"):
             # namedtuple
-            return type(result)._make(wrapped)
+            return type(result)._make(wrapped)  # pyrefly: ignore[missing-attribute]
         else:
             return type(result)(wrapped)
     elif isinstance(result, Iterator):

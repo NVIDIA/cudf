@@ -339,14 +339,14 @@ def test_local_join_prefilter_trace_records_decision_and_effect(
         }
         if domain_rows is not None:
             expected_prefilter["domain_rows"] = domain_rows
-        assert record["prefilter"].items() >= expected_prefilter.items()
+        assert record["prefilter"].items() >= expected_prefilter.items()  # pyrefly: ignore[missing-attribute]
         if output_rows is None:
-            assert record["prefilter"]["input_rows"] is None
-            assert record["prefilter"]["output_rows"] is None
+            assert record["prefilter"]["input_rows"] is None  # pyrefly: ignore[bad-index]
+            assert record["prefilter"]["output_rows"] is None  # pyrefly: ignore[bad-index]
         else:
-            assert record["prefilter"]["estimated_cardinality"] == 1
-            assert record["prefilter"]["input_rows"] == 1_000
-            assert record["prefilter"]["output_rows"] == output_rows
+            assert record["prefilter"]["estimated_cardinality"] == 1  # pyrefly: ignore[bad-index]
+            assert record["prefilter"]["input_rows"] == 1_000  # pyrefly: ignore[bad-index]
+            assert record["prefilter"]["output_rows"] == output_rows  # pyrefly: ignore[bad-index]
 
 
 def test_standalone_prefilter_trace_records_decision_and_effect(
@@ -423,7 +423,7 @@ def test_standalone_prefilter_trace_records_decision_and_effect(
         assert record["result_rows"] == 20
         assert record["decision"] == method
         assert (
-            record["prefilter"].items()
+            record["prefilter"].items()  # pyrefly: ignore[missing-attribute]
             >= {
                 "placement": "standalone",
                 "method": method,
@@ -432,12 +432,12 @@ def test_standalone_prefilter_trace_records_decision_and_effect(
             }.items()
         )
         if output_rows is None:
-            assert record["prefilter"]["input_rows"] is None
-            assert record["prefilter"]["output_rows"] is None
+            assert record["prefilter"]["input_rows"] is None  # pyrefly: ignore[bad-index]
+            assert record["prefilter"]["output_rows"] is None  # pyrefly: ignore[bad-index]
         else:
-            assert record["prefilter"]["estimated_cardinality"] == 2
-            assert record["prefilter"]["input_rows"] == 100
-            assert record["prefilter"]["output_rows"] == output_rows
+            assert record["prefilter"]["estimated_cardinality"] == 2  # pyrefly: ignore[bad-index]
+            assert record["prefilter"]["input_rows"] == 100  # pyrefly: ignore[bad-index]
+            assert record["prefilter"]["output_rows"] == output_rows  # pyrefly: ignore[bad-index]
 
 
 def test_indirect_prefilter_trace_records_decision_and_effect(
@@ -536,9 +536,9 @@ def test_indirect_prefilter_trace_records_decision_and_effect(
     for case_id, _, _, method, reason, domain_rows in cases:
         record = records[case_id]
         assert record["result_rows"] == 45
-        assert record["prefilter"]["target_on"] == ["l_suppkey"]
+        assert record["prefilter"]["target_on"] == ["l_suppkey"]  # pyrefly: ignore[bad-index]
         assert (
-            record["prefilter"].items()
+            record["prefilter"].items()  # pyrefly: ignore[missing-attribute]
             >= {
                 "placement": "standalone",
                 "method": method,
@@ -546,9 +546,9 @@ def test_indirect_prefilter_trace_records_decision_and_effect(
                 "domain_rows": domain_rows,
             }.items()
         )
-        assert record["prefilter"]["estimated_cardinality"] == domain_rows
-        assert record["prefilter"]["input_rows"] == 180
+        assert record["prefilter"]["estimated_cardinality"] == domain_rows  # pyrefly: ignore[bad-index]
+        assert record["prefilter"]["input_rows"] == 180  # pyrefly: ignore[bad-index]
         if method == "broadcast_semi_join":
-            assert record["prefilter"]["output_rows"] == 45
+            assert record["prefilter"]["output_rows"] == 45  # pyrefly: ignore[bad-index]
         else:
-            assert 45 <= record["prefilter"]["output_rows"] < 180
+            assert 45 <= record["prefilter"]["output_rows"] < 180  # pyrefly: ignore[bad-index]

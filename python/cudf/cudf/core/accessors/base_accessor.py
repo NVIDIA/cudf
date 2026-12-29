@@ -43,7 +43,7 @@ class BaseAccessor(NotIterable):
     ) -> Series | Index: ...
 
     @overload
-    def _return_or_inplace(
+    def _return_or_inplace(  # pyrefly: ignore[inconsistent-overload]
         self,
         new_col,
         expand: bool = False,
@@ -61,7 +61,7 @@ class BaseAccessor(NotIterable):
         replace_name: Hashable | None = None,
     ) -> Series | Index | None: ...
 
-    def _return_or_inplace(  # type: ignore[misc]
+    def _return_or_inplace(
         self,
         new_col,
         inplace: bool = False,
@@ -100,8 +100,8 @@ class BaseAccessor(NotIterable):
                 else:
                     df = self._parent._constructor_expanddim._from_data(
                         data=table,
-                        index=self._parent.index,  # type: ignore[union-attr]
-                        attrs=self._parent.attrs,  # type: ignore[union-attr]
+                        index=self._parent.index,
+                        attrs=self._parent.attrs,
                     )
                     keys = (
                         tuple(table.keys()) if isinstance(table, dict) else ()

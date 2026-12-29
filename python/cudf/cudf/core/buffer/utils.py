@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -88,7 +88,7 @@ def as_buffer(
 
     # Handle host memory,
     if isinstance(data, memoryview):
-        return buffer_class(owner=owner_class.from_host_memory(data))
+        return buffer_class(owner=owner_class.from_host_memory(data))  # pyrefly: ignore[bad-argument-type]
     elif not hasattr(data, "__cuda_array_interface__"):
         raise ValueError(
             "data must be a Buffer, memoryview, or implement __cuda_array_interface__"
@@ -97,7 +97,7 @@ def as_buffer(
     # Check if `data` is owned by a known class
     owner = get_buffer_owner(data)
     if owner is None:  # `data` is new device memory
-        return buffer_class(owner=owner_class.from_device_memory(data))
+        return buffer_class(owner=owner_class.from_device_memory(data))  # pyrefly: ignore[bad-argument-type]
 
     # At this point, we know that `data` is owned by a known class, which
     # should be the same class as specified by the current config (see above)
@@ -115,4 +115,4 @@ def as_buffer(
     base_ptr = owner.ptr
     if size > 0 and base_ptr == 0:
         raise ValueError("Cannot create a non-empty slice of a null buffer")
-    return buffer_class(owner=owner, offset=ptr - base_ptr, size=size)
+    return buffer_class(owner=owner, offset=ptr - base_ptr, size=size)  # pyrefly: ignore[bad-argument-type]

@@ -474,13 +474,13 @@ def _plc_write_orc(
             tbl_meta = plc.io.types.TableInputMetadata(plc_table)
             for level, idx_name in enumerate(table._index.names):
                 tbl_meta.column_metadata[level].set_name(
-                    ioutils._index_level_name(
+                    ioutils._index_level_name(  # pyrefly: ignore[bad-argument-type]
                         idx_name,
                         level,
-                        table._column_names,  # type: ignore[arg-type]
+                        table._column_names,  # pyrefly: ignore[bad-argument-type]
                     )
                 )
-            num_index_cols_meta = table.index.nlevels
+            num_index_cols_meta = table.index.nlevels  # pyrefly: ignore[missing-attribute]
         else:
             plc_table = plc.Table([col.plc_column for col in table._columns])
             tbl_meta = plc.io.types.TableInputMetadata(plc_table)
@@ -495,11 +495,11 @@ def _plc_write_orc(
             table._column_labels_and_values, start=num_index_cols_meta
         ):
             # generate_pandas_metadata will reject tables with non-string column names
-            tbl_meta.column_metadata[i].set_name(name)  # type: ignore[arg-type]
+            tbl_meta.column_metadata[i].set_name(name)  # pyrefly: ignore[bad-argument-type]
             _set_col_children_metadata(
                 col.dtype,
                 tbl_meta.column_metadata[i],
-                has_map_type and name in cols_as_map_type,
+                has_map_type and name in cols_as_map_type,  # pyrefly: ignore[not-iterable]
             )
 
         options = (

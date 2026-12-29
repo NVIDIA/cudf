@@ -81,8 +81,8 @@ class PytestGroupAdapter:
 def pytest_addoption(parser: pytest.Parser) -> None:
     group = parser.getgroup("TPC benchmark options")
     adapter = PytestGroupAdapter(group)
-    StreamingOptions._add_cli_args(adapter)  # type: ignore[arg-type]
-    _add_dataset_args(adapter)  # type: ignore[arg-type]
+    StreamingOptions._add_cli_args(adapter)  # pyrefly: ignore[bad-argument-type]
+    _add_dataset_args(adapter)  # pyrefly: ignore[bad-argument-type]
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:

@@ -206,7 +206,7 @@ def test_tpc_fixture_raise_on_fail(
             return defaults.get(name)
 
     request = SimpleNamespace(config=Config())
-    options = tpc_streaming_options.__wrapped__(request)  # type: ignore[attr-defined]
+    options = tpc_streaming_options.__wrapped__(request)  # pyrefly: ignore[missing-attribute]
     assert options.to_engine_options()["raise_on_fail"] is expected
 
 

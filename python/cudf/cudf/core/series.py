@@ -1569,25 +1569,25 @@ class Series(SingleColumnFrame, IndexedFrame):
         operands = lhs._make_operands_for_binop(other, fill_value, reflect)
         return operands, lhs.index, ca_attributes
 
-    @copy_docstring(CategoricalAccessor)  # type: ignore[prop-decorator]
+    @copy_docstring(CategoricalAccessor)
     @property
     @_performance_tracking
     def cat(self):
         return CategoricalAccessor(parent=self)
 
-    @copy_docstring(StringMethods)  # type: ignore[prop-decorator]
+    @copy_docstring(StringMethods)
     @property
     @_performance_tracking
     def str(self):
         return StringMethods(parent=self)
 
-    @copy_docstring(ListMethods)  # type: ignore[prop-decorator]
+    @copy_docstring(ListMethods)
     @property
     @_performance_tracking
     def list(self):
         return ListMethods(parent=self)
 
-    @copy_docstring(StructMethods)  # type: ignore[prop-decorator]
+    @copy_docstring(StructMethods)
     @property
     @_performance_tracking
     def struct(self):
@@ -2170,7 +2170,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         if index is True:
             index = self.index.to_pandas()
         else:
-            index = None  # type: ignore[assignment]
+            index = None  # pyrefly: ignore[bad-assignment]
         res = pd.Series(
             self._column.to_pandas(nullable=nullable, arrow_type=arrow_type),
             index=index,
@@ -2190,7 +2190,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         if copy is None:
             copy = True
         if is_dict_like(dtype):
-            if len(dtype) > 1 or self.name not in dtype:  # type: ignore[arg-type,operator]
+            if len(dtype) > 1 or self.name not in dtype:  # pyrefly: ignore[bad-argument-type]
                 raise KeyError(
                     "Only the Series name can be used for the key in Series "
                     "dtype mappings."
@@ -2207,7 +2207,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         level=...,
         ascending: bool | Iterable[bool] = ...,
         inplace: Literal[False] = ...,
-        kind: str = ...,  # type: ignore[valid-type]
+        kind: str = ...,
         na_position: Literal["first", "last"] = ...,
         sort_remaining: bool = ...,
         ignore_index: bool = ...,
@@ -2221,7 +2221,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         level=...,
         ascending: bool | Iterable[bool] = ...,
         inplace: Literal[True] = ...,
-        kind: str = ...,  # type: ignore[valid-type]
+        kind: str = ...,
         na_position: Literal["first", "last"] = ...,
         sort_remaining: bool = ...,
         ignore_index: bool = ...,
@@ -2235,7 +2235,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         level=None,
         ascending: bool | Iterable[bool] = True,
         inplace: bool | NoDefault = no_default,
-        kind: str = "quicksort",  # type: ignore[valid-type]
+        kind: str = "quicksort",
         na_position: Literal["first", "last"] = "last",
         sort_remaining: bool = True,
         ignore_index: bool = False,
@@ -2243,11 +2243,11 @@ class Series(SingleColumnFrame, IndexedFrame):
     ) -> Self | None:
         if axis not in (0, "index"):
             raise ValueError("Only axis=0 is valid for Series.")
-        return super().sort_index(
+        return super().sort_index(  # pyrefly: ignore[no-matching-overload]
             axis=axis,
             level=level,
             ascending=ascending,
-            inplace=inplace,  # type: ignore[arg-type]
+            inplace=inplace,
             kind=kind,
             na_position=na_position,
             sort_remaining=sort_remaining,
@@ -2261,7 +2261,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         axis: Axis = 0,
         ascending: bool | Iterable[bool] = True,
         inplace: bool | NoDefault = no_default,
-        kind: str = "quicksort",  # type: ignore[valid-type]
+        kind: str = "quicksort",
         na_position: Literal["first", "last"] = "last",
         ignore_index: bool = False,
         key=None,
@@ -3598,7 +3598,7 @@ class Series(SingleColumnFrame, IndexedFrame):
             name=self.name,
         )
         res._attrs = self.attrs
-        return res
+        return res  # pyrefly: ignore[bad-return]
 
     @_performance_tracking
     def digitize(self, bins: np.ndarray, right: bool = False) -> Self:
@@ -3711,7 +3711,7 @@ class Series(SingleColumnFrame, IndexedFrame):
 
     @_performance_tracking
     @docutils.doc_apply(
-        groupby_doc_template.format(  # type: ignore[has-type]
+        groupby_doc_template.format(
             ret=textwrap.dedent(
                 """
                 Returns

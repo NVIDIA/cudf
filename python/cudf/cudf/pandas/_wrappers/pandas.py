@@ -1728,7 +1728,7 @@ def _get_eval_locals_and_globals(level, local_dict=None, global_dict=None):
 @register_proxy_func(pd.core.computation.eval.eval)
 @nvtx.annotate(
     "CUDF_PANDAS_EVAL",
-    color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],
+    color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],  # pyrefly: ignore[bad-argument-type]
     domain="cudf_pandas",
 )
 def _eval(
@@ -1838,7 +1838,7 @@ def _register_raises_chained_assignment_error(*args, **kwargs):
 
 @nvtx.annotate(
     "CUDF_PANDAS_DATAFRAME_EVAL",
-    color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],
+    color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],  # pyrefly: ignore[bad-argument-type]
     domain="cudf_pandas",
 )
 def _df_eval_method(self, *args, local_dict=None, global_dict=None, **kwargs):
@@ -1856,7 +1856,7 @@ _orig_query_eval_method = DataFrame.query
 
 @nvtx.annotate(
     "CUDF_PANDAS_DATAFRAME_QUERY",
-    color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],
+    color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],  # pyrefly: ignore[bad-argument-type]
     domain="cudf_pandas",
 )
 def _df_query_method(self, *args, local_dict=None, global_dict=None, **kwargs):

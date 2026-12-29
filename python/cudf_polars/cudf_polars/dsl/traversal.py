@@ -184,7 +184,7 @@ def make_recursive(
     # make_recursive is a type constructor with covariant state parameter
     # not a normal function for which the parameter would be contravariant
     # hence the type ignore
-    state: StateT_co,  # type: ignore[misc]
+    state: StateT_co,
 ) -> GenericTransformer[U_contra, V_co, StateT_co]:
     """
     No-op wrapper for recursive visitors.
@@ -219,10 +219,10 @@ def make_recursive(
     """
 
     def rec(node: U_contra) -> V_co:
-        return fn(node, rec)  # type: ignore[arg-type]
+        return fn(node, rec)  # pyrefly: ignore[bad-argument-type]
 
-    rec.state = state  # type: ignore[attr-defined]
-    return rec  # type: ignore[return-value]
+    rec.state = state  # pyrefly: ignore[missing-attribute]
+    return rec  # pyrefly: ignore[bad-return]
 
 
 class CachingVisitor[U: Hashable, V, S]:

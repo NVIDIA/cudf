@@ -346,7 +346,7 @@ class CategoricalColumn(ColumnBase):
 
     def clip(self, lo: ScalarLike, hi: ScalarLike) -> Self:
         return (
-            self.astype(self.categories.dtype).clip(lo, hi).astype(self.dtype)  # type: ignore[return-value]
+            self.astype(self.categories.dtype).clip(lo, hi).astype(self.dtype)  # pyrefly: ignore[bad-return]
         )
 
     def where(
@@ -366,7 +366,7 @@ class CategoricalColumn(ColumnBase):
                 )
             )
         elif isinstance(other.dtype, CategoricalDtype):
-            other = other.codes  # type: ignore[union-attr]
+            other = other.codes  # pyrefly: ignore[missing-attribute]
 
         with access_columns(
             self.codes,
@@ -423,7 +423,7 @@ class CategoricalColumn(ColumnBase):
 
             # The `in` operator will only work on certain column types
             # (NumericalColumn, StringColumn).
-            if fill_value not in self.categories:  # type: ignore[operator]
+            if fill_value not in self.categories:  # pyrefly: ignore[not-iterable]
                 replaced = replaced.add_categories(fill_value)
             replaced = replaced.fillna(fill_value)
 
@@ -786,7 +786,7 @@ class CategoricalColumn(ColumnBase):
     ) -> Self:
         # See CategoricalAccessor.set_categories.
 
-        ordered = ordered if ordered is not None else self.ordered
+        ordered = ordered if ordered is not None else self.ordered  # pyrefly: ignore[bad-assignment]
         new_categories = as_column(new_categories)
 
         if isinstance(new_categories, CategoricalColumn):
@@ -881,7 +881,7 @@ class CategoricalColumn(ColumnBase):
             return self.copy().as_ordered(ordered=ordered)
 
         # Construct the output dtype now since we may cast the categories to join later
-        ordered = ordered if ordered is not None else self.ordered
+        ordered = ordered if ordered is not None else self.ordered  # pyrefly: ignore[bad-assignment]
         result_dtype = CategoricalDtype(categories=new_cats, ordered=ordered)
 
         cur_codes = self.codes

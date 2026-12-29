@@ -36,10 +36,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <stdexcept>
+#include <memory>
 #include <thread>
 #include <tuple>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 static std::vector<cudf::size_type> const KEY_COL{0};
@@ -641,6 +642,192 @@ TYPED_TEST(StreamingGroupbyFloatingPointTest, MinMaxNaNAndSignedZerosInOneWarp)
     EXPECT_EQ(std::signbit(values[2]), i == 0);
     EXPECT_EQ(values[3], i == 0 ? T{-2} : T{3});
   }
+}
+
+TYPED_TEST(StreamingGroupbyFloatingPointTest, TotallyOrderedMinGrowMergeAndSelfMerge)
+{
+  using T                = TypeParam;
+  auto constexpr nan     = std::numeric_limits<T>::quiet_NaN();
+  auto constexpr ordered = cudf::nan_semantics::TOTALLY_ORDERED;
+
+  // Group 2 is all null and group 3 is all NaN; the other groups mix NaNs, nulls, and numbers
+  constexpr cudf::size_type num_rows = 65536;
+  std::vector<int32_t> key_data(num_rows);
+  std::vector<T> value_data(num_rows);
+  std::vector<bool> validity(num_rows);
+  for (cudf::size_type i = 0; i < num_rows; ++i) {
+    key_data[i]   = i % 4;
+    value_data[i] = (i % 4 == 3 || i % 7 == 0) ? nan : static_cast<T>((i / 4) % 16 - 8);
+    validity[i]   = i % 4 != 2 && i % 13 != 0;
+  }
+  cudf::test::fixed_width_column_wrapper<int32_t> input_keys(key_data.begin(), key_data.end());
+  cudf::test::fixed_width_column_wrapper<T> input_values(
+    value_data.begin(), value_data.end(), validity.begin());
+  cudf::table_view const repeated_batch{{input_keys, input_values}};
+
+  // The UNORDERED and TOTALLY_ORDERED MIN on one column must keep separate results
+  std::vector<cudf::groupby::streaming_aggregation_request> requests;
+  requests.push_back(make_req(1, cudf::make_min_aggregation<cudf::groupby_aggregation>()));
+  requests.push_back(make_req(1, cudf::make_min_aggregation<cudf::groupby_aggregation>(ordered)));
+  requests.push_back(make_req(1, cudf::make_max_aggregation<cudf::groupby_aggregation>(ordered)));
+
+  cudf::groupby::streaming_groupby source(KEY_COL, requests, num_rows);
+  // 65,536 rows and four groups create 64 partials per group with the 256-row block size.
+  source.aggregate(repeated_batch);
+  {
+    SCOPED_TRACE("finalize multiple partials");
+    auto [keys, results] = source.finalize();
+    verify_against_groupby(keys, results, {repeated_batch}, KEY_COL, requests);
+  }
+
+  cudf::test::fixed_width_column_wrapper<int32_t> destination_keys{0, 3, 4};
+  cudf::test::fixed_width_column_wrapper<T> destination_values{nan, T{-20}, nan};
+  cudf::table_view const destination_batch{{destination_keys, destination_values}};
+  cudf::groupby::streaming_groupby destination(KEY_COL, requests, num_rows);
+  destination.aggregate(destination_batch);
+  destination.merge(source);
+  {
+    SCOPED_TRACE("merge a source with multiple partials");
+    auto [keys, results] = destination.finalize();
+    verify_against_groupby(keys, results, {destination_batch, repeated_batch}, KEY_COL, requests);
+  }
+
+  source.merge(source);
+  {
+    SCOPED_TRACE("self-merge multiple partials");
+    auto [keys, results] = source.finalize();
+    verify_against_groupby(keys, results, {repeated_batch, repeated_batch}, KEY_COL, requests);
+  }
+
+  // Growing from four to 1,024 groups collapses the old partials into a single partial per group.
+  std::vector<int32_t> new_keys(1020);
+  std::vector<T> new_values(1020);
+  for (std::size_t i = 0; i < new_keys.size(); ++i) {
+    new_keys[i]   = static_cast<int32_t>(i) + 4;
+    new_values[i] = i % 3 == 0 ? nan : static_cast<T>(static_cast<int>(i % 16) - 8);
+  }
+  cudf::test::fixed_width_column_wrapper<int32_t> growth_keys(new_keys.begin(), new_keys.end());
+  cudf::test::fixed_width_column_wrapper<T> growth_values(new_values.begin(), new_values.end());
+  cudf::table_view const growth_batch{{growth_keys, growth_values}};
+  source.aggregate(growth_batch);
+  SCOPED_TRACE("grow capacity after multiple partials");
+  EXPECT_EQ(source.distinct_keys(), 1024);
+  auto [keys, results] = source.finalize();
+  verify_against_groupby(
+    keys, results, {repeated_batch, repeated_batch, growth_batch}, KEY_COL, requests);
+}
+
+TYPED_TEST(StreamingGroupbyFloatingPointTest, MergeRejectsDifferentNanSemantics)
+{
+  using T = TypeParam;
+  cudf::test::fixed_width_column_wrapper<int32_t> input_keys{0, 1};
+  cudf::test::fixed_width_column_wrapper<T> input_values{T{1}, T{2}};
+  cudf::table_view const batch{{input_keys, input_values}};
+
+  auto make_groupby = [&](cudf::nan_semantics semantics) {
+    std::vector<cudf::groupby::streaming_aggregation_request> requests;
+    requests.push_back(
+      make_req(1, cudf::make_min_aggregation<cudf::groupby_aggregation>(semantics)));
+    auto result = std::make_unique<cudf::groupby::streaming_groupby>(
+      KEY_COL, requests, DEFAULT_MAX_DISTINCT_KEYS);
+    result->aggregate(batch);
+    return result;
+  };
+  auto unordered = make_groupby(cudf::nan_semantics::UNORDERED);
+  auto ordered   = make_groupby(cudf::nan_semantics::TOTALLY_ORDERED);
+  EXPECT_THROW(unordered->merge(*ordered), std::invalid_argument);
+}
+
+TYPED_TEST(StreamingGroupbyFloatingPointTest, MergeAfterFailedFirstBatch)
+{
+  using T = TypeParam;
+  cudf::test::fixed_width_column_wrapper<int32_t> input_keys{0, 1};
+  cudf::test::fixed_width_column_wrapper<T> input_values{T{1}, T{2}};
+  cudf::test::strings_column_wrapper string_values{"a", "b"};
+  cudf::table_view const batch{{input_keys, input_values}};
+  cudf::table_view const string_batch{{input_keys, string_values}};
+
+  std::vector<cudf::groupby::streaming_aggregation_request> requests;
+  requests.push_back(make_req(
+    1,
+    cudf::make_min_aggregation<cudf::groupby_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED)));
+
+  // A first batch that fails initialization must not leave state that breaks the retry or merge
+  cudf::groupby::streaming_groupby retried(KEY_COL, requests, DEFAULT_MAX_DISTINCT_KEYS);
+  EXPECT_THROW(retried.aggregate(string_batch), std::invalid_argument);
+  retried.aggregate(batch);
+  cudf::groupby::streaming_groupby fresh(KEY_COL, requests, DEFAULT_MAX_DISTINCT_KEYS);
+  fresh.aggregate(batch);
+  EXPECT_NO_THROW(fresh.merge(retried));
+  auto [keys, results] = fresh.finalize();
+  verify_against_groupby(keys, results, {batch, batch}, KEY_COL, requests);
+}
+
+TEST_F(StreamingGroupbyTest, MergeRejectsDifferentValueColumns)
+{
+  auto constexpr ordered = cudf::nan_semantics::TOTALLY_ORDERED;
+  cudf::test::fixed_width_column_wrapper<int32_t> keys{0, 1};
+  cudf::test::fixed_width_column_wrapper<double> a{1.0, 2.0};
+  cudf::test::fixed_width_column_wrapper<double> b{3.0, 4.0};
+  cudf::table_view const batch{{keys, a, b}};
+
+  auto make_groupby =
+    [&](std::vector<std::pair<cudf::size_type, cudf::nan_semantics>> const& mins) {
+      std::vector<cudf::groupby::streaming_aggregation_request> requests;
+      for (auto const& [column, semantics] : mins) {
+        requests.push_back(
+          make_req(column, cudf::make_min_aggregation<cudf::groupby_aggregation>(semantics)));
+      }
+      auto result = std::make_unique<cudf::groupby::streaming_groupby>(
+        KEY_COL, requests, DEFAULT_MAX_DISTINCT_KEYS);
+      result->aggregate(batch);
+      return result;
+    };
+  auto constexpr unordered = cudf::nan_semantics::UNORDERED;
+
+  // MIN of different columns
+  EXPECT_THROW(make_groupby({{1, unordered}})->merge(*make_groupby({{2, unordered}})),
+               std::invalid_argument);
+
+  // The kinds and NaN semantics of the deduplicated aggregations match, but the TOTALLY_ORDERED
+  // MIN is of column 1 in one object and of column 2 in the other
+  auto destination = make_groupby({{1, unordered}, {1, ordered}, {2, unordered}, {2, unordered}});
+  auto source      = make_groupby({{1, unordered}, {1, unordered}, {2, ordered}, {2, unordered}});
+  EXPECT_THROW(destination->merge(*source), std::invalid_argument);
+}
+
+TEST_F(StreamingGroupbyTest, RetryAfterMetadataAllocationFailure)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> keys{0, 1};
+  cudf::test::fixed_width_column_wrapper<int32_t> original{1, 2};
+  cudf::test::fixed_width_column_wrapper<float> retry{3.0f, 4.0f};
+  std::vector<cudf::groupby::streaming_aggregation_request> requests;
+  requests.push_back(make_req(
+    1,
+    cudf::make_min_aggregation<cudf::groupby_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED)));
+
+  // Fail the device copy of the NaN semantics, after the input types of the first batch are
+  // recorded; the retry must use the input types of the second batch
+  bool fail = true;
+  rmm::mr::cuda_memory_resource upstream;
+  rmm::mr::callback_memory_resource mr{
+    [&](cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void*) -> void* {
+      if (fail && bytes == sizeof(cudf::nan_semantics)) {
+        fail = false;
+        throw rmm::bad_alloc{"Injected failure while copying NaN semantics"};
+      }
+      return upstream.allocate(stream, bytes, alignment);
+    },
+    [&](cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void*) {
+      upstream.deallocate(stream, ptr, bytes, alignment);
+    }};
+  cudf::groupby::streaming_groupby gb{
+    KEY_COL, requests, DEFAULT_MAX_DISTINCT_KEYS, cudf::null_policy::EXCLUDE, mr};
+  ASSERT_THROW(gb.aggregate(cudf::table_view{{keys, original}}), rmm::bad_alloc);
+  gb.aggregate(cudf::table_view{{keys, retry}});
+  auto [result_keys, results] = gb.finalize();
+  ASSERT_EQ(results.front().results.front()->type().id(), cudf::type_id::FLOAT32);
+  check(result_keys, results, cudf::table_view{{keys}}, {retry});
 }
 
 TEST_F(StreamingGroupbyTest, ProductTwoBatches)
@@ -2231,21 +2418,4 @@ TEST_F(StreamingGroupbyTest, SharedM2DependenciesPreserveRequestOrder)
     auto [released_keys, released_results] = std::move(gb).finalize_and_release();
     check(released_keys, released_results, cudf::table_view{{expected_keys}}, expected);
   }
-}
-
-TEST_F(StreamingGroupbyTest, TotallyOrderedNotSupported)
-{
-  std::vector<cudf::groupby::streaming_aggregation_request> reqs;
-  reqs.push_back(make_req(
-    1,
-    cudf::make_min_aggregation<cudf::groupby_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED)));
-  EXPECT_THROW(cudf::groupby::streaming_groupby(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS),
-               std::invalid_argument);
-
-  reqs.clear();
-  reqs.push_back(make_req(
-    1,
-    cudf::make_max_aggregation<cudf::groupby_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED)));
-  EXPECT_THROW(cudf::groupby::streaming_groupby(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS),
-               std::invalid_argument);
 }

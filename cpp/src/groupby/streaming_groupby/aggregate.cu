@@ -61,6 +61,7 @@ void streaming_groupby::impl::do_aggregate(table_view const& data,
 
     compute_warp_aggregates(data.select(_value_col_indices),
                             _agg_kinds,
+                            _agg_semantics,
                             {group_ids.data(), group_ids.size()},
                             _aggregate_capacity,
                             _partials_per_group,

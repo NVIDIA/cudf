@@ -23,6 +23,7 @@ inline constexpr int partial_aggregation_block_size = 256;
 /// different copies of each group.
 void compute_warp_aggregates(table_view const& values,
                              host_span<aggregation::Kind const> kinds,
+                             host_span<nan_semantics const> semantics,
                              device_span<size_type const> group_ids,
                              size_type capacity,
                              size_type partials_per_group,

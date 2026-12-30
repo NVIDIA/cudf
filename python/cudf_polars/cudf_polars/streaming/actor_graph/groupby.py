@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -413,76 +414,81 @@ async def _shuffle_reduce(
     tracer
         Optional tracer for runtime metrics.
     """
-    shuffle_context = context
-    shuffle_comm = comm
-    if local and comm.nranks > 1:
-        options = Options(get_environment_variables())
-        shuffle_comm = single_comm(options, comm.progress_thread)
-        shuffle_context = Context(shuffle_comm.logger, context.br(), options)
-    modulus = max(shuffle_comm.nranks, modulus)
-    metadata_out = _make_hash_shuffle_metadata(
-        shuffle_comm, decomposed.output_indices, modulus, metadata_in
-    )
-    await send_metadata(ch_out, context, metadata_out)
-
-    extract_irs = [decomposed.reduction_ir] + (
-        [decomposed.select_ir] if decomposed.select_ir else []
-    )
-    async with ShuffleManager(
-        shuffle_context,
-        shuffle_comm,
-        modulus,
-        collective_id,
-        reservation_context=ir_context.maybe_reservation_context(
-            ReservationSite.SHUFFLE_DATA
-        ),
-    ) as shuffle:
-        async with shuffle.inserting() as inserter:
-            # Drop our reference so `aggregated` is freed when insert_hash
-            # releases the chunk, which may view it.
-            enforced = _enforce_schema(
-                aggregated, decomposed.reduction_ir.schema, context.br()
+    with contextlib.ExitStack() as stack:
+        shuffle_context = context
+        shuffle_comm = comm
+        if local and comm.nranks > 1:
+            options = Options(get_environment_variables())
+            shuffle_comm = single_comm(options, comm.progress_thread)
+            # Shut down on this thread, also on error: freeing a Context on
+            # another thread aborts the process.
+            shuffle_context = stack.enter_context(
+                Context(shuffle_comm.logger, context.br(), options)
             )
-            del aggregated
-            await inserter.insert_hash(enforced, decomposed.shuffle_indices)
-            del enforced
+        modulus = max(shuffle_comm.nranks, modulus)
+        metadata_out = _make_hash_shuffle_metadata(
+            shuffle_comm, decomposed.output_indices, modulus, metadata_in
+        )
+        await send_metadata(ch_out, context, metadata_out)
 
-            while not input_drained:
-                aggregated, input_drained, _ = await _local_aggregation(
-                    context,
-                    decomposed,
-                    ir_context,
-                    ch_in,
-                    target_partition_size,
-                )
+        extract_irs = [decomposed.reduction_ir] + (
+            [decomposed.select_ir] if decomposed.select_ir else []
+        )
+        async with ShuffleManager(
+            shuffle_context,
+            shuffle_comm,
+            modulus,
+            collective_id,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.SHUFFLE_DATA
+            ),
+        ) as shuffle:
+            async with shuffle.inserting() as inserter:
+                # Drop our reference so `aggregated` is freed when insert_hash
+                # releases the chunk, which may view it.
                 enforced = _enforce_schema(
                     aggregated, decomposed.reduction_ir.schema, context.br()
                 )
                 del aggregated
                 await inserter.insert_hash(enforced, decomposed.shuffle_indices)
                 del enforced
-        for partition_id in shuffle.local_partitions():
-            stream = ir_context.get_cuda_stream()
-            partition_chunk = TableChunk.from_pylibcudf_table(
-                await shuffle.extract_chunk(partition_id, stream),
-                stream,
-                exclusive_view=True,
-                br=context.br(),
-            )
-            partition_chunk = await evaluate_chunk(
-                context,
-                partition_chunk,
-                *extract_irs,
-                ir_context=ir_context,
-            )
-            await send_chunk(
-                context,
-                ch_out,
-                partition_chunk,
-                partition_id,
-                reservation_context=ir_context.channel_reservation_context(),
-                tracer=tracer,
-            )
+
+                while not input_drained:
+                    aggregated, input_drained, _ = await _local_aggregation(
+                        context,
+                        decomposed,
+                        ir_context,
+                        ch_in,
+                        target_partition_size,
+                    )
+                    enforced = _enforce_schema(
+                        aggregated, decomposed.reduction_ir.schema, context.br()
+                    )
+                    del aggregated
+                    await inserter.insert_hash(enforced, decomposed.shuffle_indices)
+                    del enforced
+            for partition_id in shuffle.local_partitions():
+                stream = ir_context.get_cuda_stream()
+                partition_chunk = TableChunk.from_pylibcudf_table(
+                    await shuffle.extract_chunk(partition_id, stream),
+                    stream,
+                    exclusive_view=True,
+                    br=context.br(),
+                )
+                partition_chunk = await evaluate_chunk(
+                    context,
+                    partition_chunk,
+                    *extract_irs,
+                    ir_context=ir_context,
+                )
+                await send_chunk(
+                    context,
+                    ch_out,
+                    partition_chunk,
+                    partition_id,
+                    reservation_context=ir_context.channel_reservation_context(),
+                    tracer=tracer,
+                )
 
     await ch_out.drain(context)
 

@@ -86,6 +86,18 @@ def test_csv_roundtrip_filepath(tmp_path):
     dd.assert_eq(ddf, ddf2, check_divisions=False, check_index=False)
 
 
+@pytest.mark.parametrize("blocksize", [None, "default"])
+def test_read_csv_mixed_category_partitions(tmp_path, blocksize):
+    (tmp_path / "a.csv").write_text("key\n001\n1\n")
+    (tmp_path / "b.csv").write_text("key\nx\nNA\n")
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = dask_cudf.read_csv(
+            tmp_path / "*.csv", dtype={"key": "category"}, blocksize=blocksize
+        ).compute()
+    assert isinstance(result["key"].dtype, cudf.CategoricalDtype)
+    assert result["key"].to_arrow().to_pylist() == ["001", "1", "x", None]
+
+
 def test_read_csv(tmp_path):
     df = dask.datasets.timeseries(
         dtypes={"x": int, "y": int},

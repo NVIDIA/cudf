@@ -155,14 +155,6 @@ files:
       - cuda_static
       - cuda_version
       - build_java
-  test_notebooks:
-    output: none
-    includes:
-      - cuda_version
-      - depends_on_cudf
-      - depends_on_libcudf
-      - notebooks
-      - py_version
   checks:
     output: none
     includes:
@@ -1701,6 +1693,10 @@ dependencies:
           - ipython
           # Used in cudf/ci/cudf_pandas_scripts/pandas-tests/run.sh
           - pytest-reportlog
+      # TODO: Remove once PyTables no longer reads `bool` columns of legacy HDF5 files as `uint8`
+      - output_types: [requirements, constraints, pyproject]
+        packages:
+          - tables<3.12
       - output_types: [pyproject]
         packages:
           - pandas[test, pyarrow, performance, computation, fss, excel, parquet, feather, hdf5, spss, html, xml, plot, output-formatting, clipboard, compression]
@@ -1731,7 +1727,7 @@ dependencies:
           - pyarrow
           - pyqt
           - pyreadstat
-          - pytables
+          - pytables<3.12
           - pytest<9.1.0
           - pytest-xdist
           - python-calamine

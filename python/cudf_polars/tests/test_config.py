@@ -12,7 +12,6 @@ import kvikio.defaults
 import pytest
 
 import polars as pl
-from polars.testing.asserts import assert_frame_equal
 
 import rmm
 from rmm._cuda import gpu
@@ -190,7 +189,7 @@ def test_cudf_polars_enable_disable_managed_memory(
             )
         if runtime_version is not None:
             monkeycontext.setattr(gpu, "runtimeGetVersion", lambda: runtime_version)
-        result = q.collect(engine=pl.GPUEngine(executor="in-memory"))
+        assert_gpu_result_equal(q, engine=pl.GPUEngine(executor="in-memory"))
         mr = default_memory_resource(
             0,
             cuda_managed_memory=bool(enable_managed_memory == "1"),
@@ -204,14 +203,11 @@ def test_cudf_polars_enable_disable_managed_memory(
             assert isinstance(mr, rmm.mr.PrefetchResourceAdaptor)
             assert isinstance(mr.upstream_mr, rmm.mr.PoolMemoryResource)
         monkeycontext.delenv("POLARS_GPU_ENABLE_CUDA_MANAGED_MEMORY")
-    assert_frame_equal(q.collect(), result)
 
 
 def test_explicit_device_zero():
     q = pl.LazyFrame({"a": [1, 2, 3]})
-
-    result = q.collect(engine=pl.GPUEngine(executor="in-memory", device=0))
-    assert_frame_equal(q.collect(), result)
+    assert_gpu_result_equal(q, engine=pl.GPUEngine(executor="in-memory", device=0))
 
 
 def test_explicit_memory_resource():
@@ -226,8 +222,9 @@ def test_explicit_memory_resource():
     mr = rmm.mr.CallbackMemoryResource(allocate, upstream.deallocate)
 
     q = pl.LazyFrame({"a": [1, 2, 3]})
-    result = q.collect(engine=pl.GPUEngine(executor="in-memory", memory_resource=mr))
-    assert_frame_equal(q.collect(), result)
+    assert_gpu_result_equal(
+        q, engine=pl.GPUEngine(executor="in-memory", memory_resource=mr)
+    )
     assert n_allocations > 0
 
 

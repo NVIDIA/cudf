@@ -19,6 +19,7 @@ public final class JitOperation extends AstExpression {
   private final JitErrorPolicy errorPolicy;
   private final AstExpression[] inputs;
   private final Integer targetScale;
+  private final Integer expressionId;
 
   /**
    * Construct an operation that propagates evaluation errors.
@@ -28,7 +29,7 @@ public final class JitOperation extends AstExpression {
    * @throws NullPointerException if {@code op}, {@code inputs}, or an input is null
    */
   public JitOperation(JitOperator op, AstExpression... inputs) {
-    this(op, JitErrorPolicy.PROPAGATE, null, inputs);
+    this(op, JitErrorPolicy.PROPAGATE, null, null, inputs);
   }
 
   /**
@@ -40,7 +41,7 @@ public final class JitOperation extends AstExpression {
    * @throws NullPointerException if any argument or input is null
    */
   public JitOperation(JitOperator op, JitErrorPolicy errorPolicy, AstExpression... inputs) {
-    this(op, errorPolicy, null, inputs);
+    this(op, errorPolicy, null, null, inputs);
   }
 
   /**
@@ -53,21 +54,35 @@ public final class JitOperation extends AstExpression {
    * @throws NullPointerException if {@code op}, {@code inputs}, or an input is null
    */
   public JitOperation(JitOperator op, int targetScale, AstExpression... inputs) {
-    this(op, JitErrorPolicy.PROPAGATE, Integer.valueOf(targetScale), inputs);
+    this(op, JitErrorPolicy.PROPAGATE, targetScale, null, inputs);
   }
 
   private JitOperation(
       JitOperator op,
       JitErrorPolicy errorPolicy,
       Integer targetScale,
+      Integer expressionId,
       AstExpression... inputs) {
     this.op = Objects.requireNonNull(op, "op is null");
     this.errorPolicy = Objects.requireNonNull(errorPolicy, "errorPolicy is null");
     this.inputs = Objects.requireNonNull(inputs, "inputs is null").clone();
     this.targetScale = targetScale;
+    this.expressionId = expressionId;
     for (int i = 0; i < this.inputs.length; i++) {
       Objects.requireNonNull(this.inputs[i], "input " + i + " is null");
     }
+  }
+
+  /**
+   * Return a copy tagged with a caller ID for {@link ai.rapids.cudf.CudfEvaluationException}.
+   * IDs do not affect common subexpression elimination. If equivalent expressions are merged,
+   * the error reports the ID of the retained expression.
+   *
+   * @param id caller-defined identifier, local to this computation
+   * @return the tagged operation
+   */
+  public JitOperation withExpressionId(int id) {
+    return new JitOperation(op, errorPolicy, targetScale, id, inputs);
   }
 
   @Override
@@ -77,6 +92,9 @@ public final class JitOperation extends AstExpression {
         errorPolicy.getSerializedSize() +
         Byte.BYTES +  // targetScale present
         Byte.BYTES;   // inputs.length
+    if (expressionId != null) {
+      size += Integer.BYTES;
+    }
     if (targetScale != null) {
       size += Integer.BYTES;
     }
@@ -88,7 +106,12 @@ public final class JitOperation extends AstExpression {
 
   @Override
   void serialize(ByteBuffer bb) {
-    ExpressionType.JIT_EXPRESSION.serialize(bb);
+    if (expressionId == null) {
+      ExpressionType.JIT_EXPRESSION.serialize(bb);
+    } else {
+      ExpressionType.JIT_EXPRESSION_WITH_ID.serialize(bb);
+      bb.putInt(expressionId);
+    }
     op.serialize(bb);
     errorPolicy.serialize(bb);
     bb.put((byte) (targetScale == null ? 0 : 1));

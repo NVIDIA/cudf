@@ -1,22 +1,21 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2024, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Test cases for benchmarks in bench_functions.py."""
 
-import pytest_cases
-from config import NUM_ROWS, cudf, cupy
+from typing import Any
+
+from config import cudf, cupy
 
 
-@pytest_cases.parametrize("nr", NUM_ROWS)
-def concat_case_default_index(nr):
+def concat_case_default_index(nr: int) -> list[Any]:
     return [
         cudf.DataFrame({"a": cupy.tile([1, 2, 3], nr)}),
         cudf.DataFrame({"b": cupy.tile([4, 5, 7], nr)}),
     ]
 
 
-@pytest_cases.parametrize("nr", NUM_ROWS)
-def concat_case_contiguous_indexes(nr):
+def concat_case_contiguous_indexes(nr: int) -> list[Any]:
     return [
         cudf.DataFrame({"a": cupy.tile([1, 2, 3], nr)}),
         cudf.DataFrame(
@@ -26,8 +25,7 @@ def concat_case_contiguous_indexes(nr):
     ]
 
 
-@pytest_cases.parametrize("nr", NUM_ROWS)
-def concat_case_contiguous_indexes_different_cols(nr):
+def concat_case_contiguous_indexes_different_cols(nr: int) -> list[Any]:
     return [
         cudf.DataFrame(
             {"a": cupy.tile([1, 2, 3], nr), "b": cupy.tile([4, 5, 7], nr)}
@@ -39,8 +37,7 @@ def concat_case_contiguous_indexes_different_cols(nr):
     ]
 
 
-@pytest_cases.parametrize("nr", NUM_ROWS)
-def concat_case_string_index(nr):
+def concat_case_string_index(nr: int) -> list[Any]:
     return [
         cudf.DataFrame(
             {"a": cupy.tile([1, 2, 3], nr), "b": cupy.tile([4, 5, 7], nr)},
@@ -53,8 +50,7 @@ def concat_case_string_index(nr):
     ]
 
 
-@pytest_cases.parametrize("nr", NUM_ROWS)
-def concat_case_contiguous_string_index_different_col(nr):
+def concat_case_contiguous_string_index_different_col(nr: int) -> list[Any]:
     return [
         cudf.DataFrame(
             {"a": cupy.tile([1, 2, 3], nr), "b": cupy.tile([4, 5, 7], nr)},
@@ -67,8 +63,7 @@ def concat_case_contiguous_string_index_different_col(nr):
     ]
 
 
-@pytest_cases.parametrize("nr", NUM_ROWS)
-def concat_case_complex_string_index(nr):
+def concat_case_complex_string_index(nr: int) -> list[Any]:
     return [
         cudf.DataFrame(
             {"a": cupy.tile([1, 2, 3], nr), "b": cupy.tile([4, 5, 7], nr)},
@@ -97,8 +92,7 @@ def concat_case_complex_string_index(nr):
     ]
 
 
-@pytest_cases.parametrize("nr", NUM_ROWS)
-def concat_case_unique_columns(nr):
+def concat_case_unique_columns(nr: int) -> list[Any]:
     # To avoid any edge case bugs, always use at least 10 rows per DataFrame.
     nr_actual = max(10, nr // 20)
     return [
@@ -115,8 +109,9 @@ def concat_case_unique_columns(nr):
     ]
 
 
-@pytest_cases.parametrize("nr", NUM_ROWS)
-def concat_case_unique_columns_with_different_range_index(nr):
+def concat_case_unique_columns_with_different_range_index(
+    nr: int,
+) -> list[Any]:
     return [
         cudf.DataFrame(
             {"a": cupy.tile([1, 2, 3], nr), "b": cupy.tile([4, 5, 7], nr)}

@@ -1,21 +1,43 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Benchmarks of free functions that accept cudf objects."""
 
 import numpy as np
 import pytest
-import pytest_cases
+from cases_functions import (
+    concat_case_complex_string_index,
+    concat_case_contiguous_indexes,
+    concat_case_contiguous_indexes_different_cols,
+    concat_case_contiguous_string_index_different_col,
+    concat_case_default_index,
+    concat_case_string_index,
+    concat_case_unique_columns,
+    concat_case_unique_columns_with_different_range_index,
+)
 from config import NUM_ROWS, cudf, cupy
 from utils import benchmark_with_object
 
 
-@pytest_cases.parametrize_with_cases(
-    "objs", prefix="concat", cases="cases_functions"
+@pytest.mark.parametrize(
+    "case_builder",
+    (
+        concat_case_default_index,
+        concat_case_contiguous_indexes,
+        concat_case_contiguous_indexes_different_cols,
+        concat_case_string_index,
+        concat_case_contiguous_string_index_different_col,
+        concat_case_complex_string_index,
+        concat_case_unique_columns,
+        concat_case_unique_columns_with_different_range_index,
+    ),
+    ids=lambda fn: fn.__name__.removeprefix("concat_case_"),
 )
-@pytest.mark.parametrize("join", ["inner", "outer"])
-@pytest.mark.parametrize("ignore_index", [True, False])
-def bench_concat_axis_1(benchmark, objs, axis, join, ignore_index):
+@pytest.mark.parametrize("nr", NUM_ROWS)
+@pytest.mark.parametrize("join", ("inner", "outer"))
+@pytest.mark.parametrize("ignore_index", (True, False))
+def bench_concat_axis_1(benchmark, case_builder, nr, axis, join, ignore_index):
+    objs = case_builder(nr)
     benchmark(
         cudf.concat, objs=objs, axis=1, join=join, ignore_index=ignore_index
     )
@@ -65,7 +87,7 @@ def bench_pivot_table_simple(benchmark, dataframe):
     )
 
 
-@pytest_cases.parametrize("nr", NUM_ROWS)
+@pytest.mark.parametrize("nr", NUM_ROWS)
 def bench_crosstab_simple(benchmark, nr):
     rng = np.random.default_rng(seed=0)
     series_a = np.array(["foo", "bar"] * nr)

@@ -3,8 +3,9 @@
 
 """Benchmarks of Column methods."""
 
+from typing import Any
+
 import pytest
-import pytest_cases
 from utils import (
     benchmark_with_object,
     make_boolean_mask_column,
@@ -38,64 +39,50 @@ def bench_take(benchmark, column, gather_how, nullify):
     benchmark(column.take, gather_map, nullify=nullify)
 
 
-@benchmark_with_object(cls="column", dtype="int", nulls=False)
-def setitem_case_stride_1_slice_scalar(column):
-    return column, slice(None, None, 1), 42
+def setitem_case_stride_1_slice_scalar(column: Any) -> tuple[Any, Any]:
+    return slice(None, None, 1), 42
 
 
-@benchmark_with_object(cls="column", dtype="int", nulls=False)
-def setitem_case_stride_2_slice_scalar(column):
-    return column, slice(None, None, 2), 42
+def setitem_case_stride_2_slice_scalar(column: Any) -> tuple[Any, Any]:
+    return slice(None, None, 2), 42
 
 
-@benchmark_with_object(cls="column", dtype="int", nulls=False)
-def setitem_case_boolean_column_scalar(column):
-    column = column
-    return column, [True, False] * (len(column) // 2), 42
+def setitem_case_boolean_column_scalar(column: Any) -> tuple[Any, Any]:
+    return [True, False] * (len(column) // 2), 42
 
 
-@benchmark_with_object(cls="column", dtype="int", nulls=False)
-def setitem_case_int_column_scalar(column):
-    column = column
-    return column, list(range(len(column))), 42
+def setitem_case_int_column_scalar(column: Any) -> tuple[Any, Any]:
+    return list(range(len(column))), 42
 
 
-@benchmark_with_object(cls="column", dtype="int", nulls=False)
 def setitem_case_stride_1_slice_align_to_key_size(
-    column,
-):
-    column = column
+    column: Any,
+) -> tuple[Any, Any]:
     key = slice(None, None, 1)
     start, stop, stride = key.indices(len(column))
     materialized_key_size = len(column.slice(start, stop, stride))
-    return column, key, [42] * materialized_key_size
+    return key, [42] * materialized_key_size
 
 
-@benchmark_with_object(cls="column", dtype="int", nulls=False)
 def setitem_case_stride_2_slice_align_to_key_size(
-    column,
-):
-    column = column
+    column: Any,
+) -> tuple[Any, Any]:
     key = slice(None, None, 2)
     start, stop, stride = key.indices(len(column))
     materialized_key_size = len(column.slice(start, stop, stride))
-    return column, key, [42] * materialized_key_size
+    return key, [42] * materialized_key_size
 
 
-@benchmark_with_object(cls="column", dtype="int", nulls=False)
 def setitem_case_boolean_column_align_to_col_size(
-    column,
-):
-    column = column
+    column: Any,
+) -> tuple[Any, Any]:
     size = len(column)
-    return column, [True, False] * (size // 2), [42] * size
+    return [True, False] * (size // 2), [42] * size
 
 
-@benchmark_with_object(cls="column", dtype="int", nulls=False)
-def setitem_case_int_column_align_to_col_size(column):
-    column = column
+def setitem_case_int_column_align_to_col_size(column: Any) -> tuple[Any, Any]:
     size = len(column)
-    return column, list(range(size)), [42] * size
+    return list(range(size)), [42] * size
 
 
 # Benchmark Grid
@@ -108,8 +95,21 @@ def setitem_case_int_column_align_to_col_size(column):
 #           column (len(val) != len(key) and len == num_true)
 
 
-@pytest_cases.parametrize_with_cases(
-    "column,key,value", cases=".", prefix="setitem"
+@benchmark_with_object(cls="column", dtype="int", nulls=False)
+@pytest.mark.parametrize(
+    "case_builder",
+    (
+        setitem_case_stride_1_slice_scalar,
+        setitem_case_stride_2_slice_scalar,
+        setitem_case_boolean_column_scalar,
+        setitem_case_int_column_scalar,
+        setitem_case_stride_1_slice_align_to_key_size,
+        setitem_case_stride_2_slice_align_to_key_size,
+        setitem_case_boolean_column_align_to_col_size,
+        setitem_case_int_column_align_to_col_size,
+    ),
+    ids=lambda fn: fn.__name__.removeprefix("setitem_case_"),
 )
-def bench_setitem(benchmark, column, key, value):
+def bench_setitem(benchmark, column, case_builder):
+    key, value = case_builder(column)
     benchmark(column.__setitem__, key, value)

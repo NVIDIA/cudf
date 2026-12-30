@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Defines pytest fixtures for all benchmarks.
@@ -58,7 +58,9 @@ import pytest_cases
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "common"))
 
 from config import (
+    NUM_COLS,
     NUM_COLS_FIXTURES,
+    NUM_ROWS,
     NUM_ROWS_FIXTURES,
     collect_ignore,  # noqa: F401
     cudf,
@@ -185,6 +187,8 @@ def default_union_id(val):
 # Label the first level differently from others since there's no redundancy.
 idfunc = unique_union_id
 num_new_fixtures = len(fixtures)
+allowed_rows = frozenset(f"_rows_{nr}" for nr in NUM_ROWS)
+allowed_cols = frozenset(f"_cols_{nc}" for nc in NUM_COLS)
 
 # Keep trying to merge existing fixtures until no new fixtures are added.
 while num_new_fixtures > 0:
@@ -194,14 +198,16 @@ while num_new_fixtures > 0:
     # those will take the form `*int_and_float*` or similar since we won't want
     # to union _all_ dtypes. In that case, the regexes will need to use
     # suitable lookaheads etc to avoid infinite loops here.
-    for pat, repl in [
-        ("_nulls_(true|false)", ""),
-        ("series|dataframe", "indexedframe"),
-        ("indexedframe|index", "frame_or_index"),
-        (r"_rows_\d+", ""),
-        (r"_cols_\d+", ""),
-    ]:
-        collapse_fixtures(fixtures, pat, repl, globals(), idfunc)
+    for pat, repl, allowed in (
+        ("_nulls_(true|false)", "", None),
+        ("series|dataframe", "indexedframe", None),
+        ("indexedframe|index", "frame_or_index", None),
+        (r"_rows_\d+", "", allowed_rows),
+        (r"_cols_\d+", "", allowed_cols),
+    ):
+        collapse_fixtures(
+            fixtures, pat, repl, globals(), idfunc, allowed=allowed
+        )
 
     num_new_fixtures = len(fixtures) - num_fixtures
     # All subsequent levels get the same (collapsed) labels.
@@ -223,6 +229,6 @@ for dtype, column_generator in column_generators.items():
 
 
 # TODO: Decide where to incorporate RangeIndex and MultiIndex fixtures.
-@pytest_cases.fixture(params=NUM_ROWS_FIXTURES)
+@pytest_cases.fixture(params=NUM_ROWS)
 def rangeindex(request):
     return cudf.RangeIndex(request.param)

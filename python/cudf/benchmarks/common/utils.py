@@ -1,15 +1,15 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Common utilities for fixture creation and benchmarking."""
 
 import inspect
-import os
 import re
 import textwrap
-from collections.abc import MutableSet
+from collections.abc import Callable, Container, MutableMapping, MutableSet
 from itertools import groupby
 from numbers import Real
+from typing import Any
 
 import pytest_cases
 from config import NUM_COLS_FIXTURES, NUM_ROWS_FIXTURES, cudf, cupy
@@ -119,15 +119,6 @@ def benchmark_with_object(
         null_str = f"_nulls_{nulls}".lower()
 
     col_str = ""
-    # DataFrame fixtures always include a number of columns, and if we're in debug mode
-    # there is only a single value so no collapsing occurs. Therefore, we must have a
-    # nonempty cols value so that a valid fixture is selected
-    if (
-        "CUDF_BENCHMARKS_DEBUG_ONLY" in os.environ
-        and cols is None
-        and cls == "dataframe"
-    ):
-        cols = NUM_COLS_FIXTURES[0]
     if cols is not None:
         assert cols in NUM_COLS_FIXTURES, (
             f"You have requested a DataFrame with {cols} columns but fixtures "
@@ -239,14 +230,21 @@ def make_fixture(name, func, globals_, fixtures):
     fixtures.add(name)
 
 
-def collapse_fixtures(fixtures, pattern, repl, globals_, idfunc=None):
+def collapse_fixtures(
+    fixtures: MutableSet[str],
+    pattern: str,
+    repl: str,
+    globals_: MutableMapping[str, Any],
+    idfunc: Callable[[Any], str] | None = None,
+    allowed: Container[str] | None = None,
+) -> None:
     """Create unions of fixtures based on specific name mappings.
 
     `fixtures` are grouped into unions according the regex replacement
     `re.sub(pattern, repl)` and placed into `new_fixtures`.
     """
 
-    def collapser(n):
+    def collapser(n: str) -> str:
         return re.sub(pattern, repl, n)
 
     # Note: sorted creates a new list, not a view, so it's OK to modify the
@@ -254,6 +252,13 @@ def collapse_fixtures(fixtures, pattern, repl, globals_, idfunc=None):
     for name, group in groupby(sorted(fixtures, key=collapser), key=collapser):
         group = list(group)
         if len(group) > 1 and name not in fixtures:
+            if allowed is not None:
+                group = [
+                    f
+                    for f in group
+                    if (m := re.search(pattern, f)) is not None
+                    and m.group(0) in allowed
+                ]
             pytest_cases.fixture_union(name=name, fixtures=group, ids=idfunc)
             # Need to assign back to the parent scope's globals.
             globals_[name] = globals()[name]

@@ -28,7 +28,9 @@
 #include <cuda/iterator>
 #include <cuda/memory_resource>
 
+#include <algorithm>
 #include <functional>
+#include <iterator>
 #include <stdexcept>
 
 namespace cudf {
@@ -59,6 +61,48 @@ std::vector<column_view> unslice_children(column_view const& c)
   }
   return {c.child_begin(), c.child_end()};
 };
+
+/**
+ * @brief Returns whether a struct column in the hierarchy of `c` has a child with its own offset.
+ */
+bool has_struct_child_offset(column_view const& c)
+{
+  return std::any_of(c.child_begin(), c.child_end(), [&](column_view const& child) {
+    return (c.type().id() == type_id::STRUCT && child.offset() != 0) ||
+           has_struct_child_offset(child);
+  });
+}
+
+/**
+ * @brief Copies the columns of a table that hold a struct child with its own offset.
+ *
+ * Preprocessing expects a struct hierarchy's offset only at its root, as
+ * `structs_column_view::get_sliced_child` does. Copying applies the child offsets.
+ *
+ * @param table The input table
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used to allocate the copies
+ * @return The table with those columns replaced by copies, and the copies
+ */
+std::pair<table_view, std::vector<std::unique_ptr<column>>> copy_struct_child_offsets(
+  table_view const& table, cuda::stream_ref stream, cudf::memory_resources mr)
+{
+  if (std::none_of(table.begin(), table.end(), has_struct_child_offset)) {
+    return {table, std::vector<std::unique_ptr<column>>{}};
+  }
+  std::vector<std::unique_ptr<column>> copies;
+  std::vector<column_view> cols;
+  cols.reserve(table.num_columns());
+  for (auto const& c : table) {
+    if (has_struct_child_offset(c)) {
+      copies.push_back(std::make_unique<column>(c, stream, mr));
+      cols.push_back(copies.back()->view());
+    } else {
+      cols.push_back(c);
+    }
+  }
+  return {table_view{cols}, std::move(copies)};
+}
 
 /**
  * @brief Removes the child column offsets of struct columns in a table.
@@ -702,11 +746,14 @@ std::shared_ptr<preprocessed_table> preprocessed_table::create(
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
+  // Owns any copies along with the transformed columns below.
+  auto copied              = copy_struct_child_offsets(input, stream, mr);
+  auto transformed_columns = std::move(copied.second);
+  auto const num_copies    = transformed_columns.size();
   auto [decomposed_input, new_column_order, new_null_precedence, verticalized_col_depths] =
-    decompose_structs(input, decompose_lists_column::NO, column_order, null_precedence);
+    decompose_structs(copied.first, decompose_lists_column::NO, column_order, null_precedence);
 
   // Transform any (nested) lists-of-structs column into lists-of-integers column.
-  std::vector<std::unique_ptr<column>> transformed_columns;
   auto const transformed_input =
     [&, &decomposed_input = decomposed_input, &new_null_precedence = new_null_precedence] {
       std::vector<column_view> transformed_cvs;
@@ -729,7 +776,7 @@ std::shared_ptr<preprocessed_table> preprocessed_table::create(
       return table_view{transformed_cvs};
     }();
 
-  auto const has_ranked_children = !transformed_columns.empty();
+  auto const has_ranked_children = transformed_columns.size() > num_copies;
   return create(transformed_input,
                 std::move(verticalized_col_depths),
                 std::move(transformed_columns),
@@ -750,20 +797,26 @@ preprocessed_table::create(table_view const& lhs,
 {
   check_shape_compatibility(lhs, rhs);
 
+  // Own any copies along with the transformed columns below.
+  auto copied_lhs              = copy_struct_child_offsets(lhs, stream, mr);
+  auto copied_rhs              = copy_struct_child_offsets(rhs, stream, mr);
+  auto transformed_columns_lhs = std::move(copied_lhs.second);
+  auto transformed_columns_rhs = std::move(copied_rhs.second);
+  auto const num_copies_lhs    = transformed_columns_lhs.size();
+  auto const num_copies_rhs    = transformed_columns_rhs.size();
+
   auto [decomposed_lhs,
         new_column_order_lhs,
         new_null_precedence_lhs,
         verticalized_col_depths_lhs] =
-    decompose_structs(lhs, decompose_lists_column::NO, column_order, null_precedence);
+    decompose_structs(copied_lhs.first, decompose_lists_column::NO, column_order, null_precedence);
 
   // Unused variables are new column order and null order for rhs, which are the same as for lhs
   // so we don't need them.
   [[maybe_unused]] auto [decomposed_rhs, unused0, unused1, verticalized_col_depths_rhs] =
-    decompose_structs(rhs, decompose_lists_column::NO, column_order, null_precedence);
+    decompose_structs(copied_rhs.first, decompose_lists_column::NO, column_order, null_precedence);
 
   // Transform any (nested) lists-of-structs column into lists-of-integers column.
-  std::vector<std::unique_ptr<column>> transformed_columns_lhs;
-  std::vector<std::unique_ptr<column>> transformed_columns_rhs;
   auto const [transformed_lhs,
               transformed_rhs] = [&,
                                   &decomposed_lhs          = decomposed_lhs,
@@ -799,8 +852,8 @@ preprocessed_table::create(table_view const& lhs,
 
   // This should be the same for both lhs and rhs but not all the time, such as when one table
   // has 0 rows while the other has >0 rows. So we check separately for each of them.
-  auto const has_ranked_children_lhs = !transformed_columns_lhs.empty();
-  auto const has_ranked_children_rhs = !transformed_columns_rhs.empty();
+  auto const has_ranked_children_lhs = transformed_columns_lhs.size() > num_copies_lhs;
+  auto const has_ranked_children_rhs = transformed_columns_rhs.size() > num_copies_rhs;
 
   return {create(transformed_lhs,
                  std::move(verticalized_col_depths_lhs),
@@ -878,14 +931,18 @@ std::shared_ptr<preprocessed_table> preprocessed_table::create(table_view const&
 {
   check_eq_compatibility(t);
 
-  auto [null_pushed_table, nullable_data] = structs::detail::push_down_nulls(t, stream, mr);
+  auto [copied_t, copies]                 = copy_struct_child_offsets(t, stream, mr);
+  auto [null_pushed_table, nullable_data] = structs::detail::push_down_nulls(copied_t, stream, mr);
   auto struct_offset_removed_table        = remove_struct_child_offsets(null_pushed_table);
   auto verticalized_t =
     std::get<0>(decompose_structs(struct_offset_removed_table, decompose_lists_column::YES));
 
   auto d_t = table_device_view_owner(table_device_view::create(verticalized_t, stream, mr));
+  copies.insert(copies.end(),
+                std::make_move_iterator(nullable_data.new_columns.begin()),
+                std::make_move_iterator(nullable_data.new_columns.end()));
   return std::shared_ptr<preprocessed_table>(new preprocessed_table(
-    std::move(d_t), std::move(nullable_data.new_null_masks), std::move(nullable_data.new_columns)));
+    std::move(d_t), std::move(nullable_data.new_null_masks), std::move(copies)));
 }
 
 two_table_comparator::two_table_comparator(table_view const& left,

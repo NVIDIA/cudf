@@ -16,6 +16,7 @@
 #include <cudf/column/column_device_view_base.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/hashing.cuh>
 #include <cudf/detail/row_operator/lexicographic.cuh>
@@ -26,6 +27,8 @@
 #include <cudf/hashing/detail/spark_murmurhash3.cuh>
 #include <cudf/hashing/detail/xxhash_64.cuh>
 #include <cudf/null_mask.hpp>
+#include <cudf/search.hpp>
+#include <cudf/sorting.hpp>
 #include <cudf/table/table_device_view.cuh>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -710,6 +713,93 @@ TEST_F(RowOperatorTest, TestRowHasherDictionaryColumnWithNulls)
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     dict_results, int_results, cudf::test::debug_output_level::FIRST_ERROR, stream, mr);
+}
+
+TEST_F(RowOperatorTest, StructChildrenWithOwnOffsets)
+{
+  auto const stream = this->stream();
+  auto const mr     = this->resources();
+
+  // A struct view whose children are sliced independently of the struct.
+  auto const ints       = cudf::test::fixed_width_column_wrapper<int32_t>{{5, 5, 6, 6}, stream, mr};
+  auto const strings    = cudf::test::strings_column_wrapper{{"a", "b", "c", "a"}, stream, mr};
+  auto const ints_slice = cudf::slice(ints, {1, 4}, stream, mr).front();
+  auto const strings_slice = cudf::slice(strings, {1, 4}, stream, mr).front();
+  auto const input         = cudf::column_view{
+    cudf::data_type{cudf::type_id::STRUCT}, 3, nullptr, nullptr, 0, 0, {ints_slice, strings_slice}};
+
+  auto expected_ints    = cudf::test::fixed_width_column_wrapper<int32_t>{{5, 6, 6}, stream, mr};
+  auto expected_strings = cudf::test::strings_column_wrapper{{"b", "c", "a"}, stream, mr};
+  auto const expected =
+    cudf::test::structs_column_wrapper{{expected_ints, expected_strings}, {}, stream, mr};
+
+  // Hashing uses the equality preprocessing.
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::hashing::murmurhash3_x86_32(
+      cudf::table_view{{input}}, cudf::DEFAULT_HASH_SEED, stream, mr),
+    *cudf::hashing::murmurhash3_x86_32(
+      cudf::table_view{{expected}}, cudf::DEFAULT_HASH_SEED, stream, mr),
+    cudf::test::debug_output_level::FIRST_ERROR,
+    stream,
+    mr);
+
+  auto const expected_order =
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>{{0, 2, 1}, stream, mr};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::sorted_order(cudf::table_view{{input}}, {}, {}, stream, mr),
+                                 expected_order,
+                                 cudf::test::debug_output_level::FIRST_ERROR,
+                                 stream,
+                                 mr);
+
+  auto haystack_ints    = cudf::test::fixed_width_column_wrapper<int32_t>{{5, 6, 6}, stream, mr};
+  auto haystack_strings = cudf::test::strings_column_wrapper{{"b", "a", "c"}, stream, mr};
+  auto const haystack =
+    cudf::test::structs_column_wrapper{{haystack_ints, haystack_strings}, {}, stream, mr};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::lower_bound(cudf::table_view{{haystack}},
+                                                    cudf::table_view{{input}},
+                                                    {cudf::order::ASCENDING},
+                                                    {cudf::null_order::BEFORE},
+                                                    stream,
+                                                    mr),
+                                 expected_order,
+                                 cudf::test::debug_output_level::FIRST_ERROR,
+                                 stream,
+                                 mr);
+}
+
+TEST_F(RowOperatorTest, NullableSlicedStructWithOwnChildOffset)
+{
+  auto const stream = this->stream();
+  auto const mr     = this->resources();
+
+  auto const ints = cudf::test::fixed_width_column_wrapper<int32_t>{
+    {10, 20, 30, 40, 50}, {true, true, false, true, true}, stream, mr};
+  auto const ints_slice  = cudf::slice(ints, {1, 5}, stream, mr).front();  // {20, null, 40, 50}
+  auto const struct_mask = cudf::test::fixed_width_column_wrapper<int32_t>{
+    {0, 0, 0, 0}, {true, true, false, true}, stream, mr};
+  auto const unsliced = cudf::column_view{cudf::data_type{cudf::type_id::STRUCT},
+                                          4,
+                                          nullptr,
+                                          cudf::column_view{struct_mask}.null_mask(),
+                                          1,
+                                          0,
+                                          {ints_slice}};
+  // Rows 1-3: {null}, null, {50}.
+  auto const input = cudf::slice(unsliced, {1, 4}, stream, mr).front();
+
+  auto expected_ints =
+    cudf::test::fixed_width_column_wrapper<int32_t>{{0, 0, 50}, {false, false, true}, stream, mr};
+  auto const expected =
+    cudf::test::structs_column_wrapper{{expected_ints}, {true, false, true}, stream, mr};
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::hashing::murmurhash3_x86_32(
+      cudf::table_view{{input}}, cudf::DEFAULT_HASH_SEED, stream, mr),
+    *cudf::hashing::murmurhash3_x86_32(
+      cudf::table_view{{expected}}, cudf::DEFAULT_HASH_SEED, stream, mr),
+    cudf::test::debug_output_level::FIRST_ERROR,
+    stream,
+    mr);
 }
 
 CUDF_TEST_PROGRAM_MAIN()

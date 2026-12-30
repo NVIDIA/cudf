@@ -125,6 +125,8 @@ kernel compile_tiled_filter_project_kernel(transform_udf const& predicate,
   return get_lto_linked_kernel(path, {}, link_inputs);
 }
 
+}  // namespace
+
 std::tuple<kernel, column_tiling_plan> build_tiled_filter_project_kernel(
   transform_udf const& predicate,
   transform_udf const& project,
@@ -155,8 +157,6 @@ std::tuple<kernel, column_tiling_plan> build_tiled_filter_project_kernel(
         predicate, project, inputs, evaluation_columns, outputs, plan);
     });
 }
-
-}  // namespace
 
 tiled_filter_project_state tiled_filter_project_state::make(int64_t rows,
                                                             column_tiling_plan const& plan,

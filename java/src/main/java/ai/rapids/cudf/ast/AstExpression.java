@@ -22,7 +22,8 @@ public abstract class AstExpression {
     UNARY_EXPRESSION(3),
     BINARY_EXPRESSION(4),
     COLUMN_NAME_REFERENCE(5),
-    JIT_EXPRESSION(6);
+    JIT_EXPRESSION(6),
+    JIT_EXPRESSION_WITH_ID(8);
 
     private final byte nativeId;
 

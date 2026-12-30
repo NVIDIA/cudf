@@ -27,7 +27,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
-#include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/stream>
 #include <thrust/scatter.h>
@@ -342,15 +341,7 @@ std::unique_ptr<table> scatter(std::vector<std::reference_wrapper<scalar const>>
 
   // Transform negative indices to index + target size
   auto scatter_rows = indices.size();
-  // note: the intermediate ((in % n_rows) + n_rows) will overflow a size_type for any value of `in`
-  // > (2^31)/2, but the end result after the final (% n_rows) will fit. so we'll do the computation
-  // using a signed 64 bit value.
-  auto scatter_iter = cuda::transform_iterator(
-    map_begin,
-    cuda::proclaim_return_type<size_type>(
-      [n_rows = static_cast<int64_t>(n_rows)] __device__(size_type in) -> size_type {
-        return static_cast<size_type>(((static_cast<int64_t>(in) % n_rows) + n_rows) % n_rows);
-      }));
+  auto scatter_iter = cuda::transform_iterator(map_begin, index_converter<size_type>{n_rows});
 
   // Dispatch over data type per column
   auto result          = std::vector<std::unique_ptr<column>>(target.num_columns());

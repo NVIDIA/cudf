@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ def test_make_source_multiple_files(tmp_path, fmt, n_files):
 def test_make_source_invalid_format(tmp_path):
     df = pl.DataFrame({"a": [1, 2]})
     with pytest.raises(ValueError, match="Unsupported format: foo"):
-        make_partitioned_source(df, tmp_path / "bad.foo", "foo")
+        make_partitioned_source(df, tmp_path / "bad.foo", "foo")  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.parametrize("fmt", ["csv", "ndjson", "parquet"])

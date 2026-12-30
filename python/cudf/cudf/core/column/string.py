@@ -316,7 +316,7 @@ class StringColumn(ColumnBase, Scannable):
                 f"dtype must be datetime or timedelta type, not {dtype}"
             )
         elif self.is_all_null:
-            return column_empty(len(self), dtype=dtype)  # type: ignore[return-value]
+            return column_empty(len(self), dtype=dtype)  # ty: ignore[invalid-explicit-return]
         elif (self == "None").any():
             raise ValueError(
                 "Cannot convert `None` value to datetime or timedelta."
@@ -332,7 +332,7 @@ class StringColumn(ColumnBase, Scannable):
             without_nat = self.apply_retention_mask(
                 is_nat.unary_operator("not")
             )
-            char_counts = without_nat.count_characters()  # type: ignore[attr-defined]
+            char_counts = without_nat.count_characters()  # ty: ignore[missing-attribute]
             if char_counts.distinct_count(dropna=True) != 1:
                 # Unfortunately disables OK cases like:
                 # ["2020-01-01", "2020-01-01 00:00:00"]
@@ -403,11 +403,11 @@ class StringColumn(ColumnBase, Scannable):
         else:
             # infer on host from the first not na element
             format = infer_format(not_null.element_indexing(0))
-        return self.strptime(dtype, format)  # type: ignore[return-value]
+        return self.strptime(dtype, format)  # ty: ignore[invalid-explicit-return]
 
     def as_timedelta_column(self, dtype: np.dtype) -> TimeDeltaColumn:
         format = _infer_timedelta_format(self)
-        return self.strptime(dtype, format)  # type: ignore[return-value]
+        return self.strptime(dtype, format)  # ty: ignore[invalid-explicit-return]
 
     def as_decimal_column(self, dtype: DecimalDtype) -> DecimalColumn:
         with self.access(mode="read", scope="internal"):
@@ -588,7 +588,7 @@ class StringColumn(ColumnBase, Scannable):
             if is_na_like(other):
                 other = pa.scalar(None, type=cudf_dtype_to_pa_type(self.dtype))
             else:
-                other = pa.scalar(other)  # type: ignore[arg-type]
+                other = pa.scalar(other)
         elif not isinstance(other, type(self)):
             return NotImplemented
 
@@ -1959,7 +1959,7 @@ class StringColumn(ColumnBase, Scannable):
         with self.access(mode="read", scope="internal"):
             plc_result = plc.strings.translate.translate(
                 self.plc_column,
-                str.maketrans(table),  # type: ignore[arg-type]
+                str.maketrans(table),  # ty: ignore[invalid-argument-type]
             )
             return cast(
                 "Self",
@@ -1975,7 +1975,7 @@ class StringColumn(ColumnBase, Scannable):
         with self.access(mode="read", scope="internal"):
             plc_result = plc.strings.translate.filter_characters(
                 self.plc_column,
-                str.maketrans(table),  # type: ignore[arg-type]
+                str.maketrans(table),  # ty: ignore[invalid-argument-type]
                 plc.strings.translate.FilterType.KEEP
                 if keep
                 else plc.strings.translate.FilterType.REMOVE,

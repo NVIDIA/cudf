@@ -308,7 +308,7 @@ class CategoricalDtype(_BaseDtype):
         column = cudf.core.column.as_column(categories, dtype=dtype)
 
         if isinstance(column.dtype, CategoricalDtype):
-            return column.categories  # type: ignore[attr-defined]
+            return column.categories
         else:
             return column
 
@@ -675,10 +675,10 @@ class StructDtype(_BaseDtype):
         """
         return pa.struct(
             # dict[str, DataType] should be compatible but pyarrow stubs are too strict
-            {  # type: ignore[arg-type]
+            {
                 k: cudf_dtype_to_pa_type(dtype)
                 for k, dtype in self.fields.items()
-            }
+            }  # ty: ignore[invalid-argument-type]
         )
 
     def __eq__(self, other) -> bool:
@@ -803,7 +803,7 @@ class DecimalDtype(_BaseDtype):
         self._scale = scale
 
     @property
-    def str(self) -> str:
+    def str(self) -> str:  # ty: ignore[invalid-type-form]
         return f"{self.name!s}({self.precision}, {self.scale})"
 
     @property
@@ -899,8 +899,8 @@ class DecimalDtype(_BaseDtype):
         Create a cudf.DecimalDtype from a decimal.Decimal object
         """
         metadata = decimal.as_tuple()
-        precision = max(len(metadata.digits), -metadata.exponent)  # type: ignore[operator]
-        return cls(precision, -metadata.exponent)  # type: ignore[operator]
+        precision = max(len(metadata.digits), -metadata.exponent)  # ty: ignore[unsupported-operator]
+        return cls(precision, -metadata.exponent)  # ty: ignore[unsupported-operator]
 
     def serialize(self) -> tuple[dict, list]:
         return (
@@ -1480,7 +1480,7 @@ def _dtype_to_metadata(dtype: DtypeObj) -> plc.interop.ColumnMetadata:
                 pd.ArrowDtype(dtype.pyarrow_dtype.subtype)
             )
             left_meta.name = "left"
-            right_meta = left_meta.replace(name="right")  # type: ignore[attr-defined]
+            right_meta = left_meta.replace(name="right")  # ty: ignore[missing-attribute]
             cm.children_meta.append(left_meta)
             cm.children_meta.append(right_meta)
         elif pa.types.is_decimal(dtype.pyarrow_dtype):

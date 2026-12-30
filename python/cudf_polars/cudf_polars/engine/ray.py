@@ -948,7 +948,7 @@ class RayEngine(StreamingEngine):
             # actor construction fails.
             for worker_id in worker_ids:
                 rank_actors.append(  # noqa: PERF401
-                    RankActor.options(**actor_options).remote(  # type: ignore[attr-defined]
+                    RankActor.options(**actor_options).remote(  # ty: ignore[missing-attribute]
                         nranks=nranks,
                         rapidsmpf_options_as_bytes=rapidsmpf_options_as_bytes,
                         num_py_executors=cast(

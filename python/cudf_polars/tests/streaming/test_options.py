@@ -53,7 +53,7 @@ def test_unspecified_repr() -> None:
 
 def test_fields_are_keyword_only() -> None:
     with pytest.raises(TypeError, match="positional argument"):
-        StreamingOptions(4)  # type: ignore[call-arg]
+        StreamingOptions(4)  # ty: ignore[too-many-positional-arguments]
 
 
 def test_all_fields_unspecified_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -700,7 +700,7 @@ def test_unknown_rapidsmpf_env_mode(
     clean_rapidsmpf_env.setenv(UNKNOWN_VAR, "x")
     clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
     if source == "explicit":
-        opts = StreamingOptions(unknown_rapidsmpf_env_mode=mode)  # type: ignore[arg-type]
+        opts = StreamingOptions(unknown_rapidsmpf_env_mode=mode)  # ty: ignore[invalid-argument-type]
     else:
         if source == "env":
             clean_rapidsmpf_env.setenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", mode)
@@ -738,7 +738,7 @@ def test_unknown_rapidsmpf_env_mode_invalid(
     clean_rapidsmpf_env: pytest.MonkeyPatch,
 ) -> None:
     with pytest.raises(ValueError, match="unknown_rapidsmpf_env_mode"):
-        StreamingOptions(unknown_rapidsmpf_env_mode="bogus").to_rapidsmpf_options()  # type: ignore[arg-type]
+        StreamingOptions(unknown_rapidsmpf_env_mode="bogus").to_rapidsmpf_options()  # ty: ignore[invalid-argument-type]
 
 
 def test_unknown_rapidsmpf_env_mode_cli(

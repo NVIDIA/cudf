@@ -189,7 +189,7 @@ def read_json(
                     # Ignore child columns since we cannot specify their dtypes
                     # when passing a list
                     processed_dtypes.append(
-                        _get_cudf_schema_element_from_dtype(col_dtype)[0]  # type: ignore[arg-type]
+                        _get_cudf_schema_element_from_dtype(col_dtype)[0]
                     )
             else:
                 raise TypeError("`dtype` must be 'list like' or 'dict'")
@@ -294,7 +294,7 @@ def read_json(
                 default_dtypes[name] = _maybe_convert_to_default_type(dt)
         df = df.astype(default_dtypes)
 
-    return df
+    return df  # ty: ignore[invalid-explicit-return]
 
 
 def _maybe_return_nullable_pd_obj(
@@ -339,7 +339,7 @@ def _plc_write_json(
             # TODO: TableWithMetadata expects list[ColumnNameSpec] but receives list[tuple[Hashable, Any]]
             tbl_w_meta = plc.io.TableWithMetadata(
                 plc.Table([col.plc_column for col in table._columns]),
-                colnames,  # type: ignore[arg-type]
+                colnames,  # ty: ignore[invalid-argument-type]
             )
             options = (
                 plc.io.json.JsonWriterOptions.builder(

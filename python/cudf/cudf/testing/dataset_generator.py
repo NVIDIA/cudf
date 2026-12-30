@@ -258,7 +258,7 @@ def get_dataframe(parameters, use_threads):
                 index_type=pa.int64(),
                 value_type=cudf_dtype_to_pa_type(
                     cudf.dtype(type(next(iter(column_params.generator))))
-                ),
+                ),  # ty: ignore[invalid-argument-type]
             )
         elif hasattr(column_params.dtype, "to_arrow"):
             arrow_type = column_params.dtype.to_arrow()
@@ -306,7 +306,7 @@ def get_dataframe(parameters, use_threads):
         pool.join()
     # Convert to Pandas DataFrame and sort columns appropriately
     tbl = pa.Table.from_arrays(
-        column_data,
+        column_data,  # ty: ignore[invalid-argument-type]
         schema=schema,
     )
     if columns_to_sort:
@@ -520,7 +520,7 @@ def rand_dataframe(dtypes_meta, rows, seed=0, use_threads=True):
                                     low=0,
                                     high=meta.get("max_string_length", 1000),
                                     size=1,
-                                )[0],
+                                )[0],  # ty: ignore[invalid-argument-type]
                             )
                             for _ in range(cardinality)
                         ],
@@ -708,11 +708,11 @@ def get_values_for_nested_data(dtype, rng, lists_max_length=None, size=None):
             dtype=dtype, size=cardinality, rng=rng
         )().astype(dtype)
     elif dtype.kind == "m":
-        values = timedelta_generator(dtype=dtype, size=cardinality)().astype(
+        values = timedelta_generator(dtype=dtype, size=cardinality)().astype(  # ty: ignore[missing-argument]
             dtype
         )
     elif dtype.kind == "b":
-        values = boolean_generator(cardinality)().astype(dtype)
+        values = boolean_generator(cardinality)().astype(dtype)  # ty: ignore[missing-argument]
     else:
         raise TypeError(f"Unsupported dtype: {dtype}")
 

@@ -483,7 +483,7 @@ def test_create_metadata_file_inconsistent_schema(tmpdir):
 
     # Write file 1
     b = list(range(10))
-    b[1] = None
+    b[1] = None  # ty: ignore[invalid-assignment]
     df1 = pd.DataFrame({"a": range(10), "b": b})
     p1 = os.path.join(tmpdir, "part.1.parquet")
     df1.to_parquet(p1, engine="pyarrow")
@@ -496,7 +496,7 @@ def test_create_metadata_file_inconsistent_schema(tmpdir):
     # Add global metadata file.
     # Dask-CuDF can do this without requiring schema
     # consistency.
-    create_metadata_file([p0, p1])
+    create_metadata_file([p0, p1])  # ty: ignore[not-callable]
 
     # Check that we can still read the ddf
     # with the _metadata file present

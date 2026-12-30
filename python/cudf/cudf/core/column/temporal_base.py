@@ -92,9 +92,9 @@ class TemporalBaseColumn(ColumnBase, Scannable):
         """
         Check if the column contains a given value.
         """
-        return item.view(self._UNDERLYING_DTYPE) in self.astype(  # type:ignore[operator]
+        return item.view(self._UNDERLYING_DTYPE) in self.astype(
             self._UNDERLYING_DTYPE
-        )
+        )  # ty: ignore[unsupported-operator]
 
     def _validate_fillna_value(
         self, fill_value: ScalarLike | ColumnLike
@@ -114,7 +114,7 @@ class TemporalBaseColumn(ColumnBase, Scannable):
         elif isinstance(fill_value, str) and fill_value.lower() == "nat":
             # call-overload must be ignored because numpy stubs only accept literal
             # time unit strings, but we're passing self.time_unit which is valid at runtime
-            fill_value = self._NP_SCALAR(fill_value, self.time_unit)  # type: ignore[call-overload]
+            fill_value = self._NP_SCALAR(fill_value, self.time_unit)  # ty: ignore[no-matching-overload]
         elif is_scalar(fill_value) and not isinstance(
             fill_value, (self._NP_SCALAR, self._PD_SCALAR)
         ):
@@ -233,11 +233,7 @@ class TemporalBaseColumn(ColumnBase, Scannable):
                     if np.isnat(other):
                         # Workaround for https://github.com/numpy/numpy/issues/28496
                         # Can always use the astype below once minimum numpy version is 2.4
-                        # call-overload must be ignored because numpy stubs only accept literal strings
-                        # for time units (e.g., "ns", "us") to allow compile-time validation,
-                        # but we're passing a variable string (to_unit) with a time unit that
-                        # we know is valid at runtime
-                        other = type(other)("NaT", to_unit)  # type: ignore[call-overload]
+                        other = type(other)("NaT", to_unit)
                     else:
                         other = other.astype(
                             np.dtype(f"{other.dtype.kind}8[{to_unit}]")
@@ -345,7 +341,7 @@ class TemporalBaseColumn(ColumnBase, Scannable):
 
     def strftime(self, format: str, dtype: DtypeObj) -> StringColumn:
         if len(self) == 0:
-            return column_empty(0, dtype=dtype)  # type:ignore[return-value]
+            return column_empty(0, dtype=dtype)  # ty: ignore[invalid-explicit-return]
         else:
             raise NotImplementedError("strftime is currently not implemented")
 
@@ -402,16 +398,16 @@ class TemporalBaseColumn(ColumnBase, Scannable):
             # we know are valid at runtime
             max_dist = np.timedelta64(
                 max_val,
-                self.time_unit,  # type: ignore[call-overload]
-            )
+                self.time_unit,
+            )  # ty: ignore[no-matching-overload]
             min_dist = np.timedelta64(
                 min_val,
-                self.time_unit,  # type: ignore[call-overload]
-            )
+                self.time_unit,
+            )  # ty: ignore[no-matching-overload]
             max_to_res = np.timedelta64(
                 np.iinfo(self._UNDERLYING_DTYPE).max,
-                to_res,  # type: ignore[call-overload]
-            ).astype(f"m8[{self.time_unit}]", copy=False)
+                to_res,
+            ).astype(f"m8[{self.time_unit}]", copy=False)  # ty: ignore[no-matching-overload]
             # The negative bound is symmetric: int64 min is the NaT
             # sentinel, so the valid range is +/-(2**63 - 1).
             return bool(max_dist <= max_to_res and min_dist >= -max_to_res)
@@ -460,7 +456,7 @@ class TemporalBaseColumn(ColumnBase, Scannable):
             raise TypeError(
                 f"cannot perform cov with types {self.dtype}, {other.dtype}"
             )
-        return self.astype(self._UNDERLYING_DTYPE).cov(  # type:ignore[attr-defined]
+        return self.astype(self._UNDERLYING_DTYPE).cov(  # ty: ignore[missing-attribute]
             other.astype(self._UNDERLYING_DTYPE)
         )
 
@@ -469,7 +465,7 @@ class TemporalBaseColumn(ColumnBase, Scannable):
             raise TypeError(
                 f"cannot perform corr with types {self.dtype}, {other.dtype}"
             )
-        return self.astype(self._UNDERLYING_DTYPE).corr(  # type:ignore[attr-defined]
+        return self.astype(self._UNDERLYING_DTYPE).corr(  # ty: ignore[missing-attribute]
             other.astype(self._UNDERLYING_DTYPE)
         )
 

@@ -105,15 +105,15 @@ class Profiler:
         # Hence we need to perform `f_trace = self._tracefunc`
         # we need to `f_back` because current frame will be
         # of this file.
-        frame = inspect.currentframe().f_back
-        self._currfile = frame.f_code.co_filename
-        self._f_back_oldtrace = frame.f_trace
-        frame.f_trace = self._tracefunc
+        frame = inspect.currentframe().f_back  # ty: ignore[missing-union-attribute]
+        self._currfile = frame.f_code.co_filename  # ty: ignore[missing-union-attribute]
+        self._f_back_oldtrace = frame.f_trace  # ty: ignore[missing-union-attribute]
+        frame.f_trace = self._tracefunc  # ty: ignore[invalid-assignment]
         return self
 
     def __exit__(self, *args, **kwargs):
         sys.settrace(self._oldtrace)
-        inspect.currentframe().f_back.f_trace = self._f_back_oldtrace
+        inspect.currentframe().f_back.f_trace = self._f_back_oldtrace  # ty: ignore[invalid-assignment, missing-union-attribute]
         self.end_time = time.perf_counter()
 
     @staticmethod
@@ -124,7 +124,7 @@ class Profiler:
         | type[_IntermediateProxy],
     ):
         if isinstance(func_obj, _MethodProxy):
-            return func_obj._fsproxy_slow.__qualname__
+            return func_obj._fsproxy_slow.__qualname__  # ty: ignore[missing-union-attribute]
         elif isinstance(func_obj, _FunctionProxy) or issubclass(
             func_obj, (_FinalProxy, _IntermediateProxy)
         ):
@@ -136,7 +136,7 @@ class Profiler:
 
     def _tracefunc(self, frame, event, arg):
         if event == "line" and frame.f_code.co_filename == self._currfile:
-            key = "".join(inspect.stack()[1].code_context)
+            key = "".join(inspect.stack()[1].code_context)  # ty: ignore[no-matching-overload]
             if not any(
                 ignore_word in key for ignore_word in Profiler._IGNORE_LIST
             ):
@@ -226,7 +226,7 @@ class Profiler:
                 "" if gpu_time == 0 else "{:.9f}".format(gpu_time),
                 "" if cpu_time == 0 else "{:.9f}".format(cpu_time),
             )
-        time_elapsed = self.end_time - self.start_time
+        time_elapsed = self.end_time - self.start_time  # ty: ignore[unsupported-operator]
         table.title = f"""\n\
         Total time elapsed: {time_elapsed:.3f} seconds
 
@@ -274,7 +274,7 @@ class Profiler:
             if cpu_times and func_name not in cpu_funcs:
                 cpu_funcs.append(func_name)
 
-        time_elapsed = self.end_time - self.start_time
+        time_elapsed = self.end_time - self.start_time  # ty: ignore[unsupported-operator]
         table.title = f"""\n\
         Total time elapsed: {time_elapsed:.3f} seconds
         {n_gpu_func_calls} GPU function calls in {total_gpu_time:.3f} seconds

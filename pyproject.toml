@@ -1,44 +1,68 @@
 # SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-[tool.mypy]
-ignore_missing_imports = true
-ignore_errors = false
-enable_error_code = "ignore-without-code"
-warn_unused_ignores = true
-mypy_path = "python/cudf_polars/quent/bridge:python/cudf_streaming"
+[dependency-groups]
+ty = [
+    "polars>=2.0,<2.3",
+    "numpy>=1.26",
+    "pyarrow-stubs>=19.0",
+    "pyarrow>=19.0.0,<24.0.0",  # https://github.com/NVIDIA/cudf/issues/22229
+    "pytest>=8.0.0,<9.1.0",
+    "typing_extensions>=4.12.0",
+    # rapids-pre-commit-hooks: disable-next-line
+    "rmm-cu12==27.2.*,>=0.0.0a0; sys_platform=='linux'",
+]
+
+[[tool.uv.index]]
+name = "rapidsai-nightly"
+url = "https://pypi.anaconda.org/rapidsai-wheels-nightly/simple/"
+
+[tool.uv]
+index-strategy = "unsafe-best-match"
+
+[tool.ty.environment]
+python-version = "3.12"
+root = [
+    "python/cudf",
+    "python/pylibcudf",
+    "python/cudf_polars",
+    "python/dask_cudf",
+    "python/cudf_streaming",
+    "python/cudf_polars/quent/bridge",
+]
+
+[tool.ty.src]
+include = [
+    "python/cudf/cudf",
+    "python/pylibcudf/pylibcudf",
+    "python/cudf_polars/cudf_polars",
+    "python/cudf_polars/tests",
+    "python/dask_cudf/dask_cudf",
+]
 exclude = [
-    "cudf/_lib/",
-    "cudf/cudf/tests/",
-    "dask_cudf/dask_cudf/tests/",
- ]
+    "python/cudf/cudf/tests",
+    "python/dask_cudf/dask_cudf/tests",
+]
 
-[[tool.mypy.overrides]]
-module = ["cudf.core.column.*"]
-disallow_untyped_defs = true
+[tool.ty.analysis]
+respect-type-ignore-comments = false
+allowed-unresolved-imports = ["cuda.bindings.**"]
+replace-imports-with-any = ["polars._plr", "polars._plr.**"]
 
-[[tool.mypy.overrides]]
-module = ["cudf_polars.*"]
-disallow_untyped_defs = true
-follow_imports = "normal"
-ignore_missing_imports = false
-
-[[tool.mypy.overrides]]
-module = ["polars.*"]
-# override the global "skip" above so that types from polars
-# aren't skipped and assumed to be `Any`.
-follow_imports = "normal"
-
-[[tool.mypy.overrides]]
-module = ["polars._plr"]
-# The stub only declares part of the polars-python API (e.g. no `_expr_nodes`).
-follow_imports = "skip"
-follow_imports_for_stubs = true
+[tool.ty.rules]
+import-not-found = "ignore"
+blanket-ignore-comment = "error"
+possibly-missing-submodule = "ignore"
+deprecated = "ignore"
+redundant-cast = "ignore"
+redundant-condition = "ignore"
+lost-keyword-for-regular-parameter = "ignore"
+incompatible-mutable-override = "ignore"
 
 [tool.codespell]
 # note: pre-commit passes explicit lists of files here, which this skip file list doesn't override -
 # this is only to allow you to run codespell interactively
-skip = "./.git,./.github,./cpp/build,.*egg-info.*,./.mypy_cache,./cpp/tests,./python/cudf/cudf/tests,./java/src/test,./cpp/include/cudf_test/cxxopts.hpp"
+skip = "./.git,./.github,./cpp/build,.*egg-info.*,./cpp/tests,./python/cudf/cudf/tests,./java/src/test,./cpp/include/cudf_test/cxxopts.hpp"
 # ignore short words, and typename parameters like OffsetT
 ignore-regex = "\\b(.{1,4}|[A-Z]\\w*T)\\b"
 ignore-words-list = "inout,unparseable,falsy,couldn,Couldn,thirdparty,womens"

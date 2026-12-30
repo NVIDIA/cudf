@@ -137,7 +137,7 @@ async def _adjust_and_collect(
     async def _produce() -> None:
         input_dfs = input_df if isinstance(input_df, list) else [input_df]
         for sequence_number, df in enumerate(input_dfs):
-            cudf_df = DataFrame.from_polars(df, stream)
+            cudf_df = DataFrame.from_polars(df, stream)  # ty: ignore[invalid-argument-type]
             await ch_in.send(
                 context,
                 Message(

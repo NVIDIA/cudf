@@ -98,11 +98,13 @@ def _find_common_type_decimal(dtypes: Iterable[DecimalDtype]) -> DecimalDtype:
         )
     elif p > cudf.Decimal32Dtype.MAX_PRECISION:
         return cudf.Decimal64Dtype(
-            min(cudf.Decimal64Dtype.MAX_PRECISION, p), s
+            min(cudf.Decimal64Dtype.MAX_PRECISION, p),  # ty: ignore[invalid-argument-type]
+            s,
         )
     else:
         return cudf.Decimal32Dtype(
-            min(cudf.Decimal32Dtype.MAX_PRECISION, p), s
+            min(cudf.Decimal32Dtype.MAX_PRECISION, p),  # ty: ignore[invalid-argument-type]
+            s,
         )
 
 
@@ -336,7 +338,7 @@ def find_common_type(dtypes: Iterable[DtypeObj]) -> DtypeObj:
     ValueError
         If ``dtypes`` is empty (matches ``pandas.core.dtypes.cast.find_common_type``).
     """
-    if len(dtypes) == 0:  # type: ignore[arg-type]
+    if len(dtypes) == 0:  # ty: ignore[invalid-argument-type]
         # Match pandas.core.dtypes.cast.find_common_type, which raises.
         raise ValueError("no types given")
 
@@ -352,10 +354,10 @@ def find_common_type(dtypes: Iterable[DtypeObj]) -> DtypeObj:
             )
             for dtype in dtypes
         ):
-            if len({dtype._categories.dtype for dtype in dtypes}) == 1:  # type: ignore[union-attr]
+            if len({dtype._categories.dtype for dtype in dtypes}) == 1:  # ty: ignore[missing-union-attribute]
                 return cudf.CategoricalDtype(
                     cudf.core.column.concat_columns(
-                        [dtype._categories for dtype in dtypes]  # type: ignore[union-attr]
+                        [dtype._categories for dtype in dtypes]  # ty: ignore[missing-union-attribute]
                     ).unique()
                 )
             else:
@@ -536,7 +538,7 @@ def dtype_to_pylibcudf_type(dtype: DtypeObj) -> plc.DataType:
     elif isinstance(dtype, pd.StringDtype):
         dtype = np.dtype("object")
     elif is_pandas_nullable_numpy_dtype(dtype):
-        dtype = dtype.numpy_dtype  # type: ignore[union-attr]
+        dtype = dtype.numpy_dtype
     return plc.DataType(SUPPORTED_NUMPY_TO_PYLIBCUDF_TYPES[dtype])
 
 
@@ -556,7 +558,7 @@ def dtype_to_pandas_arrowdtype(dtype: DtypeObj) -> pd.ArrowDtype:
     elif isinstance(dtype, pd.StringDtype):
         return pd.ArrowDtype(pa.string())
     elif is_pandas_nullable_numpy_dtype(dtype):
-        dtype = dtype.numpy_dtype  # type: ignore[union-attr]
+        dtype = dtype.numpy_dtype
     elif dtype == np.dtype("object"):
         # pa.from_numpy_dtype doesn't map object to string
         dtype = np.dtype("str")
@@ -642,11 +644,13 @@ def dtype_from_pylibcudf_column(col: plc.Column) -> DtypeObj:
         return cudf.StructDtype(fields)
     elif tid == plc.TypeId.DECIMAL64:
         return cudf.Decimal64Dtype(
-            precision=cudf.Decimal64Dtype.MAX_PRECISION, scale=-type_.scale()
+            precision=cudf.Decimal64Dtype.MAX_PRECISION,  # ty: ignore[invalid-argument-type]
+            scale=-type_.scale(),
         )
     elif tid == plc.TypeId.DECIMAL32:
         return cudf.Decimal32Dtype(
-            precision=cudf.Decimal32Dtype.MAX_PRECISION, scale=-type_.scale()
+            precision=cudf.Decimal32Dtype.MAX_PRECISION,  # ty: ignore[invalid-argument-type]
+            scale=-type_.scale(),
         )
     elif tid == plc.TypeId.DECIMAL128:
         return cudf.Decimal128Dtype(

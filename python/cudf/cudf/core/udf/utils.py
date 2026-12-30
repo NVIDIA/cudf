@@ -359,12 +359,12 @@ def initfunc(f):
 
     @functools.wraps(f)
     def wrapper(*args, **kwargs):
-        if wrapper.initialized:
+        if wrapper.initialized:  # ty: ignore[missing-attribute]
             return
-        wrapper.initialized = True
+        wrapper.initialized = True  # ty: ignore[missing-attribute]
         return f(*args, **kwargs)
 
-    wrapper.initialized = False
+    wrapper.initialized = False  # ty: ignore[missing-attribute]
     return wrapper
 
 

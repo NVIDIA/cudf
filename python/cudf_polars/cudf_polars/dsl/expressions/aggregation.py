@@ -601,7 +601,7 @@ class Skew(Expr):
         dev3 = plc.expressions.Operation(mul, dev2, dev)
         d2 = plc.transform.compute_column(table, dev2, stream=stream)
         d3 = plc.transform.compute_column(table, dev3, stream=stream)
-        return (  # type: ignore[return-value]
+        return (
             mean,
             plc.reduce.reduce(
                 d2, plc.aggregation.mean(), plc_type, stream=stream
@@ -609,7 +609,7 @@ class Skew(Expr):
             plc.reduce.reduce(
                 d3, plc.aggregation.mean(), plc_type, stream=stream
             ).to_py(stream=stream),
-        )
+        )  # ty: ignore[invalid-explicit-return]
 
     @staticmethod
     def _finalize(n: int, mean: float, m2: float, m3: float, *, bias: bool) -> float:
@@ -720,7 +720,7 @@ class Kurtosis(Expr):
         dev4 = plc.expressions.Operation(mul, dev2, dev2)
         d2 = plc.transform.compute_column(table, dev2, stream=stream)
         d4 = plc.transform.compute_column(table, dev4, stream=stream)
-        return (  # type: ignore[return-value]
+        return (
             mean,
             plc.reduce.reduce(
                 d2, plc.aggregation.mean(), plc_type, stream=stream
@@ -728,7 +728,7 @@ class Kurtosis(Expr):
             plc.reduce.reduce(
                 d4, plc.aggregation.mean(), plc_type, stream=stream
             ).to_py(stream=stream),
-        )
+        )  # ty: ignore[invalid-explicit-return]
 
     @staticmethod
     def _finalize(

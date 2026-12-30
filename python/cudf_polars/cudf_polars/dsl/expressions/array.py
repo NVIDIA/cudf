@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Self
 
-    from polars import _plr as polars
+    import polars._plr as polars
 
     from cudf_polars.containers import DataFrame
 

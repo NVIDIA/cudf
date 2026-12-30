@@ -279,7 +279,7 @@ def _callback(
             df = evaluate_streaming(ir, config_options)
             record_signal("gpu_executed", gpu_executed)
             return df
-        assert_never(config_options.executor)
+        assert_never(config_options.executor)  # ty: ignore[type-assertion-failure]
 
 
 def execute_with_cudf(nt: NodeTraverser, *, config: GPUEngine) -> None:

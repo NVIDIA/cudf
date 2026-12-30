@@ -130,13 +130,13 @@ class TimeDeltaColumn(TemporalBaseColumn):
         try:
             # call-overload must be ignored because numpy stubs only accept literal
             # time unit strings, but we're passing self.time_unit which is valid at runtime
-            item = self._NP_SCALAR(item, self.time_unit)  # type: ignore[call-overload]
+            item = self._NP_SCALAR(item, self.time_unit)  # ty: ignore[no-matching-overload]
         except ValueError:
             # If item cannot be converted to duration type
             # np.timedelta64 raises ValueError, hence `item`
             # cannot exist in `self`.
             return False
-        return super().__contains__(item.to_numpy())
+        return super().__contains__(item.to_numpy())  # ty: ignore[missing-attribute]
 
     def _binaryop(self, other: ColumnBinaryOperand, op: str) -> ColumnBase:
         reflect, op = self._check_reflected_op(op)
@@ -287,7 +287,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
             )
         return result
 
-    def as_datetime_column(self, dtype: np.dtype) -> None:  # type: ignore[override]
+    def as_datetime_column(self, dtype: np.dtype) -> None:  # ty: ignore[incompatible-method-override]
         raise TypeError(
             f"cannot astype a timedelta from {self.dtype} to {dtype}"
         )
@@ -416,7 +416,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
     def as_timedelta_column(self, dtype: np.dtype) -> TimeDeltaColumn:
         if dtype == self.dtype:
             return self
-        return self.cast(dtype=dtype)  # type: ignore[return-value]
+        return self.cast(dtype=dtype)  # ty: ignore[invalid-explicit-return]
 
     def sum(
         self,
@@ -463,7 +463,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
                 if self.nullable:
                     res_col = res_col.set_mask(self.mask, self.null_count)
             data[result_key] = res_col
-        return data
+        return data  # ty: ignore[invalid-explicit-return]
 
     @functools.cached_property
     def days(self) -> NumericalColumn:

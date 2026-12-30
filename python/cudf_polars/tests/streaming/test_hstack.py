@@ -161,7 +161,7 @@ def test_cse_agg_shared_decomposition(
         n for n in traversal([lowering.lowered]) if isinstance(n, Repartition)
     ]
     assert len(repartitions) == 1
-    assert len(repartitions[0].children[0].exprs) == 1  # type: ignore[attr-defined]
+    assert len(repartitions[0].children[0].exprs) == 1  # ty: ignore[missing-attribute]
     assert_gpu_result_equal(q, engine=engine, collect_kwargs={"optimizations": opts})
 
 

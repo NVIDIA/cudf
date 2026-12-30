@@ -166,7 +166,7 @@ def test_replace_time_zone_nullable_ambiguous_per_row(engine, target):
 @pytest.mark.parametrize("target", ["Europe/Amsterdam", "Etc/GMT"])
 def test_replace_time_zone_invalid_ambiguous_scalar_raises(engine, target):
     q = pl.LazyFrame({"a": [datetime.datetime(2020, 1, 1)]}).select(
-        pl.col("a").dt.replace_time_zone(target, ambiguous="bogus")
+        pl.col("a").dt.replace_time_zone(target, ambiguous="bogus")  # ty: ignore[invalid-argument-type]
     )
     assert_ir_translation_raises(q, engine, pl.exceptions.InvalidOperationError)
 

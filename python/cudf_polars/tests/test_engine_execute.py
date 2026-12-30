@@ -45,7 +45,7 @@ def test_persisted_source_emits_partition_whole():
     assert isinstance(out, Sized)
     chunks = list(out)
     assert len(out) == 1 == len(chunks)
-    assert_frame_equal(chunks[0], df)
+    assert_frame_equal(chunks[0], df)  # ty: ignore[invalid-argument-type]
 
 
 def test_persisted_source_absent_rank_is_empty():
@@ -54,7 +54,7 @@ def test_persisted_source_absent_rank_is_empty():
     src = PersistedSource({0: lambda: df}, df.schema)
     chunks = list(src(None, None, None, None, rank=2, nranks=4))
     assert len(chunks) == 1
-    assert chunks[0].height == 0
+    assert chunks[0].height == 0  # ty: ignore[missing-union-attribute]
     assert chunks[0].columns == ["a"]
 
 
@@ -62,7 +62,7 @@ def test_persisted_source_projection_and_predicate():
     """Projection and predicate are applied to the emitted partition."""
     df = pl.DataFrame({"a": list(range(10)), "b": list(range(10, 20))})
     src = PersistedSource({0: lambda: df}, df.schema)
-    out = pl.concat(list(src(["a"], pl.col("a") > 6, None, None, rank=0, nranks=1)))
+    out = pl.concat(list(src(["a"], pl.col("a") > 6, None, None, rank=0, nranks=1)))  # ty: ignore[invalid-argument-type]
     assert out.columns == ["a"]
     assert out["a"].to_list() == [7, 8, 9]
 
@@ -117,9 +117,9 @@ def test_evaluate_and_persist_deduplicate_replicated(
         "uid",
         None,
         comm,
-        None,
-        None,
-        config_options,
+        None,  # ty: ignore[invalid-argument-type]
+        None,  # ty: ignore[invalid-argument-type]
+        config_options,  # ty: ignore[invalid-argument-type]
         uuid.uuid4(),
         deduplicate_replicated=deduplicate_replicated,
     )
@@ -148,8 +148,8 @@ def test_persisted_source_output_duplicated_reflects_store(duplicated):
     try:
         # Dummy partitions (object() stands in for a GPU DataFrame); only the
         # duplicated flag matters here.
-        store.put(query_id, 0, object(), duplicated=duplicated)
-        store.put(query_id, 1, object(), duplicated=duplicated)
+        store.put(query_id, 0, object(), duplicated=duplicated)  # ty: ignore[invalid-argument-type]
+        store.put(query_id, 1, object(), duplicated=duplicated)  # ty: ignore[invalid-argument-type]
         loaders = {
             r: _PersistedLoader(PersistedHandle(uid, query_id, r)) for r in (0, 1)
         }
@@ -353,8 +353,8 @@ def _install_evaluate_and_persist_fault(fail_rank):
             raise RuntimeError("injected worker failure after evaluate_and_persist")
         return rank
 
-    persisted_result._test_orig_evaluate_and_persist = orig
-    persisted_result.evaluate_and_persist = wrapper
+    persisted_result._test_orig_evaluate_and_persist = orig  # ty: ignore[missing-attribute]
+    persisted_result.evaluate_and_persist = wrapper  # ty: ignore[invalid-assignment]
 
 
 def _restore_evaluate_and_persist():
@@ -362,7 +362,7 @@ def _restore_evaluate_and_persist():
     orig = getattr(persisted_result, "_test_orig_evaluate_and_persist", None)
     if orig is not None:
         persisted_result.evaluate_and_persist = orig
-        del persisted_result._test_orig_evaluate_and_persist
+        del persisted_result._test_orig_evaluate_and_persist  # ty: ignore[missing-attribute]
 
 
 def test_dask_execute_release_reclaims_worker_partitions(dask_engine):
@@ -391,7 +391,7 @@ def test_dask_backend_eager_drop_swallows_failure():
             raise RuntimeError("workers unreachable")
 
     ctx = types.SimpleNamespace(client=_FailingClient(), rapidsmpf_id="uid")
-    backend = DaskPersistedBackend(ctx)
+    backend = DaskPersistedBackend(ctx)  # ty: ignore[invalid-argument-type]
 
     backend.drop_persisted(uuid.uuid4())  # must not raise; no cluster needed
 

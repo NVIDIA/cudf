@@ -50,8 +50,8 @@ class Merge:
         ) as accessed:
             # Split accessed tuple back into lhs and rhs
             n_lhs = len(lhs)
-            lhs = accessed[:n_lhs]  # type: ignore[assignment]
-            rhs = accessed[n_lhs:]  # type: ignore[assignment]
+            lhs = accessed[:n_lhs]  # ty: ignore[invalid-assignment]
+            rhs = accessed[n_lhs:]  # ty: ignore[invalid-assignment]
             left_rows, right_rows = join_func(
                 plc.Table([col.plc_column for col in lhs]),
                 plc.Table([col.plc_column for col in rhs]),
@@ -305,9 +305,9 @@ class Merge:
             ColumnBase.create(col, SIZE_TYPE_DTYPE)
             for col in sorting.sort_by_key(
                 maps,
-                key_order,
-                itertools.repeat(True, times=len(key_order)),
-                itertools.repeat("last", times=len(key_order)),
+                key_order,  # ty: ignore[invalid-argument-type]
+                itertools.repeat(True, times=len(key_order)),  # ty: ignore[invalid-argument-type]
+                itertools.repeat("last", times=len(key_order)),  # ty: ignore[invalid-argument-type]
                 stable=True,
             )
         ]
@@ -936,11 +936,11 @@ class Merge:
 
 class MergeSemi(Merge):
     @staticmethod
-    def _joiner(  # type: ignore[override]
+    def _joiner(
         lhs: list[ColumnBase],
         rhs: list[ColumnBase],
         how: str,
-    ) -> tuple[ColumnBase, None]:
+    ) -> tuple[ColumnBase, None]:  # ty: ignore[incompatible-method-override]
         if (
             join_func := getattr(
                 plc.join, f"{how.replace('left', 'left_')}_join", None
@@ -953,8 +953,8 @@ class MergeSemi(Merge):
         ) as accessed:
             # Split accessed tuple back into lhs and rhs
             n_lhs = len(lhs)
-            lhs = accessed[:n_lhs]  # type: ignore[assignment]
-            rhs = accessed[n_lhs:]  # type: ignore[assignment]
+            lhs = accessed[:n_lhs]  # ty: ignore[invalid-assignment]
+            rhs = accessed[n_lhs:]  # ty: ignore[invalid-assignment]
             return ColumnBase.create(
                 join_func(
                     plc.Table([col.plc_column for col in lhs]),

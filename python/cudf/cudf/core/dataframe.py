@@ -183,7 +183,7 @@ class _DataFrameIndexer(_FrameIndexer):
         indexing_utils.check_dict_or_set_indexers(key)
         if not isinstance(key, tuple):
             key = (key, slice(None))
-        return self._setitem_tuple_arg(key, value)
+        return self._setitem_tuple_arg(key, value)  # ty: ignore[missing-attribute]
 
 
 class _DataFrameLocIndexer(_DataFrameIndexer):
@@ -845,7 +845,7 @@ def _listlike_to_column_accessor(
             from_pandas._data,
             from_pandas.index,
             from_pandas._data.to_pandas_index,
-        )
+        )  # ty: ignore[invalid-explicit-return]
     elif not can_convert_to_column(first_element):
         raise TypeError(f"Cannot convert {type(first_element)} to a column")
     else:
@@ -1181,7 +1181,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             and isinstance(index, (Index, pd.Index))
         ):
             index = index.copy(deep=False)
-            columns = columns.copy(deep=False)
+            columns = columns.copy(deep=False)  # ty: ignore[missing-union-attribute]
 
         if columns is not None:
             if isinstance(columns, (Index, Series, cupy.ndarray)):
@@ -1495,14 +1495,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             self._data._prime_to_pandas_index(final_pd_columns)
 
     @classmethod
-    def _from_data(  # type: ignore[override]
+    def _from_data(
         cls,
         data: MutableMapping,
         index: Index | None = None,
         columns: Any = None,
         attrs: dict | None = None,
         allows_duplicate_labels: bool = True,
-    ) -> Self:
+    ) -> Self:  # ty: ignore[incompatible-method-override]
         out = super()._from_data(
             data=data,
             index=index,
@@ -1866,7 +1866,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     else:
                         self._data[col_name][scatter_map] = as_column(value)[
                             scatter_map
-                        ]
+                        ]  # ty: ignore[not-subscriptable]
         elif is_scalar(arg) or isinstance(arg, tuple):
             if isinstance(value, DataFrame):
                 _setitem_with_dataframe(
@@ -1951,7 +1951,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     )
                 else:
                     if not is_scalar(value):
-                        value = as_column(value)[mask]
+                        value = as_column(value)[mask]  # ty: ignore[not-subscriptable]
                     for col_name in self._data:
                         self._data[col_name][mask] = value
             else:
@@ -2390,8 +2390,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 index = _index_from_data(
                     dict(
                         zip(
-                            index_names,
-                            result_columns[: len(index_names)],
+                            index_names,  # ty: ignore[invalid-argument-type]
+                            result_columns[: len(index_names)],  # ty: ignore[invalid-argument-type]
                             strict=True,
                         )
                     )
@@ -2399,7 +2399,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 data = dict(
                     zip(
                         column_names,
-                        result_columns[len(index_names) :],
+                        result_columns[len(index_names) :],  # ty: ignore[invalid-argument-type]
                         strict=True,
                     )
                 )
@@ -2471,14 +2471,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if copy is None:
             copy = True
         if is_dict_like(dtype):
-            if len(set(dtype.keys()) - set(self._column_names)) > 0:  # type: ignore[union-attr]
+            if len(set(dtype.keys()) - set(self._column_names)) > 0:  # ty: ignore[missing-union-attribute]
                 raise KeyError(
                     "Only a column name can be used for the "
                     "key in a dtype mappings argument."
                 )
             dtype = {
                 col_name: cudf.dtype(dtype)
-                for col_name, dtype in dtype.items()  # type: ignore[union-attr]
+                for col_name, dtype in dtype.items()  # ty: ignore[missing-union-attribute]
             }
         else:
             dtype = {cc: cudf.dtype(dtype) for cc in self._column_names}
@@ -3211,7 +3211,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 "Use an integer array/column for better performance."
             )
         elif isinstance(map_index.dtype, CategoricalDtype):
-            map_index = map_index.codes
+            map_index = map_index.codes  # ty: ignore[missing-union-attribute]
             warnings.warn(
                 "Using CategoricalColumn for map_index in scatter_by_map. "
                 "Use an integer array/column for better performance."
@@ -3979,7 +3979,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         else:
             other_cols = other
 
-        if self._num_columns != len(other_cols):
+        if self._num_columns != len(other_cols):  # ty: ignore[invalid-argument-type]
             raise ValueError(
                 "other must contain the same number of columns or elements "
                 f"as self ({self._num_columns})"
@@ -3987,7 +3987,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         out = []
         for (name, col), other_col in zip(
-            self._column_labels_and_values, other_cols, strict=True
+            self._column_labels_and_values,
+            other_cols,  # ty: ignore[invalid-argument-type]
+            strict=True,
         ):
             if cond_col := cond._data.get(name):
                 out.append(col.where(cond_col, other_col, inplace))
@@ -5004,10 +5006,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ):
                 raise ValueError("Columns must all have the same dtype")
             cats = concat_columns(
-                [c.categories for c in source_columns]  # type: ignore[attr-defined]
+                [c.categories for c in source_columns]  # ty: ignore[missing-attribute]
             ).unique()
-            source_columns = [  # type: ignore[assignment]
-                col._set_categories(cats, is_unique=True).codes  # type: ignore[attr-defined]
+            source_columns = [
+                col._set_categories(cats, is_unique=True).codes  # ty: ignore[missing-attribute]
                 for col in source_columns
             ]
             # TODO: Do we need to pass ordered=source_dtype.ordered as well?
@@ -5509,7 +5511,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
     @_performance_tracking
     @docutils.doc_apply(
-        groupby_doc_template.format(  # type: ignore[has-type]
+        groupby_doc_template.format(
             ret=textwrap.dedent(
                 """
                 Returns
@@ -6021,7 +6023,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         partitioned = self._from_columns_like_self(
             output_columns,
             column_names=self._column_names,
-            index_names=self._index_names if keep_index else None,  # type: ignore[arg-type]
+            index_names=self._index_names if keep_index else None,  # ty: ignore[invalid-argument-type]
         )
         result = partitioned._split(offsets, keep_index=keep_index)
         if size:
@@ -6271,7 +6273,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 line_no = _put_str(f" {i}", space_num)
                 count = ""
                 if show_counts:
-                    count = counts[i]
+                    count = counts[i]  # ty: ignore[not-subscriptable]
 
                 lines.append(
                     line_no
@@ -6651,8 +6653,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     )
 
         out = super(DataFrame, data).to_arrow()
-        # PyArrow stubs don't recognize pandas_compat attribute
-        metadata = pa.pandas_compat.construct_metadata(  # type: ignore[attr-defined]
+        metadata = pa.pandas_compat.construct_metadata(
             columns_to_convert=[self[col] for col in self._column_names],
             df=self,
             column_names=out.schema.names,
@@ -6699,7 +6700,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 "column_dtypes is currently not supported."
             )
         members = [("index", self.index.dtype)] if index else []
-        members += list(self._dtypes)
+        members += list(self._dtypes)  # ty: ignore[unsupported-operator]
         dtype = np.dtype(members)
         ret = np.recarray(len(self), dtype=dtype)
         if index:
@@ -6802,7 +6803,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         df = cls._from_data(
             ColumnAccessor(
-                data=ca_data,
+                data=ca_data,  # ty: ignore[invalid-argument-type]
                 multiindex=isinstance(
                     columns, (pd.MultiIndex, cudf.MultiIndex)
                 ),
@@ -6936,7 +6937,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ) as input_columns:
                 plc_table = plc.quantiles.quantiles(
                     plc.Table([c.plc_column for c in input_columns]),
-                    qs,
+                    qs,  # ty: ignore[invalid-argument-type]
                     plc.types.Interpolation[
                         (interpolation or "nearest").upper()
                     ],
@@ -6973,7 +6974,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     quant_index=False,
                 )._column
                 if len(res) == 0:
-                    res = column_empty(row_count=len(qs), dtype=ser.dtype)
+                    res = column_empty(row_count=len(qs), dtype=ser.dtype)  # ty: ignore[invalid-argument-type]
                 result[k] = res
         result_ca = ColumnAccessor(
             result,
@@ -7028,7 +7029,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             return new_ser
 
-        result.index = Index(list(map(float, qs)), dtype="float64")
+        result.index = Index(list(map(float, qs)), dtype="float64")  # ty: ignore[invalid-argument-type]
         return result
 
     @_performance_tracking
@@ -7648,7 +7649,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             if bool_only
             else self
         )
-        return super(DataFrame, obj).all(axis, skipna, **kwargs)  # type: ignore[misc]
+        return super(DataFrame, obj).all(axis, skipna, **kwargs)
 
     @_performance_tracking
     def any(
@@ -7663,7 +7664,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             if bool_only
             else self
         )
-        return super(DataFrame, obj).any(axis, skipna, **kwargs)  # type: ignore[misc]
+        return super(DataFrame, obj).any(axis, skipna, **kwargs)
 
     @_performance_tracking
     def _apply_cupy_method_axis_1(self, method: str, *args, **kwargs):
@@ -8606,7 +8607,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             "non-object dtypes is not supported. "
                         )
 
-            with access_columns(  # type: ignore[assignment]
+            with access_columns(
                 *homogenized, mode="read", scope="internal"
             ) as homogenized:
                 interleaved_col = plc.reshape.interleave_columns(
@@ -8805,7 +8806,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             if all(
                 col.null_count == first_null_count for col in self._columns
             ):
-                plc_column = plc.Column.struct_from_children(children)
+                plc_column = plc.Column.struct_from_children(children)  # ty: ignore[invalid-argument-type]
             else:
                 plc_column = plc.Column(
                     plc.DataType(plc.TypeId.STRUCT),
@@ -9436,7 +9437,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     "when table is a pylibcudf.Table "
                 )
             column_names = metadata["columns"]
-            child_names = metadata.get("child_names")  # type: ignore[assignment]
+            child_names = metadata.get("child_names")
             index = metadata.get("index")
         else:
             raise ValueError(
@@ -9515,7 +9516,7 @@ def make_binop_func(op, postprocess=None):
         lambda self, other, axis="columns", level=None, fill_value=None: None
     )
 
-    wrapper.__signature__ = new_sig
+    wrapper.__signature__ = new_sig  # ty: ignore[missing-attribute]
     return wrapper
 
 
@@ -9848,10 +9849,10 @@ def _index_from_listlike_of_series(
     unnamed_count = 0
     for series in series_list:
         if series.name is None:
-            names_list.append(f"Unnamed {unnamed_count}")  # type: ignore[attr-defined]
+            names_list.append(f"Unnamed {unnamed_count}")
             unnamed_count += 1
         else:
-            names_list.append(series.name)  # type: ignore[attr-defined]
+            names_list.append(series.name)
     if unnamed_count == len(series_list):
         names_list = range(len(series_list))
 

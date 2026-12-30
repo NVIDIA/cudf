@@ -254,7 +254,8 @@ def _DataFrame__dtypes(self):
         self,
     )[0]
     result = _maybe_wrap_result(
-        result._fsproxy_slow.apply(_DataFrame_dtypes_apply_func), None
+        result._fsproxy_slow.apply(_DataFrame_dtypes_apply_func),
+        None,  # ty: ignore[invalid-argument-type]
     )
     result.force_state(_State.SLOW)
     return result
@@ -379,7 +380,7 @@ def _Series_dtype(self):
         ),
     ):
         dtype = self._fsproxy_slow.dtype
-    return _maybe_wrap_result(dtype, None)
+    return _maybe_wrap_result(dtype, None)  # ty: ignore[invalid-argument-type]
 
 
 def _slow_to_fast_series(slow):
@@ -467,7 +468,7 @@ def _Index_values(self):
     dtype = self._fsproxy_wrapped.dtype
     if is_pandas_nullable_extension_dtype(dtype):
         slow = self._fsproxy_fast_to_slow()
-        return _maybe_wrap_result(slow.values, None)
+        return _maybe_wrap_result(slow.values, None)  # ty: ignore[invalid-argument-type]
     return _fast_slow_function_call(getattr, self, "values")[0]
 
 
@@ -1728,7 +1729,7 @@ def _get_eval_locals_and_globals(level, local_dict=None, global_dict=None):
 @register_proxy_func(pd.core.computation.eval.eval)
 @nvtx.annotate(
     "CUDF_PANDAS_EVAL",
-    color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],
+    color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],  # ty: ignore[invalid-argument-type]
     domain="cudf_pandas",
 )
 def _eval(
@@ -1838,7 +1839,7 @@ def _register_raises_chained_assignment_error(*args, **kwargs):
 
 @nvtx.annotate(
     "CUDF_PANDAS_DATAFRAME_EVAL",
-    color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],
+    color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],  # ty: ignore[invalid-argument-type]
     domain="cudf_pandas",
 )
 def _df_eval_method(self, *args, local_dict=None, global_dict=None, **kwargs):
@@ -1856,7 +1857,7 @@ _orig_query_eval_method = DataFrame.query
 
 @nvtx.annotate(
     "CUDF_PANDAS_DATAFRAME_QUERY",
-    color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],
+    color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],  # ty: ignore[invalid-argument-type]
     domain="cudf_pandas",
 )
 def _df_query_method(self, *args, local_dict=None, global_dict=None, **kwargs):
@@ -2804,7 +2805,7 @@ def wrap_init(original_init):
     @functools.wraps(original_init)
     def wrapped_init(self, data=None, *args, **kwargs):
         if is_proxy_object(data):
-            data = data.as_gpu_object()
+            data = data.as_gpu_object()  # ty: ignore[missing-union-attribute]
             if (
                 isinstance(data, type(self))
                 and len(args) == 0
@@ -2899,11 +2900,11 @@ def DataFrame_init_(
     data_is_proxy = is_proxy_object(data)
 
     if data_is_proxy:
-        data = data.as_gpu_object()
+        data = data.as_gpu_object()  # ty: ignore[missing-union-attribute]
     if is_proxy_object(index):
-        index = index.as_gpu_object()
+        index = index.as_gpu_object()  # ty: ignore[missing-union-attribute]
     if is_proxy_object(columns):
-        columns = columns.as_cpu_object()
+        columns = columns.as_cpu_object()  # ty: ignore[missing-union-attribute]
     if (
         (
             (data_is_proxy and isinstance(data, type(self)))

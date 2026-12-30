@@ -191,7 +191,7 @@ class ColumnAccessor(MutableMapping):
             self.rangeindex = rangeindex
             self.multiindex = multiindex
             self.label_dtype = label_dtype
-            self._level_names = level_names
+            self._level_names = level_names  # ty: ignore[invalid-assignment]
             self._level_dtypes = level_dtypes
         else:
             raise ValueError(
@@ -585,7 +585,7 @@ class ColumnAccessor(MutableMapping):
             return self.names[start:stop:step]
         elif isinstance(index, int):
             return (self.names[index],)
-        elif (bn := len(index)) > 0 and all(map(_is_bool, index)):  # type: ignore[arg-type]
+        elif (bn := len(index)) > 0 and all(map(_is_bool, index)):  # ty: ignore[invalid-argument-type]
             if bn != (n := len(self)):
                 raise IndexError(
                     f"Boolean mask has wrong length: {bn} not {n}"
@@ -600,7 +600,7 @@ class ColumnAccessor(MutableMapping):
                 n for n, keep in zip(self.names, index, strict=True) if keep
             )
         else:
-            if len(set(index)) != len(index):  # type: ignore[arg-type]
+            if len(set(index)) != len(index):  # ty: ignore[invalid-argument-type]
                 raise NotImplementedError(
                     "Selecting duplicate column labels is not supported."
                 )
@@ -660,23 +660,23 @@ class ColumnAccessor(MutableMapping):
 
         # swap old keys for i and j
         for n, row in enumerate(self.names):
-            new_keys[n][i], new_keys[n][j] = row[j], row[i]  # type: ignore[call-overload, index]
+            new_keys[n][i], new_keys[n][j] = row[j], row[i]  # ty: ignore[invalid-assignment, not-subscriptable]
             new_dict.update({row: tuple(new_keys[n])})
 
         new_data = {new_dict[k]: v.copy(deep=False) for k, v in self.items()}
 
         # swap level_names for i and j
         new_names = list(self.level_names)
-        new_names[i], new_names[j] = new_names[j], new_names[i]  # type: ignore[call-overload]
+        new_names[i], new_names[j] = new_names[j], new_names[i]  # ty: ignore[invalid-argument-type, invalid-assignment]
 
         new_level_dtypes = self._level_dtypes
         if new_level_dtypes is not None:
             level_dtypes = list(new_level_dtypes)
-            level_dtypes[i], level_dtypes[j] = level_dtypes[j], level_dtypes[i]  # type: ignore[call-overload]
+            level_dtypes[i], level_dtypes[j] = level_dtypes[j], level_dtypes[i]  # ty: ignore[invalid-argument-type, invalid-assignment]
             new_level_dtypes = tuple(level_dtypes)
 
         return type(self)(
-            new_data,  # type: ignore[arg-type]
+            new_data,  # ty: ignore[invalid-argument-type]
             multiindex=self.multiindex,
             level_names=new_names,
             rangeindex=self.rangeindex,
@@ -754,7 +754,7 @@ class ColumnAccessor(MutableMapping):
             if not isinstance(key, tuple):
                 key = (key,)
             return self.__class__(
-                result,
+                result,  # ty: ignore[invalid-argument-type]
                 multiindex=self.nlevels - len(key) > 1,
                 level_names=self.level_names[len(key) :],
                 level_dtypes=(
@@ -784,11 +784,17 @@ class ColumnAccessor(MutableMapping):
         stop = self._pad_key(stop, slice(None))
         start_idx = stop_idx = None
         for idx, name in enumerate(self.names):
-            if _keys_equal(name, start):  # type: ignore[arg-type]  # (padded key matches label shape)
+            if _keys_equal(
+                name,
+                start,  # ty: ignore[invalid-argument-type]  # (padded key matches label shape)
+            ):
                 start_idx = idx
                 break
         for idx, name in enumerate(reversed(self.names)):
-            if _keys_equal(name, stop):  # type: ignore[arg-type]  # (padded key matches label shape)
+            if _keys_equal(
+                name,
+                stop,  # ty: ignore[invalid-argument-type]  # (padded key matches label shape)
+            ):
                 stop_idx = len(self) - idx
                 break
         if start_idx is None or stop_idx is None:
@@ -812,7 +818,7 @@ class ColumnAccessor(MutableMapping):
         data = {
             k: self._data[k]
             for k in self.names
-            if _keys_equal(k, pad_key)  # type: ignore[arg-type]
+            if _keys_equal(k, pad_key)  # ty: ignore[invalid-argument-type]
         }
         return type(self)(
             data,
@@ -873,9 +879,9 @@ class ColumnAccessor(MutableMapping):
             def rename_column(x):
                 x = list(x)
                 if isinstance(mapper, Mapping):
-                    x[level] = mapper.get(x[level], x[level])
+                    x[level] = mapper.get(x[level], x[level])  # ty: ignore[invalid-argument-type, invalid-assignment]
                 else:
-                    x[level] = mapper(x[level])
+                    x[level] = mapper(x[level])  # ty: ignore[invalid-argument-type, invalid-assignment]
                 x = tuple(x)
                 return x
 
@@ -924,7 +930,7 @@ class ColumnAccessor(MutableMapping):
 
         old_ncols = len(self)
         self._data = {
-            _remove_key_level(key, level): value  # type: ignore[arg-type]
+            _remove_key_level(key, level): value  # ty: ignore[invalid-argument-type]
             for key, value in self._data.items()
         }
         new_ncols = len(self)

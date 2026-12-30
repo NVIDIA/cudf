@@ -131,9 +131,9 @@ def test_fanout_streaming_sink_drains_independently(sink_on_left, nranks):
         {},
         "Parquet",
         "unused.parquet",
-        ConfigOptions({}).parquet_options,
+        ConfigOptions({}).parquet_options,  # ty: ignore[invalid-argument-type]
         {"compression": "Uncompressed"},
-        None,
+        None,  # ty: ignore[invalid-argument-type]
         shared,
     )
     sink_to_directory = False

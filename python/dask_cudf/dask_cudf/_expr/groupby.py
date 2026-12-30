@@ -66,10 +66,10 @@ def _groupby_partition_agg(df, gb_cols, aggs, columns, dropna, sort, sep):
         _agg_dict[col] = set()
         for agg in agg_list:
             if agg in ("mean", "std", "var"):
-                _agg_dict[col].add("count")
-                _agg_dict[col].add("sum")
+                _agg_dict[col].add("count")  # ty: ignore[missing-union-attribute]
+                _agg_dict[col].add("sum")  # ty: ignore[missing-union-attribute]
             else:
-                _agg_dict[col].add(agg)
+                _agg_dict[col].add(agg)  # ty: ignore[missing-union-attribute]
         _agg_dict[col] = list(_agg_dict[col])
         if set(agg_list).intersection({"std", "var"}):
             pow2_name = _make_name((col, "pow2"), sep=sep)
@@ -302,7 +302,7 @@ def _get_spec_info(gb):
         elif isinstance(aggs[col], dict):
             str_cols_out = False
             col_aggs = []
-            for k, v in aggs[col].items():
+            for k, v in aggs[col].items():  # ty: ignore[missing-union-attribute]
                 aggs_renames[col, v] = k
                 col_aggs.append(v)
             aggs[col] = col_aggs

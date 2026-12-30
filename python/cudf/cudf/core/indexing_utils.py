@@ -396,7 +396,7 @@ def parse_row_iloc_indexer(key: Any, n: int) -> IndexingSpec:
     else:
         key = as_column(key)
         if isinstance(key.dtype, CategoricalDtype):
-            key = key.astype(key.codes.dtype)
+            key = key.astype(key.codes.dtype)  # ty: ignore[missing-attribute]
         if key.dtype.kind == "b":
             return MaskIndexer(BooleanMask(key, n))
         elif len(key) == 0:
@@ -736,7 +736,7 @@ def parse_single_row_loc_key(
             and index.dtype != key.dtype
         ):
             # TODO: is this right?
-            key = key._get_decategorized_column()
+            key = key._get_decategorized_column()  # ty: ignore[missing-union-attribute]
         if len(key) == 0:
             return EmptyIndexer()
         else:

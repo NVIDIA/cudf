@@ -346,7 +346,7 @@ class CategoricalColumn(ColumnBase):
 
     def clip(self, lo: ScalarLike, hi: ScalarLike) -> Self:
         return (
-            self.astype(self.categories.dtype).clip(lo, hi).astype(self.dtype)  # type: ignore[return-value]
+            self.astype(self.categories.dtype).clip(lo, hi).astype(self.dtype)  # ty: ignore[invalid-explicit-return]
         )
 
     def where(
@@ -366,7 +366,7 @@ class CategoricalColumn(ColumnBase):
                 )
             )
         elif isinstance(other.dtype, CategoricalDtype):
-            other = other.codes  # type: ignore[union-attr]
+            other = other.codes  # ty: ignore[missing-union-attribute]
 
         with access_columns(
             self.codes,
@@ -423,7 +423,7 @@ class CategoricalColumn(ColumnBase):
 
             # The `in` operator will only work on certain column types
             # (NumericalColumn, StringColumn).
-            if fill_value not in self.categories:  # type: ignore[operator]
+            if fill_value not in self.categories:  # ty: ignore[unsupported-operator]
                 replaced = replaced.add_categories(fill_value)
             replaced = replaced.fillna(fill_value)
 
@@ -771,7 +771,7 @@ class CategoricalColumn(ColumnBase):
             codes_col = concat_columns(codes)
 
         return cast(
-            "Self",
+            "Self",  # ty: ignore[invalid-type-form]
             ColumnBase.create(
                 codes_col.plc_column,
                 result_dtype,

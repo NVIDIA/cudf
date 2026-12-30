@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 try:
     import cudf_polars_quent as _quent
 except ImportError:  # pragma: no cover - depends on optional extension
-    _quent = None  # type: ignore[assignment]
+    _quent = None
 
 _logger = logging.getLogger(__name__)
 

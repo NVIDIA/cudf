@@ -375,7 +375,10 @@ class StreamingEngine(pl.GPUEngine):
         executor_options["min_device_size"] = (
             None
             if any(dm is None for dm in device_memories)
-            else min(device_memories, default=None)  # type: ignore[type-var]  # (None entries excluded by prior check)
+            else min(
+                device_memories,  # ty: ignore[invalid-argument-type]  # (None entries excluded by prior check)
+                default=None,
+            )
         )
 
         # allow_gpu_sharing is consumed here since polars' GPUEngine doesn't

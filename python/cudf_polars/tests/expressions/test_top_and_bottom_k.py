@@ -111,7 +111,7 @@ def test_top_k_by_sorted_input(engine: pl.GPUEngine, method, descending, nulls, 
     elif nulls == "last":
         by, values = [*by, None, None], [*values, 0, 0]
     elif nulls == "one_row":
-        by, values = [7], [70]
+        by, values = [7], [70]  # ty: ignore[invalid-assignment]
     elif nulls == "empty":
         by, values = [], []
     by_expr = pl.col("by").set_sorted(descending=descending)

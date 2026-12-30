@@ -81,7 +81,7 @@ if TYPE_CHECKING:
     )
     from typing import Literal, Self
 
-    from polars import _plr as polars
+    import polars._plr as polars
 
     from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.statistics import Statistics

@@ -520,7 +520,7 @@ def pytest_collection_modifyitems(
 
 
 @pytest.fixture(scope="module")
-def parquet_stats_executor() -> concurrent.futures.ThreadPoolExecutor:  # type: ignore[misc]
+def parquet_stats_executor() -> concurrent.futures.ThreadPoolExecutor:  # ty: ignore[invalid-generator-return-type]
     """A thread pool to use for cudf-polars status collection."""
     with concurrent.futures.ThreadPoolExecutor() as executor:
         yield executor

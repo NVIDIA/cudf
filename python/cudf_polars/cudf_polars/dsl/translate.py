@@ -15,10 +15,9 @@ from typing import TYPE_CHECKING, Any, assert_never, cast
 
 import polars as pl
 
-# polars._plr is not a part of the public API,
-# so we cannot rely on importing it directly
-# See https://github.com/pola-rs/polars/issues/24826
-from polars import _plr as plrs
+# polars._plr is not a part of the public API;
+# see https://github.com/pola-rs/polars/issues/24826
+import polars._plr as plrs
 
 import pylibcudf as plc
 
@@ -640,7 +639,7 @@ def _(node: plrs._ir_nodes.PythonScan, translator: Translator, schema: Schema) -
         # The only other form is a pyarrow predicate, ("pyarrow", ...), which
         # Polars only emits for pyarrow-dataset scans, never for an
         # ``register_io_source`` plugin.
-        assert_never(raw_predicate)
+        assert_never(raw_predicate)  # ty: ignore[type-assertion-failure]
     return ir.PythonScan(schema, options, predicate)
 
 
@@ -2108,9 +2107,9 @@ def _(
             named_aggs,
             post,
             len(by_exprs),
-            *children,
+            *children,  # ty: ignore[invalid-argument-type]
         )
-    assert_never(node.options)
+    assert_never(node.options)  # ty: ignore[type-assertion-failure]
 
 
 def _translate_rolling(

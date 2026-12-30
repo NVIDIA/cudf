@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ class GetAttrGetItemMixin:
         if key in self._PROTECTED_KEYS:
             raise AttributeError
         try:
-            return self[key]
+            return self[key]  # ty: ignore[not-subscriptable]
         except KeyError:
             raise AttributeError(
                 f"{type(self).__name__} object has no attribute {key}"

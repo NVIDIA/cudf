@@ -51,7 +51,7 @@ class ListColumn(ColumnBase):
             return n
 
         offsets = col.list_view().offsets()
-        offsets_typestr: str = offsets.type().typestr  # type: ignore[assignment]
+        offsets_typestr: str = offsets.type().typestr  # ty: ignore[invalid-assignment]
         n += (col.size() + 1) * np.dtype(offsets_typestr).itemsize
 
         sliced_child = col.list_view().get_sliced_child()

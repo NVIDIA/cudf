@@ -89,10 +89,13 @@ def assert_gpu_result_equal(
     gpu_kwargs = collect_kwargs or {}
     cpu_kwargs = {"engine": polars_engine} | gpu_kwargs | (polars_collect_kwargs or {})
 
-    # These keywords are correct, but mypy doesn't see that.
-    # the 'misc' is for 'error: Keywords must be strings'
-    expect = lazydf.collect(**cpu_kwargs)  # type: ignore[call-overload]  # (kwargs assembled dynamically)
-    got = lazydf.collect(**gpu_kwargs, engine=engine)  # type: ignore[call-overload]  # (kwargs assembled dynamically)
+    # These keywords are correct, but ty cannot narrow dynamic **kwargs.
+    expect = lazydf.collect(
+        **cpu_kwargs
+    )  # (kwargs assembled dynamically)  # ty: ignore[no-matching-overload]
+    got = lazydf.collect(
+        **gpu_kwargs, engine=engine
+    )  # (kwargs assembled dynamically)  # ty: ignore[no-matching-overload]
     # In multi-rank SPMD mode each rank holds only its local slice; gather the
     # full result on every rank so each rank can compare against the CPU result.
     if (
@@ -117,10 +120,7 @@ def assert_gpu_result_equal(
 
     tol_kwargs: dict[str, float] = {"rel_tol": rtol, "abs_tol": atol}
 
-    # the type checker errors with:
-    # Argument 4 to "assert_frame_equal" has incompatible type "**dict[str, float]"; expected "bool"  [arg-type]
-    # which seems to be a bug in the type checker / type annotations.
-    assert_frame_equal(expect, got, **assert_kwargs_bool, **tol_kwargs)  # type: ignore[arg-type]
+    assert_frame_equal(expect, got, **assert_kwargs_bool, **tol_kwargs)
 
 
 def assert_ir_translation_raises(

@@ -348,8 +348,8 @@ class IndexedFrame(Frame):
     """
 
     # mypy can't handle bound type variables as class members
-    _loc_indexer_type: type[_LocIndexerClass]  # type: ignore[valid-type]
-    _iloc_indexer_type: type[_IlocIndexerClass]  # type: ignore[valid-type]
+    _loc_indexer_type: type[_LocIndexerClass]  # ty: ignore[unbound-type-variable]
+    _iloc_indexer_type: type[_IlocIndexerClass]  # ty: ignore[unbound-type-variable]
     _groupby = GroupBy
     _resampler = _Resampler
 
@@ -1204,10 +1204,10 @@ class IndexedFrame(Frame):
         if is_scalar(upper):
             upper = np.full(self._num_columns, upper)
 
-        if len(lower) != len(upper):
+        if len(lower) != len(upper):  # ty: ignore[invalid-argument-type]
             raise ValueError("Length of lower and upper should be equal")
 
-        if len(lower) != self._num_columns:
+        if len(lower) != self._num_columns:  # ty: ignore[invalid-argument-type]
             raise ValueError(
                 "Length of lower/upper should be equal to number of columns"
             )
@@ -1216,15 +1216,15 @@ class IndexedFrame(Frame):
             # In case of series and Index,
             # swap lower and upper if lower > upper
             if (
-                lower[0] is not None
-                and upper[0] is not None
-                and (lower[0] > upper[0])
+                lower[0] is not None  # ty: ignore[not-subscriptable]
+                and upper[0] is not None  # ty: ignore[not-subscriptable]
+                and (lower[0] > upper[0])  # ty: ignore[not-subscriptable]
             ):
-                lower[0], upper[0] = upper[0], lower[0]
+                lower[0], upper[0] = upper[0], lower[0]  # ty: ignore[invalid-assignment, not-subscriptable]
 
         data = (
             col.clip(low, high)
-            for col, low, high in zip(self._columns, lower, upper, strict=True)
+            for col, low, high in zip(self._columns, lower, upper, strict=True)  # ty: ignore[invalid-argument-type]
         )
         output = self._from_data_like_self(
             self._data._from_columns_like_self(data)
@@ -2070,7 +2070,7 @@ class IndexedFrame(Frame):
         method: str = "single",
     ):
         return Rolling(
-            self,  # type: ignore[arg-type]
+            self,  # ty: ignore[invalid-argument-type]
             window,
             min_periods=min_periods,
             center=center,
@@ -2215,7 +2215,7 @@ class IndexedFrame(Frame):
             perm_sort = data.index.argsort()
             data = data._gather(
                 GatherMap.from_column_unchecked(
-                    as_column(perm_sort),  # type: ignore[arg-type]
+                    as_column(perm_sort),  # ty: ignore[invalid-argument-type]
                     len(data),
                     nullify=False,
                 )
@@ -2240,7 +2240,7 @@ class IndexedFrame(Frame):
             # TODO: This should be a scatter, avoiding an argsort.
             else result._gather(
                 GatherMap.from_column_unchecked(
-                    as_column(perm_sort.argsort()),  # type: ignore[arg-type]
+                    as_column(perm_sort.argsort()),  # ty: ignore[invalid-argument-type]
                     len(result),
                     nullify=False,
                 )
@@ -2959,7 +2959,7 @@ class IndexedFrame(Frame):
                 )
                 out = self._gather(
                     GatherMap.from_column_unchecked(
-                        as_column(inds),  # type: ignore[arg-type]
+                        as_column(inds),  # ty: ignore[invalid-argument-type]
                         len(self),
                         nullify=False,
                     )
@@ -2967,7 +2967,7 @@ class IndexedFrame(Frame):
                 if isinstance(self, cudf.DataFrame) and self._data.multiindex:
                     out._set_columns_like(self._data)
             if ignore_index:
-                out = out.reset_index(drop=True)
+                out = out.reset_index(drop=True)  # ty: ignore[missing-union-attribute]
         else:
             # The column labels are host-side pandas metadata, so have
             # pandas compute the sorted column order: a Series holding the
@@ -4420,7 +4420,7 @@ class IndexedFrame(Frame):
             )
 
         cols = (
-            col.round(decimals[name], how=how)
+            col.round(decimals[name], how=how)  # ty: ignore[missing-attribute]
             if name in decimals
             and (
                 col.dtype.kind in "fiu"
@@ -4740,7 +4740,7 @@ class IndexedFrame(Frame):
                 continue
             out_cols.append(name)
 
-        return self[out_cols]
+        return self[out_cols]  # ty: ignore[not-subscriptable]
 
     def _drop_na_rows(self, how="any", subset=None, thresh=None):
         """
@@ -5071,7 +5071,7 @@ class IndexedFrame(Frame):
             the random state for the `weights` array.
         """
         axis = 0 if axis is None else self._get_axis_from_axis_arg(axis)
-        size = self.shape[axis]
+        size = self.shape[axis]  # ty: ignore[missing-attribute]
 
         # Compute `n` from parameter `frac`.
         if frac is None:
@@ -6701,7 +6701,7 @@ class IndexedFrame(Frame):
         diff = set(subset) - set(self._column_names)
         if len(diff) != 0:
             raise KeyError(f"columns {diff} do not exist")
-        return subset
+        return subset  # ty: ignore[invalid-explicit-return]
 
     @_performance_tracking
     def rank(
@@ -7234,7 +7234,7 @@ class IndexedFrame(Frame):
         if fill_method is not None:
             raise ValueError(f"fill_method must be None; got {fill_method=}.")
 
-        return self.diff(periods=periods) / self.shift(  # type: ignore[attr-defined]
+        return self.diff(periods=periods) / self.shift(  # ty: ignore[missing-attribute]
             periods=periods, freq=freq, **kwargs
         )
 
@@ -7271,7 +7271,7 @@ class IndexedFrame(Frame):
             type(self),
             str(dict(self._dtypes)),
             *[
-                normalize_token(col.dtype.categories)
+                normalize_token(col.dtype.categories)  # ty: ignore[missing-union-attribute]
                 for col in self._columns
                 if col.dtype == "category"
             ],

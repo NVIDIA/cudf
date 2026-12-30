@@ -71,7 +71,7 @@ _WRAPPER_ASSIGNMENTS = tuple(
 
 def callers_module_name():
     # Call f_back twice since this function adds an extra frame
-    return inspect.currentframe().f_back.f_back.f_globals["__name__"]
+    return inspect.currentframe().f_back.f_back.f_globals["__name__"]  # ty: ignore[missing-union-attribute]
 
 
 class _State(IntEnum):
@@ -263,7 +263,7 @@ def make_final_proxy_type(
 
     @nvtx.annotate(
         "COPY_SLOW_TO_FAST",
-        color=_CUDF_PANDAS_NVTX_COLORS["COPY_SLOW_TO_FAST"],
+        color=_CUDF_PANDAS_NVTX_COLORS["COPY_SLOW_TO_FAST"],  # ty: ignore[invalid-argument-type]
         domain="cudf_pandas",
     )
     def _fsproxy_slow_to_fast(self):
@@ -275,7 +275,7 @@ def make_final_proxy_type(
 
     @nvtx.annotate(
         "COPY_FAST_TO_SLOW",
-        color=_CUDF_PANDAS_NVTX_COLORS["COPY_FAST_TO_SLOW"],
+        color=_CUDF_PANDAS_NVTX_COLORS["COPY_FAST_TO_SLOW"],  # ty: ignore[invalid-argument-type]
         domain="cudf_pandas",
     )
     def _fsproxy_fast_to_slow(self):
@@ -291,7 +291,7 @@ def make_final_proxy_type(
     def as_cpu_object(self):
         return self._fsproxy_fast_to_slow()
 
-    @property  # type: ignore[misc]
+    @property
     def _fsproxy_state(self) -> _State:
         return (
             _State.FAST
@@ -339,7 +339,7 @@ def make_final_proxy_type(
 
     metaclass = _FastSlowProxyMeta
     if metaclasses:
-        metaclass = types.new_class(  # type: ignore[assignment]
+        metaclass = types.new_class(
             f"{name}_Meta",
             (*metaclasses, _FastSlowProxyMeta),
             {},
@@ -411,7 +411,7 @@ def make_intermediate_proxy_type(
             f"Cannot directly instantiate object of type {type(self)}"
         )
 
-    @property  # type: ignore[misc]
+    @property
     def _fsproxy_state(self):
         return (
             _State.FAST
@@ -421,7 +421,7 @@ def make_intermediate_proxy_type(
 
     @nvtx.annotate(
         "COPY_SLOW_TO_FAST",
-        color=_CUDF_PANDAS_NVTX_COLORS["COPY_SLOW_TO_FAST"],
+        color=_CUDF_PANDAS_NVTX_COLORS["COPY_SLOW_TO_FAST"],  # ty: ignore[invalid-argument-type]
         domain="cudf_pandas",
     )
     def _fsproxy_slow_to_fast(self):
@@ -442,7 +442,7 @@ def make_intermediate_proxy_type(
 
     @nvtx.annotate(
         "COPY_FAST_TO_SLOW",
-        color=_CUDF_PANDAS_NVTX_COLORS["COPY_FAST_TO_SLOW"],
+        color=_CUDF_PANDAS_NVTX_COLORS["COPY_FAST_TO_SLOW"],  # ty: ignore[invalid-argument-type]
         domain="cudf_pandas",
     )
     def _fsproxy_fast_to_slow(self):
@@ -587,7 +587,7 @@ def _enable_fsproxy_mirroring(cls: type) -> None:
     ``monkeypatch``/``mock.patch`` save and re-assign on undo) translates
     to restoring the slow type's pristine attribute for ``name``.
     """
-    slow = cls._fsproxy_slow_type  # type: ignore[attr-defined]
+    slow = cls._fsproxy_slow_type  # ty: ignore[missing-attribute]
     pristine = {
         name: (value, slow.__dict__.get(name, _SLOW_ABSENT))
         for name, value in cls.__dict__.items()
@@ -613,8 +613,8 @@ def _setattr_fsproxy_no_mirror(cls: type, name: str, value: Any) -> None:
     """
     type.__setattr__(cls, name, value)
     if not name.startswith("_"):
-        slow = cls._fsproxy_slow_type  # type: ignore[attr-defined]
-        cls._fsproxy_pristine_attrs[name] = (  # type: ignore[attr-defined]
+        slow = cls._fsproxy_slow_type  # ty: ignore[missing-attribute]
+        cls._fsproxy_pristine_attrs[name] = (  # ty: ignore[missing-attribute]
             value,
             slow.__dict__.get(name, _SLOW_ABSENT),
         )
@@ -667,7 +667,7 @@ class _FastSlowProxyMeta(type):
         # delegates to, so save/patch/re-assign cycles round-trip on the
         # real type as well.
         type.__setattr__(cls, name, value)
-        if not cls._fsproxy_mirror_slow_overrides:
+        if not cls._fsproxy_mirror_slow_overrides:  # ty: ignore[missing-attribute]
             # The proxy type is still being constructed (or this is a
             # non-pandas proxy): only mirror user/runtime monkeypatches,
             # never the custom methods cudf.pandas installs on the proxy
@@ -680,7 +680,7 @@ class _FastSlowProxyMeta(type):
             # Mirroring is best-effort: translating a wrapped proxy instance
             # can require a fast-to-slow conversion, which may itself fail;
             # never let that escape an otherwise-successful assignment.
-            pristine = cls._fsproxy_pristine_attrs
+            pristine = cls._fsproxy_pristine_attrs  # ty: ignore[missing-attribute]
             entry = pristine.get(name)
             if entry is not None and value is entry[0]:
                 # The proxy's pristine attribute for ``name`` is being
@@ -759,7 +759,7 @@ class _FastSlowProxyMeta(type):
         # ``del cls.name`` the attribute is gone from the proxy, so it must
         # also be gone from the real type seen by fallback code.
         type.__delattr__(cls, name)
-        if not cls._fsproxy_mirror_slow_overrides:
+        if not cls._fsproxy_mirror_slow_overrides:  # ty: ignore[missing-attribute]
             return
         if name.startswith("_"):
             return
@@ -793,7 +793,7 @@ class _FastSlowProxyMeta(type):
         if super().__subclasscheck__(__subclass):
             return True
         if hasattr(__subclass, "_fsproxy_slow"):
-            return issubclass(__subclass._fsproxy_slow, self._fsproxy_slow)
+            return issubclass(__subclass._fsproxy_slow, self._fsproxy_slow)  # ty: ignore[invalid-argument-type]
         if self._is_proxy_base_class:
             # An unproxied class (e.g. a user-defined subclass of the
             # slow type such as ``pandas._testing.SubclassedDataFrame``)
@@ -855,7 +855,7 @@ class _FastSlowProxy:
         """
         transfer_block = self._fsproxy_transfer_block
         if (
-            transfer_block is not None and self._fsproxy_state is _State.SLOW  # type: ignore[attr-defined]
+            transfer_block is not None and self._fsproxy_state is _State.SLOW  # ty: ignore[missing-attribute]
         ):
             if transfer_block is _BlockState.TO_FAST:
                 raise RuntimeError("Slow-to-fast transfer is blocked")
@@ -922,7 +922,7 @@ class _FastSlowProxy:
         # Try to return the cached dir of the slow object, but if it
         # doesn't exist, fall back to the default implementation.
         try:
-            return self._fsproxy_slow_dir
+            return self._fsproxy_slow_dir  # ty: ignore[missing-attribute]
         except AttributeError:
             return object.__dir__(self)
 
@@ -1053,7 +1053,7 @@ class _FinalProxy(_FastSlowProxy):
             # before handing the state to the slow class.
             with disable_module_accelerator():
                 slow_state = _slow_arg(state)
-                slow_type = type(self)._fsproxy_slow_type
+                slow_type = type(self)._fsproxy_slow_type  # ty: ignore[missing-attribute]
                 wrapped = slow_type.__new__(slow_type)
                 if hasattr(wrapped, "__setstate__"):
                     wrapped.__setstate__(slow_state)
@@ -1149,7 +1149,7 @@ class _IntermediateProxy(_FastSlowProxy):
 
     @nvtx.annotate(
         "COPY_SLOW_TO_FAST",
-        color=_CUDF_PANDAS_NVTX_COLORS["COPY_SLOW_TO_FAST"],
+        color=_CUDF_PANDAS_NVTX_COLORS["COPY_SLOW_TO_FAST"],  # ty: ignore[invalid-argument-type]
         domain="cudf_pandas",
     )
     def _fsproxy_slow_to_fast(self) -> Any:
@@ -1166,7 +1166,7 @@ class _IntermediateProxy(_FastSlowProxy):
 
     @nvtx.annotate(
         "COPY_FAST_TO_SLOW",
-        color=_CUDF_PANDAS_NVTX_COLORS["COPY_FAST_TO_SLOW"],
+        color=_CUDF_PANDAS_NVTX_COLORS["COPY_FAST_TO_SLOW"],  # ty: ignore[invalid-argument-type]
         domain="cudf_pandas",
     )
     def _fsproxy_fast_to_slow(self) -> Any:
@@ -1216,7 +1216,7 @@ class _CallableProxyMixin:
     """
 
     # For wrapped callables isinstance(self, FunctionType) should return True
-    __class__ = types.FunctionType  # type: ignore[assignment]
+    __class__ = types.FunctionType
 
     def __call__(self, *args, **kwargs) -> Any:
         result, _ = _fast_slow_function_call(
@@ -1234,15 +1234,15 @@ class _CallableProxyMixin:
 
     @property
     def __code__(self):
-        return self._fsproxy_slow.__code__
+        return self._fsproxy_slow.__code__  # ty: ignore[missing-attribute]
 
     @property
     def __defaults__(self):
-        return self._fsproxy_slow.__defaults__
+        return self._fsproxy_slow.__defaults__  # ty: ignore[missing-attribute]
 
     @property
     def __kwdefaults__(self):
-        return self._fsproxy_slow.__kwdefaults__
+        return self._fsproxy_slow.__kwdefaults__  # ty: ignore[missing-attribute]
 
 
 class _FunctionProxy(_CallableProxyMixin):
@@ -1353,7 +1353,7 @@ class _FastSlowAttribute:
                 if instance is not None:
                     return _maybe_wrap_result(
                         getattr(instance._fsproxy_slow, self._name),
-                        None,  # type: ignore[arg-type]
+                        None,  # ty: ignore[invalid-argument-type]
                     )
                 else:
                     raise e
@@ -1391,7 +1391,7 @@ class _FastSlowAttribute:
                 if self._private:
                     return _maybe_wrap_result(
                         getattr(instance._fsproxy_slow, self._name),
-                        None,  # type: ignore[arg-type]
+                        None,  # ty: ignore[invalid-argument-type]
                     )
                 return _fast_slow_function_call(
                     getattr,
@@ -1441,11 +1441,11 @@ class _MethodProxy(_FunctionProxy):
 
     @property
     def __func__(self):
-        return self._fsproxy_slow.__func__
+        return self._fsproxy_slow.__func__  # ty: ignore[missing-union-attribute]
 
     @property
     def __name__(self):
-        return self._fsproxy_slow.__name__
+        return self._fsproxy_slow.__name__  # ty: ignore[missing-union-attribute]
 
     @__name__.setter
     def __name__(self, value):
@@ -1457,7 +1457,7 @@ class _MethodProxy(_FunctionProxy):
 
     @property
     def _customqualname(self):
-        return self._fsproxy_slow.__qualname__
+        return self._fsproxy_slow.__qualname__  # ty: ignore[missing-union-attribute]
 
 
 class _CheckedMethodProxy(_MethodProxy):
@@ -1588,7 +1588,7 @@ def _fast_slow_function_call(
             args[0]._fsproxy_fast()
         with nvtx.annotate(
             "EXECUTE_FAST",
-            color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_FAST"],
+            color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_FAST"],  # ty: ignore[invalid-argument-type]
             domain="cudf_pandas",
         ):
             fast_args, fast_kwargs = _fast_arg(args), _fast_arg(kwargs)
@@ -1602,7 +1602,7 @@ def _fast_slow_function_call(
                 try:
                     with nvtx.annotate(
                         "EXECUTE_SLOW_DEBUG",
-                        color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],
+                        color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],  # ty: ignore[invalid-argument-type]
                         domain="cudf_pandas",
                     ):
                         slow_args, slow_kwargs = (
@@ -1634,7 +1634,7 @@ def _fast_slow_function_call(
             block_transfer_to_fast = True
         with nvtx.annotate(
             "EXECUTE_SLOW",
-            color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],
+            color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],  # ty: ignore[invalid-argument-type]
             domain="cudf_pandas",
         ):
             slow_args, slow_kwargs = _slow_arg(args), _slow_arg(kwargs)
@@ -1781,7 +1781,8 @@ def _transform_arg(
         else:
             # Hope we can just call the constructor with transformed entries.
             return type(arg)(
-                _transform_arg(a, attribute_name, seen) for a in args
+                _transform_arg(a, attribute_name, seen)
+                for a in args  # ty: ignore[unresolved-reference]
             )
     elif isinstance(arg, dict):
         transformed_dict = {
@@ -1821,7 +1822,7 @@ def _transform_arg(
             order = "F"
         else:
             order = "C"
-        result = np.empty(  # type: ignore[call-overload]
+        result = np.empty(
             int(np.prod(arg.shape)), dtype=np.object_, order=order
         )
         result[...] = transformed

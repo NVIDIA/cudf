@@ -157,11 +157,11 @@ def polars_impl(run_config: RunConfig) -> QueryResult:
 
     per_channel = [
         (
-            ch["lf"]  # type: ignore[attr-defined]
-            .join(item, left_on=ch["item_sk_col"], right_on="i_item_sk")
+            ch["lf"]
+            .join(item, left_on=ch["item_sk_col"], right_on="i_item_sk")  # ty: ignore[invalid-argument-type, no-matching-overload]
             .join(color_item_ids_lf, on="i_item_id")
-            .join(date_dim, left_on=ch["sold_date_col"], right_on="d_date_sk")
-            .join(customer_address, left_on=ch["addr_sk_col"], right_on="ca_address_sk")
+            .join(date_dim, left_on=ch["sold_date_col"], right_on="d_date_sk")  # ty: ignore[invalid-argument-type]
+            .join(customer_address, left_on=ch["addr_sk_col"], right_on="ca_address_sk")  # ty: ignore[invalid-argument-type]
             .filter(
                 (pl.col("d_year") == year)
                 & (pl.col("d_moy") == month)

@@ -115,7 +115,7 @@ def test_boolean_xor_is_converted_to_ast():
     # Integer XOR is still supported.
     q = pl.LazyFrame({"a": [1, 2], "b": [3, 3]}).select(pl.col("a") ^ pl.col("b"))
     ir = Translator(q._ldf.visit(), pl.GPUEngine()).translate_ir()
-    (named,) = ir.exprs
+    (named,) = ir.exprs  # ty: ignore[missing-attribute]
     with_colrefs = insert_colrefs(
         named.value,
         table_ref=plc.expressions.TableReference.LEFT,

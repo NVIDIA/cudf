@@ -59,7 +59,7 @@ from cudf_polars.streaming.utils import _fallback_inform
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
-    from polars import polars as plrs  # type: ignore[attr-defined]
+    from polars import polars as plrs  # ty: ignore[missing-module-member]
 
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.reservation_events import ReservationContext
@@ -1130,11 +1130,11 @@ async def sink_node(
                     # Multiple chunks - use chunked writer
                     df = chunk_to_frame(chunk, child_ir)
                     writer_state = await ir_context.to_thread(
-                        _sink_to_file,  # type: ignore[arg-type]  # (to_thread accepts this keyword-only sink helper)
+                        _sink_to_file,
                         ir.sink.kind,
                         ir.sink.path,
                         ir.sink.options,
-                        writer_state=writer_state,
+                        writer_state=writer_state,  # ty: ignore[invalid-argument-type]
                         df=df,
                     )
                     del chunk, df
@@ -1143,7 +1143,7 @@ async def sink_node(
                 if writer_state and ir.sink.kind == "Parquet":
                     # We know that with ir.sink.kind == "Parquet", writer_state being truthy
                     # means that it's a ChunkedParquetWriter.
-                    await ir_context.to_thread(writer_state.close, [])  # type: ignore[attr-defined]
+                    await ir_context.to_thread(writer_state.close, [])  # ty: ignore[missing-union-attribute]
 
         # Signal completion on the metadata and data channels with empty results
         stream = ir_context.get_cuda_stream()

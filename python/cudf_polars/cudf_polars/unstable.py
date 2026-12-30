@@ -88,11 +88,11 @@ def unstable[**P, T]() -> Callable[[Callable[P, T]], Callable[P, T]]:
     def decorate(function: Callable[P, T]) -> Callable[P, T]:
         @wraps(function)
         def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
-            issue_unstable_warning(f"`{function.__name__}` is considered unstable.")
+            issue_unstable_warning(f"`{function.__name__}` is considered unstable.")  # ty: ignore[missing-attribute]
             return function(*args, **kwargs)
 
         wrapper.__doc__ = (function.__doc__ or "") + _UNSTABLE_DOCSTRING_BLOCK
-        wrapper.__signature__ = inspect.signature(function)  # type: ignore[attr-defined]
+        wrapper.__signature__ = inspect.signature(function)  # ty: ignore[missing-attribute]
         return wrapper
 
     return decorate

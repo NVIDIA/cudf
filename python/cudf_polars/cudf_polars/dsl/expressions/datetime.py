@@ -25,7 +25,7 @@ from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 if TYPE_CHECKING:
     from typing import Self
 
-    from polars import _plr as polars
+    import polars._plr as polars
 
     from rmm.pylibrmm.stream import Stream
 
@@ -1387,7 +1387,7 @@ class TemporalFunction(Expr):
             )
         if self.name is TemporalFunction.Name.ReplaceTimeZone:
             column, ambiguous = columns
-            non_existent = self.options[1]
+            non_existent = self.options[1]  # ty: ignore[index-out-of-bounds]
             from_desc, to_desc = self.tz_descs
             stream = df.stream
             if from_desc == to_desc and (
@@ -1415,7 +1415,7 @@ class TemporalFunction(Expr):
                     *to_desc,
                     self.ambiguous_scalar,
                     ambiguous.obj,
-                    non_existent,
+                    non_existent,  # ty: ignore[invalid-argument-type]
                     stream,
                 ),
                 dtype=self.dtype,
@@ -1573,18 +1573,19 @@ class TemporalFunction(Expr):
             return Column(result, dtype=self.dtype)
         if self.name is TemporalFunction.Name.TimeStamp:
             (column,) = columns
-            (time_unit,) = self.options
+            (time_unit,) = self.options  # ty: ignore[invalid-assignment]
             # Rescale the timestamp to the requested resolution
             df_stream = df.stream
             return column.astype(
-                DataType(pl.Datetime(time_unit)), stream=df_stream
+                DataType(pl.Datetime(time_unit)),  # ty: ignore[invalid-argument-type]
+                stream=df_stream,
             ).astype(self.dtype, stream=df_stream)
         elif self.name is TemporalFunction.Name.Round:
             (column, _) = columns
             return Column(
                 plc.datetime.round_datetimes(
                     column.obj,
-                    self.options[0],
+                    self.options[0],  # ty: ignore[invalid-argument-type]
                     stream=df.stream,
                 ),
                 dtype=self.dtype,
@@ -1600,7 +1601,7 @@ class TemporalFunction(Expr):
                     values, _NANOSECONDS_PER_DAY // _NANOSECONDS_PER_UNIT["us"], stream
                 )
             # polars adds the ticks with INT64 arithmetic, wrapping on overflow.
-            (ticks,) = self.options
+            (ticks,) = self.options  # ty: ignore[invalid-assignment]
             shifted = _wrapping(plc.binaryop.BinaryOperator.ADD, values, ticks, stream)
             shifted_column = Column(shifted, dtype=_INT64_DTYPE)
             if on_date:
@@ -1685,7 +1686,7 @@ class TemporalFunction(Expr):
             )
         elif self.name == TemporalFunction.Name.ToString:
             (column,) = columns
-            (format_string,) = self.options
+            (format_string,) = self.options  # ty: ignore[invalid-assignment]
             if format_string == "":
                 # libcudf doesn't support empty format strings, but polars
                 # returns empty strings for each row in this case
@@ -1700,7 +1701,7 @@ class TemporalFunction(Expr):
             return Column(
                 plc.strings.convert.convert_datetime.from_timestamps(
                     _local_wall_clock(column.obj, self.tz_descs[0], df.stream),
-                    format_string,
+                    format_string,  # ty: ignore[invalid-argument-type]
                     plc.Column.from_iterable_of_py(
                         _STRFTIME_NAMES, dtype=self.dtype.plc_type, stream=df.stream
                     ),

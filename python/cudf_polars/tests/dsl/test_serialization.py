@@ -7,7 +7,7 @@ import pickle
 
 import pytest
 
-from polars import _plr as polars
+import polars._plr as polars
 
 from cudf_polars.dsl.expressions.boolean import BooleanFunction
 from cudf_polars.dsl.expressions.datetime import TemporalFunction

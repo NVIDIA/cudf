@@ -119,7 +119,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
         if (label_dtype := self._data.label_dtype) is not None:
             try:
                 header["column_label_dtype"], frames = (
-                    label_dtype.device_serialize()
+                    label_dtype.device_serialize()  # ty: ignore[missing-union-attribute]
                 )
                 header["dtype-is-cudf-serialized"] = True
             except AttributeError:
@@ -131,7 +131,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
                 else:
                     header["column_label_dtype"] = label_dtype.str
 
-        header["columns"], column_frames = serialize_columns(self._columns)
+        header["columns"], column_frames = serialize_columns(self._columns)  # ty: ignore[invalid-argument-type]
         column_names, column_names_numpy_type = (
             zip(
                 *[
@@ -193,7 +193,8 @@ class Frame(BinaryOperand, Scannable, Serializable):
             )
         ]
         col_accessor = ColumnAccessor(
-            data=dict(zip(column_names, columns, strict=True)), **kwargs
+            data=dict(zip(column_names, columns, strict=True)),
+            **kwargs,  # ty: ignore[invalid-argument-type]
         )
         return cls._from_data(col_accessor)
 
@@ -478,7 +479,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
 
     def __sizeof__(self):
         if cudf.get_option("mode.pandas_compatible"):
-            return self.memory_usage(deep=True, index=True)
+            return self.memory_usage(deep=True, index=True)  # ty: ignore[unknown-argument]
         return object.__sizeof__(self)
 
     @_performance_tracking
@@ -661,7 +662,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
                 col = col.fillna(na_value)
 
             if isinstance(col.dtype, cudf.CategoricalDtype):
-                col = col._get_decategorized_column()  # type: ignore[attr-defined]
+                col = col._get_decategorized_column()  # ty: ignore[missing-attribute]
 
             if (
                 to_dtype is not None
@@ -1856,7 +1857,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
                 )
 
             if output_mask is not None:
-                outcol = outcol.set_mask(output_mask, output_null_count)
+                outcol = outcol.set_mask(output_mask, output_null_count)  # ty: ignore[invalid-argument-type]
 
             output[col] = outcol
 

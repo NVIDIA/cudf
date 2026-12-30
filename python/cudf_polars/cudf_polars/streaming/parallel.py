@@ -263,7 +263,7 @@ def lower_ir_graph_with_node_map(
         ir, config_options, stats, rank=rank, nranks=nranks
     )
     node_map: dict[str, list[str]] = {}
-    for old_node, (new_node, _) in mapper.cache.items():  # type: ignore[attr-defined]
+    for old_node, (new_node, _) in mapper.cache.items():  # ty: ignore[missing-attribute]
         new_key = str(new_node.get_stable_id())
         old_key = str(old_node.get_stable_id())
         node_map.setdefault(new_key, []).append(old_key)

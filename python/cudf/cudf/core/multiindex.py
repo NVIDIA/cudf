@@ -6,6 +6,7 @@ from __future__ import annotations
 import itertools
 import numbers
 import operator
+from collections.abc import Generator
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +19,7 @@ import pylibcudf as plc
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import is_integer, is_list_like, is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import sorting
 from cudf.core.algorithms import factorize
 from cudf.core.column.column import ColumnBase, as_column
@@ -49,7 +51,7 @@ from cudf.utils.utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Hashable, Iterable, MutableMapping
+    from collections.abc import Hashable, Iterable, MutableMapping
     from typing import Self
 
     import pyarrow as pa
@@ -635,8 +637,8 @@ class MultiIndex(Index):
                     (2, 11),
                     (3, 12)],
                 names=['a', 'b'])
-        >>> midx.codes
-        FrozenList([[0, 1, 2], [0, 1, 2]])
+        >>> [codes.tolist() for codes in midx.codes]
+        [[0, 1, 2], [0, 1, 2]]
         """
         self._maybe_materialize_codes_and_levels()
         return pd.core.indexes.frozen.FrozenList(
@@ -760,6 +762,31 @@ class MultiIndex(Index):
         if level is None:
             if isinstance(values, cudf.MultiIndex):
                 values_idx = values
+            elif PANDAS_GE_31 and (
+                is_list_like(values)
+                or isinstance(values, (set, pd.Index, Generator))
+            ):
+                if isinstance(values, Generator):
+                    values = list(values)
+                # Validate every width before consuming any nested iterator.
+                for position, value in enumerate(values):
+                    # cuDF's classifier rejects Series and accepts 0-D arrays.
+                    if pd.api.types.is_list_like(value):  # noqa: TID251
+                        width = len(value)
+                        if width == self.nlevels:
+                            continue
+                        problem = f"an element of length {width}"
+                    else:
+                        problem = f"a scalar ({type(value).__name__})"
+                    raise ValueError(
+                        "MultiIndex.isin expects an iterable of tuples of "
+                        f"length {self.nlevels} (the number of levels); got "
+                        f"{problem} at position {position}. To match on a "
+                        "single level, pass the level= argument."
+                    )
+                values_idx = cudf.MultiIndex.from_tuples(
+                    values, names=self.names
+                )
             elif (
                 (
                     isinstance(
@@ -2285,8 +2312,9 @@ class MultiIndex(Index):
         is_sorted = (
             self.is_monotonic_increasing or self.is_monotonic_decreasing
         )
-        is_unique = self.is_unique
-        key = (key,) if not isinstance(key, tuple) else key
+        tuple_key = isinstance(key, tuple)
+        if not tuple_key:
+            key = (key,)
 
         # Handle partial key search. If length of `key` is less than `nlevels`,
         # Only search levels up to `len(key)` level.
@@ -2306,9 +2334,12 @@ class MultiIndex(Index):
         if lower_bound == upper_bound:
             raise KeyError(key)
 
-        if is_unique and lower_bound + 1 == upper_bound:
-            # Indices are unique (Pandas constraint), search result is unique,
-            # return int.
+        # A scalar selects a level, even on a one-level MultiIndex.
+        if (
+            tuple_key
+            and lower_bound + 1 == upper_bound
+            and (len(key) == self.nlevels if PANDAS_GE_31 else self.is_unique)
+        ):
             return (
                 lower_bound
                 if is_sorted

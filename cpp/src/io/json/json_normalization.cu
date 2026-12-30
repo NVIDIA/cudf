@@ -308,7 +308,7 @@ void normalize_single_quotes(datasource::owning_buffer<cuda::device_buffer<char>
     stream,
     mr);
 
-  cuda::device_buffer<char> outbuf{stream, mr.get_output_mr(), indata.size() * 2, cuda::no_init};
+  cuda::device_buffer<char> outbuf{stream, mr.get_temporary_mr(), indata.size() * 2, cuda::no_init};
   cudf::detail::device_scalar<SymbolOffsetT> outbuf_size(stream, mr.get_temporary_mr());
   parser.Transduce(reinterpret_cast<SymbolT const*>(indata.data()),
                    static_cast<SymbolOffsetT>(indata.size()),
@@ -319,12 +319,13 @@ void normalize_single_quotes(datasource::owning_buffer<cuda::device_buffer<char>
                    stream,
                    mr);
 
-  // TODO: Use resize() instead of exposing a subspan once
-  // https://github.com/NVIDIA/cccl/issues/12051 is resolved.
   auto const size = outbuf_size.value(stream);
-  auto const data = reinterpret_cast<uint8_t const*>(outbuf.data());
-  datasource::owning_buffer<cuda::device_buffer<char>> outdata(std::move(outbuf), data, size);
-  std::swap(indata, outdata);
+
+  // Release the input first so that the exactly sized copy does not raise the peak memory
+  indata = datasource::owning_buffer<cuda::device_buffer<char>>(
+    cuda::device_buffer<char>{stream, mr.get_output_mr()});
+  indata = datasource::owning_buffer<cuda::device_buffer<char>>(cuda::device_buffer<char>{
+    stream, mr.get_output_mr(), device_span<char const>{outbuf.data(), size}});
 }
 
 std::

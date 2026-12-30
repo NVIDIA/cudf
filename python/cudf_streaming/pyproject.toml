@@ -66,6 +66,8 @@ addopts = "--tb=native --strict-config --strict-markers"
 empty_parameter_set_mark = "fail_at_collect"
 filterwarnings = [
   "error",
+  # TODO: Remove once cupy no longer imports the deprecated `numpy.typing.NBitBase`
+  "ignore:`NBitBase` is deprecated:DeprecationWarning:cupy",
 ]
 xfail_strict = true
 

@@ -3944,6 +3944,17 @@ class IndexedFrame(Frame):
                 raise TypeError(error_msg)
         if len(self) == 0:
             return self
+        if keep not in {"first", "last"}:
+            raise ValueError('keep must be either "first", "last"')
+
+        # libcudf sorts NaN above every number, while pandas places NaN last.
+        # Convert per-column to avoid Frame.nans_to_nulls() copying non-NaN columns.
+        by = self._get_columns_by_label(columns)
+        by = by._from_data_like_self(
+            by._data._from_columns_like_self(
+                [col.nans_to_nulls() for col in by._columns]
+            )
+        )
 
         if keep == "first":
             if n < 0:
@@ -3952,18 +3963,18 @@ class IndexedFrame(Frame):
             # argsort the `by` column
             return self._gather(
                 GatherMap.from_column_unchecked(
-                    self._get_columns_by_label(columns)
-                    ._get_sorted_inds(ascending=not largest)
-                    .slice(*slice(None, n).indices(len(self))),
+                    by._get_sorted_inds(ascending=not largest).slice(
+                        *slice(None, n).indices(len(self))
+                    ),
                     len(self),
                     nullify=False,
                 ),
                 keep_index=True,
             )
-        elif keep == "last":
+        else:
             # The sort order is reversed and read from the end, so nulls
             # must go first to end up after the valid values.
-            indices = self._get_columns_by_label(columns)._get_sorted_inds(
+            indices = by._get_sorted_inds(
                 ascending=largest, na_position="first"
             )
 
@@ -3980,8 +3991,6 @@ class IndexedFrame(Frame):
                 ),
                 keep_index=True,
             )
-        else:
-            raise ValueError('keep must be either "first", "last"')
 
     def _align_to_index(
         self,

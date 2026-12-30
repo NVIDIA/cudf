@@ -10,14 +10,12 @@ from unittest.mock import Mock
 import pytest
 
 import polars as pl
-from polars.testing import assert_frame_equal
 
 from cudf_streaming.channel_metadata import OrderScheme
 
 from cudf_polars import Translator
 from cudf_polars.engine.core import all_gather_host_data
 from cudf_polars.engine.options import StreamingOptions
-from cudf_polars.engine.spmd import SPMDEngine
 from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id
 from cudf_polars.streaming.actor_graph.collectives.overlap import (
     OverlapInput,
@@ -593,23 +591,7 @@ def test_rolling_sum_over(engine):
         "notional_before",
         "volume_after",
     )
-    expected = pl.DataFrame(
-        {
-            "ric": ["A", "A", "A", "B", "B", "B"],
-            "ts": [
-                dt.datetime(2025, 1, 1, 9, 0),
-                dt.datetime(2025, 1, 1, 9, 1),
-                dt.datetime(2025, 1, 1, 9, 3),
-                dt.datetime(2025, 1, 1, 9, 0),
-                dt.datetime(2025, 1, 1, 9, 2),
-                dt.datetime(2025, 1, 1, 9, 3),
-            ],
-            "volume_before": [0, 100, 200, 0, 400, 500],
-            "notional_before": [0.0, 1000.0, 2200.0, 0.0, 8000.0, 10500.0],
-            "volume_after": [100, 300, 300, 400, 500, 1100],
-        }
-    )
-    assert_frame_equal(q.collect(engine=engine), expected)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_rolling_common_aggs_over(engine):
@@ -628,17 +610,7 @@ def test_rolling_common_aggs_over(engine):
         pl.col("x").count().rolling("ts", period="2i").over("g").alias("count"),
         pl.len().rolling("ts", period="2i").over("g").alias("len"),
     )
-    expected = pl.DataFrame(
-        {
-            "sum": [100, 300, 300, 400, 500, 1100],
-            "min": [100, 100, 300, 400, 500, 500],
-            "max": [100, 200, 300, 400, 500, 600],
-            "mean": [100.0, 150.0, 300.0, 400.0, 500.0, 550.0],
-            "count": pl.Series([1, 2, 1, 1, 1, 2], dtype=pl.UInt32),
-            "len": pl.Series([1, 2, 1, 1, 1, 2], dtype=pl.UInt32),
-        }
-    )
-    assert_frame_equal(q.collect(engine=engine), expected)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.parametrize("strategy", ["forward", "backward"])
@@ -747,29 +719,29 @@ def test_over_colliding_internal_agg_names(engine):
     ],
     ids=["noncol_key", "mixed_col_and_expr_key"],
 )
-def test_over_noncol_key_fallback(request, streaming_engine_factory, expr) -> None:
+def test_over_noncol_key_fallback(streaming_engine_factory, expr) -> None:
     # Non-Col and mixed Col/expr partition-by keys are not yet supported for
     # multi-partition streaming and should fall back to single-partition.
-    engine = streaming_engine_factory(
-        StreamingOptions(max_rows_per_partition=2, fallback_mode="warn"),
-    )
-    if not isinstance(engine, SPMDEngine):
-        # On Dask/Ray the fallback warning fires on worker processes and is
-        # invisible to ``pytest.warns``.
-        request.applymarker(
-            pytest.mark.xfail(
-                reason="https://github.com/NVIDIA/cudf/issues/22405",
-                strict=False,
-            )
-        )
     df = pl.LazyFrame(
         {
             "g": [1, 1, 2, 2, 2, 1],
             "x": [1, 2, 3, 4, 5, 6],
         }
     )
-    with pytest.warns(UserWarning, match=r"not supported for multiple partitions"):
-        assert_gpu_result_equal(df.select(expr), engine=engine)
+    q = df.select(expr)
+    match = r"not supported for multiple partitions"
+    # The fallback warning is raised on Dask/Ray workers, so pytest.warns cannot
+    # see it, but errors from workers do reach the test process.
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="raise"),
+    )
+    with pytest.raises(NotImplementedError, match=match):
+        assert_gpu_result_equal(q, engine=engine)
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="warn"),
+    )
+    with warns_on_spmd(engine, UserWarning, match=match):
+        assert_gpu_result_equal(q, engine=engine)
 
 
 def test_over_mixed_keys(streaming_engine_factory) -> None:
@@ -880,30 +852,25 @@ def test_over_already_partitioned(streaming_engine_factory, expr) -> None:
     )
 
 
-def test_over_in_filter_unsupported(request, streaming_engine_factory) -> None:
-    engine = streaming_engine_factory(
-        StreamingOptions(max_rows_per_partition=1, fallback_mode="warn"),
-    )
+def test_over_in_filter_unsupported(streaming_engine_factory) -> None:
     q = pl.concat(
         [
             pl.LazyFrame({"k": ["x", "y"], "v": [3, 2]}),
             pl.LazyFrame({"k": ["x", "y"], "v": [5, 7]}),
         ]
     ).filter(pl.len().over("k") == 2)
-    if not isinstance(engine, SPMDEngine):
-        # On Dask/Ray the fallback warning fires on worker processes and is
-        # invisible to ``pytest.warns``.
-        request.applymarker(
-            pytest.mark.xfail(
-                reason="https://github.com/NVIDIA/cudf/issues/22405",
-                strict=False,
-            )
-        )
-
-    with pytest.warns(
-        UserWarning,
-        match=r"over\(...\) inside filter is not supported for multiple partitions.*",
-    ):
+    match = r"over\(...\) inside filter is not supported for multiple partitions"
+    # The fallback warning is raised on Dask/Ray workers, so pytest.warns cannot
+    # see it, but errors from workers do reach the test process.
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=1, fallback_mode="raise"),
+    )
+    with pytest.raises(NotImplementedError, match=match):
+        assert_gpu_result_equal(q, engine=engine)
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=1, fallback_mode="warn"),
+    )
+    with warns_on_spmd(engine, UserWarning, match=match):
         assert_gpu_result_equal(q, engine=engine)
 
 

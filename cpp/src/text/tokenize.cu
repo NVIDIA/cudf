@@ -186,9 +186,9 @@ std::unique_ptr<cudf::column> character_tokenize(cudf::strings_column_view const
   if (chars_bytes == 0) {
     return cudf::make_empty_lists_column(cudf::data_type{cudf::type_id::STRING});
   }
-  auto d_chars =
-    strings_column.parent().data<uint8_t>();  // unsigned is necessary for checking bits
-  d_chars += offset;
+  // unsigned is necessary for checking bits
+  auto const d_chars =
+    reinterpret_cast<uint8_t const*>(strings_column.chars_begin(stream)) + offset;
 
   auto const character_counts =
     cudf::strings::detail::count_characters(strings_column, stream, mr.as_temporary());

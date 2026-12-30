@@ -232,7 +232,7 @@ class UnaryFunction(Expr):
     __slots__ = ("name", "options")
     _non_child = ("dtype", "name", "options")
 
-    # Note: log, and pow are handled via translation to binops
+    # Note: log, pow, and atan2 are handled via translation to binops
     _OP_MAPPING: ClassVar[dict[str, plc.unary.UnaryOperator]] = {
         "sin": plc.unary.UnaryOperator.SIN,
         "cos": plc.unary.UnaryOperator.COS,

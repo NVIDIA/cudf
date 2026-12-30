@@ -649,6 +649,28 @@ def dm_payload(config, proposal):
     }
 
 
+def send_previews(config, proposal, token):
+    message = dm_payload(config, proposal)
+    post(token, message)
+
+    attempted = {message["channel"]}
+    failures = []
+    for observer in config.get("issue_triage", {}).get("observers", []):
+        try:
+            channel = recipient(config, observer=observer)
+            if channel in attempted:
+                continue
+            # A Slack timeout can occur after delivery, so try each recipient once.
+            attempted.add(channel)
+            post(token, {**message, "channel": channel})
+        except (RuntimeError, ValueError) as error:
+            failures.append(error)
+    if failures:
+        raise RuntimeError(
+            "One or more observer previews failed"
+        ) from failures[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -806,9 +828,8 @@ def main():
         return
     if args.event:
         if not proposals[0].get("suppress_dm"):
-            post(
-                slack_token(allow_prompt=False),
-                dm_payload(config, proposals[0]),
+            send_previews(
+                config, proposals[0], slack_token(allow_prompt=False)
             )
     else:
         save_json(args.output, proposals)

@@ -175,7 +175,7 @@ def is_na_like(obj: Any) -> bool:
     i.e., None, cudf.NA or cudf.NaT
     """
     return (
-        obj is None
+        obj is None  # type: ignore[return-value]
         or obj is pd.NA
         or obj is pd.NaT
         or (isinstance(obj, (np.datetime64, np.timedelta64)) and np.isnat(obj))
@@ -234,11 +234,11 @@ def _is_same_name(left_name: Any, right_name: Any) -> bool:
                 if isinstance(left_name, float) and isinstance(
                     right_name, float
                 ):
-                    return np.isnan(left_name) and np.isnan(right_name)
+                    return np.isnan(left_name) and np.isnan(right_name)  # type: ignore[return-value]
                 if isinstance(left_name, np.datetime64) and isinstance(
                     right_name, np.datetime64
                 ):
-                    return np.isnan(left_name) and np.isnan(right_name)
+                    return np.isnan(left_name) and np.isnan(right_name)  # type: ignore[return-value]
             return same
         except TypeError:
             return False

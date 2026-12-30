@@ -66,7 +66,7 @@ try:
 
     duckdb_err = None
 except ImportError as e:
-    duckdb = None
+    duckdb = None  # type: ignore[assignment,unused-ignore]
     duckdb_err = e
 
 try:

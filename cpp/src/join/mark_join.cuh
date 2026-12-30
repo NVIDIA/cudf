@@ -4,12 +4,14 @@
  */
 #pragma once
 
-#include <cudf/detail/cuco_helpers.hpp>
-#include <cudf/detail/join/join.hpp>
-#include <cudf/detail/row_operator/equality.cuh>
+#include <cudf/column/column_device_view_base.cuh>
+#include <cudf/detail/row_operator/common_utils.cuh>
 #include <cudf/detail/row_operator/hashing.cuh>
+#include <cudf/detail/row_operator/preprocessed_table.cuh>
 #include <cudf/detail/row_operator/primitive_equality.cuh>
 #include <cudf/detail/row_operator/primitive_hashing.cuh>
+#include <cudf/hashing.hpp>
+#include <cudf/hashing/detail/default_hash.cuh>
 #include <cudf/join/join.hpp>
 #include <cudf/reduction/bloom_filter.cuh>
 #include <cudf/table/table_view.hpp>
@@ -24,11 +26,15 @@
 #include <cuco/pair.cuh>
 #include <cuco/probing_scheme.cuh>
 #include <cuco/types.cuh>
+#include <cuda/atomic>
 #include <cuda/buffer>
 #include <cuda/functional>
+#include <cuda/std/cstddef>
 #include <cuda/std/limits>
 #include <cuda/stream>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
 namespace cudf::detail {

@@ -7,7 +7,10 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/join/hash_join.hpp>
 #include <cudf/join/join.hpp>
+#include <cudf/table/table_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+
+#include <cuda/stream>
 
 namespace cudf::detail {
 

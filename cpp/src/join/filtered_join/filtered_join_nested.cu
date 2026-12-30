@@ -7,9 +7,11 @@
 #include "hash/murmurhash3_x86_32.cuh"
 
 #include <cudf/column/column.hpp>
+#include <cudf/column/column_device_view_base.cuh>
 #include <cudf/detail/iterator.cuh>
-#include <cudf/detail/row_operator/common_utils.cuh>
+#include <cudf/detail/join/filtered_join.cuh>
 #include <cudf/detail/row_operator/equality.cuh>
+#include <cudf/hashing.hpp>
 #include <cudf/hashing/detail/hashing.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>

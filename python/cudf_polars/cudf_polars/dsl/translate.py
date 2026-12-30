@@ -1700,6 +1700,12 @@ def _translate_function(
             options,
             *(translator.translate_expr(n=n, schema=schema) for n in node.input),
         )
+    # Polars exposes the enum value but not RangeFunction on _expr_nodes.
+    elif str(name) == "RangeFunction.IntRanges":
+        return expr.IntRanges(
+            dtype,
+            *(translator.translate_expr(n=n, schema=schema) for n in node.input),
+        )
     elif isinstance(name, plrs._expr_nodes.ArrayFunction):
         return expr.ArrayFunction(
             dtype,

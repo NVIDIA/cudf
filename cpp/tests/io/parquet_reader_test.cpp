@@ -992,20 +992,12 @@ TYPED_TEST_SUITE(ParquetReaderNzMapTypesTest, NzMapDeltaBinaryTypes);
 TYPED_TEST(ParquetReaderNzMapTypesTest, NzMapTypes)
 {
   // Reads one nullable and one required column of the type with the nz map off and on.
-  //
-  // Keep duration_ms within ±2^30 so no delta wraps at 32 bits: the writer stores it as INT32
-  // TIME_MILLIS with deltas that wrap at 32 bits, and the DELTA_BINARY_PACKED decoder sums them in
-  // 64 bits and stores the sum to the 8-byte output without narrowing it to 32 bits, so a wrapped
-  // delta reads back wrong, with or without the nz map.
-  // TODO: Test the whole INT32 range here once https://github.com/NVIDIA/cudf/issues/25797 is
-  // fixed.
-  using T                     = TypeParam;
-  using R                     = typename nz_map_rep<T>::type;
-  constexpr bool narrow_range = std::is_same_v<T, cudf::duration_ms>;
-  auto const lo =
-    narrow_range ? static_cast<R>(1 - (int64_t{1} << 30)) : std::numeric_limits<R>::min();
-  auto const hi =
-    narrow_range ? static_cast<R>((int64_t{1} << 30) - 1) : std::numeric_limits<R>::max();
+  using T = TypeParam;
+  using R = typename nz_map_rep<T>::type;
+  // The writer stores duration_ms as INT32 TIME_MILLIS
+  using stored_type   = std::conditional_t<std::is_same_v<T, cudf::duration_ms>, int32_t, R>;
+  auto const lo       = static_cast<R>(std::numeric_limits<stored_type>::min());
+  auto const hi       = static_cast<R>(std::numeric_limits<stored_type>::max());
   auto const nullable = make_nz_map_test_column<T>(true, lo, hi);
   auto const required = make_nz_map_test_column<T>(false, lo, hi);
   auto const expected = cudf::table_view{{nullable->view(), required->view()}};

@@ -468,7 +468,7 @@ __device__ cuda::std::pair<T, bool> decode_fixed_width_value(PageInfo const& pag
         }
 
         auto const duration =
-          cudf::io::unaligned_load<uint32_t>(page_data + (value_idx * sizeof(uint32_t)));
+          cudf::io::unaligned_load<int32_t>(page_data + (value_idx * sizeof(int32_t)));
         decoded_value = T{static_cast<typename T::rep>(duration)};
       }
       // Handle other int32 encoded values including smaller bitwidths and decimals

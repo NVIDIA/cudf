@@ -70,15 +70,16 @@ template <typename mask_op_t>
 void test_durations(mask_op_t mask_op, bool use_byte_stream_split, bool arrow_schema)
 {
   std::default_random_engine generator;
-  std::uniform_int_distribution<int> distribution_d(0, 30);
+  // 24 days is the most whole days that fit in INT32 milliseconds
+  std::uniform_int_distribution<int> distribution_d(-24, 24);
   auto sequence_d = cudf::detail::make_counting_transform_iterator(
     0, [&](auto i) { return distribution_d(generator); });
 
-  std::uniform_int_distribution<int> distribution_s(0, 86400);
+  std::uniform_int_distribution<int> distribution_s(-86400, 86400);
   auto sequence_s = cudf::detail::make_counting_transform_iterator(
     0, [&](auto i) { return distribution_s(generator); });
 
-  std::uniform_int_distribution<int> distribution(0, 86400 * 1000);
+  std::uniform_int_distribution<int> distribution(-86400 * 1000, 86400 * 1000);
   auto sequence = cudf::detail::make_counting_transform_iterator(
     0, [&](auto i) { return distribution(generator); });
 
@@ -99,8 +100,8 @@ void test_durations(mask_op_t mask_op, bool use_byte_stream_split, bool arrow_sc
 
   auto expected = table_view{{durations_d, durations_s, durations_ms, durations_us, durations_ns}};
 
+  cudf::io::table_input_metadata expected_metadata(expected);
   if (use_byte_stream_split) {
-    cudf::io::table_input_metadata expected_metadata(expected);
     for (auto& col_meta : expected_metadata.column_metadata) {
       col_meta.set_encoding(cudf::io::column_encoding::BYTE_STREAM_SPLIT);
     }
@@ -109,6 +110,7 @@ void test_durations(mask_op_t mask_op, bool use_byte_stream_split, bool arrow_sc
   auto filepath = temp_env->get_temp_filepath("Durations.parquet");
   cudf::io::parquet_writer_options out_opts =
     cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
+      .metadata(expected_metadata)
       .write_arrow_schema(arrow_schema);
 
   cudf::io::write_parquet(out_opts);

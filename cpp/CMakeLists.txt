@@ -479,6 +479,11 @@ rtcx_embed_includes(
   sort_tile_by_segment.cuh
 )
 
+rtcx_embed_includes(
+  cudf_cuda_embed SOURCE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/table_scan DEST_DIRECTORY
+  cudf/cpp/src/table_scan INCLUDE_DIRECTORIES cudf/cpp/src
+)
+
 get_target_property(LIBCUDACXX_RAW_INCLUDE_DIRS CCCL::libcudacxx INTERFACE_INCLUDE_DIRECTORIES)
 
 foreach(INC_DIR IN LISTS LIBCUDACXX_RAW_INCLUDE_DIRS)
@@ -544,7 +549,7 @@ function(precompile_fixed_width_kernel_fragments)
       FRAGMENT
       ${VARIANT_NAME}
       SOURCE
-      src/transform/jit/kernel.cu
+      src/transform/jit/transform_kernel_instance.cu
       KERNEL_INSTANCE
       ${INSTANCE}
       UDF_TYPE
@@ -577,7 +582,7 @@ function(precompile_fixed_width_kernel_fragments)
         FRAGMENT
         ${VARIANT_NAME}
         SOURCE
-        src/transform/jit/kernel.cu
+        src/transform/jit/transform_kernel_instance.cu
         KERNEL_INSTANCE
         ${INSTANCE}
         UDF_TYPE
@@ -630,7 +635,7 @@ function(precompile_string_kernel_fragments)
         FRAGMENT
         ${VARIANT_NAME}
         SOURCE
-        src/transform/jit/kernel.cu
+        src/transform/jit/transform_kernel_instance.cu
         KERNEL_INSTANCE
         ${INSTANCE}
         UDF_TYPE
@@ -651,6 +656,21 @@ precompile_string_kernel_fragments()
 
 rtcx_embed(cudf_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/embed")
 
+find_path(CUDF_JITPACK_INCLUDE_DIR jitpack/dbcompiler.hpp
+          HINTS "${CUDF_SOURCE_DIR}/../../jitpack/include" REQUIRED
+)
+
+rtcx_add_embed(cudf_codecs_fragments)
+add_fragment(
+  cudf_codecs_fragments FRAGMENT encodings SOURCE src/codecs/encodings/fragments.cu
+)
+target_include_directories(
+  cudf_codecs_fragments_encodings PRIVATE "${CUDF_JITPACK_INCLUDE_DIR}"
+)
+rtcx_embed(
+  cudf_codecs_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/embed"
+)
+
 # ##################################################################################################
 # * library targets -------------------------------------------------------------------------------
 add_library(cudf)
@@ -663,9 +683,10 @@ rapids_cmake_target_sources(cudf JSON srcs.json)
 target_sources(
   cudf PRIVATE ${cudf_cuda_embed_SOURCE_DIR}/cudf_cuda_embed.s
                ${cudf_fragments_SOURCE_DIR}/cudf_fragments.s
+               ${cudf_codecs_fragments_SOURCE_DIR}/cudf_codecs_fragments.s
 )
 
-add_dependencies(cudf cudf_cuda_embed cudf_fragments)
+add_dependencies(cudf cudf_cuda_embed cudf_fragments cudf_codecs_fragments)
 
 set_property(
   SOURCE src/io/parquet/writer_impl.cu
@@ -738,6 +759,8 @@ target_include_directories(
           "$<BUILD_INTERFACE:${ZSTD_INCLUDE_DIR}>"
           "$<BUILD_INTERFACE:${cudf_cuda_embed_INCLUDE_DIRS}>"
           "$<BUILD_INTERFACE:${cudf_fragments_INCLUDE_DIRS}>"
+          "$<BUILD_INTERFACE:${cudf_codecs_fragments_SOURCE_DIR}>"
+          "$<BUILD_INTERFACE:${CUDF_JITPACK_INCLUDE_DIR}>"
   INTERFACE "$<INSTALL_INTERFACE:include>"
 )
 
@@ -923,6 +946,8 @@ rapids_cuda_set_runtime(cudf USE_STATIC ON)
 add_library(cudf::cudf ALIAS cudf)
 
 rapids_cmake_install_lib_dir(lib_dir)
+
+
 
 # ##################################################################################################
 # * tests and benchmarks --------------------------------------------------------------------------

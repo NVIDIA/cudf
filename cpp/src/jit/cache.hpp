@@ -48,6 +48,15 @@ struct [[nodiscard]] kernel_ref {
     return _kernel.max_occupancy_config(dynamic_shared_memory_bytes, block_size_limit);
   }
 
+  [[nodiscard]] size_t available_dynamic_shared_memory(uint32_t threads_per_block,
+                                                       uint32_t blocks_per_sm) const;
+
+  [[nodiscard]] uint32_t active_blocks_per_sm(uint32_t threads_per_block,
+                                             size_t dynamic_shared_memory_bytes) const;
+
+  [[nodiscard]] bool can_launch(uint32_t threads_per_block,
+                                 size_t dynamic_shared_memory_bytes) const;
+
   void launch(rtcx::cuda_dim3 grid_dim,
               rtcx::cuda_dim3 block_dim,
               uint32_t shared_mem_bytes,

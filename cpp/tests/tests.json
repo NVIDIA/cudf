@@ -30,6 +30,11 @@
         "replace/clamp_test.cpp"
       ]
     },
+    "CODEC_TEST": {
+      "srcs": [
+        "codecs/integer_test.cpp"
+      ]
+    },
     "COLUMN_TEST": {
       "srcs": [
         "column/bit_cast_test.cpp",
@@ -148,7 +153,9 @@
     },
     "FILTER_TEST": {
       "srcs": [
-        "filter/filter_test.cpp"
+        "filter/filter_test.cpp",
+        "transform/filter_test.cpp",
+        "transform/filter_project_test.cpp"
       ]
     },
     "FIXED_POINT_TEST": {

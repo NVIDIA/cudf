@@ -36,6 +36,10 @@
  */
 
 namespace CUDF_EXPORT cudf {
+
+template <typename T>
+struct values_view;
+
 namespace concepts {
 
 /**
@@ -194,6 +198,13 @@ concept string_view = cuda::std::same_as<cuda::std::remove_cv_t<T>, cudf::string
 template <typename T>
 concept mutable_string_view =
   cuda::std::same_as<cuda::std::remove_cv_t<T>, cudf::mutable_string_view>;
+
+template <typename T>
+concept values_view = requires {
+  typename cuda::std::remove_cv_t<T>::value_type;
+  requires cuda::std::same_as<cuda::std::remove_cv_t<T>,
+                              cudf::values_view<typename cuda::std::remove_cv_t<T>::value_type>>;
+};
 
 /**
  * @brief Satisfied if `T` is the cudf list type, `cudf::list_view`.

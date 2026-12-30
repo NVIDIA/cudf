@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "xxhash_builder.hpp"
+
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/strings.hpp>
 #include <cudf/udf.hpp>
@@ -15,10 +17,7 @@
 #include <jit/helpers.hpp>
 #include <rtcx/rtcx.hpp>
 #include <runtime/context.hpp>
-
-#define XXH_INLINE_ALL
 #include <unistd.h>
-#include <xxhash.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -42,59 +41,6 @@
 namespace CUDF_EXPORT cudf {
 
 namespace {
-
-struct xxhash_builder {
-  xxhash_builder()
-  {
-    XXH3_INITSTATE(&_state);
-    XXH3_128bits_reset(&_state);
-  }
-
-  void add(std::span<char const> input)
-  {
-    XXH3_128bits_update(&_state, input.data(), input.size());
-  }
-
-  void add(std::span<char const* const> inputs)
-  {
-    for (auto const* input : inputs) {
-      XXH3_128bits_update(&_state, input, std::strlen(input));
-      XXH3_128bits_update(&_state, "\0", 1);  // null terminator
-    }
-  }
-
-  void add(std::span<rtcx::file_fragment const> file_fragments)
-  {
-    for (auto const& fragment : file_fragments) {
-      XXH3_128bits_update(&_state, fragment.path, std::strlen(fragment.path));
-      XXH3_128bits_update(&_state, "\0", 1);  // null terminator
-    }
-  }
-
-  void add(std::span<rtcx::memory_fragment const> memory_fragments)
-  {
-    for (auto const& fragment : memory_fragments) {
-      if (fragment.name != nullptr) {
-        XXH3_128bits_update(&_state, fragment.name, std::strlen(fragment.name));
-        XXH3_128bits_update(&_state, "\0", 1);  // null terminator
-      } else {
-        // The bytes are linked as the given type, so both identify an unnamed fragment.
-        XXH3_128bits_update(&_state, &fragment.type, sizeof(fragment.type));
-        XXH3_128bits_update(&_state, fragment.data.data(), fragment.data.size());
-        XXH3_128bits_update(&_state, "\0", 1);  // null terminator
-      }
-    }
-  }
-
-  [[nodiscard]] rtcx::hash128 digest() const
-  {
-    auto const result = XXH3_128bits_digest(&_state);
-    return {result.high64, result.low64};
-  }
-
- private:
-  XXH3_state_t _state;
-};
 
 void install_file_set(std::string_view target_dir,
                       std::span<uint8_t const> compressed_binary,
@@ -179,9 +125,7 @@ void install_cudf_jit_files(std::string const& target_dir, std::string const& tm
 
 jit_bundle_t::jit_bundle_t(std::string install_dir, rtcx::cache_t& cache)
   : install_dir_{std::move(install_dir)}, cache_{&cache}
-{
-  ensure_installed();
-}
+{ ensure_installed(); }
 
 void jit_bundle_t::ensure_installed() const
 {
@@ -209,9 +153,7 @@ std::string jit_bundle_t::get_hash() const
 }
 
 std::string jit_bundle_t::get_directory() const
-{
-  return std::format("{}/{}", install_dir_, get_hash());
-}
+{ return std::format("{}/{}", install_dir_, get_hash()); }
 
 std::vector<std::string> jit_bundle_t::get_include_directories() const
 {
@@ -228,9 +170,7 @@ std::vector<std::string> jit_bundle_t::get_include_directories() const
 namespace {
 
 constexpr int32_t make_cuda_version(int32_t major, int32_t minor, int32_t patch)
-{
-  return major * 1000 + minor * 10 + patch;
-}
+{ return major * 1000 + minor * 10 + patch; }
 
 constexpr int32_t MIN_NVRTC_VERSION_PCH =
   make_cuda_version(12, 8, 0);  // minimum CUDA version for the "--pch" NVRTC flag
@@ -436,19 +376,65 @@ rtcx::blob compile_user_fragment(char const* name,
 
 }  // namespace
 
+size_t kernel_ref::available_dynamic_shared_memory(uint32_t threads_per_block,
+                                                   uint32_t blocks_per_sm) const
+{
+  void const* function = _kernel.get();
+  cudaFuncAttributes attributes{};
+  CUDF_CUDA_TRY(cudaFuncGetAttributes(&attributes, function));
+
+  CUDF_EXPECTS(threads_per_block > 0 &&
+                 threads_per_block <= static_cast<uint32_t>(attributes.maxThreadsPerBlock),
+               "Thread count exceeds the kernel limit",
+               std::invalid_argument);
+  CUDF_EXPECTS(blocks_per_sm > 0 && active_blocks_per_sm(threads_per_block, 0) >= blocks_per_sm,
+               "Requested kernel residency is unavailable",
+               std::invalid_argument);
+
+  size_t available;
+  CUDF_CUDA_TRY(cudaOccupancyAvailableDynamicSMemPerBlock(
+    &available, function, blocks_per_sm, threads_per_block));
+  auto block_limit = get_context().get_device_properties().max_shared_memory_per_block;
+
+  CUDF_EXPECTS(attributes.sharedSizeBytes <= block_limit,
+               "Kernel static shared memory exceeds the block limit",
+               std::invalid_argument);
+
+  return std::min({available,
+                   block_limit - attributes.sharedSizeBytes,
+                   static_cast<size_t>(attributes.maxDynamicSharedSizeBytes)});
+}
+
+uint32_t kernel_ref::active_blocks_per_sm(uint32_t threads_per_block,
+                                          size_t dynamic_shared_memory_bytes) const
+{
+  void const* function = _kernel.get();
+  int blocks;
+  CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+    &blocks, function, threads_per_block, dynamic_shared_memory_bytes));
+  return blocks;
+}
+
+bool kernel_ref::can_launch(uint32_t threads_per_block, size_t dynamic_shared_memory_bytes) const
+{
+  void const* function = _kernel.get();
+  cudaFuncAttributes attributes{};
+  CUDF_CUDA_TRY(cudaFuncGetAttributes(&attributes, function));
+  return threads_per_block > 0 &&
+         threads_per_block <= static_cast<uint32_t>(attributes.maxThreadsPerBlock) &&
+         dynamic_shared_memory_bytes <= static_cast<size_t>(attributes.maxDynamicSharedSizeBytes) &&
+         active_blocks_per_sm(threads_per_block, dynamic_shared_memory_bytes) != 0;
+}
+
 void kernel_ref::launch(rtcx::cuda_dim3 grid_dim,
                         rtcx::cuda_dim3 block_dim,
                         uint32_t shared_mem_bytes,
                         cuda::stream_ref stream,
                         void** kernel_params) const
-{
-  _kernel.launch(grid_dim, block_dim, shared_mem_bytes, stream.get(), kernel_params);
-}
+{ _kernel.launch(grid_dim, block_dim, shared_mem_bytes, stream.get(), kernel_params); }
 
 lto_fragment compiled_fragment::view() const noexcept
-{
-  return lto_fragment{.type = lto_binary_type::LTO_IR, .data = blob_->view()};
-}
+{ return lto_fragment{.type = lto_binary_type::LTO_IR, .data = blob_->view()}; }
 
 rtcx::blob get_user_fragment(char const* name,
                              char const* source_code,
@@ -463,13 +449,13 @@ rtcx::blob get_user_fragment(char const* name,
   auto const& props = ctx.get_device_properties();
   auto spec         = std::format(
     "ltoFragment\n"
-            "name={}\n"
-            "nvrtc={}\n"
-            "runtime={}\n"
-            "driver={}\n"
-            "arch={}\n"
-            "bundle={}\n"
-            "use_pch={}\n",
+    "name={}\n"
+    "nvrtc={}\n"
+    "runtime={}\n"
+    "driver={}\n"
+    "arch={}\n"
+    "bundle={}\n"
+    "use_pch={}\n",
     name,
     ctx.nvrtc_version().value(),
     props.runtime_version,
@@ -478,7 +464,7 @@ rtcx::blob get_user_fragment(char const* name,
     ctx.jit_bundle().get_hash(),
     use_pch);
 
-  xxhash_builder builder;
+  detail::xxhash_builder builder;
   builder.add(spec);
   builder.add("include_names: ");
   builder.add(header_include_names);
@@ -603,7 +589,7 @@ use_minimal={}
                           kernel_instance,
                           use_minimal);
 
-  xxhash_builder builder;
+  detail::xxhash_builder builder;
   builder.add(spec);
   builder.add("header_include_names: ");
   builder.add(header_include_names);
@@ -639,6 +625,7 @@ std::tuple<rtcx::library, rtcx::blob> link_library_uncached(
   std::vector<std::string> options;
 
   options.emplace_back("-lto");
+  options.emplace_back("-O3");
   options.emplace_back(std::format("-kernels-used={}", jit::kernel_entry_point));
   options.emplace_back("-optimize-unused-variables");
   options.emplace_back(std::format("-arch=sm_{}", sm));
@@ -710,7 +697,7 @@ bundle={}
                           sm,
                           bundle_hash);
 
-  xxhash_builder builder;
+  detail::xxhash_builder builder;
   builder.add(spec);
   builder.add("file_fragments: ");
   builder.add(file_fragments);

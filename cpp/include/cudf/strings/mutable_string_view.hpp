@@ -19,6 +19,8 @@ namespace CUDF_EXPORT cudf {
  */
 class mutable_string_view {
  public:
+  using size_type = int64_t;
+
   /** @brief Default constructor represents an empty string. */
   CUDF_HOST_DEVICE mutable_string_view() = default;
 

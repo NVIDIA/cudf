@@ -28,7 +28,40 @@ using uint32_t  = unsigned int;
 using uint64_t  = unsigned long long;
 using uint128_t = unsigned __int128;
 
+namespace numeric {
+enum class scale_type : int32_t;
+struct decimal32;
+struct decimal64;
+struct decimal128;
+}  // namespace numeric
+
+namespace cuda::std {
+template <typename T>
+struct optional;
+}  // namespace cuda::std
+
 namespace cudf {
+
+using int8 = int8_t;
+using int16 = int16_t;
+using int32 = int32_t;
+using int64 = int64_t;
+using int128 = int128_t;
+using uint8 = uint8_t;
+using uint16 = uint16_t;
+using uint32 = uint32_t;
+using uint64 = uint64_t;
+using uint128 = uint128_t;
+using float32 = float;
+using float64 = double;
+using bool8 = bool;
+using decimal32 = numeric::decimal32;
+using decimal64 = numeric::decimal64;
+using decimal128 = numeric::decimal128;
+using scale_type = numeric::scale_type;
+
+template <typename T>
+using optional = cuda::std::optional<T>;
 
 using size_type = int32_t;
 using voidptr_t = void*;
@@ -37,14 +70,25 @@ enum class errc : int32_t;
 
 struct string_view {
   char const* _data;
-  size_type _bytes;
-  size_type _length;
+  int64_t _bytes;
+  int64_t _length;
 };
 
 struct mutable_string_view {
   char* _data;
-  size_type _bytes;
-  size_type _length;
+  int64_t _bytes;
+  int64_t _length;
+};
+
+template <typename T>
+struct values_view {
+  int64_t _offset;
+  void const* _data;
+  int64_t _size;
+  numeric::scale_type _scale;
+  int32_t _varlen_offset_size;
+  void const* _varlen_offsets;
+  void const* _nullmask;
 };
 
 struct duration_D {

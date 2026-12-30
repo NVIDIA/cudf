@@ -10,9 +10,10 @@
 
 #include <cudf/detail/row_ir/includes.hpp>
 #include <cudf/errc.hpp>
-#include <cudf/fixed_point/fixed_point.hpp>
+#include <cudf/lists/values_view.hpp>
+#include <cudf/numeric_types.hpp>
+#include <cudf/optional.hpp>
 #include <cudf/types.hpp>
 
 #include <cuda/std/cstring>
-#include <cuda/std/optional>
 #include <cuda/std/span>

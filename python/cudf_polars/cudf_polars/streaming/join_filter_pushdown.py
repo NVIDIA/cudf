@@ -363,6 +363,20 @@ def blocks_pushdown(node: IR, facts: PlanFacts) -> bool:
         # TODO: We can push through an unsliced Union, but need to
         # distribute the filter onto every child.
         isinstance(node, (Distinct, HConcat, Rolling, Slice, Union))
+        # Can't push through expressions such as sum() or cum_sum(), because
+        # their values depend on the rows that the filter would remove.
+        # A GroupBy only needs its keys checked, because a filter on a key
+        # keeps or removes whole groups.
+        # TODO: We can push through sum().over(key) if the filter applies to
+        # the key of every window.
+        or (isinstance(node, Filter) and not node.mask.all_pointwise())
+        or (isinstance(node, GroupBy) and not all(e.all_pointwise() for e in node.keys))
+        or (
+            isinstance(node, HStack)
+            and not all(e.all_pointwise() for e in node.columns)
+        )
+        or (isinstance(node, Select) and not all(e.all_pointwise() for e in node.exprs))
+        or (isinstance(node, Sort) and not all(e.all_pointwise() for e in node.by))
         # Can't push through anything that is sliced.
         or (isinstance(node, (GroupBy, Sort)) and node.zlice is not None)
         or (isinstance(node, (ConditionalJoin, Join)) and node.options[2] is not None)
@@ -834,6 +848,10 @@ def make_producer(
     facts: PlanFacts,
 ) -> _Producer | None:
     """Construct a producer from gathered plan facts, if fully estimated."""
+    if isinstance(node, HStack) and not node.should_broadcast:
+        # This holds common subexpressions, which can have different lengths,
+        # so they can't be filtered together.
+        return None
     rows = facts.row_estimates.get(node)
     source = facts.source_facts[node]
     if rows is None or rows <= 0 or source.cost is None:

@@ -64,6 +64,7 @@ from cudf_polars.utils.config import ConfigOptions
 
 if TYPE_CHECKING:
     import concurrent.futures
+    from collections.abc import Callable
     from typing import Any
 
     from cudf_polars.dsl.ir import IR
@@ -332,6 +333,34 @@ def test_nullable_join_keys_preserve_results(
     hints = find_hints(optimized)
     assert hints
     assert all(hint.nulls_equal is nulls_equal for hint in hints)
+    assert_gpu_result_equal(query, engine=engine, check_row_order=False)
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        # Polars before 2.2 lifts the repeated median into a mixed-length HStack.
+        pytest.param(
+            lambda df, y: df.with_columns(s=y.median(), t=y.median() + 1), id="hstack"
+        ),
+        pytest.param(lambda df, y: df.select("x", s=y.cum_sum() + 1), id="select"),
+        pytest.param(lambda df, y: df.filter(y > y.mean()), id="filter"),
+        pytest.param(
+            lambda df, y: df.group_by("x", k=y.cum_sum()).len(), id="group-key"
+        ),
+        pytest.param(
+            lambda df, y: df.sort(y.cum_sum()).group_by("x").agg(y.first()),
+            id="sort-key",
+        ),
+    ],
+)
+def test_prefilter_preserves_non_pointwise_expressions(
+    engine: SPMDEngine, transform: Callable[[pl.LazyFrame, pl.Expr], pl.LazyFrame]
+) -> None:
+    df = pl.LazyFrame({"x": [3, 0, 3, 0], "y": [4, -10, 2, 1]})
+    domain = pl.LazyFrame({"x": [3], "keep": [True]}).filter("keep")
+    query = transform(df, pl.col("y")).join(domain, on="x")
+
     assert_gpu_result_equal(query, engine=engine, check_row_order=False)
 
 

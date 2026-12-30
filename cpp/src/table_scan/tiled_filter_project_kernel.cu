@@ -32,7 +32,6 @@
 namespace cudf::detail {
 namespace {
 
-
 CUDF_KERNEL void initialize_filter_prefix(tile::exclusive_scan<int64_t>::state_type prefix_state,
                                           int32_t tiles,
                                           int64_t* __restrict__ tile_counter)
@@ -173,7 +172,8 @@ tiled_filter_project_state tiled_filter_project_state::make(int64_t rows,
   auto tiles                        = div_rounding_up_safe(rows, plan.rows_per_tile);
   auto tiles_per_batch              = static_cast<int32_t>(std::min(tiles, max_batch_tiles));
   size_t prefix_bytes;
-  CUDF_CUDA_TRY(tile::exclusive_scan<int64_t>::state_type::AllocationSize(tiles_per_batch, prefix_bytes));
+  CUDF_CUDA_TRY(
+    tile::exclusive_scan<int64_t>::state_type::AllocationSize(tiles_per_batch, prefix_bytes));
 
   auto temporary = mr.get_temporary_mr();
 
@@ -228,7 +228,8 @@ void launch_tiled_filter_project_kernel(kernel_ref const& kernel,
 
   auto batch_tiles = static_cast<int32_t>(tiles);
   size_t prefix_bytes;
-  CUDF_CUDA_TRY(tile::exclusive_scan<int64_t>::state_type::AllocationSize(batch_tiles, prefix_bytes));
+  CUDF_CUDA_TRY(
+    tile::exclusive_scan<int64_t>::state_type::AllocationSize(batch_tiles, prefix_bytes));
 
   CUDF_EXPECTS(prefix_storage.size_bytes() >= prefix_bytes,
                "Insufficient prefix storage for tiled filter batch",

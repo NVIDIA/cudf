@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -69,8 +69,12 @@ struct linear {
       return static_cast<value_bit_type>(static_cast<value_bit_type>(values[row]) -
                                          reference(output, first + row));
     };
-    bitstream::tiled_encode<TileDim>(
-      read, output->params.bit_width, first, size, output->size, const_cast<uint32_t*>(output->data));
+    bitstream::tiled_encode<TileDim>(read,
+                                     output->params.bit_width,
+                                     first,
+                                     size,
+                                     output->size,
+                                     const_cast<uint32_t*>(output->data));
   }
 };
 

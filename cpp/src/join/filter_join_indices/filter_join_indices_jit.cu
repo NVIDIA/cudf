@@ -329,7 +329,7 @@ void validate_filter_inputs(cudf::table_view const& left,
   }
 
   for (auto const& input : extra_inputs) {
-     CUDF_EXPECTS(!std::holds_alternative<row_index>(input),
+    CUDF_EXPECTS(!std::holds_alternative<row_index>(input),
                  "Join index inputs must be left_row_index or right_row_index",
                  std::invalid_argument);
     validate_column_type(jit::as_column_view(input), "extra inputs");

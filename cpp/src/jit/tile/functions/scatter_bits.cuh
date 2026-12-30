@@ -18,7 +18,9 @@ struct scatter_bits {
   static constexpr int32_t min_threads_per_block = detail::warp_size;
 
   static CUDF_HOST_DEVICE constexpr size_t shared_memory_bytes(int64_t rows)
-  { return rows * sizeof(shmem); }
+  {
+    return rows * sizeof(shmem);
+  }
 
   static __device__ void stage(bool selected,
                                int64_t output_row,

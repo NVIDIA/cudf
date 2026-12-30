@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -72,9 +72,7 @@ struct delta_bitpack {
         auto has_next = begin + count < checkpoint_end;
 
         auto write = [=] __device__(uint32_t i, T value) {
-          if (begin + i >= first) {
-            values[begin + i - first] = value;
-          }
+          if (begin + i >= first) { values[begin + i - first] = value; }
 
           if (has_next && i + 1 == count) {
             scratch->next =
@@ -84,16 +82,12 @@ struct delta_bitpack {
 
         decoder_type::decode(
           base,
-          [=] __device__(uint32_t i) {
-            return difference(input, begin + i);
-          },
+          [=] __device__(uint32_t i) { return difference(input, begin + i); },
           count,
           write,
           scratch->prefix);
 
-        if (has_next) {
-          base = scratch->next;
-        }
+        if (has_next) { base = scratch->next; }
 
         begin += count;
       }
@@ -119,13 +113,12 @@ struct delta_bitpack {
       return static_cast<value_bit_type>(static_cast<value_bit_type>(values[row + 1]) -
                                          static_cast<value_bit_type>(values[row]));
     };
-    bitstream::tiled_encode<TileDim>(
-      read,
-      output->params.bit_width,
-      first,
-      size,
-      output->size - 1,
-      const_cast<uint32_t*>(output->data));
+    bitstream::tiled_encode<TileDim>(read,
+                                     output->params.bit_width,
+                                     first,
+                                     size,
+                                     output->size - 1,
+                                     const_cast<uint32_t*>(output->data));
   }
 };
 

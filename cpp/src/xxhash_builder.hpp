@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -57,7 +57,9 @@ struct xxhash_builder {
   }
 
   void add(std::span<char const> input)
-  { XXH3_128bits_update(&_state, input.data(), input.size()); }
+  {
+    XXH3_128bits_update(&_state, input.data(), input.size());
+  }
 
   void add(std::span<char const* const> inputs)
   {

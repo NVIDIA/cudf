@@ -32,15 +32,21 @@ using device_component = view::device_component;
 using host_header      = view::header;
 
 view::inline_component inline_bytes(std::span<std::byte const> bytes)
-{ return std::make_shared<std::vector<std::byte> const>(bytes.begin(), bytes.end()); }
+{
+  return std::make_shared<std::vector<std::byte> const>(bytes.begin(), bytes.end());
+}
 
 template <std::integral T, size_t Extent>
 view::inline_component inline_bytes(std::span<T, Extent> values)
-{ return inline_bytes(std::as_bytes(values)); }
+{
+  return inline_bytes(std::as_bytes(values));
+}
 
 template <std::integral T, size_t Extent>
 view::inline_component inline_bytes(T const (&values)[Extent])
-{ return inline_bytes(std::span{values}); }
+{
+  return inline_bytes(std::span{values});
+}
 
 auto make_constant_offsets(int64_t size)
 {
@@ -58,12 +64,12 @@ host_header::string_list make_constant_header(values_view<string_view> const& li
   auto [list_offsets, list_offsets_type] = make_constant_offsets(list.size());
   auto make                              = [&]<typename Offset>() {
     auto offsets = list.empty()
-                     ? std::span<Offset const>{}
-                     : std::span<Offset const>{static_cast<Offset const*>(list.offsets()),
+                                                  ? std::span<Offset const>{}
+                                                  : std::span<Offset const>{static_cast<Offset const*>(list.offsets()),
                                                static_cast<size_t>(list.size()) + 1};
 
     auto chars = offsets.empty() ? std::span<char const>{}
-                                 : std::span<char const>{static_cast<char const*>(list.data()),
+                                                              : std::span<char const>{static_cast<char const*>(list.data()),
                                                          static_cast<size_t>(offsets.back())};
 
     return host_header::string_list{0,
@@ -94,7 +100,9 @@ host_header::string make_constant_header(string_view value)
 }
 
 host_header::user_data make_constant_header(user_data value)
-{ return host_header::user_data{device_component{value.data}}; }
+{
+  return host_header::user_data{device_component{value.data}};
+}
 
 template <typename T>
   requires(!concepts::string_view<T>)
@@ -121,7 +129,9 @@ host_header::fixed_width make_constant_header(T const& value)
 
 template <concepts::fixed_point T>
 host_header::fixed_width make_constant_header(T const& value)
-{ return make_constant_header(value.value()); }
+{
+  return make_constant_header(value.value());
+}
 
 host_header::string make_string_column_header(column_view const& strings)
 {
@@ -170,7 +180,9 @@ struct make_dictionary_header {
 
   template <typename T>
   host_header::storage operator()(column_view const&) const
-  { CUDF_FAIL("Unsupported dictionary value type", std::invalid_argument); }
+  {
+    CUDF_FAIL("Unsupported dictionary value type", std::invalid_argument);
+  }
 };
 
 struct make_column_header {
@@ -184,7 +196,9 @@ struct make_column_header {
 
   template <concepts::string_view T>
   std::pair<data_type, host_header::storage> operator()(column_view const& column) const
-  { return {column.type(), make_string_column_header(column)}; }
+  {
+    return {column.type(), make_string_column_header(column)};
+  }
 
   template <concepts::dictionary T>
   std::pair<data_type, host_header::storage> operator()(column_view const& column) const

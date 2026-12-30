@@ -52,10 +52,10 @@ struct [[nodiscard]] kernel_ref {
                                                        uint32_t blocks_per_sm) const;
 
   [[nodiscard]] uint32_t active_blocks_per_sm(uint32_t threads_per_block,
-                                             size_t dynamic_shared_memory_bytes) const;
+                                              size_t dynamic_shared_memory_bytes) const;
 
   [[nodiscard]] bool can_launch(uint32_t threads_per_block,
-                                 size_t dynamic_shared_memory_bytes) const;
+                                size_t dynamic_shared_memory_bytes) const;
 
   void launch(rtcx::cuda_dim3 grid_dim,
               rtcx::cuda_dim3 block_dim,

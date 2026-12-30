@@ -34,23 +34,22 @@ __global__ void __cudf_kernel(int64_t rows,
                               packed_evaluation_status* __restrict__ status,
                               int64_t scratch_offset)
 {
-  CUDF_KERNEL_INSTANCE(
-    rows,
-    rows_per_tile,
-    first_row,
-    output_offset,
-    output_capacity,
-    inputs,
-    varying,
-    tile,
-    outputs,
-    prefix_state,
-    tile_counter,
-    num_selected,
-    status,
-    scratch_offset,
-    __cudf_predicate,
-    __cudf_project);
+  CUDF_KERNEL_INSTANCE(rows,
+                       rows_per_tile,
+                       first_row,
+                       output_offset,
+                       output_capacity,
+                       inputs,
+                       varying,
+                       tile,
+                       outputs,
+                       prefix_state,
+                       tile_counter,
+                       num_selected,
+                       status,
+                       scratch_offset,
+                       __cudf_predicate,
+                       __cudf_project);
 }
 
 }  // extern "C"

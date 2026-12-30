@@ -213,7 +213,9 @@ struct materialize_column {
 
   template <typename T>
   std::unique_ptr<column> operator()()
-  { CUDF_FAIL("Unsupported decoded value materialization", std::invalid_argument); }
+  {
+    CUDF_FAIL("Unsupported decoded value materialization", std::invalid_argument);
+  }
 };
 
 }  // namespace

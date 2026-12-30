@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -35,24 +35,18 @@ struct for_bitpack_16b {
 
   static __device__ uint64_t field(uint4 words, uint32_t offset, uint32_t width)
   {
-    if (width == 0) {
-      return 0;
-    }
+    if (width == 0) { return 0; }
 
     auto mask = ~uint64_t{0} >> (64 - width);
     auto low  = uint64_t{words.x} | (uint64_t{words.y} << 32);
     auto high = uint64_t{words.z} | (uint64_t{words.w} << 32);
 
-    if (offset >= 64) {
-      return (high >> (offset - 64)) & mask;
-    }
+    if (offset >= 64) { return (high >> (offset - 64)) & mask; }
 
     auto result = low >> offset;
 
     // Only crossing fields need the high half; this also excludes a shift by 64 at offset zero.
-    if (width > 64 - offset) {
-      result |= high << (64 - offset);
-    }
+    if (width > 64 - offset) { result |= high << (64 - offset); }
 
     return result & mask;
   }
@@ -92,9 +86,7 @@ struct for_bitpack_16b {
       auto count = static_cast<uint32_t>(cuda::std::min<int64_t>(round_rows, size - offset));
       auto i     = threadIdx.x * values_per_thread;
 
-      if (i >= count) {
-        continue;
-      }
+      if (i >= count) { continue; }
 
       // Keep absolute stream positions 64-bit and bound division of local indices to one round.
       auto round_first = first + offset;
@@ -140,9 +132,7 @@ struct for_bitpack_16b {
 
 #pragma unroll
       for (int32_t j = 0; j < values_per_thread; ++j) {
-        if (i + j < count) {
-          output[j] = static_cast<T>(decoded[j]);
-        }
+        if (i + j < count) { output[j] = static_cast<T>(decoded[j]); }
       }
     }
   }

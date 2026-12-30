@@ -6,8 +6,8 @@
 
 #include "jit/column_output.cuh"
 
-#include <cudf/encoded_type.hpp>
 #include <cudf/column/column.hpp>
+#include <cudf/encoded_type.hpp>
 
 #include <cuda/buffer>
 #include <cuda/std/cstdint>

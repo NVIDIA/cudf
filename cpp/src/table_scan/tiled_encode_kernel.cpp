@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "tiled_encode_kernel.hpp"
@@ -92,10 +92,10 @@ std::tuple<kernel, column_tiling_plan> build_tiled_encode_kernel(encoded_column_
 
   auto append = [&](codec_tiling cfg) {
     if (cfg.rows_per_tile > std::numeric_limits<int64_t>::max() - lookahead) { return; }
-    auto rows               = static_cast<size_t>(cfg.rows_per_tile + lookahead);
-    auto encode_tiling      = descriptor.get_tiling(cfg.tile_dim);
-    auto collective         = encode_tiling.has_value() && encode_tiling->tile_dim > 1 &&
-                              encode_tiling->rows_per_tile == cfg.rows_per_tile;
+    auto rows          = static_cast<size_t>(cfg.rows_per_tile + lookahead);
+    auto encode_tiling = descriptor.get_tiling(cfg.tile_dim);
+    auto collective    = encode_tiling.has_value() && encode_tiling->tile_dim > 1 &&
+                      encode_tiling->rows_per_tile == cfg.rows_per_tile;
     auto const& decoder     = input.value_decoder();
     auto decode_tiled       = decoder && cfg.tile_dim > 1 && decoder->has_tiling(cfg.tile_dim);
     cfg.shmem_scratch_bytes = 0;

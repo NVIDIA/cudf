@@ -125,7 +125,9 @@ void install_cudf_jit_files(std::string const& target_dir, std::string const& tm
 
 jit_bundle_t::jit_bundle_t(std::string install_dir, rtcx::cache_t& cache)
   : install_dir_{std::move(install_dir)}, cache_{&cache}
-{ ensure_installed(); }
+{
+  ensure_installed();
+}
 
 void jit_bundle_t::ensure_installed() const
 {
@@ -153,7 +155,9 @@ std::string jit_bundle_t::get_hash() const
 }
 
 std::string jit_bundle_t::get_directory() const
-{ return std::format("{}/{}", install_dir_, get_hash()); }
+{
+  return std::format("{}/{}", install_dir_, get_hash());
+}
 
 std::vector<std::string> jit_bundle_t::get_include_directories() const
 {
@@ -170,7 +174,9 @@ std::vector<std::string> jit_bundle_t::get_include_directories() const
 namespace {
 
 constexpr int32_t make_cuda_version(int32_t major, int32_t minor, int32_t patch)
-{ return major * 1000 + minor * 10 + patch; }
+{
+  return major * 1000 + minor * 10 + patch;
+}
 
 constexpr int32_t MIN_NVRTC_VERSION_PCH =
   make_cuda_version(12, 8, 0);  // minimum CUDA version for the "--pch" NVRTC flag
@@ -431,10 +437,14 @@ void kernel_ref::launch(rtcx::cuda_dim3 grid_dim,
                         uint32_t shared_mem_bytes,
                         cuda::stream_ref stream,
                         void** kernel_params) const
-{ _kernel.launch(grid_dim, block_dim, shared_mem_bytes, stream.get(), kernel_params); }
+{
+  _kernel.launch(grid_dim, block_dim, shared_mem_bytes, stream.get(), kernel_params);
+}
 
 lto_fragment compiled_fragment::view() const noexcept
-{ return lto_fragment{.type = lto_binary_type::LTO_IR, .data = blob_->view()}; }
+{
+  return lto_fragment{.type = lto_binary_type::LTO_IR, .data = blob_->view()};
+}
 
 rtcx::blob get_user_fragment(char const* name,
                              char const* source_code,
@@ -449,13 +459,13 @@ rtcx::blob get_user_fragment(char const* name,
   auto const& props = ctx.get_device_properties();
   auto spec         = std::format(
     "ltoFragment\n"
-    "name={}\n"
-    "nvrtc={}\n"
-    "runtime={}\n"
-    "driver={}\n"
-    "arch={}\n"
-    "bundle={}\n"
-    "use_pch={}\n",
+            "name={}\n"
+            "nvrtc={}\n"
+            "runtime={}\n"
+            "driver={}\n"
+            "arch={}\n"
+            "bundle={}\n"
+            "use_pch={}\n",
     name,
     ctx.nvrtc_version().value(),
     props.runtime_version,

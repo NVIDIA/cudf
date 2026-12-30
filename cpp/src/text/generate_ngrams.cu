@@ -196,7 +196,8 @@ CUDF_KERNEL void count_char_ngrams_kernel(cudf::column_device_view const d_strin
 
   auto const d_str = d_strings.element<cudf::string_view>(str_idx);
   if (tile_size == 1) {
-    d_counts[str_idx] = cuda::std::max<cudf::string_view::size_type>(0, (d_str.length() + 1 - ngrams));
+    d_counts[str_idx] =
+      cuda::std::max<cudf::string_view::size_type>(0, (d_str.length() + 1 - ngrams));
     return;
   }
 

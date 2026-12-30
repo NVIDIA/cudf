@@ -59,7 +59,9 @@ struct selection_offsets {
 
 [[nodiscard]] __device__ inline bool row_selected(uint32_t const* __restrict__ selections,
                                                   int64_t row)
-{ return (selections[row / detail::warp_size] & (uint32_t{1} << (row % detail::warp_size))) != 0; }
+{
+  return (selections[row / detail::warp_size] & (uint32_t{1} << (row % detail::warp_size))) != 0;
+}
 
 [[nodiscard]] __device__ inline int64_t compacted_row(uint32_t const* __restrict__ selections,
                                                       int64_t const* __restrict__ offsets,

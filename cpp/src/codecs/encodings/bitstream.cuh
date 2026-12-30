@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -20,13 +20,12 @@ struct bitstream {
   static constexpr size_t guard_bytes = 16;
 
   template <int BlockThreads, typename Reader>
-  static __device__ void tiled_encode(
-    Reader reader,
-    int32_t width,
-    int64_t first,
-    int64_t size,
-    int64_t rows,
-    uint32_t* __restrict__ output)
+  static __device__ void tiled_encode(Reader reader,
+                                      int32_t width,
+                                      int64_t first,
+                                      int64_t size,
+                                      int64_t rows,
+                                      uint32_t* __restrict__ output)
   {
     solpack::encodings::bitpack_for::descriptor<uint64_t> const descriptor{
       .value_count = static_cast<uint32_t>(size), .bit_width = static_cast<uint8_t>(width)};
@@ -35,7 +34,7 @@ struct bitstream {
 
     // Only the final tile owns the padding; clearing per-tile tails would race with payload writes.
     if (first + size == rows && threadIdx.x < guard_bytes / sizeof(uint32_t)) {
-      auto words = (rows >> 5) * width + (((rows & 31) * width + 31) >> 5);
+      auto words                  = (rows >> 5) * width + (((rows & 31) * width + 31) >> 5);
       output[words + threadIdx.x] = 0;
     }
   }

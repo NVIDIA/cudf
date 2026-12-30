@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "delta_bitpack.cuh"
@@ -62,7 +62,7 @@ __device__ __forceinline__ void encode(
   {                                                                                          \
     CUDF_ABI_REQUIRE_CONSTANT_TILING(rows_per_tile, threads_per_block);                      \
     switch (threads_per_block) {                                                             \
-      CUDF_FOR_EACH_TILE_DIM(DECODE_CODEC_CASE, CODEC, TYPE)                                      \
+      CUDF_FOR_EACH_TILE_DIM(DECODE_CODEC_CASE, CODEC, TYPE)                                 \
       default: __trap();                                                                     \
     }                                                                                        \
   }                                                                                          \
@@ -76,7 +76,7 @@ __device__ __forceinline__ void encode(
   {                                                                                          \
     CUDF_ABI_REQUIRE_CONSTANT_TILING(rows_per_tile, threads_per_block);                      \
     switch (threads_per_block) {                                                             \
-      CUDF_FOR_EACH_TILE_DIM(ENCODE_CODEC_CASE, CODEC, TYPE)                                      \
+      CUDF_FOR_EACH_TILE_DIM(ENCODE_CODEC_CASE, CODEC, TYPE)                                 \
       default: __trap();                                                                     \
     }                                                                                        \
   }

@@ -187,7 +187,9 @@ encoded_column_device_view stage_header(encoded_column_view const& input,
 
 encoded_table_view::encoded_table_view(std::vector<encoded_column_view> columns)
   : _columns{std::move(columns)}, _num_rows{_columns.empty() ? 0 : _columns.front().size()}
-{ validate(); }
+{
+  validate();
+}
 
 encoded_table_view::encoded_table_view(std::span<encoded_column_view const> columns)
   : encoded_table_view(std::vector<encoded_column_view>{columns.begin(), columns.end()})
@@ -207,7 +209,9 @@ void encoded_table_view::validate() const
 
 encoded_table_view::device_buffer encoded_table_view::to_device(cuda::stream_ref stream,
                                                                 memory_resources mr) const
-{ return device_buffer{*this, stream, mr}; }
+{
+  return device_buffer{*this, stream, mr};
+}
 
 constexpr auto inline_components_alignment = cuda::std::execution::prop{
   cuda::allocation_alignment, std::max(alignof(cuda::std::max_align_t), size_t{256})};
@@ -285,9 +289,13 @@ encoded_table_view::device_buffer::~device_buffer()
 
 device_span<encoded_column_device_view const> encoded_table_view::device_buffer::columns()
   const noexcept
-{ return {_columns.data(), _columns.size()}; }
+{
+  return {_columns.data(), _columns.size()};
+}
 
 device_span<bitmask_type const> encoded_table_view::device_buffer::varying() const noexcept
-{ return {_varying.data(), _varying.size()}; }
+{
+  return {_varying.data(), _varying.size()};
+}
 
 }  // namespace cudf

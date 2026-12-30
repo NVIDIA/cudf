@@ -661,12 +661,8 @@ find_path(CUDF_JITPACK_INCLUDE_DIR jitpack/dbcompiler.hpp
 )
 
 rtcx_add_embed(cudf_codecs_fragments)
-add_fragment(
-  cudf_codecs_fragments FRAGMENT encodings SOURCE src/codecs/encodings/fragments.cu
-)
-target_include_directories(
-  cudf_codecs_fragments_encodings PRIVATE "${CUDF_JITPACK_INCLUDE_DIR}"
-)
+add_fragment(cudf_codecs_fragments FRAGMENT encodings SOURCE src/codecs/encodings/fragments.cu)
+target_include_directories(cudf_codecs_fragments_encodings PRIVATE "${CUDF_JITPACK_INCLUDE_DIR}")
 rtcx_embed(
   cudf_codecs_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/embed"
 )
@@ -681,9 +677,10 @@ rapids_cmake_target_sources(cudf JSON srcs.json)
 # Generated assembly stubs are not listed in srcs.json as their location is only known at configure
 # time.
 target_sources(
-  cudf PRIVATE ${cudf_cuda_embed_SOURCE_DIR}/cudf_cuda_embed.s
-               ${cudf_fragments_SOURCE_DIR}/cudf_fragments.s
-               ${cudf_codecs_fragments_SOURCE_DIR}/cudf_codecs_fragments.s
+  cudf
+  PRIVATE ${cudf_cuda_embed_SOURCE_DIR}/cudf_cuda_embed.s
+          ${cudf_fragments_SOURCE_DIR}/cudf_fragments.s
+          ${cudf_codecs_fragments_SOURCE_DIR}/cudf_codecs_fragments.s
 )
 
 add_dependencies(cudf cudf_cuda_embed cudf_fragments cudf_codecs_fragments)
@@ -946,8 +943,6 @@ rapids_cuda_set_runtime(cudf USE_STATIC ON)
 add_library(cudf::cudf ALIAS cudf)
 
 rapids_cmake_install_lib_dir(lib_dir)
-
-
 
 # ##################################################################################################
 # * tests and benchmarks --------------------------------------------------------------------------

@@ -54,9 +54,7 @@ struct column_output {
       write(row, &repr);
     } else {
       // A restricted parameter gives the compiler alias information that a pointer member does not.
-      [&](T* __restrict__ output) {
-        output[row] = *value;
-      }(static_cast<T*>(values));
+      [&](T* __restrict__ output) { output[row] = *value; }(static_cast<T*>(values));
     }
   }
 

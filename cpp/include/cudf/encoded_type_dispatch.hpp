@@ -79,7 +79,9 @@ struct encoded_type_info<values_view<T>> {
 
 template <typename T>
 [[nodiscard]] CUDF_HOST_DEVICE constexpr encoded_value_type encoded_type_to_id() noexcept
-{ return detail::encoded_type_info<cuda::std::remove_cv_t<T>>::id; }
+{
+  return detail::encoded_type_info<cuda::std::remove_cv_t<T>>::id;
+}
 
 #ifdef __CUDACC__
 #pragma nv_exec_check_disable

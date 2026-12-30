@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "delta_bitpack.cuh"
@@ -40,16 +40,16 @@ template <template <typename, int> typename CodecTemplate,
 std::vector<codec_tiling> tilings_of(Map map_elements = {})
 {
   std::vector<codec_tiling> result;
-#define APPEND_CONFIGURATION(TILE_DIM)                                                          \
-  {                                                                                             \
-    using Codec = CodecTemplate<T, TILE_DIM>;                                                   \
-    if constexpr (IsDecode ? (Codec::scalar_decodable || Codec::tile_decodable)                 \
-                           : (Codec::scalar_encodable || Codec::tile_encodable)) {              \
-      result.push_back(                                                                         \
+#define APPEND_CONFIGURATION(TILE_DIM)                                                   \
+  {                                                                                      \
+    using Codec = CodecTemplate<T, TILE_DIM>;                                            \
+    if constexpr (IsDecode ? (Codec::scalar_decodable || Codec::tile_decodable)          \
+                           : (Codec::scalar_encodable || Codec::tile_encodable)) {       \
+      result.push_back(                                                                  \
         codec_tiling{map_elements(Codec::elements_per_tile),                             \
-                            Codec::tile_dim,                                                    \
-                            IsDecode ? Codec::decode_shmem_bytes : Codec::encode_shmem_bytes}); \
-    }                                                                                           \
+                     Codec::tile_dim,                                                    \
+                     IsDecode ? Codec::decode_shmem_bytes : Codec::encode_shmem_bytes}); \
+    }                                                                                    \
   }
   CUDF_FOR_EACH_TILE_DIM(APPEND_CONFIGURATION)
 #undef APPEND_CONFIGURATION
@@ -235,31 +235,27 @@ encoder make_for_bitpack_16b_encoder(int32_t values_per_group)
                "Fixed 16-byte FOR values per group must not exceed the group bit count",
                std::invalid_argument);
 
-  auto cfgs =
-    tilings_of<codecs::for_bitpack_16b, T, false>([values_per_group](int64_t elements) {
-      CUDF_EXPECTS(elements >= values_per_group,
-                   "Fixed 16-byte FOR tile rows must cover at least one group",
-                   std::invalid_argument);
-      return (elements / values_per_group) * values_per_group;
-    });
+  auto cfgs = tilings_of<codecs::for_bitpack_16b, T, false>([values_per_group](int64_t elements) {
+    CUDF_EXPECTS(elements >= values_per_group,
+                 "Fixed 16-byte FOR tile rows must cover at least one group",
+                 std::invalid_argument);
+    return (elements / values_per_group) * values_per_group;
+  });
   return encoder{get_fragment(), mangled<T>("__cudf_for_bitpack_16b_encode"), std::move(cfgs), 0};
 }
 
 template <integer T>
 decoder make_linear_decoder()
 {
-  return decoder{get_fragment(),
-                 mangled<T>("__cudf_linear_decode"),
-                 tilings_of<codecs::linear, T, true>()};
+  return decoder{
+    get_fragment(), mangled<T>("__cudf_linear_decode"), tilings_of<codecs::linear, T, true>()};
 }
 
 template <integer T>
 encoder make_linear_encoder()
 {
-  return encoder{get_fragment(),
-                 mangled<T>("__cudf_linear_encode"),
-                 tilings_of<codecs::linear, T, false>(),
-                 0};
+  return encoder{
+    get_fragment(), mangled<T>("__cudf_linear_encode"), tilings_of<codecs::linear, T, false>(), 0};
 }
 
 template <integer T>
@@ -287,9 +283,7 @@ void encode(encoded_column_view const& input,
     dest,
     size,
     output_size_bytes,
-    [&] {
-      return make_delta_bitpack_encoder<T>();
-    },
+    [&] { return make_delta_bitpack_encoder<T>(); },
     stream,
     mr);
 }
@@ -315,9 +309,7 @@ void encode(encoded_column_view const& input,
     dest,
     size,
     output_size_bytes,
-    [&] {
-      return make_for_bitpack_encoder<T>();
-    },
+    [&] { return make_for_bitpack_encoder<T>(); },
     stream,
     mr);
 }

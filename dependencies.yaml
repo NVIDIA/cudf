@@ -637,6 +637,21 @@ files:
       pandas_compat_version: ["3.0"]
     includes:
       - test_cudf_pandas_compat
+  test_cudf_pandas_third_party:
+    output: none
+    includes:
+      - cuda_version
+      - py_version
+      - numpy_run
+      - run_common
+      - test_python_common
+      - depends_on_cudf
+      - depends_on_pylibcudf
+      - depends_on_libcudf
+      - depends_on_cuml
+      - depends_on_cugraph
+      - depends_on_pytorch
+      - test_cudf_pandas_third_party
   test_cudf_polars_compat:
     output: none
     matrix:
@@ -1680,6 +1695,14 @@ dependencies:
               - pytorch>=2.10.0
           - matrix:
             packages:
+      - output_types: conda
+        matrices:
+          - matrix:
+              require_gpu: "true"
+            packages:
+              - pytorch-gpu
+          - matrix:
+            packages:
   depends_on_rapids_logger:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
@@ -1788,6 +1811,11 @@ dependencies:
       - output_types: conda
         packages:
           - cuml==27.2.*,>=0.0.0a0
+  depends_on_cugraph:
+    common:
+      - output_types: conda
+        packages:
+          - cugraph==27.2.*,>=0.0.0a0
   depends_on_cudf_polars:
     common:
       - output_types: conda
@@ -1839,5 +1867,33 @@ dependencies:
               polars_compat_version: "2.2"
             packages:
               - polars==2.2.*
+          - matrix:
+            packages:
+  test_cudf_pandas_third_party:
+    # TODO: Re-enable TensorFlow once https://github.com/NVIDIA/cudf/issues/21875 is resolved.
+    common:
+      - output_types: conda
+        packages:
+          - catboost
+          - dask
+          - holoviews
+          - hvplot
+          - hypothesis
+          - ibis-duckdb
+          - matplotlib-base
+          - networkx
+          - plotly
+          - scikit-learn
+          - scipy
+          - seaborn
+          - stumpy
+          - xgboost>=2.0.1
+    specific:
+      - output_types: conda
+        matrices:
+          - matrix:
+              require_gpu: "true"
+            packages:
+              - libxgboost=*=cuda*
           - matrix:
             packages:

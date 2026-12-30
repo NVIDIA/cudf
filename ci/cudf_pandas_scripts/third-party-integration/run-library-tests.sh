@@ -1,74 +1,107 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Run cudf.pandas third-party integration tests in gold, cudf, and compare modes
+# using the active Python environment.
+#
+# Optional [pytest-args...] (default: all active integration suites in TEST_DIR):
+#   Explicit pytest arguments or test paths to run instead of the default suite.
+#
+# Example:
+#   ci/cudf_pandas_scripts/third-party-integration/run-library-tests.sh
 
 set -euo pipefail
 
+usage() {
+    local status="${1:-1}"
+    awk \
+        'NR <= 4 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' \
+        "${BASH_SOURCE[0]}" \
+        >&2
+    exit "${status}"
+}
+
 cleanup() {
-    rm -f "${TEST_DIR}"/results-*.pickle
+    rm \
+        --force \
+        "${TEST_DIR}"/results-*.pickle
 }
 
 runtest() {
-    local mode=$1
+    local mode="$1"
     shift
 
-    echo "Running tests in $mode mode"
-    local workers=${NUM_PROCESSES} args=()
-    case $mode in
-        cudf) args=("-p cudf.pandas") ;;
+    echo "Running tests in ${mode} mode"
+    local workers="${NUM_PROCESSES}"
+    local args=()
+    case "${mode}" in
+        cudf)
+            args=(-p cudf.pandas)
+            ;;
         compare)
             args=(--compare -p cudf.pandas)
-            workers=${COMPARE_NUM_PROCESSES}
+            workers="${COMPARE_NUM_PROCESSES}"
             ;;
     esac
 
     pytest \
-    "${args[@]}" \
-    -v \
-    --continue-on-collection-errors \
-    --cache-clear \
-    --durations=50 \
-    --durations-min=1 \
-    --numprocesses="${workers}" \
-    --dist=worksteal \
-    "$@"
+        "${args[@]}" \
+        --verbose \
+        --continue-on-collection-errors \
+        --cache-clear \
+        --durations=50 \
+        --durations-min=1 \
+        --numprocesses="${workers}" \
+        --dist=worksteal \
+        "$@"
 }
 
 main() {
-    local environment=$1 repo_root lib
-    shift
-    repo_root=$(git rev-parse --show-toplevel)
-    TEST_DIR=${TEST_DIR:-${repo_root}/python/cudf/cudf_pandas_tests/third_party_integration_tests/tests}
+    if [[ "${1:-}" == "--help" ]]; then
+        usage 0
+    fi
+
+    local scripts_dir
+    scripts_dir="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
+    local repo_root
+    repo_root="$(realpath "${scripts_dir}/../../..")"
+    TEST_DIR="${TEST_DIR:-${repo_root}/python/cudf/cudf_pandas_tests/third_party_integration_tests/tests}"
     trap cleanup EXIT
 
-    set +u
-    source /opt/conda/etc/profile.d/conda.sh
-    conda activate "$environment"
-    set -u
+    NUM_PROCESSES="${NUM_PROCESSES:-4}"
+    COMPARE_NUM_PROCESSES="${COMPARE_NUM_PROCESSES:-0}"
 
-    NUM_PROCESSES=${NUM_PROCESSES:-4}
-    COMPARE_NUM_PROCESSES=${COMPARE_NUM_PROCESSES:-0}
-    local test_files=()
-    for lib in "$@"; do
-        test_files+=("${TEST_DIR}"/test_"${lib}"*.py)
-        if [[ $lib == tensorflow ]]; then
-            NUM_PROCESSES=0
-            COMPARE_NUM_PROCESSES=0
-        fi
-    done
-    local status=0 workers mode
+    local workers
     for workers in "${NUM_PROCESSES}" "${COMPARE_NUM_PROCESSES}"; do
-        if [[ ! $workers =~ ^(0|[1-9][0-9]*)$ ]]; then
-            printf 'Worker counts must be nonnegative integers: %s\n' "$workers" >&2
+        if [[ ! "${workers}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            echo "error: worker counts must be nonnegative integers: ${workers}" >&2
             return 1
         fi
     done
 
+    local pytest_args=()
+    if (( $# == 0 )); then
+        pytest_args=(
+            "${TEST_DIR}"
+            # TODO: Re-enable TensorFlow once https://github.com/NVIDIA/cudf/issues/21875 is resolved.
+            "--ignore=${TEST_DIR}/test_tensorflow.py"
+            "--ignore=${TEST_DIR}/test_featureengine.py"
+        )
+    else
+        pytest_args=("$@")
+    fi
+
+    local status=0
+    local mode
     for mode in gold cudf compare; do
-        runtest "$mode" "${test_files[@]}" || status=1
+        runtest \
+            "${mode}" \
+            "${pytest_args[@]}" \
+        || status=1
     done
 
-    return "$status"
+    return "${status}"
 }
 
 main "$@"

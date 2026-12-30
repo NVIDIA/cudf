@@ -1605,7 +1605,7 @@ def generate_pandas_metadata(
                     }
                 else:
                     # When `index=True`, RangeIndex needs to be materialized.
-                    materialized_idx = df_meta.index._as_int_index()
+                    materialized_idx = df_meta.index._as_int_index()  # pyrefly: ignore[missing-attribute]
                     df_meta.index = materialized_idx
                     descr = field_name
                     index_levels.append(materialized_idx)
@@ -1628,15 +1628,15 @@ def generate_pandas_metadata(
                 index_levels.append(idx)
             index_descriptors.append(descr)
 
-    metadata = pa.pandas_compat.construct_metadata(  # type: ignore[attr-defined]
+    metadata = pa.pandas_compat.construct_metadata(
         columns_to_convert=columns_to_convert,
         # It is OKAY to do `.to_pandas()` because
         # this method will extract `.columns` metadata only
         df=df_meta.to_pandas(),
-        column_names=col_names,
+        column_names=col_names,  # pyrefly: ignore[bad-argument-type]
         index_levels=index_levels,
-        index_descriptors=index_descriptors,
-        preserve_index=index,
+        index_descriptors=index_descriptors,  # pyrefly: ignore[bad-argument-type]
+        preserve_index=index,  # pyrefly: ignore[bad-argument-type]
         types=types,
     )
 

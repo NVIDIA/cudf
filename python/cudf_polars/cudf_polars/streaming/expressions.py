@@ -270,7 +270,7 @@ def _decompose_unique(
         plc.stream_compaction.DuplicateKeepOption.KEEP_ANY,
         None,
         None,
-        maintain_order,
+        maintain_order,  # pyrefly: ignore[bad-argument-type]
         input_ir,
     )
     # Expr.unique() always lowers to KEEP_ANY with no subset or slice,
@@ -636,7 +636,7 @@ def make_expr_decomposer(
     """Create a caching expression decomposer for the given input IR."""
     return CachingVisitor(
         _decompose,
-        state={
+        state={  # pyrefly: ignore[bad-argument-type]
             "input_ir": input_ir,
             "input_partition_info": partition_info[input_ir],
             "config_options": config_options,

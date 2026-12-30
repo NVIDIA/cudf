@@ -901,12 +901,12 @@ class MemoryResourceConfig:
     """
 
     _env_prefix = "CUDF_POLARS__MEMORY_RESOURCE_CONFIG"
-    qualname: str = dataclasses.field(
+    qualname: str = dataclasses.field(  # pyrefly: ignore[bad-assignment]
         default_factory=_make_default_factory(
             f"{_env_prefix}__QUALNAME",
             str,
             # We shouldn't reach here if qualname isn't set in the environment.
-            default=None,  # type: ignore[assignment]
+            default=None,
         )
     )
     options: dict[str, Any] | None = dataclasses.field(
@@ -1579,8 +1579,8 @@ class ConfigOptions[ExecutorType: (StreamingExecutor, InMemoryExecutor)]:
     parquet_options: ParquetOptions = dataclasses.field(default_factory=ParquetOptions)
     # We need the type-ignore to pass type checking. Because StreamingExecutor
     # is in ExecutorType, this is safe.
-    executor: ExecutorType = dataclasses.field(
-        default_factory=StreamingExecutor  # type: ignore[assignment]
+    executor: ExecutorType = dataclasses.field(  # pyrefly: ignore[bad-assignment]
+        default_factory=StreamingExecutor
     )
     device: int | None = None
     memory_resource_config: MemoryResourceConfig | None = None
@@ -1714,4 +1714,4 @@ class ConfigOptions[ExecutorType: (StreamingExecutor, InMemoryExecutor)]:
             "memory_resource_config": user_memory_resource_config,
         }
 
-        return cls(**kwargs)
+        return cls(**kwargs)  # pyrefly: ignore[bad-return, bad-specialization]

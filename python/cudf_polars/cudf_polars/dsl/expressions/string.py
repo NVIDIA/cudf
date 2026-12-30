@@ -488,7 +488,7 @@ class StringFunction(Expr):
             target = self.children[1]
             # Above, we raise NotImplementedError if the target is not a Literal,
             # so we can safely access .value here.
-            if target.value == "":  # type: ignore[attr-defined]
+            if target.value == "":  # pyrefly: ignore[missing-attribute]
                 raise NotImplementedError(
                     "libcudf replace does not support empty strings"
                 )
@@ -1362,7 +1362,7 @@ class StringFunction(Expr):
                     ).to_py(stream=df.stream)
 
                 # See https://github.com/NVIDIA/cudf/issues/20202 for we type ignore
-                format = _infer_datetime_format(first_valid_data)  # type: ignore[arg-type]
+                format = _infer_datetime_format(first_valid_data)  # pyrefly: ignore[bad-argument-type]
                 if not format:
                     raise InvalidOperationError(
                         "Unable to infer datetime format from data"

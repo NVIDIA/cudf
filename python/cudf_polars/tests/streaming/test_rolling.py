@@ -292,7 +292,7 @@ def _assert_rolling_result(engine, source, kind, offset, closed="right") -> None
     if kind == "range":
         q = (
             q.sort("orderby")
-            .rolling("orderby", period="4i", offset=offset, closed=closed)
+            .rolling("orderby", period="4i", offset=offset, closed=closed)  # pyrefly: ignore[bad-argument-type]
             .agg(pl.col("values").sum())
         )
     else:

@@ -23,8 +23,8 @@ Run the code against the new polars and fix in this order.
 5. **Semantic changes.** Fix when small (with a unit test). If it needs libcudf work or a redesign, fall back to CPU
    and draft an issue.
 6. **Pass the stream.** Pass `stream=df.stream` to every pylibcudf call you add or touch, and prefer `Column.astype` over hand-rolled casts.
-7. **Imports.** Use `from polars import _plr as plrs` for the private Rust bindings. mypy needs the overrides already in
-   the root `pyproject.toml` for `polars._plr`.
+7. **Imports.** Use `from polars import _plr as plrs` for the private Rust bindings. pyrefly uses the `replace-imports-with-any`
+   setting already in the root `pyproject.toml` for `polars._plr`.
 8. **Optimizer changes can hide a code path.** Polars may constant-fold a query (`select(pl.lit(...))` becoming a `DataFrameScan`) or
    rewrite it into a node the visitor does not expose (`sort_by(k).first()` in `group_by` becoming `min_by`). A test that expected a
    raise, or GPU execution, then silently tests something else. Rebuild the query so it still reaches the path (`with_columns`,
@@ -34,8 +34,8 @@ Run the code against the new polars and fix in this order.
    reason and draft an issue for `pola-rs/polars`.
 10. **Version-specific code.** See "Coverage" in `unit-tests-oldest-and-coverage.md` for the pragma rules, and re-run the coverage
     check after every polars-induced plan change.
-11. **mypy.** `DataType.polars_type` is the generic `pl.DataType`; narrow it with `assert isinstance(t, pl.Decimal)` before reading
-    `.precision`/`.scale`. Run `mypy --config-file=pyproject.toml cudf_polars tests` from `python/cudf_polars` and ignore the
-    `import-untyped`/`_expr_nodes` noise that comes from not having the hook's isolated environment.
+11. **pyrefly.** `DataType.polars_type` is the generic `pl.DataType`; narrow it with `assert isinstance(t, pl.Decimal)` before reading
+    `.precision`/`.scale`. Run `pyrefly check python/cudf_polars/cudf_polars python/cudf_polars/tests` from the repository root (or
+    `pre-commit run pyrefly-check --all-files` to use the hook's isolated environment).
 
 Keep comments about polars behaviour short and link the polars issue/PR when there is one.

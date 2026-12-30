@@ -136,7 +136,7 @@ def to_numeric(
     if dtype.kind in "mM":
         col = col.astype(np.dtype(np.int64))
     elif isinstance(dtype, CategoricalDtype):
-        cat_dtype = col.dtype.categories.dtype  # type: ignore[union-attr]
+        cat_dtype = col.dtype.categories.dtype  # pyrefly: ignore[missing-attribute]
         if cat_dtype.kind in "iufb":
             if cat_dtype.kind in "iub" and col.has_nulls():
                 # pandas promotes a null-containing categorical with
@@ -147,12 +147,12 @@ def to_numeric(
                 col = col.astype(cat_dtype)
         else:
             col = _convert_str_col(
-                col._get_decategorized_column(),  # type: ignore[attr-defined]
+                col._get_decategorized_column(),  # pyrefly: ignore[missing-attribute]
                 errors,
                 downcast,
             )
     elif is_dtype_obj_string(dtype):
-        col = _convert_str_col(col, errors, downcast, nullable=nullable)  # type: ignore[arg-type]
+        col = _convert_str_col(col, errors, downcast, nullable=nullable)  # pyrefly: ignore[bad-argument-type]
     elif isinstance(dtype, (ListDtype, StructDtype)):
         raise ValueError("Input does not support nested datatypes")
     elif is_dtype_obj_numeric(dtype, include_decimal=False):
@@ -172,9 +172,9 @@ def to_numeric(
                 np.dtype(np.float64).char,
             ]
         elif downcast in ("integer", "signed"):
-            type_set = list(np.typecodes["Integer"])  # type: ignore[arg-type]
+            type_set = list(np.typecodes["Integer"])
         elif downcast == "unsigned":
-            type_set = list(np.typecodes["UnsignedInteger"])  # type: ignore[arg-type]
+            type_set = list(np.typecodes["UnsignedInteger"])
 
         for t in type_set:
             downcast_dtype: np.dtype = np.dtype(t)
@@ -295,7 +295,7 @@ def _convert_str_col(
             )
         if nullable:
             result = result.astype(masked_dtype)
-        return result  # type: ignore[return-value]
+        return result  # pyrefly: ignore[bad-return]
 
     # TODO: This can be handled by libcudf in
     # future see StringColumn.as_numerical_column
@@ -305,8 +305,8 @@ def _convert_str_col(
         string_col.to_lower()
         .find_and_replace(as_column("", length=1), as_column("NaN", length=1))
         .replace_multiple(
-            as_column(["inf", "inity"]),  # type: ignore[arg-type]
-            as_column(["Inf", ""]),  # type: ignore[arg-type]
+            as_column(["inf", "inity"]),  # pyrefly: ignore[bad-argument-type]
+            as_column(["Inf", ""]),  # pyrefly: ignore[bad-argument-type]
         )
     )
 
@@ -334,4 +334,4 @@ def _convert_str_col(
     result = converted_col.astype(float_dtype)
     if nullable:
         result = result.astype(pd.Float64Dtype())
-    return result  # type: ignore[return-value]
+    return result  # pyrefly: ignore[bad-return]

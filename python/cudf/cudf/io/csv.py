@@ -299,8 +299,12 @@ def read_csv(
                     hex_cols.append(index)
                 else:
                     col_dtype = cudf_dtype(col_dtype)
-                cudf_dtypes.append(col_dtype)  # type: ignore[union-attr]  # (collection branch keeps dtype accumulators as lists)
-                plc_dtypes.append(_get_plc_data_type_from_dtype(col_dtype))  # type: ignore[union-attr]  # (collection branch keeps dtype accumulators as lists)
+                cudf_dtypes.append(  # pyrefly: ignore[missing-attribute]
+                    col_dtype
+                )  # (collection branch keeps dtype accumulators as lists)
+                plc_dtypes.append(  # pyrefly: ignore[missing-attribute]
+                    _get_plc_data_type_from_dtype(col_dtype)
+                )  # (collection branch keeps dtype accumulators as lists)
         else:
             raise ValueError(
                 "dtype should be a scalar/str/list-like/dict-like"
@@ -340,7 +344,7 @@ def read_csv(
         .build()
     )
 
-    options.set_header(header)
+    options.set_header(header)  # pyrefly: ignore[bad-argument-type]
 
     if names is not None:
         options.set_names([str(name) for name in names])
@@ -717,7 +721,8 @@ def _plc_write_csv(
             plc.io.csv.write_csv(
                 (
                     plc.io.csv.CsvWriterOptions.builder(
-                        plc.io.SinkInfo([path_or_buf]), plc.Table(columns)
+                        plc.io.SinkInfo([path_or_buf]),  # pyrefly: ignore[bad-argument-type]
+                        plc.Table(columns),
                     )
                     .names(col_names)
                     .na_rep(na_rep)

@@ -386,7 +386,7 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
         if isinstance(source_column.dtype, CategoricalDtype):
             # pandas window aggregations operate on the category values,
             # not the codes
-            source_column = source_column._get_decategorized_column()  # type: ignore[attr-defined]
+            source_column = source_column._get_decategorized_column()  # pyrefly: ignore[missing-attribute]
 
         min_periods = 1 if self.min_periods is None else self.min_periods
 
@@ -561,7 +561,7 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
             )
         return self._nan_on_empty(self._apply_agg("max"))
 
-    def median(self, **kwargs):
+    def median(self, **kwargs):  # pyrefly: ignore[bad-override]
         raise NotImplementedError("Rolling.median() is not yet implemented")
 
     def apply(self, func, *args, **kwargs) -> DataFrame | Series:
@@ -782,8 +782,8 @@ class RollingGroupby(Rolling):
             # original (group-ordered) index when as_index=False.
             data = dict(
                 zip(
-                    self._group_keys._column_names,  # type: ignore[union-attr]
-                    self._group_keys._columns,  # type: ignore[union-attr]
+                    self._group_keys._column_names,  # pyrefly: ignore[missing-attribute]
+                    self._group_keys._columns,  # pyrefly: ignore[missing-attribute]
                     strict=True,
                 )
             )
@@ -800,7 +800,7 @@ class RollingGroupby(Rolling):
             dict(
                 enumerate(
                     itertools.chain(
-                        self._group_keys._columns,  # type: ignore[union-attr]
+                        self._group_keys._columns,  # pyrefly: ignore[missing-attribute]
                         self.obj.index._columns,
                     )
                 )
@@ -808,7 +808,7 @@ class RollingGroupby(Rolling):
         )
         index.names = list(
             itertools.chain(
-                self._group_keys._column_names,  # type: ignore[union-attr]
+                self._group_keys._column_names,  # pyrefly: ignore[missing-attribute]
                 self.obj.index._column_names,
             )
         )

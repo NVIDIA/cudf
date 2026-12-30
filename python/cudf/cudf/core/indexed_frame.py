@@ -348,8 +348,8 @@ class IndexedFrame(Frame):
     """
 
     # mypy can't handle bound type variables as class members
-    _loc_indexer_type: type[_LocIndexerClass]  # type: ignore[valid-type]
-    _iloc_indexer_type: type[_IlocIndexerClass]  # type: ignore[valid-type]
+    _loc_indexer_type: type[_LocIndexerClass]  # pyrefly: ignore[invalid-type-var]
+    _iloc_indexer_type: type[_IlocIndexerClass]  # pyrefly: ignore[invalid-type-var]
     _groupby = GroupBy
     _resampler = _Resampler
 
@@ -2070,7 +2070,7 @@ class IndexedFrame(Frame):
         method: str = "single",
     ):
         return Rolling(
-            self,  # type: ignore[arg-type]
+            self,  # pyrefly: ignore[bad-argument-type]
             window,
             min_periods=min_periods,
             center=center,
@@ -2215,7 +2215,7 @@ class IndexedFrame(Frame):
             perm_sort = data.index.argsort()
             data = data._gather(
                 GatherMap.from_column_unchecked(
-                    as_column(perm_sort),  # type: ignore[arg-type]
+                    as_column(perm_sort),  # pyrefly: ignore[bad-argument-type]
                     len(data),
                     nullify=False,
                 )
@@ -2240,7 +2240,7 @@ class IndexedFrame(Frame):
             # TODO: This should be a scatter, avoiding an argsort.
             else result._gather(
                 GatherMap.from_column_unchecked(
-                    as_column(perm_sort.argsort()),  # type: ignore[arg-type]
+                    as_column(perm_sort.argsort()),  # pyrefly: ignore[bad-argument-type]
                     len(result),
                     nullify=False,
                 )
@@ -2959,7 +2959,7 @@ class IndexedFrame(Frame):
                 )
                 out = self._gather(
                     GatherMap.from_column_unchecked(
-                        as_column(inds),  # type: ignore[arg-type]
+                        as_column(inds),  # pyrefly: ignore[bad-argument-type]
                         len(self),
                         nullify=False,
                     )
@@ -2967,7 +2967,7 @@ class IndexedFrame(Frame):
                 if isinstance(self, cudf.DataFrame) and self._data.multiindex:
                     out._set_columns_like(self._data)
             if ignore_index:
-                out = out.reset_index(drop=True)
+                out = out.reset_index(drop=True)  # pyrefly: ignore[missing-attribute]
         else:
             # The column labels are host-side pandas metadata, so have
             # pandas compute the sorted column order: a Series holding the
@@ -4829,7 +4829,7 @@ class IndexedFrame(Frame):
             result.index._levels = self.index._levels
             result.index._codes = [
                 code.apply_retention_mask(boolean_mask.column)
-                for code in self.index._codes
+                for code in self.index._codes  # pyrefly: ignore[not-iterable]
             ]
         return result
 
@@ -7234,7 +7234,7 @@ class IndexedFrame(Frame):
         if fill_method is not None:
             raise ValueError(f"fill_method must be None; got {fill_method=}.")
 
-        return self.diff(periods=periods) / self.shift(  # type: ignore[attr-defined]
+        return self.diff(periods=periods) / self.shift(  # pyrefly: ignore[missing-attribute]
             periods=periods, freq=freq, **kwargs
         )
 

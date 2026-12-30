@@ -298,7 +298,7 @@ class PersistedSource(RankAwareSource):
         A :class:`~polars.LazyFrame` backed by the per-rank partitions.
         """
         return register_io_source(
-            cls(loaders, schema),  # type: ignore[arg-type]
+            cls(loaders, schema),  # pyrefly: ignore[bad-argument-type]
             schema=schema,
         )
 

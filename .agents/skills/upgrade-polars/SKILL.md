@@ -14,7 +14,7 @@ the Polars 2.0 upgrade (NVIDIA/cudf#24549). A bump is done when all of these pas
 3. The narwhals run for cudf-polars (`narwhals_cudf_polars_test_plugin`, the second block of `ci/test_narwhals.sh`). The cudf and
    cudf.pandas runs do not exercise polars. They only matter if Narwhals itself is bumped, which the `update-narwhals-testing`
    skill covers (it requires all three to pass).
-4. `pre-commit` (including mypy and `ci/check_cudf_polars_ir.py`).
+4. `pre-commit` (including `pyrefly-check` and `ci/check_cudf_polars_ir.py`).
 
 Do the main work against the **newest** polars you support: coverage and the upstream polars tests only run on it in CI. Then run the
 cudf-polars unit tests on the **oldest** supported polars too (Step 4). CI's wheel job (`wheel-tests-cudf-polars`, `POLARS_VERSIONS=earliest`
@@ -115,7 +115,7 @@ All the places that carry the range (edit the exact same string everywhere):
 | `dependencies.yaml` | `test_cudf_polars_compat`: the `polars_compat_version` list under `files:` and the matching `polars==X.*` entries under `dependencies:` (one block per supported minor, plus the fallback entry). CI scripts read this matrix, so they usually do not need edits |
 | `python/cudf_polars/pyproject.toml` | **generated** from `dependencies.yaml` by `rapids-dependency-file-generator` (the list carries a "generated" marker); do not hand-edit, confirm it changed after the generator run |
 | `conda/recipes/cudf-polars/recipe.yaml` | `polars >=X,<Y` |
-| `.pre-commit-config.yaml` | mypy hook `additional_dependencies` |
+| `.pre-commit-config.yaml` | `pyrefly-check` hook `additional_dependencies` |
 | `conda/environments/all_cuda-*_arch-*.yaml` | **generated** by the same hook; run `pre-commit run --all-files rapids-dependency-file-generator` rather than hand-editing |
 | `python/cudf_polars/cudf_polars/utils/versions.py` | `POLARS_LOWER_BOUND` only if the minimum moves |
 
@@ -256,7 +256,7 @@ cudf and cudf.pandas variants test cudf and pandas, not polars. If Narwhals itse
 
 ## Step 7. Final checks
 
-- `pre-commit run --all-files` (mypy, ruff, the dependency-file generator, `ci/check_cudf_polars_ir.py`). The mypy hook installs
+- `pre-commit run --all-files` (`pyrefly-check`, ruff, the dependency-file generator, `ci/check_cudf_polars_ir.py`). The `pyrefly-check` hook installs
   its own polars from `.pre-commit-config.yaml`, so confirm that pin was updated.
 - `git diff --stat` after any merge (an earlier PR accidentally pulled in unrelated Java changes).
 - Run the sync check from "Resuming work on an open PR" before every push.

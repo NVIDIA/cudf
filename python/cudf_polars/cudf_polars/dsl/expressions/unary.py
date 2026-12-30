@@ -194,7 +194,7 @@ def _polars_dtype_name(dtype: pl.DataType) -> str:
         pl.Boolean: "bool",
         pl.Date: "date",
         pl.String: "str",
-    }.get(type(dtype), str(dtype))
+    }.get(type(dtype), str(dtype))  # pyrefly: ignore[no-matching-overload]
 
 
 def _check_negate_supported(dtype: DataType) -> None:
@@ -824,10 +824,12 @@ class UnaryFunction(Expr):
                 dtype=DataType(pl.Int32()),
             ).astype(self.dtype, stream=df.stream)
         if self.name == "arg_sort":
-            (descending, nulls_last) = self.options
+            (descending, nulls_last) = self.options  # pyrefly: ignore[bad-unpacking]
             (column,) = (child.evaluate(df, context=context) for child in self.children)
             arg_order, arg_null_order = sorting.sort_order(
-                [descending], nulls_last=[nulls_last], num_keys=1
+                [descending],  # pyrefly: ignore[bad-argument-type]
+                nulls_last=[nulls_last],
+                num_keys=1,
             )
             return Column(
                 plc.sorting.stable_sorted_order(
@@ -898,7 +900,7 @@ class UnaryFunction(Expr):
                 dtype=self.dtype,
             )
         if self.name == "entropy":
-            base, normalize = self.options
+            base, normalize = self.options  # pyrefly: ignore[bad-unpacking]
             column = self.children[0].evaluate(df, context=context)
             if column.null_count == column.size or (
                 POLARS_VERSION_LT_22 and column.size == 1 and normalize
@@ -1002,7 +1004,7 @@ class UnaryFunction(Expr):
                 dtype=self.dtype,
             )
         if self.name == "hist":
-            bin_count, _, _ = self.options
+            bin_count, _, _ = self.options  # pyrefly: ignore[bad-unpacking]
             (column,) = (child.evaluate(df, context=context) for child in self.children)
             if column.null_count > 0:
                 column = Column(
@@ -1021,7 +1023,7 @@ class UnaryFunction(Expr):
             zero = plc.Scalar.from_py(0, self.dtype.plc_type, stream=df.stream)
             if column.size == 0 or bin_count == 0:
                 return Column(
-                    plc.Column.from_scalar(zero, bin_count, stream=df.stream),
+                    plc.Column.from_scalar(zero, bin_count, stream=df.stream),  # pyrefly: ignore[bad-argument-type]
                     dtype=self.dtype,
                 )
             min_scalar, max_scalar = plc.reduce.minmax(column.obj, stream=df.stream)
@@ -1031,13 +1033,13 @@ class UnaryFunction(Expr):
             assert isinstance(max_value, int | float)
             if min_value == max_value:
                 hist_offset = min_value - 0.5
-                hist_width = 1.0 / bin_count
+                hist_width = 1.0 / bin_count  # pyrefly: ignore[unsupported-operation]
                 hist_upper = max_value + 0.5
             else:
                 hist_offset = float(min_value)
-                hist_width = (max_value - min_value) / bin_count
+                hist_width = (max_value - min_value) / bin_count  # pyrefly: ignore[unsupported-operation]
                 hist_upper = float(max_value)
-            breaks = [x * hist_width + hist_offset for x in range(bin_count)]
+            breaks = [x * hist_width + hist_offset for x in range(bin_count)]  # pyrefly: ignore[bad-argument-type]
             breaks.append(hist_upper)
             f64 = plc.DataType(plc.TypeId.FLOAT64)
             hist_values = column.obj
@@ -1099,7 +1101,7 @@ class UnaryFunction(Expr):
                     plc.Table([counts_col]),
                     keys_table.columns()[0],
                     plc.Table(
-                        [plc.Column.from_scalar(zero, bin_count, stream=df.stream)]
+                        [plc.Column.from_scalar(zero, bin_count, stream=df.stream)]  # pyrefly: ignore[bad-argument-type]
                     ),
                     stream=df.stream,
                 ).columns()[0],
@@ -1188,14 +1190,14 @@ class UnaryFunction(Expr):
             )
         arg: plc.Column | plc.Scalar
         if self.name == "round":
-            (
+            (  # pyrefly: ignore[bad-unpacking]
                 decimal_places,
                 round_mode,
             ) = self.options
             (values,) = (child.evaluate(df, context=context) for child in self.children)
             rounded = plc.round.round(
                 values.obj,
-                decimal_places,
+                decimal_places,  # pyrefly: ignore[bad-argument-type]
                 (
                     plc.round.RoundingMethod.HALF_EVEN
                     if round_mode == "half_to_even"
@@ -1242,7 +1244,9 @@ class UnaryFunction(Expr):
                     plc.expressions.ASTOperator.SUB,
                     plc.expressions.Literal(
                         plc.Scalar.from_py(
-                            float(digits - 1), work_type, stream=df.stream
+                            float(digits - 1),  # pyrefly: ignore[unsupported-operation]
+                            work_type,
+                            stream=df.stream,
                         )
                     ),
                     plc.expressions.Operation(plc.expressions.ASTOperator.FLOOR, log10),
@@ -1298,7 +1302,7 @@ class UnaryFunction(Expr):
                 )
             else:
                 scale = plc.expressions.Literal(
-                    plc.Scalar.from_py(10.0**decimals, out_type, stream=df.stream)
+                    plc.Scalar.from_py(10.0**decimals, out_type, stream=df.stream)  # pyrefly: ignore[unsupported-operation]
                 )
                 scaled = plc.expressions.Operation(
                     plc.expressions.ASTOperator.MUL, col_ref, scale
@@ -1450,7 +1454,7 @@ class UnaryFunction(Expr):
             if isinstance(self.options[0], str):
                 descending = self.options[0] == "descending"  # pragma: no cover
             else:
-                descending, _ = self.options
+                descending, _ = self.options  # pyrefly: ignore[bad-unpacking]
             order = (
                 plc.types.Order.DESCENDING if descending else plc.types.Order.ASCENDING
             )
@@ -1490,7 +1494,7 @@ class UnaryFunction(Expr):
                 dtype=self.dtype,
             )
         elif self.name == "value_counts":
-            (sort, _, _, normalize) = self.options
+            (sort, _, _, normalize) = self.options  # pyrefly: ignore[bad-unpacking]
             count_agg = [plc.aggregation.count(plc.types.NullPolicy.INCLUDE)]
             keys = tuple(child.evaluate(df, context=context) for child in self.children)
             gb_requests = [
@@ -1607,7 +1611,7 @@ class UnaryFunction(Expr):
             )[0].columns()
             return Column(first, dtype=self.dtype)
         elif self.name == "search_sorted":
-            side, descending = self.options
+            side, descending = self.options  # pyrefly: ignore[bad-unpacking]
             column = self.children[0].evaluate(df, context=context)
             needles = self.children[1].evaluate(df, context=context)
             order = (
@@ -1702,7 +1706,7 @@ class UnaryFunction(Expr):
             )
         elif self.name == "fill_null_with_strategy":
             column = self.children[0].evaluate(df, context=context)
-            strategy, limit = self.options
+            strategy, limit = self.options  # pyrefly: ignore[bad-unpacking]
             if (
                 column.null_count == 0
                 or limit == 0
@@ -1750,7 +1754,7 @@ class UnaryFunction(Expr):
                     1, dtype=column.dtype.plc_type, stream=df.stream
                 )
             else:
-                assert_never(strategy)
+                assert_never(strategy)  # pyrefly: ignore[bad-argument-type]
 
             if strategy == "mean":
                 return Column(
@@ -1870,7 +1874,7 @@ class UnaryFunction(Expr):
             return Column(result, dtype=self.dtype)
         elif self.name == "rank":
             (column,) = (child.evaluate(df, context=context) for child in self.children)
-            method_str, descending, _ = self.options
+            method_str, descending, _ = self.options  # pyrefly: ignore[bad-unpacking]
 
             method = {
                 "average": plc.aggregation.RankMethod.AVERAGE,
@@ -1878,7 +1882,7 @@ class UnaryFunction(Expr):
                 "max": plc.aggregation.RankMethod.MAX,
                 "dense": plc.aggregation.RankMethod.DENSE,
                 "ordinal": plc.aggregation.RankMethod.FIRST,
-            }[method_str]
+            }[method_str]  # pyrefly: ignore[bad-index]
 
             order = (
                 plc.types.Order.DESCENDING if descending else plc.types.Order.ASCENDING
@@ -2085,7 +2089,7 @@ class UnaryFunction(Expr):
             return column.astype(self.dtype, stream=df.stream)
         elif self.name == "clip":
             column = self.children[0].evaluate(df, context=context)
-            has_min, has_max = self.options
+            has_min, has_max = self.options  # pyrefly: ignore[bad-unpacking]
             bound_children = iter(self.children[1:])
             lower = (
                 self._bound_clip_operand(next(bound_children), self.dtype, df, context)
@@ -2295,7 +2299,7 @@ class UnaryFunction(Expr):
                     .obj_scalar(stream=df.stream)
                     .to_py(stream=df.stream)
                 )
-            if count < 0:
+            if count < 0:  # pyrefly: ignore[unsupported-operation]
                 # Polars raises during runtime
                 raise pl.exceptions.InvalidOperationError("n must not be negative")
             elif count == 0:
@@ -2308,23 +2312,23 @@ class UnaryFunction(Expr):
                 fill = value_expr.evaluate(df, context=context).obj_scalar(
                     stream=df.stream
                 )
-            extension = plc.Column.from_scalar(fill, count, stream=df.stream)
+            extension = plc.Column.from_scalar(fill, count, stream=df.stream)  # pyrefly: ignore[bad-argument-type]
             return Column(
                 plc.concatenate.concatenate([column.obj, extension], stream=df.stream),
                 dtype=self.dtype,
             )
         elif self.name == "gather_every":
             (column,) = (child.evaluate(df, context=context) for child in self.children)
-            offset, n = self.options
+            offset, n = self.options  # pyrefly: ignore[bad-unpacking]
             size = column.obj.size()
             if size == 0 or (offset == 0 and n == 1):
                 return column
-            if offset >= size:
+            if offset >= size:  # pyrefly: ignore[unsupported-operation]
                 return Column(
                     plc.copying.empty_like(column.obj, stream=df.stream),
                     dtype=self.dtype,
                 )
-            count = (size - offset + n - 1) // n
+            count = (size - offset + n - 1) // n  # pyrefly: ignore[unsupported-operation]
             indices = plc.filling.sequence(
                 count,
                 plc.Scalar.from_py(

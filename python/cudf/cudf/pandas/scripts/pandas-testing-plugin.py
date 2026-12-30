@@ -220,7 +220,7 @@ def relax_exact_index_compare(request):
 
 
 # Dictionary to store function call counts
-function_call_counts = defaultdict(lambda: defaultdict(int))  # type: ignore[var-annotated]
+function_call_counts = defaultdict(lambda: defaultdict(int))
 
 
 def find_pytest_file(frame) -> str | None:

@@ -2108,7 +2108,7 @@ def _(
             named_aggs,
             post,
             len(by_exprs),
-            *children,
+            *children,  # pyrefly: ignore[bad-argument-type]
         )
     assert_never(node.options)
 

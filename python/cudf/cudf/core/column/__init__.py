@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from cudf.core.column.categorical import CategoricalColumn
@@ -38,7 +38,7 @@ __all__ = [
     "access_columns",
     "as_column",
     "column_empty",
-    "column_empty_like",
+    "column_empty_like",  # pyrefly: ignore[bad-dunder-all]
     "concat_columns",
     "deserialize_columns",
     "serialize_columns",

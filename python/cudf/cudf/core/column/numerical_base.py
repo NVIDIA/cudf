@@ -101,7 +101,7 @@ class NumericalBaseColumn(ColumnBase, Scannable):
         if original_dtype.kind == "f" and original_dtype.itemsize < 8:
             # Compute in float64 to match pandas precision for narrower
             # floating point dtypes (e.g. float32).
-            self = self.astype(np.dtype(np.float64))  # type: ignore[assignment]
+            self = self.astype(np.dtype(np.float64))
 
         n = len(self)
         miu = self.mean()

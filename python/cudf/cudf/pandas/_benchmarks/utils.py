@@ -310,7 +310,7 @@ class PackageVersions:
 
         versions["python"] = ".".join(str(v) for v in sys.version_info[:3])
         # we manually ensure that only cudf and pandas have a VersionInfo
-        return cls(**versions)  # type: ignore[arg-type]
+        return cls(**versions)  # pyrefly: ignore[bad-argument-type]
 
 
 @dataclasses.dataclass
@@ -326,23 +326,23 @@ class GPUInfo:
     @classmethod
     def from_index(cls, index: int) -> GPUInfo:
         """Create a GPUInfo from an index."""
-        pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+        pynvml.nvmlInit()  # pyrefly: ignore[missing-attribute]
+        handle = pynvml.nvmlDeviceGetHandleByIndex(index)  # pyrefly: ignore[missing-attribute]
         try:
-            memory = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            memory = pynvml.nvmlDeviceGetMemoryInfo(handle)  # pyrefly: ignore[missing-attribute]
             return cls(
-                name=pynvml.nvmlDeviceGetName(handle),
+                name=pynvml.nvmlDeviceGetName(handle),  # pyrefly: ignore[missing-attribute]
                 index=index,
                 free_memory=memory.free,
                 used_memory=memory.used,
                 total_memory=memory.total,
             )
-        except pynvml.NVMLError_NotSupported:
+        except pynvml.NVMLError_NotSupported:  # pyrefly: ignore[missing-attribute]
             # Happens on systems without traditional GPU memory (e.g., Grace Hopper),
             # where nvmlDeviceGetMemoryInfo is not supported.
             # See: https://github.com/NVIDIA/cudf/issues/19427
             return cls(
-                name=pynvml.nvmlDeviceGetName(handle),
+                name=pynvml.nvmlDeviceGetName(handle),  # pyrefly: ignore[missing-attribute]
                 index=index,
                 free_memory=None,
                 used_memory=None,

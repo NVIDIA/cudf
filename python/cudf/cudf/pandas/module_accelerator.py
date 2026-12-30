@@ -15,7 +15,7 @@ import threading
 import warnings
 from abc import abstractmethod
 from collections import defaultdict
-from importlib._bootstrap import (  # type: ignore[attr-defined]  # (private importlib lock exists at runtime)
+from importlib._bootstrap import (  # (private importlib lock exists at runtime)
     _ImportLockContext as ImportLock,
 )
 from types import ModuleType
@@ -580,7 +580,7 @@ class ModuleAccelerator(ModuleAcceleratorBase):
             # disabled when the child was launched. That is a fairly rare pattern though
             # and we can document the limitations.
             # The main thread is always started, so the ident is always an int
-            or loader._disable_count[threading.main_thread().ident] > 0  # type: ignore[index]
+            or loader._disable_count[threading.main_thread().ident] > 0  # pyrefly: ignore[bad-index]
         )
         if not use_real:
             # Only need to check the denylist if we're not turned off.

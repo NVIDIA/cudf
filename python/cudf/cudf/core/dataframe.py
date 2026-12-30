@@ -1495,7 +1495,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             self._data._prime_to_pandas_index(final_pd_columns)
 
     @classmethod
-    def _from_data(  # type: ignore[override]
+    def _from_data(  # pyrefly: ignore[bad-override]
         cls,
         data: MutableMapping,
         index: Index | None = None,
@@ -2471,14 +2471,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if copy is None:
             copy = True
         if is_dict_like(dtype):
-            if len(set(dtype.keys()) - set(self._column_names)) > 0:  # type: ignore[union-attr]
+            if len(set(dtype.keys()) - set(self._column_names)) > 0:  # pyrefly: ignore[missing-attribute]
                 raise KeyError(
                     "Only a column name can be used for the "
                     "key in a dtype mappings argument."
                 )
             dtype = {
                 col_name: cudf.dtype(dtype)
-                for col_name, dtype in dtype.items()  # type: ignore[union-attr]
+                for col_name, dtype in dtype.items()  # pyrefly: ignore[missing-attribute]
             }
         else:
             dtype = {cc: cudf.dtype(dtype) for cc in self._column_names}
@@ -2883,7 +2883,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             if isinstance(data, Mapping) and not isinstance(data, dict):
                 # pandas treats non-dict mappings as iterables of keys.
-                data = list(data)
+                data = list(data)  # pyrefly: ignore[bad-assignment]
             return cls(data, columns=None, dtype=dtype)
         elif orient == "tight":
             if columns is not None:
@@ -3979,7 +3979,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         else:
             other_cols = other
 
-        if self._num_columns != len(other_cols):
+        if self._num_columns != len(other_cols):  # pyrefly: ignore[bad-argument-type]
             raise ValueError(
                 "other must contain the same number of columns or elements "
                 f"as self ({self._num_columns})"
@@ -3987,7 +3987,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         out = []
         for (name, col), other_col in zip(
-            self._column_labels_and_values, other_cols, strict=True
+            self._column_labels_and_values,
+            other_cols,  # pyrefly: ignore[bad-argument-type]
+            strict=True,
         ):
             if cond_col := cond._data.get(name):
                 out.append(col.where(cond_col, other_col, inplace))
@@ -4087,7 +4089,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         )
         out = DataFrame._from_data(data=data, index=index)
         self._propagate_metadata(out)
-        return self._mimic_inplace(out, inplace=inplace)
+        return self._mimic_inplace(out, inplace=inplace)  # pyrefly: ignore[bad-argument-type]
 
     @_external_only_api(
         "Use ._insert with ignore_index=True to avoid expensive index "
@@ -5004,10 +5006,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ):
                 raise ValueError("Columns must all have the same dtype")
             cats = concat_columns(
-                [c.categories for c in source_columns]  # type: ignore[attr-defined]
+                [c.categories for c in source_columns]  # pyrefly: ignore[missing-attribute]
             ).unique()
-            source_columns = [  # type: ignore[assignment]
-                col._set_categories(cats, is_unique=True).codes  # type: ignore[attr-defined]
+            source_columns = [
+                col._set_categories(cats, is_unique=True).codes  # pyrefly: ignore[missing-attribute]
                 for col in source_columns
             ]
             # TODO: Do we need to pass ordered=source_dtype.ordered as well?
@@ -5509,7 +5511,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
     @_performance_tracking
     @docutils.doc_apply(
-        groupby_doc_template.format(  # type: ignore[has-type]
+        groupby_doc_template.format(
             ret=textwrap.dedent(
                 """
                 Returns
@@ -6021,7 +6023,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         partitioned = self._from_columns_like_self(
             output_columns,
             column_names=self._column_names,
-            index_names=self._index_names if keep_index else None,  # type: ignore[arg-type]
+            index_names=self._index_names if keep_index else None,  # pyrefly: ignore[bad-argument-type]
         )
         result = partitioned._split(offsets, keep_index=keep_index)
         if size:
@@ -6652,13 +6654,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         out = super(DataFrame, data).to_arrow()
         # PyArrow stubs don't recognize pandas_compat attribute
-        metadata = pa.pandas_compat.construct_metadata(  # type: ignore[attr-defined]
+        metadata = pa.pandas_compat.construct_metadata(
             columns_to_convert=[self[col] for col in self._column_names],
             df=self,
             column_names=out.schema.names,
             index_levels=index_levels,
-            index_descriptors=index_descr,
-            preserve_index=preserve_index,
+            index_descriptors=index_descr,  # pyrefly: ignore[bad-argument-type]
+            preserve_index=preserve_index,  # pyrefly: ignore[bad-argument-type]
             types=out.schema.types,
         )
         md_dict = json.loads(metadata[b"pandas"])
@@ -7648,7 +7650,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             if bool_only
             else self
         )
-        return super(DataFrame, obj).all(axis, skipna, **kwargs)  # type: ignore[misc]
+        return super(DataFrame, obj).all(axis, skipna, **kwargs)  # pyrefly: ignore[invalid-argument]
 
     @_performance_tracking
     def any(
@@ -7663,7 +7665,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             if bool_only
             else self
         )
-        return super(DataFrame, obj).any(axis, skipna, **kwargs)  # type: ignore[misc]
+        return super(DataFrame, obj).any(axis, skipna, **kwargs)  # pyrefly: ignore[invalid-argument]
 
     @_performance_tracking
     def _apply_cupy_method_axis_1(self, method: str, *args, **kwargs):
@@ -8373,7 +8375,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             # and validate bounds to match pandas MultiIndex._get_level_number
             nlevels = self._data.nlevels
             for lv in level:
-                if lv < 0:
+                if lv < 0:  # pyrefly: ignore[unsupported-operation]
                     if lv + nlevels < 0:
                         raise IndexError(
                             f"Too many levels: Index has only {nlevels} "
@@ -8383,10 +8385,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 else:
                     if lv >= nlevels:
                         raise IndexError(
+                            # pyrefly: ignore[unsupported-operation]
                             f"Too many levels: Index has only {nlevels} "
                             f"levels, not {lv + 1}"
                         )
-                    level_indices.append(lv)
+                    level_indices.append(lv)  # pyrefly: ignore[bad-argument-type]
 
         unnamed_levels_indices = [
             i for i in range(self._data.nlevels) if i not in level_indices
@@ -8489,8 +8492,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if isinstance(self.index, MultiIndex):
             src = self.index._maybe_materialize_codes_and_levels()
             for src_level, src_code in zip(
-                src._levels,
-                src._codes,
+                src._levels,  # pyrefly: ignore[bad-argument-type]
+                src._codes,  # pyrefly: ignore[bad-argument-type]
                 strict=True,
             ):
                 new_levels.append(src_level)
@@ -8606,7 +8609,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             "non-object dtypes is not supported. "
                         )
 
-            with access_columns(  # type: ignore[assignment]
+            with access_columns(
                 *homogenized, mode="read", scope="internal"
             ) as homogenized:
                 interleaved_col = plc.reshape.interleave_columns(
@@ -9436,7 +9439,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     "when table is a pylibcudf.Table "
                 )
             column_names = metadata["columns"]
-            child_names = metadata.get("child_names")  # type: ignore[assignment]
+            child_names = metadata.get("child_names")
             index = metadata.get("index")
         else:
             raise ValueError(
@@ -9848,10 +9851,10 @@ def _index_from_listlike_of_series(
     unnamed_count = 0
     for series in series_list:
         if series.name is None:
-            names_list.append(f"Unnamed {unnamed_count}")  # type: ignore[attr-defined]
+            names_list.append(f"Unnamed {unnamed_count}")  # pyrefly: ignore[missing-attribute]
             unnamed_count += 1
         else:
-            names_list.append(series.name)  # type: ignore[attr-defined]
+            names_list.append(series.name)  # pyrefly: ignore[missing-attribute]
     if unnamed_count == len(series_list):
         names_list = range(len(series_list))
 

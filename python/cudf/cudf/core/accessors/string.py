@@ -62,7 +62,7 @@ def _massage_string_arg(
 
     if allow_col:
         if isinstance(value, list):
-            return as_column(value, dtype=DEFAULT_STRING_DTYPE)  # type: ignore[return-value]
+            return as_column(value, dtype=DEFAULT_STRING_DTYPE)  # pyrefly: ignore[bad-return]
 
         from cudf.core.column.string import StringColumn
 
@@ -333,7 +333,7 @@ class StringMethods(BaseAccessor):
         return self._return_or_inplace(self._column.count_bytes())
 
     @overload
-    def cat(
+    def cat(  # pyrefly: ignore[inconsistent-overload]
         self, sep: str | None = None, na_rep: str | None = None
     ) -> str: ...
 
@@ -640,12 +640,12 @@ class StringMethods(BaseAccessor):
             # TODO: pd.Handle ArrowDtype
             result_dtype = cast("ListDtype", list_column.dtype).element_type
             if len(list_column) == 0:
-                list_column = column_empty(  # type: ignore[assignment]
+                list_column = column_empty(
                     len(self._column), dtype=list_column.dtype
                 )
 
         if is_scalar(sep):
-            data = list_column.join_list_elements(  # type: ignore[attr-defined]
+            data = list_column.join_list_elements(  # pyrefly: ignore[missing-attribute]
                 sep, string_na_rep, "", result_dtype
             )
         elif can_convert_to_column(sep):
@@ -660,7 +660,7 @@ class StringMethods(BaseAccessor):
                     f"sep_na_rep should be a string scalar, got {sep_na_rep} "
                     f"of type: {type(sep_na_rep)}"
                 )
-            data = list_column.join_list_elements(  # type: ignore[attr-defined]
+            data = list_column.join_list_elements(  # pyrefly: ignore[missing-attribute]
                 sep_column,
                 sep_na_rep,
                 string_na_rep,
@@ -990,25 +990,25 @@ class StringMethods(BaseAccessor):
         if is_scalar(pat):
             if regex:
                 self._check_pandas_end_anchor(cast("str", pat))
-                pat = self._remove_named_capture_groups(pat)  # type: ignore[arg-type]
+                pat = self._remove_named_capture_groups(pat)  # pyrefly: ignore[bad-argument-type]
                 result_col = self._column.contains_re(pat, flags)
             else:
                 if case is False:
                     input_column = self._column.to_lower()
-                    pat_normed = pat.lower()  # type: ignore[union-attr]
+                    pat_normed = pat.lower()  # pyrefly: ignore[missing-attribute]
                 else:
                     input_column = self._column
                     pat_normed = pat
-                result_col = input_column.str_contains(pat_normed)
+                result_col = input_column.str_contains(pat_normed)  # pyrefly: ignore[bad-argument-type]
         else:
             # TODO: we silently ignore the `regex=` flag here
             col_pat = as_column(pat, dtype=DEFAULT_STRING_DTYPE)
             if case is False:
                 input_column = self._column.to_lower()
-                col_pat = col_pat.to_lower()  # type: ignore[attr-defined]
+                col_pat = col_pat.to_lower()  # pyrefly: ignore[missing-attribute]
             else:
                 input_column = self._column
-            result_col = input_column.str_contains(col_pat)  # type: ignore[arg-type]
+            result_col = input_column.str_contains(col_pat)  # pyrefly: ignore[bad-argument-type]
         if (
             (na is no_default or pd.isna(na))
             and self._column._PANDAS_NA_VALUE is np.nan
@@ -1132,8 +1132,8 @@ class StringMethods(BaseAccessor):
         if isinstance(repeats, int) and repeats < 0:
             raise ValueError("Negative repeats is not allowed.")
         if can_convert_to_column(repeats):
-            repeats = as_column(repeats, dtype=np.dtype(np.int64))  # type: ignore[assignment]
-        return self._return_or_inplace(self._column.repeat_strings(repeats))  # type: ignore[arg-type]
+            repeats = as_column(repeats, dtype=np.dtype(np.int64))  # pyrefly: ignore[bad-assignment]
+        return self._return_or_inplace(self._column.repeat_strings(repeats))  # pyrefly: ignore[bad-argument-type]
 
     def replace(
         self,
@@ -1226,8 +1226,8 @@ class StringMethods(BaseAccessor):
                 )
             else:
                 result = self._column.replace_multiple(
-                    as_column(pat, dtype=DEFAULT_STRING_DTYPE),  # type: ignore[arg-type]
-                    as_column(repl, dtype=DEFAULT_STRING_DTYPE),  # type: ignore[arg-type]
+                    as_column(pat, dtype=DEFAULT_STRING_DTYPE),  # pyrefly: ignore[bad-argument-type]
+                    as_column(repl, dtype=DEFAULT_STRING_DTYPE),  # pyrefly: ignore[bad-argument-type]
                 )
             return self._return_or_inplace(result)
 
@@ -1254,13 +1254,13 @@ class StringMethods(BaseAccessor):
                         "semantics in mode.pandas_compatible"
                     )
             result = self._column.replace_re(
-                pat,  # type: ignore[arg-type]
+                pat,  # pyrefly: ignore[bad-argument-type]
                 repl,
                 n,
             )
         else:
             result = self._column.replace_str(
-                pat,  # type: ignore[arg-type]
+                pat,  # pyrefly: ignore[bad-argument-type]
                 repl,
                 n,
             )
@@ -2643,7 +2643,7 @@ class StringMethods(BaseAccessor):
             to_mask = str_lens <= i
         result = self.slice(i, next_index, step)
         if to_mask.any():
-            result[to_mask] = pd.NA  # type: ignore[index]
+            result[to_mask] = pd.NA  # pyrefly: ignore[unsupported-operation]
         return result
 
     def get_json_object(
@@ -3923,7 +3923,7 @@ class StringMethods(BaseAccessor):
             raise NotImplementedError(
                 "unsupported value for `flags` parameter"
             )
-        pat = self._remove_named_capture_groups(pat)  # type: ignore[arg-type]
+        pat = self._remove_named_capture_groups(pat)
         return self._return_or_inplace(
             self._column.findall(method, pat, flags)
         )
@@ -4083,7 +4083,7 @@ class StringMethods(BaseAccessor):
                 f"got: {patterns_column.dtype}"
             )
 
-        result = self._column.find_multiple(patterns_column)  # type: ignore[arg-type]
+        result = self._column.find_multiple(patterns_column)  # pyrefly: ignore[bad-argument-type]
 
         return cudf.Series._from_column(
             result,
@@ -4943,7 +4943,7 @@ class StringMethods(BaseAccessor):
                 for delimiters, but got {type(delimiter)}"
             )
         if isinstance(self._parent, cudf.Series):
-            result.index = self._parent.index.repeat(  # type: ignore[union-attr]
+            result.index = self._parent.index.repeat(  # pyrefly: ignore[missing-attribute]
                 self.token_count(delimiter=delimiter)
             )
         return result
@@ -4981,7 +4981,7 @@ class StringMethods(BaseAccessor):
         """
         sep = _massage_string_arg(separator, "separator")
         return self._return_or_inplace(
-            self._column.detokenize(indices._column, sep),  # type: ignore[arg-type]
+            self._column.detokenize(indices._column, sep),  # pyrefly: ignore[bad-argument-type]
             retain_index=False,
         )
 
@@ -5119,7 +5119,7 @@ class StringMethods(BaseAccessor):
         """
         sep = _massage_string_arg(separator, "separator")
         return self._return_or_inplace(
-            self._column.generate_ngrams(n, sep),  # type: ignore[arg-type]
+            self._column.generate_ngrams(n, sep),  # pyrefly: ignore[bad-argument-type]
             retain_index=False,
         )
 
@@ -5254,7 +5254,7 @@ class StringMethods(BaseAccessor):
         delim = _massage_string_arg(delimiter, "delimiter")
         sep = _massage_string_arg(separator, "separator")
         return self._return_or_inplace(
-            self._column.ngrams_tokenize(n, delim, sep),  # type: ignore[arg-type]
+            self._column.ngrams_tokenize(n, delim, sep),  # pyrefly: ignore[bad-argument-type]
             retain_index=False,
         )
 
@@ -5334,8 +5334,8 @@ class StringMethods(BaseAccessor):
 
         return self._return_or_inplace(
             self._column.replace_tokens(
-                targets_column,  # type: ignore[arg-type]
-                replacements_column,  # type: ignore[arg-type]
+                targets_column,  # pyrefly: ignore[bad-argument-type]
+                replacements_column,  # pyrefly: ignore[bad-argument-type]
                 plc.Scalar.from_py(
                     delimiter, dtype=plc.DataType(plc.TypeId.STRING)
                 ),
@@ -5649,7 +5649,7 @@ class StringMethods(BaseAccessor):
             )
 
         return self._return_or_inplace(
-            self._column.edit_distance(targets_column)  # type: ignore[arg-type]
+            self._column.edit_distance(targets_column)  # pyrefly: ignore[bad-argument-type]
         )
 
     def minhash(
@@ -5715,7 +5715,7 @@ class StringMethods(BaseAccessor):
                 return self.minhash_ngrams(width, seed, a_column, b_column)
             else:
                 return self._return_or_inplace(
-                    self._column.minhash(seed, a_column, b_column, width)  # type: ignore[arg-type]
+                    self._column.minhash(seed, a_column, b_column, width)  # pyrefly: ignore[bad-argument-type]
                 )
         else:
             if isinstance(self._parent.dtype, ListDtype):
@@ -5771,7 +5771,7 @@ class StringMethods(BaseAccessor):
                 f"Expecting a Series with dtype uint64, got {type(b)}"
             )
         return self._return_or_inplace(
-            self._column.minhash64(seed, a_column, b_column, width)  # type: ignore[arg-type]
+            self._column.minhash64(seed, a_column, b_column, width)  # pyrefly: ignore[bad-argument-type]
         )
 
     def minhash_ngrams(
@@ -5822,7 +5822,7 @@ class StringMethods(BaseAccessor):
                 f"Expecting a Series with dtype uint32, got {type(b)}"
             )
         return self._return_or_inplace(
-            self._column.minhash_ngrams(ngrams, seed, a_column, b_column)  # type: ignore[attr-defined]
+            self._column.minhash_ngrams(ngrams, seed, a_column, b_column)  # pyrefly: ignore[missing-attribute]
         )
 
     def minhash64_ngrams(
@@ -5873,7 +5873,7 @@ class StringMethods(BaseAccessor):
                 f"Expecting a Series with dtype uint64, got {type(b)}"
             )
         return self._return_or_inplace(
-            self._column.minhash64_ngrams(ngrams, seed, a_column, b_column)  # type: ignore[attr-defined]
+            self._column.minhash64_ngrams(ngrams, seed, a_column, b_column)  # pyrefly: ignore[missing-attribute]
         )
 
     def jaccard_index(self, input: Series, width: int) -> Series | Index:

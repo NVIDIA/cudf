@@ -130,7 +130,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
         try:
             # call-overload must be ignored because numpy stubs only accept literal
             # time unit strings, but we're passing self.time_unit which is valid at runtime
-            item = self._NP_SCALAR(item, self.time_unit)  # type: ignore[call-overload]
+            item = self._NP_SCALAR(item, self.time_unit)  # pyrefly: ignore[bad-assignment, no-matching-overload]
         except ValueError:
             # If item cannot be converted to duration type
             # np.timedelta64 raises ValueError, hence `item`
@@ -228,7 +228,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
 
         result = binaryop.binaryop(lhs, rhs, op, out_dtype)
         if (
-            out_dtype.kind == "b"
+            out_dtype.kind == "b"  # pyrefly: ignore[missing-attribute]
             and (op in _EQUALITY_OPS or not other_is_null_scalar)
             and not is_pandas_nullable_extension_dtype(out_dtype)
         ):
@@ -287,7 +287,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
             )
         return result
 
-    def as_datetime_column(self, dtype: np.dtype) -> None:  # type: ignore[override]
+    def as_datetime_column(self, dtype: np.dtype) -> None:  # pyrefly: ignore[bad-override]
         raise TypeError(
             f"cannot astype a timedelta from {self.dtype} to {dtype}"
         )
@@ -416,7 +416,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
     def as_timedelta_column(self, dtype: np.dtype) -> TimeDeltaColumn:
         if dtype == self.dtype:
             return self
-        return self.cast(dtype=dtype)  # type: ignore[return-value]
+        return self.cast(dtype=dtype)  # pyrefly: ignore[bad-return]
 
     def sum(
         self,
@@ -462,7 +462,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
                 )
                 if self.nullable:
                     res_col = res_col.set_mask(self.mask, self.null_count)
-            data[result_key] = res_col
+            data[result_key] = res_col  # pyrefly: ignore[bad-assignment]
         return data
 
     @functools.cached_property

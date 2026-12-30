@@ -62,7 +62,7 @@ def scatter(
                 f"index out of bounds for column of size {n_rows}"
             )
 
-    with access_columns(  # type: ignore[assignment]
+    with access_columns(  # pyrefly: ignore[bad-argument-type]
         *target_columns, mode="write", scope="internal"
     ) as target_columns:
         plc_tbl = plc.copying.scatter(

@@ -272,7 +272,7 @@ Finally, consider making an libcudf issue if you think this inconsistency can be
 
 ### Type stubs
 
-Since static type checkers like `mypy` and `pyright` cannot parse
+Since static type checkers like `pyrefly` and `pyright` cannot parse
 Cython code, we provide type stubs for the pylibcudf package. These
 are currently maintained manually, alongside the matching pylibcudf
 files.

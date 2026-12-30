@@ -135,7 +135,7 @@ class DecimalColumn(NumericalBaseColumn):
 
         if dtype == self.dtype:
             return self
-        return self.cast(dtype=dtype)  # type: ignore[return-value]
+        return self.cast(dtype=dtype)  # pyrefly: ignore[bad-return]
 
     def as_string_column(self, dtype: DtypeObj) -> StringColumn:
         if isinstance(dtype, np.dtype) and dtype.kind == "U":
@@ -205,14 +205,14 @@ class DecimalColumn(NumericalBaseColumn):
                 )
             elif other.dtype.kind in {"i", "u"}:
                 other = other.astype(
-                    type(self.dtype)(self.dtype.MAX_PRECISION, 0)  # type: ignore[call-overload, union-attr]
+                    type(self.dtype)(self.dtype.MAX_PRECISION, 0)  # pyrefly: ignore[missing-attribute, no-matching-overload]
                 )
             elif not isinstance(self.dtype, other.dtype.__class__):
                 # This branch occurs if we have a DecimalColumn of a
                 # different size (e.g. 64 instead of 32).
                 if (
-                    self.precision == other.dtype.precision  # type: ignore[union-attr]
-                    and self.scale == other.dtype.scale  # type: ignore[union-attr]
+                    self.precision == other.dtype.precision  # pyrefly: ignore[missing-attribute]
+                    and self.scale == other.dtype.scale  # pyrefly: ignore[missing-attribute]
                 ):
                     other = other.astype(self.dtype)
             other_cudf_dtype = other.dtype
@@ -223,7 +223,7 @@ class DecimalColumn(NumericalBaseColumn):
                 raise NotImplementedError(
                     "binary operations with arbitrary decimal types are not supported in pandas compatibility mode"
                 )
-            other_cudf_dtype = self.dtype._from_decimal(Decimal(other))  # type: ignore[union-attr]
+            other_cudf_dtype = self.dtype._from_decimal(Decimal(other))  # pyrefly: ignore[missing-attribute]
         elif isinstance(other, float):
             other_col = as_column(other, length=len(self))
             casted = self.astype(other_col.dtype)
@@ -244,30 +244,32 @@ class DecimalColumn(NumericalBaseColumn):
             lhs_dtype = self.dtype
             rhs_dtype = other_cudf_dtype
             lhs = self
-            rhs = other  # type: ignore[assignment]
+            rhs = other
 
         # Binary Arithmetics between decimal columns. `Scale` and `precision`
         # are computed outside of libcudf
         if op in {"__add__", "__sub__", "__mul__", "__div__"}:
-            output_type = _get_decimal_type(lhs_dtype, rhs_dtype, op)  # type: ignore[arg-type]
+            output_type = _get_decimal_type(lhs_dtype, rhs_dtype, op)
             new_lhs_dtype = type(output_type)(
-                lhs_dtype.precision,  # type: ignore[union-attr]
-                lhs_dtype.scale,  # type: ignore[union-attr]
+                lhs_dtype.precision,  # pyrefly: ignore[missing-attribute]
+                lhs_dtype.scale,  # pyrefly: ignore[missing-attribute]
             )
             new_rhs_dtype = type(output_type)(
-                rhs_dtype.precision,  # type: ignore[union-attr]
-                rhs_dtype.scale,  # type: ignore[union-attr]
+                rhs_dtype.precision,  # pyrefly: ignore[missing-attribute]
+                rhs_dtype.scale,  # pyrefly: ignore[missing-attribute]
             )
             lhs_binop: plc.Scalar | ColumnBase
             rhs_binop: plc.Scalar | ColumnBase
             if isinstance(lhs, (int, Decimal)):
                 lhs_binop = _to_plc_scalar(lhs, new_lhs_dtype)
             else:
-                lhs_binop = lhs.astype(new_lhs_dtype)  # type: ignore[union-attr]  # (lhs is decimal column here)
+                lhs_binop = lhs.astype(  # pyrefly: ignore[missing-attribute]
+                    new_lhs_dtype
+                )  # (lhs is decimal column here)
             if isinstance(rhs, (int, Decimal)):
                 rhs_binop = _to_plc_scalar(rhs, new_rhs_dtype)
             else:
-                rhs_binop = rhs.astype(new_rhs_dtype)
+                rhs_binop = rhs.astype(new_rhs_dtype)  # pyrefly: ignore[missing-attribute]
             result = binaryop.binaryop(lhs_binop, rhs_binop, op, output_type)
             return result
         elif op in {
@@ -278,9 +280,9 @@ class DecimalColumn(NumericalBaseColumn):
             "__le__",
             "__ge__",
         }:
-            lhs_comp: plc.Scalar | ColumnBase = lhs  # type: ignore[assignment]
+            lhs_comp: plc.Scalar | ColumnBase = lhs  # pyrefly: ignore[bad-assignment]
             rhs_comp: plc.Scalar | ColumnBase = (
-                _to_plc_scalar(rhs, self.dtype)
+                _to_plc_scalar(rhs, self.dtype)  # pyrefly: ignore[bad-assignment]
                 if isinstance(rhs, (int, Decimal))
                 else rhs
             )
@@ -330,7 +332,7 @@ class DecimalColumn(NumericalBaseColumn):
         )
 
     def as_numerical_column(self, dtype: np.dtype) -> NumericalColumn:
-        return self.cast(dtype=dtype)  # type: ignore[return-value]
+        return self.cast(dtype=dtype)  # pyrefly: ignore[bad-return]
 
     # This overload can be removed once we require pyarrow 20, see
     # https://github.com/apache/arrow/issues/45570
@@ -353,7 +355,7 @@ class DecimalColumn(NumericalBaseColumn):
                     )
                 ),
             )
-        return super(DecimalColumn, col).to_pandas(
+        return super(DecimalColumn, col).to_pandas(  # pyrefly: ignore[invalid-argument]
             nullable=nullable, arrow_type=arrow_type
         )
 

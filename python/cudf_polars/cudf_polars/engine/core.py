@@ -375,7 +375,9 @@ class StreamingEngine(pl.GPUEngine):
         executor_options["min_device_size"] = (
             None
             if any(dm is None for dm in device_memories)
-            else min(device_memories, default=None)  # type: ignore[type-var]  # (None entries excluded by prior check)
+            else min(  # pyrefly: ignore[no-matching-overload]
+                device_memories, default=None
+            )  # (None entries excluded by prior check)
         )
 
         # allow_gpu_sharing is consumed here since polars' GPUEngine doesn't
@@ -1026,7 +1028,7 @@ def _evaluate_on_rank(
         )
         attach_cached_parquet_metadata(ir, cached_parquet_info_map)
 
-    with ReserveOpIDs(ir) as collective_id_map:
+    with ReserveOpIDs(ir) as collective_id_map:  # pyrefly: ignore[bad-context-manager]
         return execute_ir_on_rank(
             ctx,
             comm,

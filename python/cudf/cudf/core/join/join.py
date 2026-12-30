@@ -50,8 +50,8 @@ class Merge:
         ) as accessed:
             # Split accessed tuple back into lhs and rhs
             n_lhs = len(lhs)
-            lhs = accessed[:n_lhs]  # type: ignore[assignment]
-            rhs = accessed[n_lhs:]  # type: ignore[assignment]
+            lhs = accessed[:n_lhs]  # pyrefly: ignore[bad-assignment]
+            rhs = accessed[n_lhs:]  # pyrefly: ignore[bad-assignment]
             left_rows, right_rows = join_func(
                 plc.Table([col.plc_column for col in lhs]),
                 plc.Table([col.plc_column for col in rhs]),
@@ -936,7 +936,7 @@ class Merge:
 
 class MergeSemi(Merge):
     @staticmethod
-    def _joiner(  # type: ignore[override]
+    def _joiner(  # pyrefly: ignore[bad-override]
         lhs: list[ColumnBase],
         rhs: list[ColumnBase],
         how: str,
@@ -953,8 +953,8 @@ class MergeSemi(Merge):
         ) as accessed:
             # Split accessed tuple back into lhs and rhs
             n_lhs = len(lhs)
-            lhs = accessed[:n_lhs]  # type: ignore[assignment]
-            rhs = accessed[n_lhs:]  # type: ignore[assignment]
+            lhs = accessed[:n_lhs]  # pyrefly: ignore[bad-assignment]
+            rhs = accessed[n_lhs:]  # pyrefly: ignore[bad-assignment]
             return ColumnBase.create(
                 join_func(
                     plc.Table([col.plc_column for col in lhs]),

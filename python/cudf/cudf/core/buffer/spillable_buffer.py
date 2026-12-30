@@ -177,7 +177,7 @@ class SpillableBufferOwner(BufferOwner):
         return ret
 
     @classmethod
-    def from_host_memory(cls, data: memoryview) -> Self:
+    def from_host_memory(cls, data: memoryview) -> Self:  # pyrefly: ignore[not-a-type]
         """Create a spillable buffer from host memory.
 
         The new buffer is marked as spilled to host memory already.
@@ -373,7 +373,7 @@ class SpillableBufferOwner(BufferOwner):
 
     def memoryview(
         self, *, offset: int = 0, size: int | None = None
-    ) -> memoryview:
+    ) -> memoryview:  # pyrefly: ignore[not-a-type]
         size = self._size if size is None else size
         with self.lock:
             if self.spillable:

@@ -29,7 +29,7 @@ __all__ = [
     "datasource",
     "experimental",
     "json",
-    "kvikio",
+    "kvikio",  # pyrefly: ignore[bad-dunder-all]
     "orc",
     "parquet",
     "parquet_io_utils",

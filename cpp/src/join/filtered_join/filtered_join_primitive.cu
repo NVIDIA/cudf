@@ -7,13 +7,14 @@
 
 #include <cudf/column/column_device_view_base.cuh>
 #include <cudf/detail/iterator.cuh>
-#include <cudf/detail/row_operator/common_utils.cuh>
+#include <cudf/detail/join/filtered_join.cuh>
 #include <cudf/detail/row_operator/preprocessed_table.cuh>
 #include <cudf/detail/row_operator/primitive_equality.cuh>
 #include <cudf/detail/row_operator/primitive_hashing.cuh>
 #include <cudf/hashing/detail/default_hash.cuh>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
 #include <cuco/operator.hpp>

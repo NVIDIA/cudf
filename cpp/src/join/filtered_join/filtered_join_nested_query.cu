@@ -6,6 +6,7 @@
 #include "filtered_join_common.cuh"
 #include "hash/murmurhash3_x86_32.cuh"
 
+#include <cudf/column/column.hpp>
 #include <cudf/column/column_device_view_base.cuh>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/join/filtered_join.cuh>

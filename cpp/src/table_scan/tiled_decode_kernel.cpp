@@ -68,7 +68,7 @@ std::tuple<kernel, column_tiling_plan> build_tiled_decode_kernel(encoded_column_
                "Encoded decode requires value and validity descriptors",
                std::invalid_argument);
 
-  auto tilings = table_scan_kernel_tilings();
+  auto tilings = table_scan_kernel_tilings(std::span{&input, 1}, true);
 
   return build_tiled_kernel(
     tilings, std::span{&input, 1}, std::nullopt, true, [&](column_tiling_plan const& plan) {

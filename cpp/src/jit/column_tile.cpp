@@ -70,13 +70,31 @@ static std::optional<int64_t> reserve_column_shmem(codec_tiling const& selected,
   return offset;
 }
 
-std::vector<codec_tiling> table_scan_kernel_tilings()
+std::vector<codec_tiling> table_scan_kernel_tilings(std::span<encoded_column_view const> inputs,
+                                                    bool load_validity)
 {
   std::vector<codec_tiling> tilings;
 #define APPEND_TILING(TILE_DIM) \
   if constexpr (TILE_DIM > 1) { tilings.push_back({TILE_DIM, TILE_DIM, 0}); }
   CUDF_FOR_EACH_TILE_DIM(APPEND_TILING)
 #undef APPEND_TILING
+  std::vector<codec_tiling> partial;
+  for (auto& cfg : tilings) {
+    auto include = [&](std::optional<decoder> const& descriptor) {
+      if (!descriptor.has_value()) { return; }
+      if (auto selected = descriptor->get_tiling(cfg.tile_dim); selected.has_value()) {
+        cfg.rows_per_tile = std::max(cfg.rows_per_tile, selected->rows_per_tile);
+      }
+    };
+    for (auto const& input : inputs) {
+      include(input.value_decoder());
+      if (load_validity) { include(input.validity_decoder()); }
+    }
+    cfg.rows_per_tile = detail::round_up_safe<int64_t>(cfg.rows_per_tile, cfg.tile_dim);
+    if (cfg.rows_per_tile != cfg.tile_dim) { partial.push_back({cfg.tile_dim, cfg.tile_dim, 0}); }
+  }
+  // Wide tables may fit shared memory only when decoding partial codec tiles.
+  tilings.insert(tilings.end(), partial.begin(), partial.end());
   return tilings;
 }
 

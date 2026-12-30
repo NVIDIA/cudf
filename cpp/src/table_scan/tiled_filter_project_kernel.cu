@@ -138,7 +138,7 @@ std::tuple<kernel, column_tiling_plan> build_tiled_filter_project_kernel(
 
   auto temporary = std::max(sizeof(prefix::shmem), sizeof(tile::selection_offsets::shmem));
   auto nullable  = std::ranges::any_of(outputs, [](auto const& output) { return output.nullable; });
-  auto tilings   = table_scan_kernel_tilings();
+  auto tilings   = table_scan_kernel_tilings(inputs, true);
 
   for (auto& cfg : tilings) {
     auto words = static_cast<size_t>(codec::detail::num_mask_words(cfg.rows_per_tile));

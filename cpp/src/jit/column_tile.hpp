@@ -35,7 +35,8 @@ struct column_tiling_plan {
   bool load_validity         = true;
 };
 
-[[nodiscard]] std::vector<codec_tiling> table_scan_kernel_tilings();
+[[nodiscard]] std::vector<codec_tiling> table_scan_kernel_tilings(
+  std::span<encoded_column_view const> inputs, bool load_validity);
 
 [[nodiscard]] std::optional<column_tiling_plan> make_column_tiling_plan(
   std::span<encoded_column_view const> inputs,

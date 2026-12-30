@@ -108,7 +108,7 @@ std::tuple<kernel, column_tiling_plan> build_tiled_encode_kernel(encoded_column_
 
   for (auto const& cfg : descriptor.get_tilings()) {
     if (cfg.tile_dim == 1) {
-      for (auto const& scalar : table_scan_kernel_tilings()) {
+      for (auto const& scalar : table_scan_kernel_tilings(std::span{&input, 1}, false)) {
         append(scalar);
       }
     } else {

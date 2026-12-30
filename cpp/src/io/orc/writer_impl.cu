@@ -1673,6 +1673,10 @@ encoded_footer_statistics finish_statistic_blobs(Footer const& footer,
   return {std::move(stripe_blobs), std::move(file_blobs)};
 }
 
+void add_uncompressed_block_headers(compression_type compression,
+                                    size_t compression_blocksize,
+                                    std::vector<uint8_t>& v);
+
 /**
  * @brief Writes the specified column's row index stream.
  *
@@ -1798,13 +1802,12 @@ void write_index_stream(int32_t stripe_id,
     }
   });
 
+  // Split the index stream into blocks of at most `compression_blocksize` bytes, each with
+  // a 3-byte uncompressed block header, as required by the ORC format. The previous code wrote
+  // the whole stream as a single block: readers reject blocks larger than the block size
+  // declared in the PostScript, and streams larger than 2^23 bytes overflow the 3-byte header.
+  add_uncompressed_block_headers(compression, compression_blocksize, pbw.buffer());
   (*streams)[stream_id].length = pbw.size();
-  if (compression != compression_type::NONE) {
-    uint32_t uncomp_ix_len = (uint32_t)((*streams)[stream_id].length - 3) * 2 + 1;
-    pbw.buffer()[0]        = static_cast<uint8_t>(uncomp_ix_len >> 0);
-    pbw.buffer()[1]        = static_cast<uint8_t>(uncomp_ix_len >> 8);
-    pbw.buffer()[2]        = static_cast<uint8_t>(uncomp_ix_len >> 16);
-  }
   out_sink->host_write(pbw.data(), pbw.size());
   stripe->indexLength += pbw.size();
 }

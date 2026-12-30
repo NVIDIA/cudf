@@ -106,7 +106,7 @@ def test_array_select_pass_through(in_memory_engine: pl.GPUEngine):
 @pytest.mark.parametrize(
     "array_expr",
     [
-        pl.col("a").arr.sum(),
+        pl.col("a").arr.median(),
         pl.col("a") == pl.col("b"),
         pl.when("keep").then("a").otherwise("b"),
         pl.col("a").cast(pl.List(pl.Int8)),

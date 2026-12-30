@@ -4,6 +4,8 @@
 """Benchmarks of DataFrame methods."""
 
 import string
+from collections.abc import Callable
+from typing import Any
 
 import numpy
 import pandas as pd
@@ -388,7 +390,9 @@ def bench_nsmallest(benchmark, dataframe, num_cols_to_sort, n):
         pytest.param(lambda df: df[df.columns[0]] % 2 == 0, id="series_cond"),
     ),
 )
-def bench_where(benchmark, dataframe, cond_builder):
+def bench_where(
+    benchmark: Any, dataframe: Any, cond_builder: Callable[[Any], Any]
+) -> None:
     cond = cond_builder(dataframe)
     benchmark(dataframe.where, cond, 0)
 

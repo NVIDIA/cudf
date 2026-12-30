@@ -3,6 +3,9 @@
 
 """Benchmarks of free functions that accept cudf objects."""
 
+from collections.abc import Callable
+from typing import Any
+
 import numpy as np
 import pytest
 from cases_functions import (
@@ -36,7 +39,14 @@ from utils import benchmark_with_object
 @pytest.mark.parametrize("nr", NUM_ROWS)
 @pytest.mark.parametrize("join", ("inner", "outer"))
 @pytest.mark.parametrize("ignore_index", (True, False))
-def bench_concat_axis_1(benchmark, case_builder, nr, axis, join, ignore_index):
+def bench_concat_axis_1(
+    benchmark: Any,
+    case_builder: Callable[[int], list[Any]],
+    nr: int,
+    axis: int,
+    join: str,
+    ignore_index: bool,
+) -> None:
     objs = case_builder(nr)
     benchmark(
         cudf.concat, objs=objs, axis=1, join=join, ignore_index=ignore_index
@@ -88,7 +98,7 @@ def bench_pivot_table_simple(benchmark, dataframe):
 
 
 @pytest.mark.parametrize("nr", NUM_ROWS)
-def bench_crosstab_simple(benchmark, nr):
+def bench_crosstab_simple(benchmark: Any, nr: int) -> None:
     rng = np.random.default_rng(seed=0)
     series_a = np.array(["foo", "bar"] * nr)
     series_b = np.array(["one", "two"] * nr)

@@ -3,6 +3,7 @@
 
 """Benchmarks of Column methods."""
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -110,6 +111,10 @@ def setitem_case_int_column_align_to_col_size(column: Any) -> tuple[Any, Any]:
     ),
     ids=lambda fn: fn.__name__.removeprefix("setitem_case_"),
 )
-def bench_setitem(benchmark, column, case_builder):
+def bench_setitem(
+    benchmark: Any,
+    column: Any,
+    case_builder: Callable[[Any], tuple[Any, Any]],
+) -> None:
     key, value = case_builder(column)
     benchmark(column.__setitem__, key, value)

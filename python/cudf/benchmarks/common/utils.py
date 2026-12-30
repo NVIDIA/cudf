@@ -5,7 +5,7 @@
 
 import inspect
 import string
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Real
 from types import MappingProxyType
@@ -21,7 +21,6 @@ from config import (
     cupy,
 )
 
-# A mapping of callables that create a column of a specified length.
 random_state = cupy.random.RandomState(42)
 column_generators: Mapping[str, Callable[[int], Any]] = MappingProxyType(
     {
@@ -142,10 +141,10 @@ def build_object(spec: _ObjectSpec) -> Any:
 
 def _iter_specs(
     cls_name: str,
-    dtypes: tuple[str, ...],
+    dtypes: Sequence[str],
     nulls: bool | None,
-    col_values: tuple[int, ...],
-    row_values: tuple[int, ...],
+    col_values: Sequence[int],
+    row_values: Sequence[int],
 ) -> Iterator[_ObjectSpec]:
     for target_cls in _CLASS_EXPANSION[cls_name]:
         null_values = (
@@ -153,7 +152,7 @@ def _iter_specs(
             if target_cls == "index"
             else ((False, True) if nulls is None else (nulls,))
         )
-        target_cols: tuple[int | None, ...] = (
+        target_cols: Sequence[int | None] = (
             col_values if target_cls == "dataframe" else (None,)
         )
         for dt in dtypes:
@@ -279,7 +278,11 @@ def benchmark_with_object(
                 "'cols' is only valid when cls == 'dataframe'. "
                 "Remove 'cols' or pass cls='dataframe'."
             )
-        if isinstance(cols, bool) or cols not in NUM_COLS_FIXTURES:
+        if (
+            not isinstance(cols, int)
+            or isinstance(cols, bool)
+            or cols not in NUM_COLS_FIXTURES
+        ):
             valid_cols = ", ".join(str(x) for x in NUM_COLS_FIXTURES)
             raise ValueError(
                 f"Unsupported value for 'cols': {cols!r}. "
@@ -291,7 +294,11 @@ def benchmark_with_object(
         col_values = tuple(NUM_COLS)
 
     if rows is not None:
-        if isinstance(rows, bool) or rows not in NUM_ROWS_FIXTURES:
+        if (
+            not isinstance(rows, int)
+            or isinstance(rows, bool)
+            or rows not in NUM_ROWS_FIXTURES
+        ):
             valid_rows = ", ".join(str(x) for x in NUM_ROWS_FIXTURES)
             raise ValueError(
                 f"Unsupported value for 'rows': {rows!r}. "

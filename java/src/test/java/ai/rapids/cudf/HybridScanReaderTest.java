@@ -103,6 +103,17 @@ public class HybridScanReaderTest extends CudfTestBase {
     }
   }
 
+  /** Verifies that both constructors reject requests for DICTIONARY32 output columns. */
+  @Test
+  void testDict32EncodedColumnsThrows(@TempDir Path tmp) throws IOException {
+    ParquetOptions opts = ParquetOptions.builder().withDict32EncodedColumns().build();
+    try (OpenReader open = OpenReader.standard(tmp);
+         HybridScanMetadata metadata = new HybridScanMetadata(open.footer)) {
+      assertThrows(IllegalArgumentException.class, () -> new HybridScanReader(open.footer, opts));
+      assertThrows(IllegalArgumentException.class, () -> new HybridScanReader(metadata, opts));
+    }
+  }
+
   // --------------------------------------------------------------------
   // Tests: setFilter()
   // --------------------------------------------------------------------

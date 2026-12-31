@@ -81,6 +81,10 @@ public final class ColumnVector extends ColumnView {
   private static OffHeapState makeOffHeap(DType type, long rows, Optional<Long> nullCount,
       DeviceMemoryBuffer dataBuffer, DeviceMemoryBuffer validityBuffer,
       DeviceMemoryBuffer offsetBuffer) {
+    if (type.equals(DType.DICTIONARY32)) {
+      throw new IllegalArgumentException("This constructor should not be used for DICTIONARY32" +
+          " type. Use the constructor that takes child handles instead");
+    }
     long viewHandle = initViewHandle(
         type, (int)rows, nullCount.orElse(UNKNOWN_NULL_COUNT).intValue(),
         dataBuffer, validityBuffer, offsetBuffer, null);
@@ -100,6 +104,8 @@ public final class ColumnVector extends ColumnView {
    * @param offsetBuffer a host buffer required for strings and string categories. The column
    *                    vector takes ownership of the buffer. Do not use the buffer after calling
    *                    this.
+   * @throws IllegalArgumentException if type is DICTIONARY32, which needs indices and keys
+   *                                  children; use the constructor that takes child handles
    */
   public ColumnVector(DType type, long rows, Optional<Long> nullCount,
       DeviceMemoryBuffer dataBuffer, DeviceMemoryBuffer validityBuffer,
@@ -515,6 +521,28 @@ public final class ColumnVector extends ColumnView {
   }
 
   /**
+   * Create a DICTIONARY32 column from STRING keys and signed integer indices. Both inputs are
+   * copied. Row i of the result is {@code keys[indices[i]]}, or null where the indices are null.
+   * <p>
+   * The caller must make sure every non-null index is in {@code [0, keys.getRowCount())}; the
+   * indices are not checked, and an index out of that range gives undefined results.
+   *
+   * @param keys the dictionary keys. Must be STRING and must not contain nulls.
+   * @param indices the indices into {@code keys}. Must be INT8, INT16, INT32 or INT64.
+   * @return a new DICTIONARY32 column
+   * @throws IllegalArgumentException if the keys are not STRING
+   * @throws CudfException if the keys contain nulls or the indices are not a signed integer type
+   */
+  public static ColumnVector makeDictionary(ColumnView keys, ColumnView indices) {
+    if (!DType.STRING.equals(keys.getType())) {
+      throw new IllegalArgumentException(
+          "Only DICTIONARY32 columns with STRING keys are supported, got keys of type " +
+              keys.getType());
+    }
+    return new ColumnVector(makeDictionary(keys.getNativeView(), indices.getNativeView()));
+  }
+
+  /**
    * Create a new vector of length rows, starting at the initialValue and going by step each time.
    * Only numeric types are supported.
    * @param initialValue the initial value to start at.
@@ -833,6 +861,9 @@ public final class ColumnVector extends ColumnView {
   private static native long makeListFromOffsets(long childHandle, long offsetsHandle, long rows)
       throws CudfException;
 
+  private static native long makeDictionary(long keysHandle, long indicesHandle)
+      throws CudfException;
+
   private static native long concatenate(long[] viewHandles) throws CudfException;
 
   /**
@@ -1146,10 +1177,11 @@ public final class ColumnVector extends ColumnView {
 
   /**
    * Create a new vector.
-   * @param type       the type of vector to build.
+   * @param type       the type of vector to build; must not be LIST or DICTIONARY32
    * @param rows       maximum number of rows that the vector can hold.
    * @param init       what will initialize the vector.
    * @return the created vector.
+   * @throws IllegalArgumentException if type is LIST or DICTIONARY32
    */
   public static ColumnVector build(DType type, int rows, Consumer<Builder> init) {
     try (Builder builder = HostColumnVector.builder(type, rows)) {

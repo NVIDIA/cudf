@@ -192,6 +192,9 @@ public class HybridScanReader implements AutoCloseable {
    * @param footerBuffer host-resident footer bytes (must remain valid until this constructor
    *                     returns; the JNI reads the bytes synchronously)
    * @param opts         Parquet reader options. {@link ParquetOptions#DEFAULT} by default.
+   *                     {@link ParquetOptions.Builder#withDict32EncodedColumns(String...)} is
+   *                     not supported because the hybrid scan pipeline cannot honor it.
+   * @throws IllegalArgumentException if {@code opts} requests dictionary output columns.
    */
   public HybridScanReader(HostMemoryBuffer footerBuffer, ParquetOptions opts) {
     if (footerBuffer == null) {
@@ -200,6 +203,7 @@ public class HybridScanReader implements AutoCloseable {
     if (opts == null) {
       opts = ParquetOptions.DEFAULT;
     }
+    rejectDict32EncodedColumns(opts);
     String[] columnNames = opts.getIncludeColumnNames();
     boolean[] readBinaryAsString = opts.getReadBinaryAsString();
     DType timeUnit = opts.timeUnit();
@@ -224,6 +228,9 @@ public class HybridScanReader implements AutoCloseable {
    *
    * @param metadata the parsed footer
    * @param opts     Parquet reader options. {@link ParquetOptions#DEFAULT} by default.
+   *                 {@link ParquetOptions.Builder#withDict32EncodedColumns(String...)} is not
+   *                 supported because the hybrid scan pipeline cannot honor it.
+   * @throws IllegalArgumentException if {@code opts} requests dictionary output columns.
    */
   public HybridScanReader(HybridScanMetadata metadata, ParquetOptions opts) {
     if (metadata == null) {
@@ -232,6 +239,7 @@ public class HybridScanReader implements AutoCloseable {
     if (opts == null) {
       opts = ParquetOptions.DEFAULT;
     }
+    rejectDict32EncodedColumns(opts);
     long handle = createFromMetadata(
         metadata.getNativeHandle(),
         opts.getIncludeColumnNames(),
@@ -240,6 +248,13 @@ public class HybridScanReader implements AutoCloseable {
     this.cleaner = new HybridScanReaderCleaner(handle);
     MemoryCleaner.register(this, cleaner);
     cleaner.addRef();
+  }
+
+  private static void rejectDict32EncodedColumns(ParquetOptions opts) {
+    if (opts.getDict32EncodedColumns() != null) {
+      throw new IllegalArgumentException(
+          "dict32EncodedColumns is not supported by the hybrid scan reader");
+    }
   }
 
   /**

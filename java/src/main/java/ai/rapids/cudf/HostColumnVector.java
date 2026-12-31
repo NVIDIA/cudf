@@ -70,7 +70,8 @@ public final class HostColumnVector extends HostColumnVectorCore {
    * @param hostDataBuffer     the host side data for the vector
    * @param hostValidityBuffer Arrow-like validity buffer, 1 bit per row with padding for
    *                           64-bit alignment; may be null if nullCount is 0
-   * @throws IllegalArgumentException if type is LIST, or if type is STRING with rows > 0
+   * @throws IllegalArgumentException if type is LIST or DICTIONARY32, or if type is STRING with
+   *                                  rows > 0
    * @throws IllegalStateException    if nullCount is greater than 0 but hostValidityBuffer is null
    */
   public HostColumnVector(DType type, long rows, Optional<Long> nullCount,
@@ -90,10 +91,11 @@ public final class HostColumnVector extends HostColumnVectorCore {
    * @param offsetBuffer       only valid for STRING this is the offsets into
    *                           the hostDataBuffer indicating the start and end of a string
    *                           entry. It should be (rows + 1) ints.
-   * @param nestedHcv          list of child HostColumnVectorCore(s) for complex types
+   * @param nestedHcv          list of child HostColumnVectorCore(s) for complex types; for
+   *                           DICTIONARY32, the indices followed by the keys
    */
 
-  //Constructor for lists and struct
+  //Constructor for lists, structs and dictionaries
   public HostColumnVector(DType type, long rows, Optional<Long> nullCount,
                           HostMemoryBuffer hostDataBuffer, HostMemoryBuffer hostValidityBuffer,
                           HostMemoryBuffer offsetBuffer, List<HostColumnVectorCore> nestedHcv) {
@@ -106,13 +108,13 @@ public final class HostColumnVector extends HostColumnVectorCore {
 
   /**
    * Create a new non-nested column vector with data populated on the host.
-   * Supports fixed-width types and STRING. For LIST or STRUCT types use
+   * Supports fixed-width types and STRING. For LIST, STRUCT or DICTIONARY32 types use
    * {@link #HostColumnVector(DType, long, Optional, HostMemoryBuffer, HostMemoryBuffer, HostMemoryBuffer, List)}.
    * <p>
    * NOTE: Buffers may still be receiving asynchronous device writes. This constructor
    * only stores references; callers must sync the relevant CUDA stream before reading.
    *
-   * @param type               the type of the vector; must not be LIST
+   * @param type               the type of the vector; must not be LIST or DICTIONARY32
    * @param rows               the number of rows in the vector
    * @param nullCount          the number of nulls in the vector
    * @param hostDataBuffer     the host side data for the vector; for STRING this is the
@@ -123,7 +125,7 @@ public final class HostColumnVector extends HostColumnVectorCore {
    *                           start and end of each entry, must be (rows + 1) ints; may
    *                           be null when rows count is 0; must be null for all other non-LIST
    *                           types
-   * @throws IllegalArgumentException if type is LIST; if offsetBuffer is null for a STRING
+   * @throws IllegalArgumentException if type is LIST or DICTIONARY32; if offsetBuffer is null for a STRING
    *                                  column with rows &gt; 0; or if offsetBuffer is non-null
    *                                  for a non-STRING type
    * @throws IllegalStateException    if nullCount is greater than 0 but hostValidityBuffer is null
@@ -134,9 +136,9 @@ public final class HostColumnVector extends HostColumnVectorCore {
     // NOTE: This constructor MUST NOT examine the contents of any host buffers, as they may be
     //       asynchronously written by the device.
     super(type, rows, nullCount, hostDataBuffer, hostValidityBuffer, offsetBuffer, new ArrayList<>());
-    if (type.equals(DType.LIST)) {
-      throw new IllegalArgumentException(
-          "This constructor should not be used for LIST type. Use the nested constructor instead");
+    if (type.equals(DType.LIST) || type.equals(DType.DICTIONARY32)) {
+      throw new IllegalArgumentException("This constructor should not be used for " + type +
+          " type. Use the nested constructor instead");
     }
     if (type.equals(DType.STRING) && offsetBuffer == null && rows > 0) {
       throw new IllegalArgumentException("offsetBuffer is required for non-empty STRING columns");
@@ -254,7 +256,7 @@ public final class HostColumnVector extends HostColumnVectorCore {
    */
   public ColumnVector copyToDevice() {
     if (rows == 0) {
-      if (type.isNestedType()) {
+      if (type.hasChildren()) {
         return ColumnView.NestedColumnVector.createColumnVector(type, 0,
                 null, null, null, Optional.of(0L), children);
       } else {
@@ -266,7 +268,7 @@ public final class HostColumnVector extends HostColumnVectorCore {
     DeviceMemoryBuffer valid = null;
     DeviceMemoryBuffer offsets = null;
     try {
-      if (!type.isNestedType()) {
+      if (!type.hasChildren()) {
         HostMemoryBuffer hdata = this.offHeap.data;
         if (hdata != null) {
           long dataLen = rows * type.getSizeInBytes();
@@ -326,9 +328,10 @@ public final class HostColumnVector extends HostColumnVectorCore {
    * Create a new Builder to hold the specified number of rows.  Be sure to close the builder when
    * done with it. Please try to use {@see #build(int, Consumer)} instead to avoid needing to
    * close the builder.
-   * @param type the type of vector to build.
+   * @param type the type of vector to build; must not be LIST or DICTIONARY32
    * @param rows the number of rows this builder can hold
    * @return the builder to use.
+   * @throws IllegalArgumentException if type is LIST or DICTIONARY32
    */
   public static Builder builder(DType type, int rows) {
     return new Builder(type, rows, 0);
@@ -348,10 +351,11 @@ public final class HostColumnVector extends HostColumnVectorCore {
 
   /**
    * Create a new vector.
-   * @param type       the type of vector to build.
+   * @param type       the type of vector to build; must not be LIST or DICTIONARY32
    * @param rows       maximum number of rows that the vector can hold.
    * @param init       what will initialize the vector.
    * @return the created vector.
+   * @throws IllegalArgumentException if type is LIST or DICTIONARY32
    */
   public static HostColumnVector build(DType type, int rows, Consumer<Builder> init) {
     try (HostColumnVector.Builder builder = builder(type, rows)) {
@@ -977,6 +981,10 @@ public final class HostColumnVector extends HostColumnVectorCore {
     private static final int bitShiftByOffset = (int)(Math.log(OFFSET_SIZE) / Math.log(2));
 
     public ColumnBuilder(HostColumnVector.DataType type, long estimatedRows) {
+      if (DType.DICTIONARY32.equals(type.getType())) {
+        throw new IllegalArgumentException("ColumnBuilder does not support DICTIONARY32; build " +
+            "a STRING column and call ColumnView.dictionaryEncode()");
+      }
       this.type = type.getType();
       this.nullable = type.isNullable();
       this.rows = 0;
@@ -1573,6 +1581,9 @@ public final class HostColumnVector extends HostColumnVectorCore {
      *                         working with Strings.  It is ignored otherwise.
      */
     Builder(DType type, long rows, long stringBufferSize) {
+      if (DType.LIST.equals(type) || DType.DICTIONARY32.equals(type)) {
+        throw new IllegalArgumentException("Builder does not support " + type + " columns");
+      }
       this.type = type;
       this.rows = rows;
       if (type.equals(DType.STRING)) {

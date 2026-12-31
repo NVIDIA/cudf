@@ -358,15 +358,19 @@ public final class Table implements AutoCloseable {
    * @param addrsAndSizes      the address and size pairs for every buffer or null for no buffers.
    * @param timeUnit           return type of TimeStamp in units
    * @param overflowPolicy     native id of the policy for timestamps that overflow the output type
+   * @param dict32EncodedColumns names of top-level STRING columns to return as DICTIONARY32;
+   *                             empty for all of them, null for none
    */
   private static native long[] readParquet(String[] filterColumnNames, boolean[] binaryToString, String filePath,
                                            long[] addrsAndSizes, int timeUnit,
-                                           int overflowPolicy) throws CudfException;
+                                           int overflowPolicy,
+                                           String[] dict32EncodedColumns) throws CudfException;
 
   private static native long[] readParquetFromDataSource(String[] filterColumnNames,
                                                          boolean[] binaryToString, int timeUnit,
                                                          int overflowPolicy,
-                                                         long dataSourceHandle) throws CudfException;
+                                                         long dataSourceHandle,
+                                                         String[] dict32EncodedColumns) throws CudfException;
 
   /**
    * Read in Avro formatted data.
@@ -989,6 +993,7 @@ public final class Table implements AutoCloseable {
                                             String outputPath) throws CudfException;
 
   public void writeCSVToFile(CSVWriterOptions options, String outputPath) {
+    TableWriter.rejectDictionaryColumns(this, "CSV");
     try {
       writeCSVToFile(nativeHandle,
                      options.getColumnNames(),
@@ -1043,6 +1048,7 @@ public final class Table implements AutoCloseable {
       if (writerHandle == 0) {
         throw new IllegalStateException("Writer was already closed");
       }
+      TableWriter.rejectDictionaryColumns(table, "CSV");
       try {
         writeCSVChunkToBuffer(writerHandle, table.nativeHandle);
       } finally {
@@ -1377,7 +1383,8 @@ public final class Table implements AutoCloseable {
    */
   public static Table readParquet(ParquetOptions opts, File path) {
     return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
-        path.getAbsolutePath(), null, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy()));
+        path.getAbsolutePath(), null, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy(),
+        opts.getDict32EncodedColumns()));
   }
 
   /**
@@ -1454,7 +1461,7 @@ public final class Table implements AutoCloseable {
     try {
       return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
           null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
-          opts.timestampOverflowPolicy()));
+          opts.timestampOverflowPolicy(), opts.getDict32EncodedColumns()));
     } finally {
       reachabilityFence(buffer);
     }
@@ -1477,7 +1484,7 @@ public final class Table implements AutoCloseable {
     try {
       return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
           null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
-          opts.timestampOverflowPolicy()));
+          opts.timestampOverflowPolicy(), opts.getDict32EncodedColumns()));
     } finally {
       reachabilityFence(buffers);
     }
@@ -1494,7 +1501,7 @@ public final class Table implements AutoCloseable {
     try {
       return fromRowCountAndColumns(readParquetFromDataSource(opts.getIncludeColumnNames(),
               opts.getReadBinaryAsString(), opts.timeUnit().typeId.getNativeId(),
-              opts.timestampOverflowPolicy(), dataSourceHandle));
+              opts.timestampOverflowPolicy(), dataSourceHandle, opts.getDict32EncodedColumns()));
     } finally {
       DataSourceHelper.destroyWrapperDataSource(dataSourceHandle);
     }
@@ -1756,6 +1763,7 @@ public final class Table implements AutoCloseable {
       assert (null != columnView) : "ColumnViews can't be null";
       assert (rows == columnView.getRowCount()) : "All columns should have the same number of " +
           "rows " + columnView.getType();
+      TableWriter.rejectDictionaryColumns(columnView, "Parquet");
     }
 
     // Since Arrays are mutable objects make a copy
@@ -1830,6 +1838,7 @@ public final class Table implements AutoCloseable {
       if (writerHandle == 0) {
         throw new IllegalStateException("Writer was already closed");
       }
+      TableWriter.rejectDictionaryColumns(table, "ORC");
       try {
         writeORCChunk(writerHandle, table.nativeHandle, table.getDeviceMemorySize());
       } finally {

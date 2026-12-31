@@ -11,15 +11,21 @@ import ai.rapids.cudf.TableTestUtils.HostMemoryBufferArray;
 import ai.rapids.cudf.DeletionVector.DeletionVectorInfo;
 import ai.rapids.cudf.DeletionVector.ParquetChunkedReader;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
+import static ai.rapids.cudf.AssertUtils.assertColumnsAreEqual;
 import static ai.rapids.cudf.AssertUtils.assertTableTypes;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 
@@ -73,6 +79,95 @@ class DeletionVectorTableTest extends CudfTestBase {
         assertTableTypes(new DType[]{DType.UINT64, DType.INT32, DType.INT64}, table);
       }
     }
+  }
+
+  /**
+   * Writes a Parquet file with the 1000 rows that DELETED_ROWS_FILE1 covers: a nullable STRING
+   * column "s" of repeated values, then an INT32 column "i".
+   */
+  private static File writeStringTestFile(Path dir) {
+    int numRows = 1000;
+    String[] strs = new String[numRows];
+    Integer[] ints = new Integer[numRows];
+    for (int i = 0; i < numRows; i++) {
+      strs[i] = (i % 7 == 0) ? null : "value_" + (i % 13);
+      ints[i] = i;
+    }
+    File file = dir.resolve("strings.parquet").toFile();
+    ParquetWriterOptions options = ParquetWriterOptions.builder()
+        .withColumns(true, "s", "i")
+        .build();
+    try (Table table = new Table.TestBuilder().column(strs).column(ints).build();
+         TableWriter writer = Table.writeParquetChunked(options, file)) {
+      writer.write(table);
+    }
+    return file;
+  }
+
+  @Test
+  void testReadParquetDict32EncodedColumns(@TempDir Path tmp) throws IOException {
+    File file = writeStringTestFile(tmp);
+    ParquetOptions dictOpts = ParquetOptions.builder().withDict32EncodedColumns("s").build();
+    byte[][] data = TableTestUtils.sliceBytes(TableTestUtils.arrayFrom(file), 10);
+    byte[][] bitmapData = new byte[][] { TableTestUtils.arrayFrom(DELETED_ROWS_FILE1) };
+    try (HostMemoryBufferArray array = TableTestUtils.buffersFrom(data);
+         HostMemoryBufferArray bitmapArray = TableTestUtils.buffersFrom(bitmapData)) {
+      DeletionVectorInfo[] dvInfos = new DeletionVectorInfo[] {
+          new DeletionVectorInfo(bitmapArray.buffers[0], false, null, null) };
+      try (Table expected =
+               DeletionVector.readParquet(ParquetOptions.DEFAULT, array.buffers, dvInfos);
+           Table actual = DeletionVector.readParquet(dictOpts, array.buffers, dvInfos)) {
+        assertTableTypes(new DType[]{DType.UINT64, DType.STRING, DType.INT32}, expected);
+        assertTableTypes(new DType[]{DType.UINT64, DType.DICTIONARY32, DType.INT32}, actual);
+        assertEquals(1000 - DELETED_ROWS_COUNT1, actual.getRowCount());
+        assertColumnsAreEqual(expected.getColumn(0), actual.getColumn(0));
+        assertColumnsAreEqual(expected.getColumn(2), actual.getColumn(2));
+        try (ColumnVector decoded = actual.getColumn(1).dictionaryDecode()) {
+          assertColumnsAreEqual(expected.getColumn(1), decoded);
+        }
+      }
+    }
+  }
+
+  @Test
+  void testChunkedReadParquetDict32EncodedColumns(@TempDir Path tmp) throws Exception {
+    File file = writeStringTestFile(tmp);
+    ParquetOptions dictOpts = ParquetOptions.builder().withDict32EncodedColumns("s").build();
+    byte[][] data = TableTestUtils.sliceBytes(TableTestUtils.arrayFrom(file), 2);
+    byte[][] bitmapData = new byte[][] { TableTestUtils.arrayFrom(DELETED_ROWS_FILE1) };
+    List<ColumnVector> decodedChunks = new ArrayList<>();
+    List<ColumnVector> intChunks = new ArrayList<>();
+    try (HostMemoryBufferArray array = TableTestUtils.buffersFrom(data);
+         HostMemoryBufferArray bitmapArray = TableTestUtils.buffersFrom(bitmapData)) {
+      DeletionVectorInfo[] dvInfos = new DeletionVectorInfo[] {
+          new DeletionVectorInfo(bitmapArray.buffers[0], false, null, null) };
+      try (Table expected =
+               DeletionVector.readParquet(ParquetOptions.DEFAULT, array.buffers, dvInfos);
+           ParquetChunkedReader reader = DeletionVector.newParquetChunkedReader(4096, 0, dictOpts,
+               array.buffers, dvInfos)) {
+        while (reader.hasNext()) {
+          try (Table chunk = reader.readChunk()) {
+            assertTableTypes(new DType[]{DType.UINT64, DType.DICTIONARY32, DType.INT32}, chunk);
+            decodedChunks.add(chunk.getColumn(1).dictionaryDecode());
+            intChunks.add(chunk.getColumn(2).incRefCount());
+          }
+        }
+        assertFalse(decodedChunks.isEmpty());
+        try (ColumnVector decoded = concatenateChunks(decodedChunks);
+             ColumnVector ints = concatenateChunks(intChunks)) {
+          assertColumnsAreEqual(expected.getColumn(1), decoded);
+          assertColumnsAreEqual(expected.getColumn(2), ints);
+        }
+      }
+    } finally {
+      decodedChunks.forEach(ColumnVector::close);
+      intChunks.forEach(ColumnVector::close);
+    }
+  }
+
+  private static ColumnVector concatenateChunks(List<ColumnVector> chunks) {
+    return chunks.size() == 1 ? chunks.get(0).incRefCount() :
+        ColumnVector.concatenate(chunks.toArray(new ColumnVector[0]));
   }
 
   @Test

@@ -21,8 +21,8 @@ namespace cudf {
 namespace strings {
 namespace detail {
 /**
- * @brief Returns a new strings column using the specified Filter to select
- * strings from the lhs iterator or the rhs iterator.
+ * @brief Returns a new strings or binary column using the specified Filter to select
+ * rows from the lhs iterator or the rhs iterator.
  *
  * ```
  * output[i] = filter_fn(i) ? lhs(i) : rhs(i)
@@ -38,20 +38,22 @@ namespace detail {
  * @param lhs_end End of first set of data.
  * @param rhs_begin Strings of second set of data. Used when `filter_fn` returns false.
  * @param filter_fn Called to determine which iterator to use for a specific row.
+ * @param output_type The type of the output column, `STRING` or `BINARY`
  * @param stream CUDA stream used for device memory operations and kernel launches.
  * @param mr Device memory resource used to allocate the returned column's device memory.
- * @return New strings column.
+ * @return New column of type `output_type`.
  */
 template <typename StringIterLeft, typename StringIterRight, typename Filter>
 std::unique_ptr<cudf::column> copy_if_else(StringIterLeft lhs_begin,
                                            StringIterLeft lhs_end,
                                            StringIterRight rhs_begin,
                                            Filter filter_fn,
+                                           data_type output_type,
                                            cuda::stream_ref stream,
                                            cudf::memory_resources mr)
 {
   auto strings_count = std::distance(lhs_begin, lhs_end);
-  if (strings_count == 0) { return make_empty_column(type_id::STRING); }
+  if (strings_count == 0) { return make_empty_column(output_type); }
 
   // create null mask
   auto [null_mask, null_count] = cudf::detail::valid_if(
@@ -77,10 +79,29 @@ std::unique_ptr<cudf::column> copy_if_else(StringIterLeft lhs_begin,
                       return string_index_pair{d_str.data(), d_str.size_bytes()};
                     });
 
-  // convert vector into strings column
-  auto result = cudf::make_strings_column(indices, stream, mr);
+  // convert vector into a column of the output type
+  auto result = make_bytes_column(output_type, indices.begin(), indices.end(), stream, mr);
   result->set_null_mask(std::move(null_mask), null_count);
   return result;
+}
+
+/**
+ * @brief Returns a new strings column using the specified Filter to select
+ * strings from the lhs iterator or the rhs iterator.
+ *
+ * @copydetails copy_if_else(StringIterLeft, StringIterLeft, StringIterRight, Filter, data_type,
+ * cuda::stream_ref, cudf::memory_resources)
+ */
+template <typename StringIterLeft, typename StringIterRight, typename Filter>
+std::unique_ptr<cudf::column> copy_if_else(StringIterLeft lhs_begin,
+                                           StringIterLeft lhs_end,
+                                           StringIterRight rhs_begin,
+                                           Filter filter_fn,
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr)
+{
+  return copy_if_else(
+    lhs_begin, lhs_end, rhs_begin, filter_fn, data_type{type_id::STRING}, stream, mr);
 }
 }  // namespace detail
 }  // namespace strings

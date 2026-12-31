@@ -30,7 +30,7 @@ namespace cudf::strings {
 namespace detail {
 namespace {
 
-void populate_string_views(strings_column_view input,
+void populate_string_views(cudf::detail::bytes_column_view input,
                            device_span<string_view> output,
                            cuda::stream_ref stream,
                            cudf::memory_resources mr)
@@ -59,7 +59,7 @@ void populate_string_views(strings_column_view input,
  * @copydoc create_string_vector_from_column
  */
 cuda::device_buffer<string_view> create_string_vector_from_column(
-  cudf::strings_column_view const input, cuda::stream_ref stream, cudf::memory_resources mr)
+  cudf::detail::bytes_column_view const input, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   auto strings_vector =
     cuda::device_buffer<string_view>(stream, mr.get_output_mr(), input.size(), cuda::no_init);

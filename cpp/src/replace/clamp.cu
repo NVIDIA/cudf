@@ -305,6 +305,18 @@ std::unique_ptr<column> dispatch_clamp::operator()<struct_view>(column_view cons
 }
 
 template <>
+std::unique_ptr<column> dispatch_clamp::operator()<binary_view>(column_view const&,
+                                                                scalar const&,
+                                                                scalar const&,
+                                                                scalar const&,
+                                                                scalar const&,
+                                                                cuda::stream_ref,
+                                                                cudf::memory_resources)
+{
+  CUDF_FAIL("clamp does not support BINARY columns", cudf::data_type_error);
+}
+
+template <>
 std::unique_ptr<column> dispatch_clamp::operator()<dictionary32>(column_view const&,
                                                                  scalar const&,
                                                                  scalar const&,

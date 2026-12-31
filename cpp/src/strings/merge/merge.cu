@@ -5,6 +5,7 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_device_view.cuh>
+#include <cudf/detail/bytes_column.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/strings/detail/merge.hpp>
 #include <cudf/strings/detail/strings_column_factories.cuh>
@@ -20,14 +21,14 @@
 namespace cudf {
 namespace strings {
 namespace detail {
-std::unique_ptr<column> merge(strings_column_view const& lhs,
-                              strings_column_view const& rhs,
+std::unique_ptr<column> merge(cudf::detail::bytes_column_view const& lhs,
+                              cudf::detail::bytes_column_view const& rhs,
                               cudf::detail::index_vector const& row_order,
                               cuda::stream_ref stream,
                               cudf::memory_resources mr)
 {
   using cudf::detail::side;
-  if (row_order.empty()) { return make_empty_column(type_id::STRING); }
+  if (row_order.empty()) { return make_empty_column(lhs.type()); }
   auto const strings_count = static_cast<cudf::size_type>(row_order.size());
 
   auto const lhs_column = column_device_view::create(lhs.parent(), stream, mr.as_temporary());
@@ -56,8 +57,8 @@ std::unique_ptr<column> merge(strings_column_view const& lhs,
                                : string_index_pair{d_str.data(), d_str.size_bytes()};
                     });
 
-  // convert vector into strings column
-  return cudf::make_strings_column(indices, stream, mr);
+  // convert vector into a column of the same type as the inputs
+  return make_bytes_column(lhs.type(), indices.begin(), indices.end(), stream, mr);
 }
 
 }  // namespace detail

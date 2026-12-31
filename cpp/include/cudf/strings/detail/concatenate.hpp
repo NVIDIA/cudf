@@ -26,7 +26,8 @@ namespace strings::detail {
  * r is now ['aa', 'bb', 'cc', 'dd', 'ee']
  * ```
  *
- * @param columns List of string columns to concatenate.
+ * @param columns List of string columns, or of binary columns, to concatenate. The output has
+ *        the same type as the inputs.
  * @param stream CUDA stream used for device memory operations and kernel launches.
  * @param mr Device memory resource used to allocate the returned column's device memory.
  * @return New column with concatenated results.

@@ -120,8 +120,9 @@ struct DeviceRollingArgMinMaxBase {
   static constexpr bool is_supported()
   {
     // Right now only support ARGMIN/ARGMAX for compound-types but not lists
-    auto const type_supported =
-      cudf::is_compound<InputType>() && !std::is_same_v<InputType, cudf::list_view>;
+    auto const type_supported = cudf::is_compound<InputType>() &&
+                                !std::is_same_v<InputType, cudf::list_view> &&
+                                !cudf::concepts::binary_view<InputType>;
     auto const op_supported = op == aggregation::Kind::ARGMIN || op == aggregation::Kind::ARGMAX;
 
     return type_supported && op_supported;
@@ -236,6 +237,7 @@ struct DeviceRollingArgMinMaxDictionary : DeviceRollingArgMinMaxBase<cudf::dicti
 
   struct keys_dispatch_fn {
     template <cudf::concepts::dictionary_key T>
+      requires(not cudf::concepts::binary_view<T>)
     size_type __device__ operator()(column_device_view const& dict,
                                     bool has_nulls,
                                     size_type start_index,

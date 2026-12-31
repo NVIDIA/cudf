@@ -5,6 +5,7 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/bytes_column.hpp>
 #include <cudf/detail/device_scalar.hpp>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
@@ -209,6 +210,8 @@ std::unique_ptr<column> concatenate(host_span<column_view const> columns,
                                     cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
+  // STRING or BINARY: the output has the type of the inputs
+  auto const type = columns.empty() ? data_type{type_id::STRING} : columns.front().type();
   // Compute output sizes
   auto const device_views         = create_strings_device_views(columns, stream, mr.as_temporary());
   auto const& d_views             = std::get<1>(device_views);
@@ -218,7 +221,7 @@ std::unique_ptr<column> concatenate(host_span<column_view const> columns,
   auto const total_bytes          = std::get<5>(device_views);
   auto const offsets_count        = strings_count + 1;
 
-  if (strings_count == 0) { return make_empty_column(type_id::STRING); }
+  if (strings_count == 0) { return make_empty_column(type); }
 
   CUDF_EXPECTS(offsets_count <= static_cast<std::size_t>(std::numeric_limits<size_type>::max()),
                "total number of strings exceeds the column size limit",
@@ -301,11 +304,12 @@ std::unique_ptr<column> concatenate(host_span<column_view const> columns,
     }
   }
 
-  return make_strings_column(strings_count,
-                             std::move(offsets_column),
-                             std::move(output_chars),
-                             null_count,
-                             std::move(null_mask));
+  return cudf::detail::make_bytes_column(type,
+                                         strings_count,
+                                         std::move(offsets_column),
+                                         std::move(output_chars),
+                                         null_count,
+                                         std::move(null_mask));
 }
 
 }  // namespace detail

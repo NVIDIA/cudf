@@ -6,6 +6,7 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/bytes_column.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
@@ -46,25 +47,29 @@ namespace detail {
 using string_index_pair = cuda::std::pair<char const*, size_type>;
 
 /**
- * @brief Create a strings-type column from iterators of pointer/size pairs
+ * @brief Create a STRING or BINARY column from iterators of pointer/size pairs
+ *
+ * A pair with a null pointer is a null row.
  *
  * @tparam IndexPairIterator iterator over type `pair<char const*,size_type>` values
  *
- * @param begin First string row (inclusive)
- * @param end Last string row (exclusive)
+ * @param type The type of the new column, `STRING` or `BINARY`
+ * @param begin First row (inclusive)
+ * @param end Last row (exclusive)
  * @param stream CUDA stream used for device memory operations
  * @param mr  Memory resources used for temporary allocations and the returned column
- * @return New strings column
+ * @return New column of type `type`
  */
 template <typename IndexPairIterator>
-std::unique_ptr<column> make_strings_column(IndexPairIterator begin,
-                                            IndexPairIterator end,
-                                            cuda::stream_ref stream,
-                                            cudf::memory_resources mr)
+std::unique_ptr<column> make_bytes_column(data_type type,
+                                          IndexPairIterator begin,
+                                          IndexPairIterator end,
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   size_type strings_count = cuda::std::distance(begin, end);
-  if (strings_count == 0) return make_empty_column(type_id::STRING);
+  if (strings_count == 0) return make_empty_column(type);
 
   // build offsets column from the strings sizes
   auto offsets_transformer =
@@ -87,11 +92,32 @@ std::unique_ptr<column> make_strings_column(IndexPairIterator begin,
   auto chars_data =
     make_chars_buffer(offsets_column->view(), bytes, begin, strings_count, stream, mr);
 
-  return make_strings_column(strings_count,
-                             std::move(offsets_column),
-                             std::move(chars_data),
-                             null_count,
-                             std::move(null_mask));
+  return cudf::detail::make_bytes_column(type,
+                                         strings_count,
+                                         std::move(offsets_column),
+                                         std::move(chars_data),
+                                         null_count,
+                                         std::move(null_mask));
+}
+
+/**
+ * @brief Create a strings-type column from iterators of pointer/size pairs
+ *
+ * @tparam IndexPairIterator iterator over type `pair<char const*,size_type>` values
+ *
+ * @param begin First string row (inclusive)
+ * @param end Last string row (exclusive)
+ * @param stream CUDA stream used for device memory operations
+ * @param mr  Memory resources used for temporary allocations and the returned column
+ * @return New strings column
+ */
+template <typename IndexPairIterator>
+std::unique_ptr<column> make_strings_column(IndexPairIterator begin,
+                                            IndexPairIterator end,
+                                            cuda::stream_ref stream,
+                                            cudf::memory_resources mr)
+{
+  return make_bytes_column(data_type{type_id::STRING}, begin, end, stream, mr);
 }
 
 /**

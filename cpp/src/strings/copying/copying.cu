@@ -4,6 +4,7 @@
  */
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/bytes_column.hpp>
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/offsets_iterator_factory.cuh>
@@ -22,13 +23,13 @@ namespace cudf {
 namespace strings {
 namespace detail {
 
-std::unique_ptr<cudf::column> copy_slice(strings_column_view const& input,
+std::unique_ptr<cudf::column> copy_slice(cudf::detail::bytes_column_view const& input,
                                          size_type start,
                                          size_type end,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr)
 {
-  if (input.is_empty()) { return make_empty_column(type_id::STRING); }
+  if (input.is_empty()) { return make_empty_column(input.type()); }
   CUDF_EXPECTS(((start >= 0) && (start < end)), "Invalid start parameter value.");
   auto const strings_count  = end - start;
   auto const offsets_offset = start + input.offset();
@@ -72,11 +73,12 @@ std::unique_ptr<cudf::column> copy_slice(strings_column_view const& input,
   auto null_count =
     cudf::detail::null_count(null_mask.data(), 0, strings_count, stream, mr.as_temporary());
 
-  return make_strings_column(strings_count,
-                             std::move(offsets_column),
-                             std::move(chars_buffer),
-                             null_count,
-                             std::move(null_mask));
+  return cudf::detail::make_bytes_column(input.type(),
+                                         strings_count,
+                                         std::move(offsets_column),
+                                         std::move(chars_buffer),
+                                         null_count,
+                                         std::move(null_mask));
 }
 
 }  // namespace detail

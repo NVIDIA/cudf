@@ -51,8 +51,14 @@ __device__ auto inline get_scalar_value(ScalarDView d_scalar)
 struct contains_scalar_dispatch {
   // The constraints must be mutually exclusive because we need to support device lambda in this
   // function. This is required due to a limitation of nvcc.
+  template <cudf::concepts::binary_view Element>
+  bool operator()(column_view const&, scalar const&, cuda::stream_ref, cudf::memory_resources) const
+  {
+    CUDF_FAIL("contains does not support BINARY scalars yet", cudf::data_type_error);
+  }
+
   template <typename Element>
-    requires(not cudf::concepts::nested<Element>)
+    requires(not cudf::concepts::nested<Element> and not cudf::concepts::binary_view<Element>)
   bool operator()(column_view const& haystack,
                   scalar const& needle,
                   cuda::stream_ref stream,

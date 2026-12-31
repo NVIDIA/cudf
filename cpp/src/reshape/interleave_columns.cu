@@ -149,7 +149,7 @@ struct interleave_strings_fn {
   }
 };
 
-template <cudf::concepts::string_view T>
+template <cudf::concepts::bytes_view T>
 struct interleave_columns_impl<T> {
   std::unique_ptr<cudf::column> operator()(table_view const& strings_columns,
                                            bool,
@@ -162,8 +162,9 @@ struct interleave_columns_impl<T> {
     }
 
     auto strings_count = strings_columns.num_rows();
-    if (strings_count == 0) {  // All columns have 0 rows
-      return make_empty_column(type_id::STRING);
+    auto const type    = strings_columns.column(0).type();  // STRING or BINARY
+    if (strings_count == 0) {                               // All columns have 0 rows
+      return make_empty_column(type);
     }
 
     // Create device views from the strings columns.
@@ -178,7 +179,8 @@ struct interleave_columns_impl<T> {
                       indices.begin(),
                       interleave_strings_fn{*d_table});
 
-    return cudf::make_strings_column(indices, stream, mr);
+    return cudf::strings::detail::make_bytes_column(
+      type, indices.begin(), indices.end(), stream, mr);
   }
 };
 

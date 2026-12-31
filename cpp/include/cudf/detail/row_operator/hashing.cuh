@@ -119,7 +119,7 @@ class device_row_hasher {
   __device__ result_type operator()(size_type row_index) const noexcept
   {
     auto const hasher = [row_index, this](auto const& column) {
-      return cudf::type_dispatcher<dispatch_storage_type>(
+      return row_type_dispatcher<dispatch_storage_type>(
         column.type(), element_hasher_adapter{_check_nulls, _seed}, column, row_index);
     };
 
@@ -166,7 +166,7 @@ class device_row_hasher {
       if (_check_nulls && col.is_null(row_index)) { return NULL_HASH; }
 
       auto const keys = col.child(dictionary_column_view::keys_column_index);
-      return type_dispatcher<dispatch_storage_type>(
+      return row_type_dispatcher<dispatch_storage_type>(
         keys.type(),
         _element_hasher,
         keys,
@@ -202,9 +202,10 @@ class device_row_hasher {
         }
       }
       for (int i = 0; i < curr_col.size(); ++i) {
-        hash = cudf::hashing::detail::hash_combine(
-          hash,
-          type_dispatcher<dispatch_void_if_nested>(curr_col.type(), _element_hasher, curr_col, i));
+        hash =
+          cudf::hashing::detail::hash_combine(hash,
+                                              row_type_dispatcher<dispatch_void_if_nested>(
+                                                curr_col.type(), _element_hasher, curr_col, i));
       }
       return hash;
     }

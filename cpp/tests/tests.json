@@ -8,6 +8,11 @@
         "ast/operator_tests.cu"
       ]
     },
+    "BINARY_TEST": {
+      "srcs": [
+        "binary/binary_tests.cpp"
+      ]
+    },
     "BINARYOP_TEST": {
       "srcs": [
         "binaryop/binop-verify-input-test.cpp",

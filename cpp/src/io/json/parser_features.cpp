@@ -156,6 +156,12 @@ struct allnull_column_functor {
     return make_dictionary_column(std::move(child), std::move(indices), std::move(null_mask), size);
   }
 
+  template <cudf::concepts::binary_view T>
+  std::unique_ptr<column> operator()(schema_element const&, size_type) const
+  {
+    CUDF_FAIL("JSON does not support BINARY columns", cudf::data_type_error);
+  }
+
   template <cudf::concepts::string_view T>
   std::unique_ptr<column> operator()(schema_element const& schema, size_type size) const
   {

@@ -328,7 +328,7 @@ class device_row_comparator {
       auto const lhs_key_index = _lhs.element<cudf::dictionary32>(lhs_element_index).value();
       auto const rhs_key_index = _rhs.element<cudf::dictionary32>(rhs_element_index).value();
       auto keys                = _lhs.child(cudf::dictionary_column_view::keys_column_index);
-      return cudf::type_dispatcher<dispatch_void_if_nested>(
+      return row_type_dispatcher<dispatch_void_if_nested>(
         keys.type(), dictionary_comparator{_lhs, _rhs, _comparator}, lhs_key_index, rhs_key_index);
     }
 
@@ -387,7 +387,7 @@ class device_row_comparator {
         ++depth;
       }
 
-      return cudf::type_dispatcher<dispatch_void_if_nested>(
+      return row_type_dispatcher<dispatch_void_if_nested>(
         lcol.type(),
         element_comparator{_check_nulls, lcol, rcol, _null_precedence, depth, _comparator},
         lhs_element_index,
@@ -470,7 +470,7 @@ class device_row_comparator {
 
         cudf::detail::weak_ordering state{cudf::detail::weak_ordering::EQUIVALENT};
         int last_null_depth                    = _depth;
-        cuda::std::tie(state, last_null_depth) = cudf::type_dispatcher<dispatch_void_if_nested>(
+        cuda::std::tie(state, last_null_depth) = row_type_dispatcher<dispatch_void_if_nested>(
           lcol.type(), comparator, element_index, element_index);
         if (state != cudf::detail::weak_ordering::EQUIVALENT) {
           return cuda::std::pair(state, _depth);
@@ -536,7 +536,7 @@ class device_row_comparator {
 
       cudf::detail::weak_ordering state;
       cuda::std::tie(state, last_null_depth) =
-        cudf::type_dispatcher(_lhs.column(i).type(), element_comp, lhs_index, rhs_index);
+        row_type_dispatcher(_lhs.column(i).type(), element_comp, lhs_index, rhs_index);
 
       if (state == cudf::detail::weak_ordering::EQUIVALENT) { continue; }
 

@@ -235,11 +235,11 @@ struct column_gatherer_impl<Element> {
  *
  * @tparam MapIterator Iterator type for the gather map
  */
-template <>
-struct column_gatherer_impl<string_view> {
+template <cudf::concepts::bytes_view Element>
+struct column_gatherer_impl<Element> {
   /**
    * @brief Type-dispatched function to gather from one column to another based
-   * on a `gather_map`. This handles string_view type column_views only.
+   * on a `gather_map`. This handles STRING and BINARY columns.
    *
    * @param source_column View into the column to gather from
    * @param gather_map_begin Beginning of iterator range of integral values representing the gather
@@ -258,11 +258,17 @@ struct column_gatherer_impl<string_view> {
                                      cudf::memory_resources mr)
   {
     if (true == nullify_out_of_bounds) {
-      return cudf::strings::detail::gather<true>(
-        strings_column_view(source_column), gather_map_begin, gather_map_end, stream, mr);
+      return cudf::strings::detail::gather<true>(cudf::detail::bytes_column_view(source_column),
+                                                 gather_map_begin,
+                                                 gather_map_end,
+                                                 stream,
+                                                 mr);
     } else {
-      return cudf::strings::detail::gather<false>(
-        strings_column_view(source_column), gather_map_begin, gather_map_end, stream, mr);
+      return cudf::strings::detail::gather<false>(cudf::detail::bytes_column_view(source_column),
+                                                  gather_map_begin,
+                                                  gather_map_end,
+                                                  stream,
+                                                  mr);
     }
   }
 };

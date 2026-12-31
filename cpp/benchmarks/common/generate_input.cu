@@ -669,6 +669,14 @@ std::unique_ptr<cudf::column> create_random_column<cudf::string_view>(data_profi
 }
 
 template <>
+std::unique_ptr<cudf::column> create_random_column<cudf::binary_view>(data_profile const&,
+                                                                      cuda::std::philox4x32&,
+                                                                      cudf::size_type)
+{
+  CUDF_FAIL("Random BINARY columns are not supported", cudf::data_type_error);
+}
+
+template <>
 std::unique_ptr<cudf::column> create_random_column<cudf::dictionary32>(
   data_profile const& profile, cuda::std::philox4x32& engine, cudf::size_type num_rows)
 {

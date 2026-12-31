@@ -30,6 +30,15 @@ namespace detail {
 namespace {
 
 struct get_element_functor {
+  template <cudf::concepts::binary_view T>
+  std::unique_ptr<scalar> operator()(column_view const&,
+                                     size_type,
+                                     cuda::stream_ref,
+                                     cudf::memory_resources) const
+  {
+    CUDF_FAIL("get_element does not support BINARY columns yet", cudf::data_type_error);
+  }
+
   template <cudf::concepts::fixed_width T>
     requires(not cudf::concepts::fixed_point<T>)
   std::unique_ptr<scalar> operator()(column_view const& input,

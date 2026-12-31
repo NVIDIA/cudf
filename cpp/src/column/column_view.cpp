@@ -4,6 +4,7 @@
  */
 
 #include <cudf/column/column_view.hpp>
+#include <cudf/detail/bytes_column.hpp>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/hashing/detail/hashing.hpp>
 #include <cudf/logger_macros.hpp>
@@ -34,8 +35,8 @@ void prefetch_col_data(ColumnView& col, void const* data_ptr, std::string_view k
     } else if (cudf::is_fixed_width(col.type())) {
       cudf::prefetch::detail::prefetch_noexcept(
         data_ptr, col.size() * size_of(col.type()), cudf::get_default_stream());
-    } else if (col.type().id() == type_id::STRING) {
-      strings_column_view const scv{col};
+    } else if (cudf::detail::is_bytes_type(col.type())) {
+      cudf::detail::bytes_column_view const scv{col};
       if (data_ptr == nullptr) {
         // Do not call chars_size if the data_ptr is nullptr.
         return;
@@ -119,7 +120,7 @@ column_view_base::column_view_base(data_type type,
     CUDF_EXPECTS(nullptr == data, "EMPTY column should have no data.");
     CUDF_EXPECTS(nullptr == null_mask, "EMPTY column should have no null mask.");
   } else if (is_compound(type)) {
-    if (type.id() != type_id::STRING) {
+    if (type.id() != type_id::STRING and type.id() != type_id::BINARY) {
       CUDF_EXPECTS(nullptr == data, "Compound (parent) columns cannot have data");
     }
   } else if (size > 0) {

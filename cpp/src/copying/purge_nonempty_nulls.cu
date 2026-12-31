@@ -4,6 +4,7 @@
  */
 #include <cudf/copying.hpp>
 #include <cudf/detail/algorithms/reduce.cuh>
+#include <cudf/detail/bytes_column.hpp>
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/gather.cuh>
 #include <cudf/detail/offsets_iterator_factory.cuh>
@@ -24,10 +25,11 @@ namespace {
 /// Check if nonempty-null checks can be skipped for a given type.
 bool type_may_have_nonempty_nulls(cudf::type_id const& type)
 {
-  return type == type_id::STRING || type == type_id::LIST || type == type_id::STRUCT;
+  return type == type_id::STRING || type == type_id::BINARY || type == type_id::LIST ||
+         type == type_id::STRUCT;
 }
 
-/// Check if the (STRING/LIST) column has any null rows with non-zero length.
+/// Check if the (STRING/BINARY/LIST) column has any null rows with non-zero length.
 bool has_nonempty_null_rows(cudf::column_view const& input,
                             cuda::stream_ref stream,
                             cudf::memory_resources mr)
@@ -39,8 +41,8 @@ bool has_nonempty_null_rows(cudf::column_view const& input,
   // Cross-reference nullmask and offsets.
   auto const type    = input.type().id();
   auto const offsets = offsetalator_factory::make_input_iterator(
-    (type == type_id::STRING) ? strings_column_view{input}.offsets()
-                              : lists_column_view{input}.offsets(),
+    (type == type_id::LIST) ? lists_column_view{input}.offsets()
+                            : cudf::detail::bytes_column_view{input}.offsets(),
     input.offset());
   auto const d_input      = cudf::column_device_view::create(input, stream, mr.as_temporary());
   auto const is_dirty_row = [d_input = *d_input, offsets] __device__(size_type const& row_idx) {
@@ -67,7 +69,7 @@ bool has_nonempty_nulls(cudf::column_view const& input,
 
   // For types with variable-length rows, check if any rows are "dirty".
   // A dirty row is a null row with non-zero length.
-  if ((type == type_id::STRING || type == type_id::LIST) &&
+  if ((type == type_id::STRING || type == type_id::BINARY || type == type_id::LIST) &&
       has_nonempty_null_rows(input, stream, mr)) {
     return true;
   }
@@ -111,7 +113,10 @@ bool may_have_nonempty_nulls(column_view const& input)
 
   if (not detail::type_may_have_nonempty_nulls(type)) { return false; }
 
-  if ((type == type_id::STRING || type == type_id::LIST) && input.has_nulls()) { return true; }
+  if ((type == type_id::STRING || type == type_id::BINARY || type == type_id::LIST) &&
+      input.has_nulls()) {
+    return true;
+  }
 
   if ((type == type_id::STRUCT || type == type_id::LIST) &&
       std::any_of(input.child_begin(), input.child_end(), may_have_nonempty_nulls)) {

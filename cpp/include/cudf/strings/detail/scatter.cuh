@@ -6,6 +6,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
+#include <cudf/strings/detail/strings_column_factories.cuh>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -22,7 +23,7 @@ namespace cudf {
 namespace strings {
 namespace detail {
 /**
- * @brief Scatters strings into a copy of the target column
+ * @brief Scatters strings or binary rows into a copy of the target column
  * according to a scatter map.
  *
  * The scatter is performed according to the scatter iterator such that row
@@ -44,17 +45,17 @@ namespace detail {
  *        are to be scattered.
  * @param stream CUDA stream used for device memory operations and kernel launches.
  * @param mr Device memory resource used to allocate the returned column's device memory
- * @return New strings column.
+ * @return New column of the same type as `target`.
  */
 template <typename SourceIterator, typename MapIterator>
 std::unique_ptr<column> scatter(SourceIterator begin,
                                 SourceIterator end,
                                 MapIterator scatter_map,
-                                strings_column_view const& target,
+                                cudf::detail::bytes_column_view const& target,
                                 cuda::stream_ref stream,
                                 cudf::memory_resources mr)
 {
-  if (target.is_empty()) return make_empty_column(type_id::STRING);
+  if (target.is_empty()) return make_empty_column(target.type());
 
   // create vector of string_view's to scatter into
   auto target_vector = create_string_vector_from_column(target, stream, mr.as_temporary());
@@ -73,8 +74,14 @@ std::unique_ptr<column> scatter(SourceIterator begin,
                   scatter_map,
                   target_vector.begin());
 
-  // build the output column
-  return make_strings_column(target_vector, string_view{nullptr, 0}, stream, mr);
+  // build the output column; null rows are string_view{nullptr, 0}
+  auto pairs = cuda::transform_iterator(
+    target_vector.begin(),
+    cuda::proclaim_return_type<string_index_pair>([] __device__(string_view const sv) {
+      return sv.data() == nullptr ? string_index_pair{nullptr, 0}
+                                  : string_index_pair{sv.data(), sv.size_bytes()};
+    }));
+  return make_bytes_column(target.type(), pairs, pairs + target_vector.size(), stream, mr);
 }
 
 }  // namespace detail

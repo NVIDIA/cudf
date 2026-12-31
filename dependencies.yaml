@@ -1099,7 +1099,7 @@ dependencies:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
         packages:
-          - pytest<9.1.0
+          - pytest
           - pytest-cov
           - pytest-xdist
   test_python_cudf_common:
@@ -1229,7 +1229,6 @@ dependencies:
       - output_types: [conda, requirements]
         packages:
           - pytest-benchmark
-          - pytest-cases>=3.8.2
   test_python_cudf_polars:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
@@ -1751,7 +1750,7 @@ dependencies:
           - pyqt
           - pyreadstat
           - pytables<3.12
-          - pytest<9.1.0
+          - pytest
           - pytest-xdist
           - python-calamine
           - pyxlsb

@@ -5,10 +5,11 @@
 #pragma once
 
 #include <cudf/ast/detail/expression_evaluator.cuh>
+#include <cudf/ast/detail/expression_parser.hpp>
+#include <cudf/column/column_device_view_base.cuh>
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/hashing.cuh>
-#include <cudf/hashing/detail/murmurhash3_x86_32.cuh>
-#include <cudf/types.hpp>
+#include <cudf/hashing/detail/default_hash.cuh>
 
 namespace cudf::detail {
 

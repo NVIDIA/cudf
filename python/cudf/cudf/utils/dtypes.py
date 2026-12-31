@@ -98,11 +98,13 @@ def _find_common_type_decimal(dtypes: Iterable[DecimalDtype]) -> DecimalDtype:
         )
     elif p > cudf.Decimal32Dtype.MAX_PRECISION:
         return cudf.Decimal64Dtype(
-            min(cudf.Decimal64Dtype.MAX_PRECISION, p), s
+            min(cudf.Decimal64Dtype.MAX_PRECISION, p),  # type: ignore[arg-type]
+            s,
         )
     else:
         return cudf.Decimal32Dtype(
-            min(cudf.Decimal32Dtype.MAX_PRECISION, p), s
+            min(cudf.Decimal32Dtype.MAX_PRECISION, p),  # type: ignore[arg-type]
+            s,
         )
 
 
@@ -642,11 +644,13 @@ def dtype_from_pylibcudf_column(col: plc.Column) -> DtypeObj:
         return cudf.StructDtype(fields)
     elif tid == plc.TypeId.DECIMAL64:
         return cudf.Decimal64Dtype(
-            precision=cudf.Decimal64Dtype.MAX_PRECISION, scale=-type_.scale()
+            precision=cudf.Decimal64Dtype.MAX_PRECISION,  # type: ignore[arg-type]
+            scale=-type_.scale(),
         )
     elif tid == plc.TypeId.DECIMAL32:
         return cudf.Decimal32Dtype(
-            precision=cudf.Decimal32Dtype.MAX_PRECISION, scale=-type_.scale()
+            precision=cudf.Decimal32Dtype.MAX_PRECISION,  # type: ignore[arg-type]
+            scale=-type_.scale(),
         )
     elif tid == plc.TypeId.DECIMAL128:
         return cudf.Decimal128Dtype(

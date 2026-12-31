@@ -4,12 +4,13 @@
 """Benchmarks of DataFrame methods."""
 
 import string
+from collections.abc import Callable
+from typing import Any
 
 import numpy
 import pandas as pd
 import pyarrow as pa
 import pytest
-import pytest_cases
 from config import NUM_COLS, NUM_ROWS, cudf, cupy
 from utils import benchmark_with_object
 
@@ -381,11 +382,19 @@ def bench_nsmallest(benchmark, dataframe, num_cols_to_sort, n):
     benchmark(dataframe.nsmallest, n, by)
 
 
-@pytest_cases.parametrize_with_cases(
-    "dataframe, cond, other", prefix="where", cases="cases_dataframe"
+@benchmark_with_object(cls="dataframe", dtype="int", nulls=False)
+@pytest.mark.parametrize(
+    "cond_builder",
+    (
+        pytest.param(lambda df: df % 2 == 0, id="dataframe_cond"),
+        pytest.param(lambda df: df[df.columns[0]] % 2 == 0, id="series_cond"),
+    ),
 )
-def bench_where(benchmark, dataframe, cond, other):
-    benchmark(dataframe.where, cond, other)
+def bench_where(
+    benchmark: Any, dataframe: Any, cond_builder: Callable[[Any], Any]
+) -> None:
+    cond = cond_builder(dataframe)
+    benchmark(dataframe.where, cond, 0)
 
 
 @benchmark_with_object(

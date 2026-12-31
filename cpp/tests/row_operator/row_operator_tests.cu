@@ -16,6 +16,7 @@
 #include <cudf/column/column_device_view_base.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/hashing.cuh>
 #include <cudf/detail/row_operator/lexicographic.cuh>
@@ -26,9 +27,13 @@
 #include <cudf/hashing/detail/spark_murmurhash3.cuh>
 #include <cudf/hashing/detail/xxhash_64.cuh>
 #include <cudf/null_mask.hpp>
+#include <cudf/search.hpp>
+#include <cudf/sorting.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table_device_view.cuh>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/unary.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -710,6 +715,333 @@ TEST_F(RowOperatorTest, TestRowHasherDictionaryColumnWithNulls)
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     dict_results, int_results, cudf::test::debug_output_level::FIRST_ERROR, stream, mr);
+}
+
+TEST_F(RowOperatorTest, StructChildrenWithOwnOffsets)
+{
+  auto const stream = this->stream();
+  auto const mr     = this->resources();
+
+  // A struct view whose children are sliced independently of the struct.
+  auto const ints       = cudf::test::fixed_width_column_wrapper<int32_t>{{5, 5, 6, 6}, stream, mr};
+  auto const strings    = cudf::test::strings_column_wrapper{{"a", "b", "c", "a"}, stream, mr};
+  auto const ints_slice = cudf::slice(ints, {1, 4}, stream, mr).front();
+  auto const strings_slice = cudf::slice(strings, {1, 4}, stream, mr).front();
+  auto const input         = cudf::column_view{
+    cudf::data_type{cudf::type_id::STRUCT}, 3, nullptr, nullptr, 0, 0, {ints_slice, strings_slice}};
+
+  auto expected_ints    = cudf::test::fixed_width_column_wrapper<int32_t>{{5, 6, 6}, stream, mr};
+  auto expected_strings = cudf::test::strings_column_wrapper{{"b", "c", "a"}, stream, mr};
+  auto const expected =
+    cudf::test::structs_column_wrapper{{expected_ints, expected_strings}, {}, stream, mr};
+
+  // Hashing uses the equality preprocessing.
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::hashing::murmurhash3_x86_32(
+      cudf::table_view{{input}}, cudf::DEFAULT_HASH_SEED, stream, mr),
+    *cudf::hashing::murmurhash3_x86_32(
+      cudf::table_view{{expected}}, cudf::DEFAULT_HASH_SEED, stream, mr),
+    cudf::test::debug_output_level::FIRST_ERROR,
+    stream,
+    mr);
+
+  auto const expected_order =
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>{{0, 2, 1}, stream, mr};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::sorted_order(cudf::table_view{{input}}, {}, {}, stream, mr),
+                                 expected_order,
+                                 cudf::test::debug_output_level::FIRST_ERROR,
+                                 stream,
+                                 mr);
+
+  auto haystack_ints    = cudf::test::fixed_width_column_wrapper<int32_t>{{5, 6, 6}, stream, mr};
+  auto haystack_strings = cudf::test::strings_column_wrapper{{"b", "a", "c"}, stream, mr};
+  auto const haystack =
+    cudf::test::structs_column_wrapper{{haystack_ints, haystack_strings}, {}, stream, mr};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::lower_bound(cudf::table_view{{haystack}},
+                                                    cudf::table_view{{input}},
+                                                    {cudf::order::ASCENDING},
+                                                    {cudf::null_order::BEFORE},
+                                                    stream,
+                                                    mr),
+                                 expected_order,
+                                 cudf::test::debug_output_level::FIRST_ERROR,
+                                 stream,
+                                 mr);
+}
+
+TEST_F(RowOperatorTest, NullableSlicedStructWithOwnChildOffset)
+{
+  auto const stream = this->stream();
+  auto const mr     = this->resources();
+
+  auto const ints = cudf::test::fixed_width_column_wrapper<int32_t>{
+    {10, 20, 30, 40, 50}, {true, true, false, false, true}, stream, mr};
+  // {20, null, null, 50}; row 2 is also null in the struct.
+  auto const ints_slice  = cudf::slice(ints, {1, 5}, stream, mr).front();
+  auto const struct_mask = cudf::test::fixed_width_column_wrapper<int32_t>{
+    {0, 0, 0, 0}, {true, true, false, true}, stream, mr};
+  auto const unsliced = cudf::column_view{cudf::data_type{cudf::type_id::STRUCT},
+                                          4,
+                                          nullptr,
+                                          cudf::column_view{struct_mask}.null_mask(),
+                                          1,
+                                          0,
+                                          {ints_slice}};
+  // Rows 1-3: {null}, null, {50}.
+  auto const input = cudf::slice(unsliced, {1, 4}, stream, mr).front();
+
+  auto expected_ints =
+    cudf::test::fixed_width_column_wrapper<int32_t>{{0, 0, 50}, {false, false, true}, stream, mr};
+  auto const expected =
+    cudf::test::structs_column_wrapper{{expected_ints}, {true, false, true}, stream, mr};
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::hashing::murmurhash3_x86_32(
+      cudf::table_view{{input}}, cudf::DEFAULT_HASH_SEED, stream, mr),
+    *cudf::hashing::murmurhash3_x86_32(
+      cudf::table_view{{expected}}, cudf::DEFAULT_HASH_SEED, stream, mr),
+    cudf::test::debug_output_level::FIRST_ERROR,
+    stream,
+    mr);
+}
+
+namespace {
+
+constexpr cudf::size_type num_values = 48;
+
+/**
+ * @brief Checks hashing, sorting and searching structs whose second child is a slice of `values`
+ * against copies of the same structs, which apply the child offsets.
+ *
+ * Child offsets 1 and 33 copy a null mask; 32 moves its pointer by whole words. Each struct is
+ * checked both unsliced and as a slice of a nullable struct.
+ */
+void expect_struct_child_offsets_applied(cudf::column_view const& values,
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr)
+{
+  // A constant first child, so the second child decides the sort order.
+  auto const zero_values = std::vector<int32_t>(num_values, 0);
+  auto const zeros       = cudf::test::fixed_width_column_wrapper<int32_t>(
+    zero_values.begin(), zero_values.end(), stream, mr);
+  auto const first           = cudf::slice(zeros, {3, num_values}, stream, mr).front();
+  auto const struct_validity = cudf::test::fixed_width_column_wrapper<int32_t>{
+    {0, 0, 0, 0, 0, 0, 0}, {1, 0, 1, 1, 0, 1, 1}, stream, mr};
+
+  auto const check = [&](cudf::column_view const& input) {
+    auto const expected = cudf::column(input, stream, mr);
+    auto const level    = cudf::test::debug_output_level::FIRST_ERROR;
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      *cudf::hashing::murmurhash3_x86_32(
+        cudf::table_view{{input}}, cudf::DEFAULT_HASH_SEED, stream, mr),
+      *cudf::hashing::murmurhash3_x86_32(
+        cudf::table_view{{expected}}, cudf::DEFAULT_HASH_SEED, stream, mr),
+      level,
+      stream,
+      mr);
+    auto const order = cudf::stable_sorted_order(cudf::table_view{{expected}}, {}, {}, stream, mr);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      *cudf::stable_sorted_order(cudf::table_view{{input}}, {}, {}, stream, mr),
+      *order,
+      level,
+      stream,
+      mr);
+    auto const haystack = cudf::gather(
+      cudf::table_view{{expected}}, *order, cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+    auto const search = [&](cudf::column_view const& needles) {
+      return cudf::lower_bound(*haystack,
+                               cudf::table_view{{needles}},
+                               {cudf::order::ASCENDING},
+                               {cudf::null_order::BEFORE},
+                               stream,
+                               mr);
+    };
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*search(input), *search(expected), level, stream, mr);
+  };
+
+  for (cudf::size_type const offset : {1, 32, 33}) {
+    SCOPED_TRACE("child offset " + std::to_string(offset));
+    auto const second      = cudf::slice(values, {offset, values.size()}, stream, mr).front();
+    auto const struct_type = cudf::data_type{cudf::type_id::STRUCT};
+    {
+      SCOPED_TRACE("unsliced struct");
+      check(cudf::column_view{struct_type, 5, nullptr, nullptr, 0, 0, {first, second}});
+    }
+    {
+      SCOPED_TRACE("sliced nullable struct");
+      auto const parent = cudf::column_view{struct_type,
+                                            7,
+                                            nullptr,
+                                            cudf::column_view{struct_validity}.null_mask(),
+                                            2,
+                                            0,
+                                            {first, second}};
+      check(cudf::slice(parent, {2, 7}, stream, mr).front());
+    }
+  }
+}
+
+std::vector<bool> make_validity()
+{
+  std::vector<bool> validity(num_values);
+  for (cudf::size_type i = 0; i < num_values; ++i) {
+    validity[i] = i % 5 != 0;
+  }
+  return validity;
+}
+
+std::vector<std::string> make_strings()
+{
+  std::vector<std::string> strings(num_values);
+  for (cudf::size_type i = 0; i < num_values; ++i) {
+    strings[i] = std::string(i % 4, 'x') + std::to_string((i * 37) % 11);
+  }
+  return strings;
+}
+
+}  // namespace
+
+struct StructChildOffsetTest : public cudf::test::BaseFixtureWithHarness {};
+
+TEST_F(StructChildOffsetTest, Int32)
+{
+  std::vector<int32_t> values(num_values);
+  for (cudf::size_type i = 0; i < num_values; ++i) {
+    values[i] = (i * 37) % 11;
+  }
+  auto const validity = make_validity();
+  auto const col      = cudf::test::fixed_width_column_wrapper<int32_t>(
+    values.begin(), values.end(), validity.begin(), this->stream(), this->resources());
+  expect_struct_child_offsets_applied(col, this->stream(), this->resources());
+}
+
+TEST_F(StructChildOffsetTest, Bool8)
+{
+  std::vector<bool> values(num_values);
+  for (cudf::size_type i = 0; i < num_values; ++i) {
+    values[i] = (i * 37) % 3 == 0;
+  }
+  auto const col = cudf::test::fixed_width_column_wrapper<bool>(
+    values.begin(), values.end(), this->stream(), this->resources());
+  expect_struct_child_offsets_applied(col, this->stream(), this->resources());
+}
+
+TEST_F(StructChildOffsetTest, Decimal128)
+{
+  std::vector<__int128_t> values(num_values);
+  for (cudf::size_type i = 0; i < num_values; ++i) {
+    values[i] = (static_cast<__int128_t>((i * 37) % 11) << 70) - i;
+  }
+  auto const validity = make_validity();
+  auto const col      = cudf::test::fixed_point_column_wrapper<__int128_t>(values.begin(),
+                                                                      values.end(),
+                                                                      validity.begin(),
+                                                                      numeric::scale_type{-2},
+                                                                      this->stream(),
+                                                                      this->resources());
+  expect_struct_child_offsets_applied(col, this->stream(), this->resources());
+}
+
+TEST_F(StructChildOffsetTest, Strings)
+{
+  auto const strings  = make_strings();
+  auto const validity = make_validity();
+  auto const col      = cudf::test::strings_column_wrapper(
+    strings.begin(), strings.end(), validity.begin(), this->stream(), this->resources());
+  expect_struct_child_offsets_applied(col, this->stream(), this->resources());
+}
+
+TEST_F(StructChildOffsetTest, StringsWithInt64Offsets)
+{
+  auto const strings  = make_strings();
+  auto const validity = make_validity();
+  auto const col      = cudf::test::strings_column_wrapper(
+    strings.begin(), strings.end(), validity.begin(), this->stream(), this->resources());
+  auto const view          = cudf::column_view{col};
+  auto const offsets       = cudf::cast(view.child(cudf::strings_column_view::offsets_column_index),
+                                  cudf::data_type{cudf::type_id::INT64},
+                                  this->stream(),
+                                  this->resources());
+  auto const int64_strings = cudf::column_view{
+    view.type(), view.size(), view.head(), view.null_mask(), view.null_count(), 0, {*offsets}};
+  expect_struct_child_offsets_applied(int64_strings, this->stream(), this->resources());
+}
+
+TEST_F(StructChildOffsetTest, Lists)
+{
+  // Null rows are empty lists.
+  auto const validity = make_validity();
+  std::vector<int32_t> offsets{0};
+  std::vector<int32_t> elements;
+  for (cudf::size_type i = 0; i < num_values; ++i) {
+    for (cudf::size_type j = 0; validity[i] and j < i % 4; ++j) {
+      elements.push_back((i * 13 + j) % 7);
+    }
+    offsets.push_back(static_cast<int32_t>(elements.size()));
+  }
+  auto const offsets_col = cudf::test::fixed_width_column_wrapper<int32_t>(
+    offsets.begin(), offsets.end(), this->stream(), this->resources());
+  auto const elements_col = cudf::test::fixed_width_column_wrapper<int32_t>(
+    elements.begin(), elements.end(), this->stream(), this->resources());
+  auto const mask_col = cudf::test::fixed_width_column_wrapper<int32_t>(
+    offsets.begin(), offsets.end() - 1, validity.begin(), this->stream(), this->resources());
+  auto const lists = cudf::column_view{cudf::data_type{cudf::type_id::LIST},
+                                       num_values,
+                                       nullptr,
+                                       cudf::column_view{mask_col}.null_mask(),
+                                       cudf::column_view{mask_col}.null_count(),
+                                       0,
+                                       {offsets_col, elements_col}};
+  expect_struct_child_offsets_applied(lists, this->stream(), this->resources());
+}
+
+TEST_F(StructChildOffsetTest, Dictionary)
+{
+  auto const strings  = make_strings();
+  auto const validity = make_validity();
+  auto const col      = cudf::test::dictionary_column_wrapper<std::string>(
+    strings.begin(), strings.end(), validity.begin(), this->stream(), this->resources());
+  expect_struct_child_offsets_applied(col, this->stream(), this->resources());
+}
+
+TEST_F(StructChildOffsetTest, Struct)
+{
+  // A nullable struct whose own children carry offsets 2 and 5. Its null rows are also null in
+  // both children, as libcudf expects of struct columns.
+  auto const is_null_struct_row = [](cudf::size_type row) { return row % 7 == 3; };
+  std::vector<int32_t> ints(num_values);
+  auto ints_validity = make_validity();
+  std::vector<bool> strings_validity(num_values, true);
+  for (cudf::size_type i = 0; i < num_values; ++i) {
+    ints[i] = (i * 37) % 11;
+    if (i >= 2 and is_null_struct_row(i - 2)) { ints_validity[i] = false; }
+    if (i >= 5 and is_null_struct_row(i - 5)) { strings_validity[i] = false; }
+  }
+  auto const strings  = make_strings();
+  auto const ints_col = cudf::test::fixed_width_column_wrapper<int32_t>(
+    ints.begin(), ints.end(), ints_validity.begin(), this->stream(), this->resources());
+  auto const strings_col = cudf::test::strings_column_wrapper(
+    strings.begin(), strings.end(), strings_validity.begin(), this->stream(), this->resources());
+  auto constexpr num_rows = num_values - 5;
+  std::vector<bool> struct_validity(num_rows);
+  for (cudf::size_type i = 0; i < num_rows; ++i) {
+    struct_validity[i] = not is_null_struct_row(i);
+  }
+  auto const mask_col = cudf::test::fixed_width_column_wrapper<int32_t>(ints.begin(),
+                                                                        ints.begin() + num_rows,
+                                                                        struct_validity.begin(),
+                                                                        this->stream(),
+                                                                        this->resources());
+  auto const structs  = cudf::column_view{
+    cudf::data_type{cudf::type_id::STRUCT},
+    num_rows,
+    nullptr,
+    cudf::column_view{mask_col}.null_mask(),
+    cudf::column_view{mask_col}.null_count(),
+    0,
+     {cudf::slice(ints_col, {2, num_values}, this->stream(), this->resources()).front(),
+      cudf::slice(strings_col, {5, num_values}, this->stream(), this->resources()).front()}};
+  expect_struct_child_offsets_applied(structs, this->stream(), this->resources());
 }
 
 CUDF_TEST_PROGRAM_MAIN()

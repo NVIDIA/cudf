@@ -18,7 +18,9 @@
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/detail/utilities/linked_column.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/lists/lists_column_view.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
@@ -28,6 +30,7 @@
 #include <cuda/iterator>
 #include <cuda/memory_resource>
 
+#include <algorithm>
 #include <functional>
 #include <stdexcept>
 
@@ -59,6 +62,175 @@ std::vector<column_view> unslice_children(column_view const& c)
   }
   return {c.child_begin(), c.child_end()};
 };
+
+/**
+ * @brief Returns whether a struct column in the hierarchy of `c` has a child with its own offset.
+ */
+bool has_struct_child_offset(column_view const& c)
+{
+  return std::any_of(c.child_begin(), c.child_end(), [&](column_view const& child) {
+    return (c.type().id() == type_id::STRUCT && child.offset() != 0) ||
+           has_struct_child_offset(child);
+  });
+}
+
+column_view apply_struct_child_offsets(column_view const& c,
+                                       std::vector<cuda::device_buffer<bitmask_type>>& null_masks,
+                                       cuda::stream_ref stream,
+                                       cudf::memory_resources mr);
+
+/**
+ * @brief Returns a view of `c` with offset 0, moving the offset into its data and child pointers.
+ *
+ * The null mask is copied only when the offset is not a whole number of mask words.
+ *
+ * @param c The column view
+ * @param null_masks Receives any copied null masks
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used to allocate the null masks
+ * @return An equivalent view with offset 0
+ */
+column_view remove_offset(column_view const& c,
+                          std::vector<cuda::device_buffer<bitmask_type>>& null_masks,
+                          cuda::stream_ref stream,
+                          cudf::memory_resources mr)
+{
+  auto const offset = c.offset();
+  if (offset == 0 || c.is_empty()) { return apply_struct_child_offsets(c, null_masks, stream, mr); }
+
+  auto const null_mask = [&]() -> bitmask_type const* {
+    if (not c.nullable()) { return nullptr; }
+    if (intra_word_index(offset) == 0) { return c.null_mask() + word_index(offset); }
+    null_masks.push_back(
+      cudf::detail::copy_bitmask(c.null_mask(), offset, offset + c.size(), stream, mr));
+    return null_masks.back().data();
+  }();
+  // Start of a fixed-width buffer, `offset` elements in
+  auto const advance = [offset](column_view const& col) -> void const* {
+    return col.head<uint8_t>() + static_cast<std::size_t>(offset) * size_of(col.type());
+  };
+  // An offsets or indices child moved by `offset` rows; its own offset is kept
+  auto const shift = [&](column_view const& child) {
+    return column_view(
+      child.type(), child.size() - offset, advance(child), nullptr, 0, child.offset());
+  };
+
+  switch (c.type().id()) {
+    case type_id::EMPTY:
+      return column_view(c.type(), c.size(), nullptr, nullptr, c.null_count(), 0);
+    case type_id::STRING:
+      return column_view(c.type(),
+                         c.size(),
+                         c.head(),
+                         null_mask,
+                         c.null_count(),
+                         0,
+                         {shift(c.child(strings_column_view::offsets_column_index))});
+    case type_id::LIST:
+      return column_view(
+        c.type(),
+        c.size(),
+        nullptr,
+        null_mask,
+        c.null_count(),
+        0,
+        {shift(c.child(lists_column_view::offsets_column_index)),
+         apply_struct_child_offsets(
+           c.child(lists_column_view::child_column_index), null_masks, stream, mr)});
+    case type_id::DICTIONARY32:
+      return column_view(c.type(),
+                         c.size(),
+                         nullptr,
+                         null_mask,
+                         c.null_count(),
+                         0,
+                         {shift(c.child(dictionary_column_view::indices_column_index)),
+                          c.child(dictionary_column_view::keys_column_index)});
+    case type_id::STRUCT: {
+      // Each child starts `offset` rows further in, then has that offset removed in turn.
+      std::vector<column_view> children;
+      children.reserve(c.num_children());
+      std::transform(c.child_begin(),
+                     c.child_end(),
+                     std::back_inserter(children),
+                     [&](column_view const& child) {
+                       auto const begin = child.offset() + offset;
+                       auto const end   = child.offset() + child.size();
+                       auto const null_count =
+                         child.nullable() and child.null_count() > 0
+                           ? cudf::detail::null_count(child.null_mask(), begin, end, stream, mr)
+                           : 0;
+                       return remove_offset(column_view(child.type(),
+                                                        end - begin,
+                                                        child.head(),
+                                                        child.null_mask(),
+                                                        null_count,
+                                                        begin,
+                                                        {child.child_begin(), child.child_end()}),
+                                            null_masks,
+                                            stream,
+                                            mr);
+                     });
+      return column_view(c.type(), c.size(), nullptr, null_mask, c.null_count(), 0, children);
+    }
+    default:
+      CUDF_EXPECTS(is_fixed_width(c.type()), "Unexpected column type.", std::invalid_argument);
+      return column_view(c.type(), c.size(), advance(c), null_mask, c.null_count(), 0);
+  }
+}
+
+/**
+ * @brief Returns a view of `c` in which no struct child has its own offset.
+ *
+ * Preprocessing expects a struct hierarchy's offset only at its root, as
+ * `structs_column_view::get_sliced_child` does. The offset of `c` itself is kept.
+ *
+ * @param c The column view
+ * @param null_masks Receives any copied null masks
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used to allocate the null masks
+ * @return An equivalent view whose struct children have offset 0
+ */
+column_view apply_struct_child_offsets(column_view const& c,
+                                       std::vector<cuda::device_buffer<bitmask_type>>& null_masks,
+                                       cuda::stream_ref stream,
+                                       cudf::memory_resources mr)
+{
+  if (not has_struct_child_offset(c)) { return c; }
+  std::vector<column_view> children;
+  children.reserve(c.num_children());
+  if (c.type().id() == type_id::STRUCT) {
+    std::transform(
+      c.child_begin(), c.child_end(), std::back_inserter(children), [&](column_view const& child) {
+        return remove_offset(child, null_masks, stream, mr);
+      });
+  } else {
+    std::transform(
+      c.child_begin(), c.child_end(), std::back_inserter(children), [&](column_view const& child) {
+        return apply_struct_child_offsets(child, null_masks, stream, mr);
+      });
+  }
+  return column_view(
+    c.type(), c.size(), c.head(), c.null_mask(), c.null_count(), c.offset(), children);
+}
+
+/**
+ * @copydoc apply_struct_child_offsets(column_view const&,
+ * std::vector<cuda::device_buffer<bitmask_type>>&, cuda::stream_ref, cudf::memory_resources)
+ */
+table_view apply_struct_child_offsets(table_view const& table,
+                                      std::vector<cuda::device_buffer<bitmask_type>>& null_masks,
+                                      cuda::stream_ref stream,
+                                      cudf::memory_resources mr)
+{
+  if (std::none_of(table.begin(), table.end(), has_struct_child_offset)) { return table; }
+  std::vector<column_view> cols;
+  cols.reserve(table.num_columns());
+  std::transform(table.begin(), table.end(), std::back_inserter(cols), [&](column_view const& c) {
+    return apply_struct_child_offsets(c, null_masks, stream, mr);
+  });
+  return table_view{cols};
+}
 
 /**
  * @brief Removes the child column offsets of struct columns in a table.
@@ -264,13 +436,13 @@ auto decompose_structs(table_view table,
               parent->offset(),
               {*parent->children[lists_column_view::offsets_column_index], temp_col});
           } else if (parent->type().id() == type_id::STRUCT) {
-            // Replace offset with parent's offset
+            // Add the parent's offset to the column's own offset
             temp_col = column_view(temp_col.type(),
                                    parent->size(),
                                    temp_col.head(),
                                    temp_col.null_mask(),
                                    temp_col.null_count(),
-                                   parent->offset(),
+                                   temp_col.offset() + parent->offset(),
                                    {temp_col.child_begin(), temp_col.child_end()});
           }
         }
@@ -878,14 +1050,20 @@ std::shared_ptr<preprocessed_table> preprocessed_table::create(table_view const&
 {
   check_eq_compatibility(t);
 
-  auto [null_pushed_table, nullable_data] = structs::detail::push_down_nulls(t, stream, mr);
-  auto struct_offset_removed_table        = remove_struct_child_offsets(null_pushed_table);
+  std::vector<cuda::device_buffer<bitmask_type>> null_masks;
+  auto const offset_applied_table = apply_struct_child_offsets(t, null_masks, stream, mr);
+  auto [null_pushed_table, nullable_data] =
+    structs::detail::push_down_nulls(offset_applied_table, stream, mr);
+  auto struct_offset_removed_table = remove_struct_child_offsets(null_pushed_table);
   auto verticalized_t =
     std::get<0>(decompose_structs(struct_offset_removed_table, decompose_lists_column::YES));
 
   auto d_t = table_device_view_owner(table_device_view::create(verticalized_t, stream, mr));
+  null_masks.insert(null_masks.end(),
+                    std::make_move_iterator(nullable_data.new_null_masks.begin()),
+                    std::make_move_iterator(nullable_data.new_null_masks.end()));
   return std::shared_ptr<preprocessed_table>(new preprocessed_table(
-    std::move(d_t), std::move(nullable_data.new_null_masks), std::move(nullable_data.new_columns)));
+    std::move(d_t), std::move(null_masks), std::move(nullable_data.new_columns)));
 }
 
 two_table_comparator::two_table_comparator(table_view const& left,

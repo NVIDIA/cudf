@@ -28,6 +28,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.accessors import (
     CategoricalAccessor,
     ListMethods,
@@ -37,6 +38,7 @@ from cudf.core.accessors import (
 from cudf.core.column import (
     ColumnBase,
     as_column,
+    column_empty,
 )
 from cudf.core.column.column import _normalize_types_column, concat_columns
 from cudf.core.column_accessor import ColumnAccessor
@@ -1623,6 +1625,28 @@ class Series(SingleColumnFrame, IndexedFrame):
             name = None
 
         if len(objs) > 1:
+            if PANDAS_GE_31 and objs[0].dtype.kind == "M":
+                # Naive NaT has no timezone to convert. Use the sole zoned
+                # dtype in either input order without building object data.
+                zoned = {
+                    obj.dtype
+                    for obj in objs
+                    if isinstance(obj.dtype, pd.DatetimeTZDtype)
+                }
+                if len(zoned) == 1 and all(
+                    isinstance(obj.dtype, pd.DatetimeTZDtype)
+                    or (obj.dtype.kind == "M" and obj._is_all_null)
+                    for obj in objs
+                ):
+                    (dtype,) = zoned
+                    objs = [
+                        obj
+                        if obj.dtype == dtype
+                        else cls._from_column(
+                            column_empty(len(obj), dtype=dtype)
+                        )
+                        for obj in objs
+                    ]
             dtype_mismatch = False
             for obj in objs[1:]:
                 if (

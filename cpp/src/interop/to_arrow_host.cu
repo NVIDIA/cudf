@@ -148,8 +148,11 @@ int dispatch_to_arrow_host::operator()<bool>(ArrowArray* out) const
   NANOARROW_RETURN_NOT_OK(populate_validity_bitmap(ArrowArrayValidityBitmap(tmp.get())));
   auto bitmask = detail::bools_to_mask(column, stream, mr);
   NANOARROW_RETURN_NOT_OK(populate_data_buffer(
-    device_span<uint8_t const>(reinterpret_cast<uint8_t const*>(bitmask.first->data()),
-                               bitmask.first->size() * sizeof(bitmask_type)),
+    device_span<uint8_t const>(
+      reinterpret_cast<uint8_t const*>(bitmask.first->data()),
+      // The bytes holding column.size() bits, not the padding of the
+      // allocation, which bools_to_mask does not write.
+      cudf::detail::div_rounding_up_safe(static_cast<std::size_t>(column.size()), std::size_t{8})),
     ArrowArrayBuffer(tmp.get(), fixed_width_data_buffer_idx)));
 
   ArrowArrayMove(tmp.get(), out);

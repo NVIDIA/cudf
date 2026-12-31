@@ -101,6 +101,35 @@ __device__ inline BinaryOperator make_binary_operator(nan_semantics semantics)
   }
 }
 
+/**
+ * @brief Row `row` of `col` as `Element`, or `Element{}` where a null-aware operator's operand is
+ * invalid. Those operators use an operand only where it is valid, and the payload under a null row
+ * is unspecified, so it is not loaded.
+ */
+template <typename BinaryOperator, typename Element>
+__forceinline__ __device__ Element operand_element(column_device_view const& col, size_type row)
+{
+  if constexpr (ops::null_aware_operator<BinaryOperator>) {
+    if (!col.is_valid(row)) { return Element{}; }
+  }
+  return col.element<Element>(row);
+}
+
+/**
+ * @brief Row `i` of `col` (row 0 of a scalar) cast to `CastType`, or `CastType{}` where a
+ * null-aware operator's operand is invalid, as for `operand_element`
+ */
+template <typename BinaryOperator, typename CastType>
+__forceinline__ __device__ CastType casted_operand(column_device_view const& col,
+                                                   size_type i,
+                                                   bool is_scalar)
+{
+  if constexpr (ops::null_aware_operator<BinaryOperator>) {
+    if (!col.is_valid(is_scalar ? 0 : i)) { return CastType{}; }
+  }
+  return type_dispatcher(col.type(), type_casted_accessor<CastType>{}, i, col, is_scalar);
+}
+
 // Functors to launch only defined operations.
 
 // Host fixed-point validation rejects these operations before kernel launch,
@@ -134,9 +163,13 @@ struct ops_wrapper {
   {
     if constexpr (not is_unsupported_fixed_point_op<BinaryOperator, TypeCommon, TypeCommon> and
                   cuda::std::is_invocable_v<BinaryOperator, TypeCommon, TypeCommon>) {
-      using accessor = type_casted_accessor<TypeCommon>;
-      TypeCommon x   = type_dispatcher(lhs.type(), accessor{}, i, lhs, is_lhs_scalar);
-      TypeCommon y   = type_dispatcher(rhs.type(), accessor{}, i, rhs, is_rhs_scalar);
+      // The output validity of a strict LogicalAnd is set before the kernel; an invalid row's
+      // operands are not read.
+      if constexpr (cuda::std::is_same_v<BinaryOperator, ops::LogicalAnd>) {
+        if (!out.is_valid(i)) return;
+      }
+      TypeCommon x = casted_operand<BinaryOperator, TypeCommon>(lhs, i, is_lhs_scalar);
+      TypeCommon y = casted_operand<BinaryOperator, TypeCommon>(rhs, i, is_rhs_scalar);
       if constexpr (cuda::std::is_same_v<BinaryOperator, ops::TrueDiv> and
                     cuda::std::is_same_v<TypeCommon, float>) {
         // TrueDiv divides in double. When the result is stored as float anyway, a float division
@@ -196,8 +229,11 @@ struct ops2_wrapper {
     if constexpr (not is_unsupported_fixed_point_op<BinaryOperator, TypeLhs, TypeRhs> and
                   not has_common_type_v<TypeLhs, TypeRhs> and
                   cuda::std::is_invocable_v<BinaryOperator, TypeLhs, TypeRhs>) {
-      TypeLhs x   = lhs.element<TypeLhs>(is_lhs_scalar ? 0 : i);
-      TypeRhs y   = rhs.element<TypeRhs>(is_rhs_scalar ? 0 : i);
+      if constexpr (cuda::std::is_same_v<BinaryOperator, ops::LogicalAnd>) {
+        if (!out.is_valid(i)) return;
+      }
+      TypeLhs x   = operand_element<BinaryOperator, TypeLhs>(lhs, is_lhs_scalar ? 0 : i);
+      TypeRhs y   = operand_element<BinaryOperator, TypeRhs>(rhs, is_rhs_scalar ? 0 : i);
       auto result = [&]() {
         if constexpr (ops::null_aware_operator<BinaryOperator>) {
           bool output_valid = false;

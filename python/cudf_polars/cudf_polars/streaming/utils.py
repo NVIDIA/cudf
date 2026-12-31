@@ -98,7 +98,7 @@ def _lower_ir_fallback(
         if partition_info[c].count > 1:
             inform = True
         child = Repartition(c.schema, c)
-        partition_info[child] = PartitionInfo(count=1)
+        partition_info[child] = PartitionInfo(count=1, compact=True)
         children.append(child)
 
     if inform and msg:

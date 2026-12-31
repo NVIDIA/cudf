@@ -12,7 +12,10 @@ from polars.io.plugins import register_io_source
 from polars.testing import assert_frame_equal, assert_series_equal
 
 from cudf_polars.streaming.rank_aware_source import SizedChunks
-from cudf_polars.testing.asserts import assert_ir_translation_raises
+from cudf_polars.testing.asserts import (
+    assert_gpu_result_equal,
+    assert_ir_translation_raises,
+)
 from cudf_polars.testing.engine_utils import is_streaming_engine
 
 if TYPE_CHECKING:
@@ -26,7 +29,7 @@ def test_python_scan_function(engine: pl.GPUEngine):
         yield df
 
     q = register_io_source(source, schema={"a": pl.Int64})
-    assert_frame_equal(q.collect(engine=engine), df)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_python_scan_function_multi_chunk(engine: pl.GPUEngine):
@@ -36,7 +39,7 @@ def test_python_scan_function_multi_chunk(engine: pl.GPUEngine):
         yield from chunks
 
     q = register_io_source(source, schema={"a": pl.Int64})
-    assert_frame_equal(q.collect(engine=engine), pl.DataFrame({"a": [1, 2, 3, 4]}))
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_python_scan_empty_keeps_schema(engine: pl.GPUEngine):
@@ -56,7 +59,7 @@ def test_python_scan_dynamic_predicate(engine: pl.GPUEngine):
     # sort + head pushes a dynamic-predicate optimizer hint
     # (``col(...).dynamic_predicate()``) into the PythonScan.
     q = register_io_source(source, schema={"a": pl.Int64}).sort("a").head(3)
-    assert_frame_equal(q.collect(engine=engine), pl.DataFrame({"a": [1, 2, 3]}))
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_python_scan_predicate_pushdown(engine: pl.GPUEngine):
@@ -158,7 +161,7 @@ def test_python_scan_multi_chunk_groupby(engine: pl.GPUEngine):
         .group_by("a")
         .agg(pl.col("b").sum())
     )
-    assert_frame_equal(q.collect(engine=engine), q.collect(), check_row_order=False)
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
 def test_python_scan_multi_chunk_scalar_aggregate(engine: pl.GPUEngine):
@@ -167,7 +170,7 @@ def test_python_scan_multi_chunk_scalar_aggregate(engine: pl.GPUEngine):
         yield pl.DataFrame({"a": [3, 4, 5]})
 
     q = register_io_source(source, schema={"a": pl.Int64}).select(pl.len())
-    assert_frame_equal(q.collect(engine=engine), q.collect())
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_python_scan_multi_chunk_unique(engine: pl.GPUEngine):
@@ -176,7 +179,7 @@ def test_python_scan_multi_chunk_unique(engine: pl.GPUEngine):
         yield pl.DataFrame({"a": [2, 3]})
 
     q = register_io_source(source, schema={"a": pl.Int64}).unique()
-    assert_frame_equal(q.collect(engine=engine), q.collect(), check_row_order=False)
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
 def test_python_scan_multi_chunk_all_filtered(engine: pl.GPUEngine):
@@ -223,22 +226,10 @@ def test_python_scan_predicate_and_projection(engine: pl.GPUEngine):
             yield df
 
     q = register_io_source(source, schema={"a": pl.Int64, "b": pl.Int64})
-    assert_frame_equal(
-        q.collect(engine=engine),
-        pl.DataFrame({"a": [1, 2, 3], "b": [1, 2, 3]}),
-    )
-    assert_frame_equal(
-        q.filter(pl.col("b") > 1).collect(engine=engine),
-        pl.DataFrame({"a": [2, 3], "b": [2, 3]}),
-    )
-    assert_frame_equal(
-        q.filter(pl.col("b") > 1).select("a").collect(engine=engine),
-        pl.DataFrame({"a": [2, 3]}),
-    )
-    assert_frame_equal(
-        q.select("a").collect(engine=engine),
-        pl.DataFrame({"a": [1, 2, 3]}),
-    )
+    assert_gpu_result_equal(q, engine=engine)
+    assert_gpu_result_equal(q.filter(pl.col("b") > 1), engine=engine)
+    assert_gpu_result_equal(q.filter(pl.col("b") > 1).select("a"), engine=engine)
+    assert_gpu_result_equal(q.select("a"), engine=engine)
 
 
 def test_python_scan_reordered_columns(engine: pl.GPUEngine):
@@ -255,12 +246,8 @@ def test_python_scan_reordered_columns(engine: pl.GPUEngine):
         yield df
 
     schema = {"a": pl.Int64, "b": pl.Int64}
-    expected = pl.DataFrame({"b": [42, 13, 37], "a": [1, 2, 3]})
-    assert_frame_equal(
-        register_io_source(source, schema=schema)
-        .select("b", "a")
-        .collect(engine=engine),
-        expected,
+    assert_gpu_result_equal(
+        register_io_source(source, schema=schema).select("b", "a"), engine=engine
     )
 
 
@@ -280,7 +267,7 @@ def test_python_scan_multi_chunk(engine: pl.GPUEngine):
         yield df
 
     q = register_io_source(source, schema=df.schema)
-    assert_frame_equal(q.collect(engine=engine), df)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_python_scan_lines(engine: pl.GPUEngine):
@@ -329,7 +316,7 @@ def test_python_scan_defer(engine: pl.GPUEngine):
     """`pl.defer` builds a PythonScan; it should run on the GPU engine."""
     df = pl.DataFrame({"a": [1, 2, 3], "b": [4.0, 5.0, 6.0]})
     q = pl.defer(lambda: df, schema=df.schema)
-    assert_frame_equal(q.collect(engine=engine), df)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_python_scan_sized_chunks(engine: pl.GPUEngine):
@@ -341,10 +328,8 @@ def test_python_scan_sized_chunks(engine: pl.GPUEngine):
         return SizedChunks(2, chunks())
 
     q = register_io_source(source, schema={"a": pl.Int64})
-    expected = pl.DataFrame({"a": [1, 2, 3, 4]})
     # Works on both the default (host) engine and the GPU engine.
-    assert_frame_equal(q.collect(), expected)
-    assert_frame_equal(q.collect(engine=engine), expected)
+    assert_gpu_result_equal(q, engine=engine, polars_engine="streaming")
 
 
 def test_python_scan_sized_chunks_groupby(engine: pl.GPUEngine):
@@ -360,7 +345,7 @@ def test_python_scan_sized_chunks_groupby(engine: pl.GPUEngine):
         .group_by("a")
         .agg(pl.col("b").sum())
     )
-    assert_frame_equal(q.collect(engine=engine), q.collect(), check_row_order=False)
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
 def test_python_scan_same_source_used_twice(engine: pl.GPUEngine):

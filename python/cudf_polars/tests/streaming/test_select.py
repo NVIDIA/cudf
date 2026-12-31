@@ -15,13 +15,14 @@ import pylibcudf as plc
 from cudf_polars import Translator
 from cudf_polars.containers import DataType
 from cudf_polars.dsl import expr
-from cudf_polars.dsl.ir import HConcat, HStack, Projection, Select
+from cudf_polars.dsl.ir import HConcat, HStack, Projection, Select, Slice, Sort
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph.core import evaluate_logical_plan
 from cudf_polars.streaming.base import StatsCollector
 from cudf_polars.streaming.parallel import lower_ir_graph
 from cudf_polars.streaming.select import _inline_hstack_false, _sub_expr
+from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
 )
@@ -158,6 +159,41 @@ def test_select_aggs(df, engine, aggs):
     # Test supported aggs (e.g. "min", "max", "mean", "n_unique")
     query = df.select(*aggs)
     assert_gpu_result_equal(query, engine=engine)
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize("empty_rank_zero", [False, True])
+def test_select_n_unique_one_chunk_per_rank(spmd_engine_factory, empty_rank_zero):
+    engine = spmd_engine_factory(StreamingOptions(max_rows_per_partition=100))
+    values = (
+        []
+        if empty_rank_zero and engine.nranks > 1 and engine.rank == 0
+        else [None, 1, 1]
+    )
+    query = pl.LazyFrame({"x": pl.Series(values, dtype=pl.Int64)}).select(
+        pl.col("x").n_unique()
+    )
+    assert query.collect(engine=engine).item() == 2
+
+
+@pytest.mark.parametrize("sort", [False, True])
+def test_select_n_unique_compact_input(spmd_engine_factory, sort):
+    engine = spmd_engine_factory(StreamingOptions(max_rows_per_partition=100))
+    source = pl.LazyFrame({"x": [1, 2, 1]})
+    sort_ir = Translator(source.sort("x")._ldf.visit(), engine).translate_ir()
+    assert isinstance(sort_ir, Sort)
+    # Build these boundaries in the IR so Polars cannot fold or remove them.
+    child = Slice(sort_ir.schema, 0, 2, sort_ir.children[0])
+    if sort:
+        child = sort_ir.reconstruct([child])
+    query = source.select(pl.col("x").n_unique())
+    ir = Translator(query._ldf.visit(), engine).translate_ir().reconstruct([child])
+    lowering = lower_ir_graph(
+        ir, ConfigOptions.from_polars_engine(engine), StatsCollector()
+    )
+    assert (
+        any(isinstance(node, Shuffle) for node in traversal([lowering.lowered])) == sort
+    )
 
 
 @pytest.mark.parametrize(
@@ -357,5 +393,39 @@ def test_select_with_mixed_fusable_non_fusable_exprs(df, engine):
         foo=pl.col("a").n_unique(),
         bar=pl.col("b").sum(),
         baz=pl.col("c").sum(),
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_select_aggregations_before_over_keep_column_order(streaming_engine_factory):
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="raise"),
+    )
+    df = pl.LazyFrame({"x": [1, 2, 3, 4], "g": [1, 1, 2, 2]})
+    x = pl.col("x")
+    q = df.select(a=x.sum(), b=x.max(), q=x.sum().over("g"))
+    assert_gpu_result_equal(q, engine=engine)
+    # A following step must see the values under their own names.
+    assert_gpu_result_equal(q.with_columns(z=pl.col("a") - pl.col("b")), engine=engine)
+    # over() columns sharing a group key are fused, but must stay interleaved.
+    q = df.select(o=x.sum().over("g"), a=x.sum(), p=x.max().over("g"), b=x.max())
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_select_passthrough_before_over_multi_partition(streaming_engine_factory):
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="raise"),
+    )
+    df = pl.LazyFrame({"x": [1, 2, 3, 4], "g": [1, 1, 2, 2]})
+    x = pl.col("x")
+    q = df.select(pl.col("x"), pl.col("x").sum().over("g").alias("x_sum"))
+    assert_gpu_result_equal(q, engine=engine)
+    # A passthrough column ahead of reductions and an over() must keep
+    # its place when the selection collapses to a single Select.
+    q = df.select(
+        pl.col("x"),
+        x.sum().alias("a"),
+        x.max().alias("b"),
+        x.sum().over("g").alias("q"),
     )
     assert_gpu_result_equal(q, engine=engine)

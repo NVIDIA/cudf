@@ -326,9 +326,6 @@ class parquet_reader_options {
   /**
    * @brief Returns whether column name matching is case sensitive.
    *
-   * @note When disabled, if there are multiple case-insensitive matches, the first
-   * matched column is selected from the Parquet schema.
-   *
    * @return `true` if column name matching is case sensitive (default)
    */
   [[nodiscard]] bool is_enabled_case_sensitive_names() const { return _case_sensitive_names; }
@@ -694,8 +691,9 @@ class parquet_reader_options {
   /**
    * @brief Sets whether column name matching is case sensitive.
    *
-   * @note When disabled, if there are multiple case-insensitive matches, the first
-   * matched column is selected from the Parquet schema.
+   * @note If disabled, a column name matches the first column in the Parquet schema with the
+   * same name ignoring case. With mismatched schemas, an error is thrown if the match is ambiguous
+   * in any source.
    *
    * @param val Boolean indicating whether to enable case-sensitive matching.
    */
@@ -718,13 +716,12 @@ class parquet_reader_options {
   /**
    * @brief Sets names of top-level string columns to output as DICTIONARY32 columns.
    *
-   * An empty vector outputs all flat string columns as DICTIONARY32 columns. Names are matched
-   * according to `is_enabled_case_sensitive_names()`.
-   *
-   * Names that do not match a selected output column, including a column used only by the filter,
-   * are ignored by default. This behavior can be changed by setting `enable_ignore_missing_columns`
-   * to false. Reading throws `cudf::data_type_error` if a name matches a column that is not a flat
-   * string column.
+   * Specified column names are matched against the selected column names and output as
+   * DICTIONARY32-encoded iff there is exactly one eligible (flat string column) match. Names are
+   * matched case-sensitively or not according to `is_enabled_case_sensitive_names()`. Names with no
+   * matches follow the `is_enabled_ignore_missing_columns` option, and names with multiple matches
+   * or only non-string matches throw.
+   * Specifying an empty vector input simply outputs all eligible columns as DICTIONARY32-encoded.
    *
    * @param col_names A vector of top-level string column names to output as DICTIONARY32 columns
    */
@@ -1015,8 +1012,9 @@ class parquet_reader_options_builder {
   /**
    * @brief Sets whether column name matching is case sensitive.
    *
-   * @note When disabled, if there are multiple case-insensitive matches, the first
-   * matched column is selected from the Parquet schema.
+   * @note If disabled, a column name matches the first column in the Parquet schema with the
+   * same name ignoring case. With mismatched schemas, an error is thrown if the match is ambiguous
+   * in any source.
    *
    * @param val Boolean indicating whether to enable case-sensitive matching
    * @return this for chaining

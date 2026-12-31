@@ -197,10 +197,23 @@ def decompose_select(
             *aligned_selections,
         )
         partition_info[new_ir] = PartitionInfo(
-            count=max(partition_info[c].count for c in aligned_selections)
+            count=max(partition_info[c].count for c in aligned_selections),
+            compact=all(partition_info[c].compact for c in aligned_selections),
         )
     else:
-        new_ir = selections[0]
+        (new_ir,) = selections
+        # Fusion can move over() columns ahead of their siblings, and there
+        # is no HConcat here to restore the output order.
+        if tuple(new_ir.schema) != tuple(select_ir.schema):
+            by_name = {ne.name: ne for ne in new_ir.exprs}
+            reordered = Select(
+                select_ir.schema,
+                tuple(by_name[name] for name in select_ir.schema),
+                new_ir.should_broadcast,
+                new_ir.children[0],
+            )
+            partition_info[reordered] = partition_info[new_ir]
+            new_ir = reordered
 
     return new_ir, partition_info
 
@@ -274,7 +287,6 @@ def _fuse_simple_reductions(
 
         if (
             isinstance((select_b := select_c.children[0]), Select)
-            and pi[select_b].count == 1
             and isinstance(repartition := select_b.children[0], Repartition)
             and isinstance(select_a := repartition.children[0], Select)
         ):
@@ -345,16 +357,18 @@ def _fuse_simple_reductions(
                 True,  # noqa: FBT003
                 root_ir,
             )
-            pi[fused_select_a] = PartitionInfo(count=pi[root_ir].count)
+            pi[fused_select_a] = PartitionInfo(
+                count=pi[root_ir].count, compact=pi[root_ir].compact
+            )
             fused_repartition = Repartition(fused_select_a_schema, fused_select_a)
-            pi[fused_repartition] = PartitionInfo(count=1)
+            pi[fused_repartition] = PartitionInfo(count=1, compact=True)
             fused_select_b = Select(
                 fused_select_b_schema,
                 fused_select_b_exprs,
                 True,  # noqa: FBT003
                 fused_repartition,
             )
-            pi[fused_select_b] = PartitionInfo(count=1)
+            pi[fused_select_b] = PartitionInfo(count=1, compact=True)
             new_decomposed_select_irs.append(fused_select_b)
         else:
             # Nothing to fuse for this group, but we still need to add the
@@ -386,7 +400,9 @@ def _fuse_simple_reductions(
             *aligned_irs,
         )
         count = max(pi[c].count for c in aligned_irs)
-        pi[new_hconcat] = PartitionInfo(count=count)
+        pi[new_hconcat] = PartitionInfo(
+            count=count, compact=all(pi[c].compact for c in aligned_irs)
+        )
 
         final_exprs = [
             expr.NamedExpr(ne.name, Col(already_projected[ne.name], ne.name))
@@ -400,7 +416,7 @@ def _fuse_simple_reductions(
             True,  # noqa: FBT003
             new_hconcat,
         )
-        pi[fused_select_c] = PartitionInfo(count=count)
+        pi[fused_select_c] = pi[new_hconcat]
         return [fused_select_c], pi
 
     return list(decomposed_select_irs), pi
@@ -485,7 +501,9 @@ def _(
             should_broadcast=True,
             df=input_ir,
         )
-        partition_info[input_ir] = partition_info[new_node] = PartitionInfo(count=1)
+        partition_info[input_ir] = partition_info[new_node] = PartitionInfo(
+            count=1, compact=True
+        )
         return new_node, partition_info
 
     if not any(
@@ -494,7 +512,9 @@ def _(
     ):
         # Special Case: Selection does not depend on any columns.
         new_node = ir.reconstruct([input_ir := Empty({})])
-        partition_info[input_ir] = partition_info[new_node] = PartitionInfo(count=1)
+        partition_info[input_ir] = partition_info[new_node] = PartitionInfo(
+            count=1, compact=True
+        )
         return new_node, partition_info
 
     # Check for non-pointwise expressions (e.g., aggregations)

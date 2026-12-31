@@ -220,38 +220,44 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
   // `unmapped_kernel_mask` does the same for pages without, which the level-decoding kernels take.
   // Each launcher passes its encoding's mapped bit to both kernels, so the consumer's launch and
   // the level-decoding kernel's per-page skip agree, and no page is decoded by neither.
-  auto has_flat_nz_map               = false;
+  auto has_mapped_pages              = false;
+  auto has_flat_map                  = false;
+  auto has_struct_map                = false;
   std::uint32_t mapped_kernel_mask   = 0;
   std::uint32_t unmapped_kernel_mask = 0;
   std::for_each(subpass.pages.host_begin(), subpass.pages.host_end(), [&](PageInfo const& page) {
-    auto const mapped = _nz_map_enabled && page.has_nz_map(nz_map_kind::DELTA_FLAT);
-    has_flat_nz_map |= mapped;
+    auto const mapped = _nz_map_enabled && page.has_delta_nz_map();
+    has_mapped_pages |= mapped;
+    has_flat_map |= mapped && page.map_kind == nz_map_kind::DELTA_FLAT;
+    has_struct_map |= mapped && page.map_kind == nz_map_kind::DELTA_STRUCT;
     (mapped ? mapped_kernel_mask : unmapped_kernel_mask) |=
       static_cast<std::uint32_t>(page.kernel_mask);
   });
 
   // The producer gets its own stream, so the other decoders overlap with it.
   int const nkernels = std::bitset<32>(kernel_mask).count();
-  auto streams       = cudf::detail::fork_streams(_stream, nkernels + (has_flat_nz_map ? 1 : 0));
+  auto streams       = cudf::detail::fork_streams(_stream, nkernels + (has_mapped_pages ? 1 : 0));
   // Only forked when there is a map to produce. Without one there is nothing to order, and the
   // launchers ignore the consumer streams below, so `_stream` stands in rather than aliasing a
   // decoder's stream.
-  auto const nz_map_stream = has_flat_nz_map ? streams.back() : _stream;
+  auto const nz_map_stream = has_mapped_pages ? streams.back() : _stream;
 
-  if (has_flat_nz_map) {
-    precompute_flat_nz_map(subpass.pages,
-                           pass.chunks,
-                           subpass_page_mask_span(),
-                           skip_rows,
-                           num_rows,
-                           level_type_size,
-                           nz_map_stream);
+  if (has_mapped_pages) {
+    precompute_nz_map(subpass.pages,
+                      pass.chunks,
+                      subpass_page_mask_span(),
+                      skip_rows,
+                      num_rows,
+                      level_type_size,
+                      has_flat_map,
+                      has_struct_map,
+                      nz_map_stream);
   }
 
   // Each consumer gets a stream forked from the producer's, so it runs after the producer while the
   // consumers overlap with each other and with the level-decoding kernels.
   constexpr std::size_t num_consumers = 3;
-  auto const consumer_streams         = has_flat_nz_map
+  auto const consumer_streams         = has_mapped_pages
                                           ? cudf::detail::fork_streams(nz_map_stream, num_consumers)
                                           : std::vector<cuda::stream_ref>(num_consumers, _stream);
   auto const dlba_consumer_stream     = consumer_streams[0];
@@ -468,7 +474,7 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
 
   // synchronize the streams
   cudf::detail::join_streams(streams, _stream);
-  if (has_flat_nz_map) { cudf::detail::join_streams(consumer_streams, _stream); }
+  if (has_mapped_pages) { cudf::detail::join_streams(consumer_streams, _stream); }
 
   // the delta_temp_buf in the subpass struct can be freed now
   subpass.delta_temp_buf = cuda::device_buffer<uint8_t>(
@@ -651,8 +657,17 @@ reader_impl::reader_impl(std::size_t chunk_read_limit,
   if (options.get_filter().has_value() and has_column_selection) {
     // list, struct, dictionary are not supported by AST filter yet.
     // extract columns not present in get_column_names() & keep count to remove at end.
+    // Pandas index columns are always selected, so a filter on one must not read it again
+    auto skip_names = *select_column_names;
+    if (options.is_enabled_use_pandas_metadata()) {
+      std::ranges::move(_metadata->get_pandas_index_names(), std::back_inserter(skip_names));
+    }
     filter_only_columns_names = get_column_names_in_expression(
-      options.get_filter(), *select_column_names, options, _metadata->get_schema_tree());
+      options.get_filter(),
+      skip_names,
+      options,
+      _metadata->get_schema_tree(),
+      get_column_path_resolver(options.is_enabled_case_sensitive_names()));
     _num_filter_only_columns = filter_only_columns_names->size();
   }
   std::tie(_input_columns, _output_buffers, _output_column_schemas) = _metadata->select_columns(
@@ -677,8 +692,10 @@ reader_impl::reader_impl(std::size_t chunk_read_limit,
   // Save the normalized output filter for `preprocess_file()` and `finalize_output()`.
   table_metadata metadata;
   populate_metadata(metadata);
-  _expr_conv =
-    parquet_filter_normalizer(options.get_filter(), metadata, _options.case_sensitive_names);
+  if (options.get_filter().has_value()) {
+    _expr_conv = parquet_filter_normalizer(
+      options.get_filter(), metadata, get_column_path_resolver(_options.case_sensitive_names));
+  }
 }
 
 void reader_impl::prepare_data(read_mode mode)
@@ -919,8 +936,17 @@ std::vector<size_t> reader_impl::calculate_output_num_rows_per_source(size_t con
   return num_rows_per_source;
 }
 
+column_path_resolver const& reader_impl::get_column_path_resolver(bool case_sensitive_names)
+{
+  if (not _column_path_resolver.has_value() or
+      _column_path_resolver->is_case_sensitive() != case_sensitive_names) {
+    _column_path_resolver.emplace(_metadata->get_schema_tree(), case_sensitive_names);
+  }
+  return *_column_path_resolver;
+}
+
 std::optional<std::vector<std::string>> reader_impl::get_column_projection(
-  parquet_reader_options const& options) const
+  parquet_reader_options const& options)
 {
   auto const ignore_missing_columns = ignore_missing_columns_policy(options);
 
@@ -928,7 +954,14 @@ std::optional<std::vector<std::string>> reader_impl::get_column_projection(
   auto const has_column_indices   = options.get_column_indices().has_value();
   auto const has_column_field_ids = options.get_column_field_ids().has_value();
 
-  if (has_column_names) { return options.get_column_names(); }
+  if (has_column_names) {
+    // Resolve the column names to the column paths in the schema
+    auto const& resolver = get_column_path_resolver(options.is_enabled_case_sensitive_names());
+    auto col_names       = options.get_column_names().value();
+    std::ranges::transform(
+      col_names, col_names.begin(), [&](auto const& name) { return resolver.resolve(name); });
+    return std::make_optional(std::move(col_names));
+  }
 
   if (has_column_indices) {
     std::vector<std::string> col_names;
@@ -993,20 +1026,33 @@ std::unordered_set<std::size_t> reader_impl::resolve_output_dict_column_indices(
   }
 
   for (auto const& name : column_names) {
-    auto const match = std::ranges::find_if(output_buffers, [&](auto const& buffer) {
-      return are_column_paths_equal(buffer.name, name, _options.case_sensitive_names);
-    });
-    if (match != output_buffers.end()) {
-      CUDF_EXPECTS(match->type.id() == type_id::STRING,
-                   std::format("Cannot output column '{}' as DICTIONARY32 because it is a {} "
-                               "column. Only flat STRING columns can be output as DICTIONARY32; "
-                               "remove it from the DICTIONARY32 columns.",
-                               name,
-                               cudf::type_to_name(match->type)),
-                   cudf::data_type_error);
-      indices.insert(static_cast<std::size_t>(std::distance(output_buffers.begin(), match)));
+    // Flat string columns that are not read as binary are eligible
+    auto const is_eligible_column = [&](std::size_t i) {
+      auto const& buffer = output_buffers[i];
+      return buffer.type.id() == type_id::STRING and not buffer.string_as_binary and
+             output_column_schema(i)
+               .value_or(reader_column_schema{})
+               .is_enabled_convert_binary_to_strings() and
+             are_column_paths_equal(buffer.name, name, _options.case_sensitive_names);
+    };
+    auto const all_indices = std::views::iota(std::size_t{0}, output_buffers.size());
+    // Only output the column if exactly one string column matches the name
+    auto const num_matches = std::ranges::count_if(all_indices, is_eligible_column);
+    if (num_matches == 1) {
+      indices.insert(*std::ranges::find_if(all_indices, is_eligible_column));
       continue;
     }
+    CUDF_EXPECTS(num_matches == 0,
+                 std::format("Encountered ambiguous DICTIONARY32 column '{}'", name),
+                 std::invalid_argument);
+    CUDF_EXPECTS(
+      std::ranges::none_of(output_buffers,
+                           [&](auto const& buffer) {
+                             return are_column_paths_equal(
+                               buffer.name, name, _options.case_sensitive_names);
+                           }),
+      std::format("Encountered DICTIONARY32 column '{}' that is not a flat STRING column", name),
+      cudf::data_type_error);
     CUDF_EXPECTS(ignore_missing_columns,
                  std::format("Cannot output column '{}' as DICTIONARY32 because it is not a "
                              "selected output column. Select the column for output or remove "

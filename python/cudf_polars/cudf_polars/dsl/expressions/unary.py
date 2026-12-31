@@ -232,7 +232,7 @@ class UnaryFunction(Expr):
     __slots__ = ("name", "options")
     _non_child = ("dtype", "name", "options")
 
-    # Note: log, and pow are handled via translation to binops
+    # Note: log, pow, and atan2 are handled via translation to binops
     _OP_MAPPING: ClassVar[dict[str, plc.unary.UnaryOperator]] = {
         "sin": plc.unary.UnaryOperator.SIN,
         "cos": plc.unary.UnaryOperator.COS,
@@ -263,6 +263,7 @@ class UnaryFunction(Expr):
             "approx_n_unique",
             "argwhere",
             "as_struct",
+            "as_list",
             "arg_max",
             "arg_min",
             "arg_sort",
@@ -348,6 +349,7 @@ class UnaryFunction(Expr):
     _pointwise_fns = frozenset(
         {
             "as_struct",
+            "as_list",
             "clip",
             "fill_null",
             "hash",
@@ -379,6 +381,54 @@ class UnaryFunction(Expr):
             raise NotImplementedError(f"Unary function {name=}")  # pragma: no cover
         if self.name == "index_of" and plc.traits.is_nested(children[0].dtype.plc_type):
             raise NotImplementedError("index_of on nested types is not supported")
+        if self.name == "as_list":
+            inner_dtype = self.dtype.children[0]
+            for child in children:
+                if child.dtype == inner_dtype:
+                    continue
+                source_polars_dtype = child.dtype.polars_type
+                target_polars_dtype = inner_dtype.polars_type
+                source_scale = (
+                    source_polars_dtype.scale
+                    if isinstance(source_polars_dtype, pl.Decimal)
+                    else 0
+                )
+                target_scale = (
+                    target_polars_dtype.scale
+                    if isinstance(target_polars_dtype, pl.Decimal)
+                    else 0
+                )
+                if (
+                    isinstance(source_polars_dtype, pl.Decimal)
+                    or isinstance(target_polars_dtype, pl.Decimal)
+                ) and target_scale > source_scale:
+                    raise NotImplementedError(
+                        "as_list does not support decimal scale increases"
+                    )
+                if isinstance(source_polars_dtype, pl.Duration) and isinstance(
+                    target_polars_dtype, pl.Duration
+                ):
+                    raise NotImplementedError(
+                        "as_list does not support duration coercion"
+                    )
+                if plc.traits.is_nested(child.dtype.plc_type) or plc.traits.is_nested(
+                    inner_dtype.plc_type
+                ):
+                    raise NotImplementedError(
+                        "as_list does not support coercion of nested input dtypes"
+                    )
+                if not dtypes.can_cast(child.dtype.plc_type, inner_dtype.plc_type):
+                    raise NotImplementedError(
+                        f"as_list cannot cast {child.dtype.id().name} "
+                        f"to {inner_dtype.id().name}"
+                    )
+                if (
+                    inner_dtype.id() == plc.TypeId.STRING
+                    and plc.traits.is_floating_point(child.dtype.plc_type)
+                ):
+                    raise NotImplementedError(
+                        "as_list does not support float-to-string coercion"
+                    )
         if (
             self.name in UnaryFunction._OP_MAPPING
             or self.name in UnaryFunction._supported_math_fns
@@ -1717,6 +1767,53 @@ class UnaryFunction(Expr):
                 ).astype(self.dtype, stream=df.stream)
             return Column(
                 plc.replace.replace_nulls(column.obj, replacement, stream=df.stream),
+                dtype=self.dtype,
+            )
+        elif self.name == "as_list":
+            children = [child.evaluate(df, context=context) for child in self.children]
+            inner_dtype = self.dtype.children[0]
+            children = [
+                child.astype(inner_dtype, stream=df.stream)
+                if child.dtype != inner_dtype
+                else child
+                for child in children
+            ]
+            as_list_non_unit_sizes = {
+                child.size for child in children if child.size != 1
+            }
+            if len(as_list_non_unit_sizes) > 1:
+                raise pl.exceptions.ShapeError(
+                    "as_list inputs have incompatible lengths "
+                    f"{[c.size for c in children]}"
+                )
+            broadcasted = broadcast(
+                *children,
+                target_length=next(iter(as_list_non_unit_sizes), None),
+                stream=df.stream,
+            )
+            row_count = broadcasted[0].size
+            element_count = len(broadcasted)
+            offsets = plc.filling.sequence(
+                row_count + 1,
+                plc.Scalar.from_py(0, plc.DataType(plc.TypeId.INT32), stream=df.stream),
+                plc.Scalar.from_py(
+                    element_count, plc.DataType(plc.TypeId.INT32), stream=df.stream
+                ),
+                stream=df.stream,
+            )
+            elements = plc.reshape.interleave_columns(
+                plc.Table([child.obj for child in broadcasted]), stream=df.stream
+            )
+            return Column(
+                plc.Column(
+                    data_type=self.dtype.plc_type,
+                    size=row_count,
+                    data=None,
+                    mask=None,
+                    null_count=0,
+                    offset=0,
+                    children=[offsets, elements],
+                ),
                 dtype=self.dtype,
             )
         elif self.name == "as_struct":

@@ -21,10 +21,15 @@ from cudf_polars.streaming.benchmarks.utils import (
     RunOptions,
     ValidationMethod,
     _add_dataset_args,
+    duckdb_query_connection,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+    from duckdb import DuckDBPyConnection
+
+    from cudf_polars.streaming.benchmarks.utils import RunConfig
 
 
 @pytest.fixture
@@ -141,6 +146,20 @@ def tpc_validation_method(tpc_run_options: RunOptions) -> ValidationMethod:
         },
         expected_location=None,
     )
+
+
+@pytest.fixture(scope="module")
+def tpc_duckdb_connection(
+    tpc_run_config: RunConfig,
+) -> Generator[DuckDBPyConnection, None, None]:
+    # Each benchmark module reads the same dataset across queries.
+    with duckdb_query_connection(
+        tpc_run_config.dataset_path,
+        suffix=tpc_run_config.suffix,
+        query_set=tpc_run_config.query_set,
+        run_config=tpc_run_config,
+    ) as connection:
+        yield connection
 
 
 @pytest.fixture(scope="session")

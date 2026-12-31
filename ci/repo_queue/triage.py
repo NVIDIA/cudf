@@ -43,6 +43,13 @@ NATIVE_REPRODUCTION = re.compile(
     re.IGNORECASE,
 )
 
+NATIVE_FAILURE = re.compile(
+    r"\bcudf::[A-Za-z_][\w:]*`? (?:can )?(?:exhaust\b|fails?\b|throws?\b|returns? incorrect\b)"
+)
+PYTHON_ERROR_MAPPING = re.compile(r"\bmaps to [^.\n]{1,100}\bin Python\b")
+PR_FOLLOWUP = re.compile(
+    r"(?im)^[ \t]*(?:this follows up on|follow[- ]up to)\b[^\n]*"
+)
 POLARS_PREDICATE = re.compile(
     r"\bcudf[-_]polars (?:then )?passes? [^.\n]{0,80}\b(?:predicate|filter)\b"
     r"[^.\n]{0,48}\bto (?:the )?libcudf\b",
@@ -188,6 +195,21 @@ def classify(issue, component_owners):
                 "signal_source": "implementation evidence in problem description",
             }
 
+    # An exception translated for Python callers can originate in a native operation.
+    if (
+        not title_matches
+        and "libcudf" in intent_matches
+        and intent_matches.keys() & PYTHON_SPECIALTIES
+        and intent_matches.keys() <= PYTHON_SPECIALTIES | {"libcudf"}
+        and "cpp/src/" in intent
+        and (native := NATIVE_FAILURE.search(intent))
+        and PYTHON_ERROR_MAPPING.search(intent)
+    ):
+        return ["libcudf"], {
+            "matched_signals": {"libcudf": native.group()},
+            "signal_source": "native failure with Python error mapping",
+        }
+
     # Higher tiers describe what the reporter wants fixed. Examples, logs, and
     # patches can still help when the report itself doesn't name a component.
     for source, text, matches in (
@@ -216,12 +238,11 @@ def classify(issue, component_owners):
     return [], {"matched_signals": {}}
 
 
-def linked_pr_references(issue, repository):
+def linked_pr_references(text, repository):
     pattern = (
         rf"https://github\.com/{re.escape(repository)}/pull/([1-9][0-9]*)"
         r"(?=$|[/?#\s)>\]\"',.])(?:/changes|/files)?(?:#discussion_r([1-9][0-9]*))?"
     )
-    text = issue["title"] + "\n" + (issue.get("body") or "")
     references = {}
     for number, comment in re.findall(pattern, text, re.IGNORECASE):
         if number not in references and len(references) == 3:
@@ -230,6 +251,17 @@ def linked_pr_references(issue, repository):
         if comment and comment not in comments and len(comments) < 3:
             comments.append(comment)
     return references
+
+
+def native_followup(problem, routing_evidence):
+    references = linked_pr_references(
+        "\n".join(PR_FOLLOWUP.findall(problem)), routing_evidence.repository
+    )
+    if len(references) != 1:
+        return None
+    number = next(iter(references))
+    path = routing_evidence.native_implementation_path(number)
+    return (number, path) if path else None
 
 
 def eligible_members(team, team_members, author):
@@ -306,6 +338,28 @@ def propose(
             result["signal_source"] = "explicit parent issue"
 
     problem, _ = issue_sections(issue)
+    if (
+        routing_evidence
+        and "libcudf" in component_owners
+        and (
+            not components
+            or (
+                components == ["Python"]
+                and evidence.get("signal_source") == "supporting details"
+                and evidence["matched_signals"]["Python"].startswith(
+                    ("import ", "from ")
+                )
+            )
+        )
+        and (followup := native_followup(problem, routing_evidence))
+    ):
+        number, path = followup
+        components = ["libcudf"]
+        result.update(
+            component_prs=[number],
+            matched_signals={"libcudf": path},
+            signal_source="native implementation in cited follow-up PR",
+        )
     terms = topic_terms(issue["title"], problem)
     if not components and routing_evidence:
         if inferred := routing_evidence.infer_component(
@@ -595,6 +649,28 @@ def dm_payload(config, proposal):
     }
 
 
+def send_previews(config, proposal, token):
+    message = dm_payload(config, proposal)
+    post(token, message)
+
+    attempted = {message["channel"]}
+    failures = []
+    for observer in config.get("issue_triage", {}).get("observers", []):
+        try:
+            channel = recipient(config, observer=observer)
+            if channel in attempted:
+                continue
+            # A Slack timeout can occur after delivery, so try each recipient once.
+            attempted.add(channel)
+            post(token, {**message, "channel": channel})
+        except (RuntimeError, ValueError) as error:
+            failures.append(error)
+    if failures:
+        raise RuntimeError(
+            "One or more observer previews failed"
+        ) from failures[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -669,9 +745,8 @@ def main():
         return rosters[team]
 
     def linked_activity(issue):
-        for number, comments in linked_pr_references(
-            issue, repository
-        ).items():
+        text = issue["title"] + "\n" + (issue.get("body") or "")
+        for number, comments in linked_pr_references(text, repository).items():
             endpoint = f"repos/{repository}/pulls/{number}"
             comment_authors = {}
             participants = {
@@ -753,9 +828,8 @@ def main():
         return
     if args.event:
         if not proposals[0].get("suppress_dm"):
-            post(
-                slack_token(allow_prompt=False),
-                dm_payload(config, proposals[0]),
+            send_previews(
+                config, proposals[0], slack_token(allow_prompt=False)
             )
     else:
         save_json(args.output, proposals)

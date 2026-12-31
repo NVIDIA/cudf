@@ -392,9 +392,10 @@ class hybrid_scan_metadata {
  * the input row mask to skip decompression and decoding of the pruned pages based on the
  * `mask_data_pages` argument. The filter columns are then read into a table and filtered based on
  * the filter expression and the row mask is updated to only indicate the rows that survive in the
- * read table. The final table is returned. The byte ranges for the required column chunk data may
- * be obtained using the `filter_column_chunks_byte_ranges()` function and read into device buffers
- * with corresponding device spans.
+ * read table. The final table is returned along with index (source, row, or pandas, if enabled)
+ * columns. The byte ranges for the required column chunk data may be obtained using the
+ * `filter_column_chunks_byte_ranges()` function and read into device buffers with corresponding
+ * device spans.
  * @code{.cpp}
  * // Get byte ranges of column chunk byte ranges from the reader
  * auto const filter_col_byte_ranges =

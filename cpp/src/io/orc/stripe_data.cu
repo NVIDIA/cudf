@@ -30,7 +30,6 @@ using cudf::io::detail::string_index_pair;
 constexpr int bytestream_buffer_size = 512 * 8 * 2;
 constexpr int bytestream_buffer_mask = (bytestream_buffer_size - 1) >> 2;
 
-// TODO: Should be more efficient with 512 threads per block and circular queue for values
 constexpr int num_warps  = 32;
 constexpr int block_size = 32 * num_warps;
 // Add some margin to look ahead to future rows in case there are many zeroes
@@ -1515,7 +1514,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
  * @param[in,out] s Column chunk decoder state
  * @param[in] first_row crop all rows below first rows
  * @param[in] t thread id
- * @param[in] temp_storage shared memory storage to perform block reduce and scan
+ * @param[in] temp_storage shared memory storage to perform block scan
  */
 template <int block_size, typename Storage>
 static __device__ void DecodeRowPositions(orcdec_state_s* s,
@@ -1523,8 +1522,7 @@ static __device__ void DecodeRowPositions(orcdec_state_s* s,
                                           int t,
                                           Storage& temp_storage)
 {
-  using block_reduce = cub::BlockReduce<uint32_t, block_size>;
-  using block_scan   = cub::BlockScan<uint32_t, block_size, cub::BLOCK_SCAN_WARP_SCANS>;
+  using block_scan = cub::BlockScan<uint32_t, block_size, cub::BLOCK_SCAN_WARP_SCANS>;
 
   if (t == 0) {
     if (s->chunk.skip_count != 0) {
@@ -1554,26 +1552,25 @@ static __device__ void DecodeRowPositions(orcdec_state_s* s,
       uint32_t valid = (t < nrows && r < rmax)
                          ? (((uint8_t const*)s->chunk.valid_map_base)[r >> 3] >> (r & 7)) & 1
                          : 0;
-      uint32_t nz_pos, row_plus1, nz_count = s->u.rowdec.nz_count, last_row;
-      uint32_t valid_pos;
-      block_scan(temp_storage.scan_u32).InclusiveSum(valid, valid_pos);
-      if (t < nrows) {
-        nz_count += valid_pos;
-        row_plus1 = s->top.data.nrows + t + 1;
-      } else {
-        row_plus1 = 0;
-      }
-      __syncthreads();
-      if (t == nrows - 1) { s->u.rowdec.nz_count = min(nz_count, s->top.data.max_vals); }
-      __syncthreads();
+      auto const previous_count = s->u.rowdec.nz_count;
+      auto const previous_rows  = s->top.data.nrows;
+      auto const max_vals       = s->top.data.max_vals;
+      uint32_t valid_pos, batch_valids;
+      block_scan(temp_storage.scan_u32).InclusiveSum(valid, valid_pos, batch_valids);
 
-      // TBD: Brute-forcing this, there might be a more efficient way to find the thread with the
-      // last row
-      last_row = (nz_count == s->u.rowdec.nz_count) ? row_plus1 : 0;
-      last_row = block_reduce(temp_storage.blk_uint32).Reduce(last_row, cuda::maximum{});
-      nz_pos   = (valid) ? nz_count : 0;
-      if (t == 0) { s->top.data.nrows = last_row; }
-      if (valid && nz_pos - 1 < s->u.rowdec.nz_count) { s->u.rowdec.row[nz_pos - 1] = row_plus1; }
+      auto const nz_count  = previous_count + valid_pos;
+      auto const total     = previous_count + batch_valids;
+      auto const row_plus1 = previous_rows + t + 1;
+      if (valid && nz_count <= max_vals) { s->u.rowdec.row[nz_count - 1] = row_plus1; }
+
+      // Finish reading the current batch before updating its shared counters.
+      __syncthreads();
+      if (t == 0) {
+        if (total <= max_vals) { s->top.data.nrows = previous_rows + nrows; }
+        s->u.rowdec.nz_count = min(total, max_vals);
+      }
+      // Retain the null rows before the first value that doesn't fit.
+      if (valid && nz_count == max_vals + 1) { s->top.data.nrows = row_plus1 - 1; }
     } else {
       // All values are valid
       nrows = min(nrows, s->top.data.max_vals - s->u.rowdec.nz_count);
@@ -1623,7 +1620,6 @@ CUDF_KERNEL void __launch_bounds__(block_size)
   using block_reduce = cub::BlockReduce<uint64_t, block_size>;
   using block_scan   = cub::BlockScan<uint32_t, block_size, cub::BLOCK_SCAN_WARP_SCANS>;
   __shared__ union {
-    typename cub::BlockReduce<uint32_t, block_size>::TempStorage blk_uint32;
     typename cub::BlockReduce<uint64_t, block_size>::TempStorage blk_uint64;
     typename block_scan::TempStorage scan_u32;
   } temp_storage;

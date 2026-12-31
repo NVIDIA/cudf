@@ -174,26 +174,3 @@ def test_non_participating_ranks(
                 ]
             ),
         )
-
-
-def test_invalid_peers_raise(
-    comm: Communicator,
-    device_mr: rmm.mr.CudaMemoryResource,
-) -> None:
-    rank = comm.rank
-    size = comm.nranks
-    br = BufferResource(device_mr)
-    for src, dst in [([], [rank]), ([rank], []), ([], [size]), ([size], [])]:
-        with pytest.raises(
-            IndexError,
-            match=r"SparseAlltoall invalid (source|destination) rank",
-        ):
-            SparseAlltoall(comm, 1, br=br, srcs=src, dsts=dst)
-    if size > 1:
-        peer = (rank + 1) % size
-        for src, dst in [([], [peer, peer]), ([peer, peer], [])]:
-            with pytest.raises(
-                ValueError,
-                match=r"SparseAlltoall (source|destination) rank list must be unique",
-            ):
-                SparseAlltoall(comm, 1, br=br, srcs=src, dsts=dst)

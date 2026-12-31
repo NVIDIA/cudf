@@ -497,6 +497,12 @@ std::unique_ptr<scalar> reduce(column_view const& col,
       std::invalid_argument);
   }
 
+  // Checked before dispatching on the keys type below so that empty and all-null
+  // dictionary columns are also rejected
+  CUDF_EXPECTS(!(agg.kind == aggregation::BITWISE_AGG && cudf::is_dictionary(col.type())),
+               "Bitwise reductions are not supported for dictionary columns",
+               cudf::data_type_error);
+
   auto const dt =
     cudf::is_dictionary(col.type()) ? cudf::dictionary_column_view(col).keys().type() : col.type();
   auto const params = reduction_parameters(agg, col, output_dtype, init, stream, mr);

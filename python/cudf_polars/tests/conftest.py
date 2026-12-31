@@ -40,13 +40,13 @@ _TEST_MEMORY_RESOURCE_CONFIG = MemoryResourceConfig(
 
 
 @pytest.fixture(scope="session")
-def ray_num_ranks(request: pytest.FixtureRequest) -> int:
+def ray_num_ranks() -> int:
     """
     Number of ranks for multi-rank streaming engines that share one GPU
     (currently ``RayEngine``). Single-GPU dev hosts and CI runners require
     ``allow_gpu_sharing=True`` to oversubscribe one device across actors.
     """
-    return getattr(request, "param", 2)
+    return 2
 
 
 @pytest.fixture(scope="session")
@@ -139,6 +139,7 @@ def _shared_dask_engine() -> Generator[DaskEngine, None, None]:
 def _shared_ray_engine(
     ray_num_ranks: int, ray_init_options: dict[str, Any]
 ) -> Generator[RayEngine, None, None]:
+    pytest.importorskip("ray")
     from cudf_polars.engine.ray import RayEngine
 
     # Specify the rank count because the local Ray runtime advertises zero GPUs.
@@ -156,8 +157,6 @@ def _shared_ray_engine(
 @pytest.fixture(scope="session")
 def _unconfigured_engine(
     _engine_param: EngineFixtureParam,
-    # Rank-aware tests parametrize this; a rank change must reselect the engine.
-    ray_num_ranks: int,
     request: pytest.FixtureRequest,
 ) -> Generator[tuple[pl.GPUEngine, StreamingOptions | None], None, None]:
     """Select a base engine and the options its public fixture applies before use."""
@@ -235,6 +234,33 @@ def ray_engine(
     """Return the shared configured :class:`RayEngine`."""
     engine, options = _unconfigured_engine
     return configure_streaming_engine(engine, options)
+
+
+@pytest.fixture
+def ray_engine_for_rank_count(
+    ray_engine: RayEngine, request: pytest.FixtureRequest
+) -> Generator[RayEngine, None, None]:
+    ranks = request.param
+    if ranks == ray_engine.nranks:
+        # Borrow the shared engine when its actors already have the right rank count.
+        yield ray_engine
+        return
+
+    from cudf_polars.engine.ray import RayEngine
+
+    # Rank count is fixed at actor creation. Parametrizing the shared fixture
+    # would tear down its Ray cluster every time the rank count changes.
+    # The ray_engine dependency starts Ray first, so this temporary engine
+    # owns only its actors. Its teardown leaves the shared cluster running
+    # and saves a cluster restart for later tests on this pytest worker.
+    with RayEngine(
+        num_ranks=ranks,
+        engine_options={
+            "allow_gpu_sharing": True,
+            "memory_resource_config": _TEST_MEMORY_RESOURCE_CONFIG,
+        },
+    ) as engine:
+        yield engine
 
 
 @pytest.fixture

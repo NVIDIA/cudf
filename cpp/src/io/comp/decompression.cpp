@@ -407,10 +407,10 @@ size_t decompress_snappy(host_span<uint8_t const> src, host_span<uint8_t> dst)
 
 size_t decompress_zstd(host_span<uint8_t const> src, host_span<uint8_t> dst)
 {
-  auto check_error_code = [](size_t err_code, size_t line) {
-    if (err_code != 0) {
+  auto check_error_code = [](size_t result, size_t line) {
+    if (ZSTD_isError(result)) {
       std::stringstream ss;
-      ss << "CUDF failure at: " << __FILE__ << ":" << line << ": " << ZSTD_getErrorName(err_code)
+      ss << "CUDF failure at: " << __FILE__ << ":" << line << ": " << ZSTD_getErrorName(result)
          << std::endl;
       throw cudf::logic_error(ss.str());
     }
@@ -419,7 +419,7 @@ size_t decompress_zstd(host_span<uint8_t const> src, host_span<uint8_t> dst)
                                                     dst.size(),
                                                     reinterpret_cast<void const*>(src.data()),
                                                     src.size());
-  check_error_code(ZSTD_isError(decompressed_bytes), __LINE__);
+  check_error_code(decompressed_bytes, __LINE__);
   return decompressed_bytes;
 }
 

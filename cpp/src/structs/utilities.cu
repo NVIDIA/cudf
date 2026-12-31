@@ -242,7 +242,8 @@ std::unique_ptr<column> superimpose_nulls(bitmask_type const* null_mask,
     input->set_null_mask(
       cudf::detail::copy_bitmask(null_mask, mask_offset, mask_offset + num_rows, stream, mr),
       null_count);
-  } else {
+  } else if (input->null_count() != num_rows) {
+    // An all-null mask is unchanged by AND, but its children still need the mask below.
     auto current_mask = input->mutable_view().null_mask();
     std::vector<bitmask_type const*> masks{null_mask, current_mask};
     std::vector<size_type> begin_bits{mask_offset, 0};
@@ -259,7 +260,7 @@ std::unique_ptr<column> superimpose_nulls(bitmask_type const* null_mask,
   // If the input is also a struct, repeat for all its children. Otherwise just return.
   if (input->type().id() != cudf::type_id::STRUCT) { return std::move(input); }
 
-  auto const new_null_count = input->null_count();  // this was just computed in the step above
+  auto const new_null_count = input->null_count();
   auto content              = input->release();
 
   // Recursively replace the children columns with new struct columns that have the updated null

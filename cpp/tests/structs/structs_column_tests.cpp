@@ -97,6 +97,24 @@ using FixedWidthTypesNotBool = cudf::test::Concat<cudf::test::IntegralTypesNotBo
 
 TYPED_TEST_SUITE(TypedStructColumnWrapperTest, FixedWidthTypesNotBool);
 
+TEST_F(StructColumnWrapperTest, AllNullStructPropagatesToChildren)
+{
+  constexpr size_type rows = 33;
+  vector_of_columns leaves;
+  leaves.push_back(cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32}, rows));
+
+  // Build a null struct whose child has not yet inherited its mask.
+  vector_of_columns children;
+  children.push_back(cudf::create_structs_hierarchy(
+    rows, std::move(leaves), rows, cudf::create_null_mask(rows, cudf::mask_state::ALL_NULL)));
+  auto const parent = cudf::make_structs_column(
+    rows, std::move(children), 0, cudf::create_null_mask(rows, cudf::mask_state::ALL_VALID));
+
+  auto const leaf = parent->view().child(0).child(0);
+  EXPECT_EQ(leaf.null_count(), rows);
+  EXPECT_EQ(cudf::null_count(leaf.null_mask(), 0, rows), rows);
+}
+
 // Test simple struct construction without nullmask, through column factory.
 // Columns must retain their originally set values.
 TYPED_TEST(TypedStructColumnWrapperTest, TestColumnFactoryConstruction)

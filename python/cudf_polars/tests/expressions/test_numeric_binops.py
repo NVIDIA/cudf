@@ -74,14 +74,6 @@ def rtype(request):
     return request.param
 
 
-@pytest.fixture(
-    params=_BINOPS,
-    ids=lambda fn: fn.__name__,
-)
-def binop(request):
-    return request.param
-
-
 def _make_df(ltype, rtype, with_nulls):
     a = [1, 2, 3, 5, 8]
     if with_nulls:
@@ -102,16 +94,23 @@ def df(ltype, rtype, with_nulls):
 
 
 @pytest.mark.engine_params(["spmd", "spmd-small"])
-def test_numeric_binop(engine: pl.GPUEngine, df, binop, ltype, rtype):
+def test_numeric_binop(engine: pl.GPUEngine, df, ltype, rtype):
     left = pl.col("a")
     right = pl.col("b")
-
-    q = df.select(binop(left, right))
-
-    if _promotes_to_int128(ltype, rtype) and binop not in _COMPARISONS:
-        assert_ir_translation_raises(q, engine, NotImplementedError)
+    if _promotes_to_int128(ltype, rtype):
+        # Shared optimizer expressions can introduce an Int128 intermediate,
+        # so these comparisons need their own projection.
+        for op in _COMPARISONS:
+            assert_gpu_result_equal(df.select(op(left, right)), engine=engine)
+        for op in _BINOPS[len(_COMPARISONS) :]:
+            assert_ir_translation_raises(
+                df.select(op(left, right)), engine, NotImplementedError
+            )
     else:
-        assert_gpu_result_equal(q, engine=engine)
+        assert_gpu_result_equal(
+            df.select(op(left, right).alias(op.__name__) for op in _BINOPS),
+            engine=engine,
+        )
 
 
 @pytest.mark.engine_params(["in-memory", "dask", "ray"])
@@ -124,9 +123,11 @@ def test_numeric_binop(engine: pl.GPUEngine, df, binop, ltype, rtype):
     ],
 )
 @pytest.mark.parametrize("with_nulls", [False, True], ids=["no_nulls", "nulls"])
-def test_numeric_binop_non_spmd(engine: pl.GPUEngine, ltype, rtype, with_nulls, binop):
+def test_numeric_binop_non_spmd(engine: pl.GPUEngine, ltype, rtype, with_nulls):
     """Exercise non-SPMD backends with representative promotion pairs."""
-    q = _make_df(ltype, rtype, with_nulls).select(binop(pl.col("a"), pl.col("b")))
+    q = _make_df(ltype, rtype, with_nulls).select(
+        op(pl.col("a"), pl.col("b")).alias(op.__name__) for op in _BINOPS
+    )
     assert_gpu_result_equal(q, engine=engine)
 
 

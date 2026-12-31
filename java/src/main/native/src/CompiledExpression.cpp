@@ -126,6 +126,7 @@ enum class jni_serialized_expression_type : int8_t {
   BINARY_OPERATION      = 4,
   COLUMN_NAME_REFERENCE = 5,
   JIT_OPERATION         = 6,
+  JIT_OPERATION_WITH_ID = 8,
 };
 
 /**
@@ -452,8 +453,10 @@ cudf::ast::operation const& compile_binary_expression(cudf::jni::ast::compiled_e
 }
 
 /** Decode a serialized JIT AST expression */
-cudf::ast::expression const& compile_jit_expression(cudf::jni::ast::compiled_expr& compiled_expr,
-                                                    jni_serialized_ast& jni_ast)
+cudf::ast::expression const& compile_jit_expression(
+  cudf::jni::ast::compiled_expr& compiled_expr,
+  jni_serialized_ast& jni_ast,
+  std::optional<int32_t> expression_id = std::nullopt)
 {
   if (!compiled_expr.is_jit()) {
     throw std::invalid_argument("JIT operations require an expression compiled for JIT");
@@ -508,7 +511,8 @@ cudf::ast::expression const& compile_jit_expression(cudf::jni::ast::compiled_exp
 
   return compiled_expr.add_jit_expression(
     [&](cudf::ast::tree& tree) -> cudf::ast::expression const& {
-      return cudf::ast::jit::operation(tree, op_info.op, args, error_policy, target_scale);
+      return cudf::ast::jit::operation(
+        tree, op_info.op, args, error_policy, target_scale, expression_id);
     });
 }
 
@@ -532,6 +536,8 @@ cudf::ast::expression const& compile_expression(cudf::jni::ast::compiled_expr& c
       return compile_binary_expression(compiled_expr, jni_ast);
     case jni_serialized_expression_type::JIT_OPERATION:
       return compile_jit_expression(compiled_expr, jni_ast);
+    case jni_serialized_expression_type::JIT_OPERATION_WITH_ID:
+      return compile_jit_expression(compiled_expr, jni_ast, jni_ast.read<int32_t>());
     default: throw std::invalid_argument("data is not a serialized AST expression");
   }
 }

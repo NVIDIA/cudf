@@ -35,6 +35,7 @@ from cudf.api.types import (
     is_dtype_equal,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import (
     aggregation,
     copying,
@@ -68,6 +69,7 @@ from cudf.core.dtypes import (
     IntervalDtype,
     ListDtype,
     StructDtype,
+    _BaseDtype,
     _dtype_to_metadata,
 )
 from cudf.core.mixins import BinaryOperand, Reducible
@@ -3402,13 +3404,13 @@ def as_column(
         raise ValueError(f"dtype must be None or a dtype object, got {dtype}")
 
     if isinstance(arbitrary, (range, pd.RangeIndex, cudf.RangeIndex)):
+        if dtype is None and isinstance(arbitrary, cudf.RangeIndex):
+            dtype = arbitrary.dtype
         if not isinstance(arbitrary, range):
             arbitrary = range(arbitrary.start, arbitrary.stop, arbitrary.step)
         column = ColumnBase.from_range(arbitrary)
         if cudf.get_option("default_integer_bitwidth") and dtype is None:
-            dtype = np.dtype(
-                f"i{cudf.get_option('default_integer_bitwidth') // 8}"
-            )
+            dtype = cudf.RangeIndex(arbitrary).dtype
         if dtype is not None:
             return column.astype(dtype)
         return column
@@ -3469,6 +3471,22 @@ def as_column(
             if isinstance(arbitrary.dtype, pd.DatetimeTZDtype):
                 new_tz = get_compatible_timezone(arbitrary.dtype)
                 arbitrary = arbitrary.astype(new_tz)
+                if isinstance(arbitrary, (pd.Series, pd.Index)):
+                    arbitrary = arbitrary.array
+                # Older PyArrow versions access Series.values even for an
+                # ExtensionArray, which pandas 3.1 deprecates for tz-aware
+                # data. The integer storage and explicit mask preserve both
+                # the UTC values and the timezone without that conversion.
+                return as_column(
+                    pa.array(
+                        arbitrary.asi8,
+                        mask=arbitrary.isna(),
+                        type=pa.timestamp(new_tz.unit, str(new_tz.tz)),
+                    ),
+                    nan_as_null=nan_as_null,
+                    dtype=dtype,
+                    length=length,
+                )
             if isinstance(arbitrary.dtype, pd.CategoricalDtype):
                 if isinstance(
                     arbitrary.dtype.categories.dtype, pd.DatetimeTZDtype
@@ -3480,13 +3498,19 @@ def as_column(
                     new_tz = get_compatible_timezone(
                         arbitrary.dtype.categories.dtype
                     )
-                    pa_arbitrary = pa.array(arbitrary, from_pandas=True)
-                    arbitrary = pa_arbitrary.cast(
-                        pa.dictionary(
-                            pa_arbitrary.type.index_type,
-                            pa.timestamp(new_tz.unit, str(new_tz.tz)),
-                            ordered=pa_arbitrary.type.ordered,
-                        )
+                    categorical = (
+                        arbitrary.array
+                        if isinstance(arbitrary, (pd.Series, pd.Index))
+                        else arbitrary
+                    )
+                    codes = categorical.codes
+                    arbitrary = pa.DictionaryArray.from_arrays(
+                        pa.array(codes, mask=codes == -1),
+                        pa.array(
+                            categorical.categories.asi8,
+                            type=pa.timestamp(new_tz.unit, str(new_tz.tz)),
+                        ),
+                        ordered=categorical.ordered,
                     )
                 elif dtype is None:
                     # Going through Arrow below erases pandas extension dtypes
@@ -3767,7 +3791,22 @@ def as_column(
             return result_column
         elif arbitrary.dtype.kind in "mM":
             time_unit = np.datetime_data(arbitrary.dtype)[0]
-            if time_unit in ("D", "W", "M", "Y"):
+            if (
+                PANDAS_GE_31
+                and arbitrary.dtype.kind == "m"
+                and time_unit in {"M", "Y"}
+            ):
+                # pandas interprets these host-array units as calendar offsets
+                # from the epoch rather than NumPy's average year/month length.
+                cast_after = isinstance(
+                    dtype, (_BaseDtype, pd.CategoricalDtype)
+                ) or dtype == np.dtype("object")
+                return as_column(
+                    pd.Series(arbitrary, dtype=None if cast_after else dtype),
+                    dtype=dtype if cast_after else None,
+                    nan_as_null=nan_as_null,
+                )
+            elif time_unit in ("D", "W", "M", "Y"):
                 # TODO: Raise in these cases instead of downcasting to s?
                 new_type = f"{arbitrary.dtype.type.__name__}[s]"
                 arbitrary = arbitrary.astype(new_type)

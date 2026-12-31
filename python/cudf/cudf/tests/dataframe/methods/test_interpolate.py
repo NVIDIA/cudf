@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
@@ -30,6 +30,15 @@ def test_interpolate_dataframe(data):
     expect = pdf.interpolate(method=method, axis=axis)
     got = gdf.interpolate(method=method, axis=axis)
     assert_eq(expect, got)
+
+
+@pytest.mark.parametrize("method", ["index", "values"])
+@pytest.mark.parametrize("bounds", [(10, 40, 10), (30, 0, -10)])
+def test_interpolate_range_index(method, bounds):
+    index = cudf.RangeIndex(*bounds)
+    frame = cudf.DataFrame({"v": [0.0, None, 20.0]}, index=index)
+    expected = frame.to_pandas().interpolate(method=method)
+    assert_eq(expected, frame.interpolate(method=method))
 
 
 def test_interpolate_dataframe_error_cases():

@@ -14,7 +14,6 @@
         "binaryop/binop-null-test.cpp",
         "binaryop/binop-compiled-test.cpp",
         "binaryop/binop-compiled-fixed_point-test.cpp",
-        "binaryop/binop-generic-ptx-test.cpp",
         "binaryop/operator_parity_test.cpp"
       ]
     },
@@ -233,6 +232,7 @@
       "srcs": [
         "io/experimental/hybrid_scan_common.cpp",
         "io/experimental/hybrid_scan_composer.cpp",
+        "io/experimental/hybrid_scan_dict_encode_test.cpp",
         "io/experimental/hybrid_scan_filters_test.cpp",
         "io/experimental/hybrid_scan_multifile_composer.cpp",
         "io/experimental/hybrid_scan_multifile_filters_test.cpp",
@@ -275,11 +275,6 @@
         "iterator/value_iterator_test_numeric.cu",
         "iterator/value_iterator_test_strings.cu",
         "iterator/value_iterator_test_transform.cu"
-      ]
-    },
-    "JIT_PARSER_TEST": {
-      "srcs": [
-        "jit/parse_ptx_function.cpp"
       ]
     },
     "JOIN_TEST": {
@@ -482,7 +477,9 @@
         "reductions/list_rank_test.cpp",
         "reductions/minmax_nan_tests.cpp",
         "reductions/rank_tests.cpp",
+        "reductions/reduce_lto.cpp",
         "reductions/reduction_tests.cpp",
+        "reductions/reduce_lto.cpp",
         "reductions/scan_tests.cpp",
         "reductions/segmented_reduction_tests.cpp",
         "reductions/tdigest_tests.cpp",
@@ -680,11 +677,6 @@
     "TRAITS_TEST": {
       "srcs": [
         "types/traits_test.cpp"
-      ]
-    },
-    "TRANSFORM_LTO_TEST": {
-      "srcs": [
-        "transform/transform_lto_test.cpp"
       ]
     },
     "TRANSFORM_TEST": {

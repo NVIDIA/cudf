@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -42,11 +42,20 @@ def log_fallback(
         slow_object = f"{module}.{obj_name}"
     else:
         slow_object = obj_name
+    # Membership validation can reject one malformed entry after many
+    # valid labels. Keep type diagnostics without recording the other keys.
+    redact = obj_name == "MultiIndex.isin" and isinstance(
+        exception, ValueError
+    )
+
+    def display(arg):
+        return "<redacted>" if redact else reprify(arg)
+
     # TODO: Maybe use inspect.signature to map called args and kwargs
     # to their keyword names, but a user calling an API incorrectly would
     # break this.
     caller_args = slow_args[1]
-    args_passed = ", ".join((reprify(arg) for arg in caller_args))
+    args_passed = ", ".join((display(arg) for arg in caller_args))
     args_types_passed = ", ".join((type(arg).__name__ for arg in caller_args))
     kwargs_passed = {}
     kwargs_types_passed = ""
@@ -54,7 +63,7 @@ def log_fallback(
         caller_kwargs = slow_args[2]
         if caller_kwargs:
             fmt_kwargs = ", ".join(
-                f"{kwarg}={reprify(value)}"
+                f"{kwarg}={display(value)}"
                 for kwarg, value in caller_kwargs.items()
             )
             kwargs_types_passed = ", ".join(
@@ -63,7 +72,7 @@ def log_fallback(
             )
             args_passed = f"{args_passed}, {fmt_kwargs}"
             kwargs_passed = {
-                kwarg: reprify(value) for kwarg, value in caller_kwargs.items()
+                kwarg: display(value) for kwarg, value in caller_kwargs.items()
             }
     message = StructuredMessage(
         "LOG_FAST_FALLBACK",

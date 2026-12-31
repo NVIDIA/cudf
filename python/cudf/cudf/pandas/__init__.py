@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import os
@@ -8,6 +8,7 @@ from cuda.bindings import runtime
 
 import pylibcudf
 import rmm.mr
+from rmm._cuda import gpu
 
 from .fast_slow_proxy import (
     as_proxy_object,
@@ -98,12 +99,15 @@ def install():
                 rmm.mr.ManagedMemoryResource()
             )
         elif rmm_mode == "managed_pool":
-            new_mr = rmm.mr.PrefetchResourceAdaptor(
-                rmm.mr.PoolMemoryResource(
-                    rmm.mr.ManagedMemoryResource(),
-                    initial_pool_size=free_memory,
+            if gpu.runtimeGetVersion() >= 13000:
+                new_mr = rmm.mr.experimental.CudaAsyncManagedMemoryResource()
+            else:
+                new_mr = rmm.mr.PrefetchResourceAdaptor(
+                    rmm.mr.PoolMemoryResource(
+                        rmm.mr.ManagedMemoryResource(),
+                        initial_pool_size=free_memory,
+                    )
                 )
-            )
         else:
             raise ValueError(f"Unsupported {rmm_mode=}")
         pylibcudf.prefetch.enable()

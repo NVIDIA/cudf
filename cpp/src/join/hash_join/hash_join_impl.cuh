@@ -8,15 +8,16 @@
 
 #include <cudf/detail/join/hash_join.hpp>
 #include <cudf/types.hpp>
-#include <cudf/utilities/memory_resource.hpp>
+
+#include <rmm/resource_ref.hpp>
 
 #include <cuda/buffer>
+#include <cuda/memory_resource>
 #include <cuda/std/bit>
 #include <cuda/std/cstdint>
+#include <cuda/stream>
 
 #include <cstddef>
-#include <cstdint>
-#include <utility>
 
 namespace cudf::detail {
 
@@ -25,7 +26,7 @@ struct hash_join<Hasher>::impl {
   impl(cuda::std::uint32_t capacity,
        size_type rows,
        cuda::stream_ref stream,
-       rmm::device_async_resource_ref mr)
+       cuda::mr::device_resource_ref mr)
     : _slots(stream, mr, capacity, cuda::no_init),
       _offsets(stream, mr, static_cast<std::size_t>(rows) + 1, cuda::no_init),
       _values(stream, mr, 0, cuda::no_init),

@@ -12,6 +12,7 @@
 
 #include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/memory_resource>
 #include <cuda/std/random>
 #include <thrust/transform.h>
 
@@ -26,7 +27,7 @@ cuda::device_buffer<std::int32_t> random_device_vector(std::size_t nelem,
                                                        std::int32_t min_val,
                                                        std::int32_t max_val,
                                                        cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr)
+                                                       cuda::mr::device_resource_ref mr)
 {
   // Fill vector with random data.
   using index_t        = std::int64_t;
@@ -73,7 +74,7 @@ cudf::table random_table(cudf::size_type ncolumns,
   return cudf::table(std::move(cols));
 }
 
-void random_fill(rapidsmpf::Buffer& buffer, rmm::device_async_resource_ref mr)
+void random_fill(rapidsmpf::Buffer& buffer, cuda::mr::device_resource_ref mr)
 {
   switch (buffer.mem_type()) {
     case rapidsmpf::MemoryType::DEVICE: {

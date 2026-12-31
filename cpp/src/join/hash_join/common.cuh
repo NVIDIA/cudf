@@ -4,20 +4,14 @@
  */
 #pragma once
 
-#include "hash_join_impl.cuh"
-#include "join/join_common_utils.hpp"
-
-#include <cudf/detail/join/hash_join.hpp>
+#include <cudf/hashing.hpp>
 #include <cudf/hashing/detail/murmurhash3_x86_32.cuh>
 #include <cudf/join/join.hpp>
 #include <cudf/table/table_view.hpp>
 
-#include <rmm/resource_ref.hpp>
-
 #include <cuda/stream>
 
 #include <memory>
-
 namespace cudf::detail {
 
 using hash_join_hasher = cudf::hashing::detail::MurmurHash3_x86_32<cudf::hash_value_type>;

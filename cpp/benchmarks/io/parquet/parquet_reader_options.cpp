@@ -88,9 +88,9 @@ void BM_parquet_read_options(nvbench::state& state,
     cudf::io::parquet_reader_options::builder(source_sink.make_source_info())
       .column_names(cols_to_read)
       .convert_strings_to_categories(str_to_categories)
-      .output_dict_columns(output_dict_columns)
       .use_pandas_metadata(uses_pd_metadata)
       .timestamp_type(ts_type);
+  if constexpr (output_dict_columns) { read_options.set_dict32_encoded_columns({}); }
 
   auto const num_row_groups = read_parquet_metadata(source_sink.make_source_info()).num_rowgroups();
   CUDF_EXPECTS(RowSelection != row_selection::ROW_GROUPS || num_row_groups >= num_chunks,
@@ -200,10 +200,8 @@ NVBENCH_BENCH_TYPES(
   .add_int64_axis("row_group_size_bytes", {0})
   .add_int64_axis("row_group_size_rows", {0});
 
-// Sweep `output_dict_columns` on/off. Only flat STRING columns are dictionary-transcoded, so this
-// case reports read throughput and peak memory for both the direct transcode (YES) and the plain
-// STRING materialization (NO). Varying `row_group_size_rows` exercises the single-row-group fast
-// path (few, large row groups) versus the multi-row-group concatenate path (many, small ones).
+// Sweeps DICTIONARY32 output of all flat STRING columns on and off. Varying `row_group_size_rows`
+// compares the single-row-group fast path with the multi-row-group concatenate path.
 NVBENCH_BENCH_TYPES(BM_parquet_read_options,
                     NVBENCH_TYPE_AXES(nvbench::enum_type_list<column_selection::ALL>,
                                       nvbench::enum_type_list<row_selection::ALL>,

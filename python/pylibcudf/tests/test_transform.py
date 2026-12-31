@@ -98,8 +98,8 @@ def test_one_hot_encode():
 # return, output written through the first pointer parameter) is what
 # ``cudf::transform`` expects; libcudf's nvJitLink path re-targets the PTX to the
 # running device, so ``.version 6.3`` / ``.target sm_70`` is portable across the
-# CI CUDA matrix (mirroring cpp/tests/binaryop/binop-generic-ptx-test.cpp).
-_TRANSFORM_UDF_PTX = """\
+# CI CUDA matrix.
+_TRANSFORM_UDF_PTX = b"""\
 .version 6.3
 .target sm_70
 .address_size 64
@@ -142,10 +142,11 @@ def test_transform_udf():
             plc.Column.from_arrow(pa.array([B] * 100)),
             plc.Column.from_arrow(pa.array([C])),
         ],
-        transform_udf=ptx,
+        udf=plc.udf.TransformUDF(
+            symbol="transform_udf_op",
+            fragments=(plc.udf.LTOFragment(plc.udf.LTOBinaryType.PTX, ptx),),
+        ),
         output_type=plc.DataType(plc.TypeId.FLOAT64),
-        is_ptx=True,
-        is_null_aware=plc.types.NullAware.NO,
         null_policy=plc.types.OutputNullability.PRESERVE,
     )
     assert_column_eq(expect, got)

@@ -155,14 +155,6 @@ files:
       - cuda_static
       - cuda_version
       - build_java
-  test_notebooks:
-    output: none
-    includes:
-      - cuda_version
-      - depends_on_cudf
-      - depends_on_libcudf
-      - notebooks
-      - py_version
   checks:
     output: none
     includes:
@@ -648,7 +640,7 @@ files:
   test_cudf_polars_compat:
     output: none
     matrix:
-      polars_compat_version: ["2.0", "2.1"]
+      polars_compat_version: ["2.0", "2.1", "2.2"]
     includes:
       - test_cudf_polars_compat
   test_cudf_polars_quent:
@@ -955,6 +947,7 @@ dependencies:
           - numpydoc
           - sphinx>=8.1.0
           - sphinx-copybutton
+          - sphinx-llm>=1.2.0
           - sphinx-remove-toctrees
           - sphinxcontrib-mermaid
           - pip:
@@ -1055,7 +1048,7 @@ dependencies:
           - &nvidia_ml_py nvidia-ml-py>=12
           - nvtx>=0.2.1
           - packaging
-          - polars>=2.0,<2.2
+          - polars>=2.0,<2.3
   run_cudf_polars_dask:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
@@ -1700,6 +1693,10 @@ dependencies:
           - ipython
           # Used in cudf/ci/cudf_pandas_scripts/pandas-tests/run.sh
           - pytest-reportlog
+      # TODO: Remove once PyTables no longer reads `bool` columns of legacy HDF5 files as `uint8`
+      - output_types: [requirements, constraints, pyproject]
+        packages:
+          - tables<3.12
       - output_types: [pyproject]
         packages:
           - pandas[test, pyarrow, performance, computation, fss, excel, parquet, feather, hdf5, spss, html, xml, plot, output-formatting, clipboard, compression]
@@ -1730,7 +1727,7 @@ dependencies:
           - pyarrow
           - pyqt
           - pyreadstat
-          - pytables
+          - pytables<3.12
           - pytest<9.1.0
           - pytest-xdist
           - python-calamine
@@ -1838,5 +1835,9 @@ dependencies:
               polars_compat_version: "2.1"
             packages:
               - polars==2.1.*
+          - matrix:
+              polars_compat_version: "2.2"
+            packages:
+              - polars==2.2.*
           - matrix:
             packages:

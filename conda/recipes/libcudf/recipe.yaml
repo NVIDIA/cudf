@@ -46,6 +46,21 @@ outputs:
               libcudf libcudf_streaming "${test_targets[@]}" \
               --build_metrics --incl_cache_stats --allgpuarch \
               --cmake-args="\"-DCUDF_ENABLE_ARROW_S3=ON -DCUDF_DOWNLOAD_ZSTD=OFF ${CMAKE_ARGS:-}\""
+          stage_install="$RECIPE_DIR/stage_install.sh"
+          bash "$stage_install" record libcudf cmake --install cpp/build
+          # Check symbols before the installed library moves into its package staging area.
+          LIB="$PREFIX/lib/libcudf.so"
+          test -f "$LIB"
+          ./ci/check_symbols.sh "$LIB"
+          bash "$stage_install" record libcudf-streaming cmake --install cpp/libcudf_streaming/build
+          if [[ "$BUILD_CPP_TESTS" == true ]]; then
+            bash "$stage_install" record libcudf-tests cmake --install cpp/build --component testing
+            bash "$stage_install" record libcudf-benchmarks cmake --install cpp/build --component benchmarking
+            bash "$stage_install" record libcudf-streaming-tests cmake --install cpp/libcudf_streaming/build --component testing
+            bash "$stage_install" record libcudf-streaming-tests cmake --install cpp/libcudf_streaming/build --component benchmarking
+            bash "$stage_install" record libcudf-example ./cpp/examples/build.sh --install -- -DCUDF_DOWNLOAD_ZSTD=OFF
+          fi
+          bash "$stage_install" finish
         secrets:
           - AWS_ACCESS_KEY_ID
           - AWS_SECRET_ACCESS_KEY
@@ -129,11 +144,7 @@ outputs:
     build:
       script:
         content: |
-          cmake --install cpp/build
-          # Check that no hidden symbols are present in the shared library
-          LIB="$PREFIX/lib/libcudf.so"
-          test -f "$LIB"
-          ./ci/check_symbols.sh "$LIB"
+          bash "$RECIPE_DIR/stage_install.sh" restore libcudf
       string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
       dynamic_linking:
         overlinking_behavior: "error"
@@ -197,7 +208,7 @@ outputs:
     inherit: libcudf-build
     build:
       script:
-        - cmake --install cpp/libcudf_streaming/build
+        - bash "$RECIPE_DIR/stage_install.sh" restore libcudf-streaming
       string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
       dynamic_linking:
         overlinking_behavior: "error"
@@ -243,7 +254,7 @@ outputs:
       skip: not build_cpp_tests
       script:
         content: |
-          ./cpp/examples/build.sh --install -- -DCUDF_DOWNLOAD_ZSTD=OFF
+          bash "$RECIPE_DIR/stage_install.sh" restore libcudf-example
         secrets:
           - AWS_ACCESS_KEY_ID
           - AWS_SECRET_ACCESS_KEY
@@ -339,7 +350,7 @@ outputs:
     build:
       skip: not build_cpp_tests
       script:
-        - cmake --install cpp/build --component testing
+        - bash "$RECIPE_DIR/stage_install.sh" restore libcudf-tests
       string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
       dynamic_linking:
         overlinking_behavior: "error"
@@ -371,7 +382,7 @@ outputs:
       run_exports: false
     build:
       skip: not build_cpp_tests
-      script: cmake --install cpp/build --component benchmarking
+      script: bash "$RECIPE_DIR/stage_install.sh" restore libcudf-benchmarks
       string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
       dynamic_linking:
         overlinking_behavior: "error"
@@ -406,8 +417,7 @@ outputs:
     build:
       skip: not build_cpp_tests
       script:
-        - cmake --install cpp/libcudf_streaming/build --component testing
-        - cmake --install cpp/libcudf_streaming/build --component benchmarking
+        - bash "$RECIPE_DIR/stage_install.sh" restore libcudf-streaming-tests
       string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
       dynamic_linking:
         overlinking_behavior: "error"

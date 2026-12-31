@@ -105,11 +105,8 @@ struct row_group_stats_caster : public stats_caster_base {
             "Row-group index is out of bounds",
             std::invalid_argument);
           auto const& row_group = source_metadata.row_groups[rg_idx];
-          auto col              = std::find_if(row_group.columns.begin(),
-                                  row_group.columns.end(),
-                                  [mapped_schema_idx](ColumnChunk const& col) {
-                                    return col.schema_idx == mapped_schema_idx;
-                                  });
+          auto col =
+            std::ranges::find(row_group.columns, mapped_schema_idx, &ColumnChunk::schema_idx);
           if (col != std::end(row_group.columns)) {
             auto const& colchunk = *col;
             auto const& stats    = colchunk.meta_data.statistics;
@@ -134,7 +131,8 @@ struct row_group_stats_caster : public stats_caster_base {
             auto const ignore_inexact_min_max =
               (stats.is_min_value_exact == false or stats.is_max_value_exact == false) and
               min_value->has_value() and *min_value == *max_value;
-            if (ignore_int96_min_max or ignore_inexact_min_max) {
+            if (ignore_int96_min_max or ignore_inexact_min_max or
+                is_undefined_logical_type(source_metadata.schema[mapped_schema_idx])) {
               host_column<T>::set_min_max(
                 min, max, stats_idx, std::nullopt, std::nullopt, false, {});
             } else {

@@ -10,6 +10,7 @@ import pyarrow as pa
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 
 # Parametrize between numpy datetime64 and pandas ArrowDtype timestamp so
@@ -94,6 +95,52 @@ def test_timedelta_dt_properties(timedelta_data, timedelta_types_as_str):
     actual_nanoseconds = gsr.dt.nanoseconds
 
     local_assert(expected_nanoseconds, actual_nanoseconds, check_dtype=False)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 duration conversion")
+def test_arrow_negative_total_seconds():
+    expected = pd.Series([-1, None], dtype=pd.ArrowDtype(pa.duration("ns")))
+    result = cudf.from_pandas(expected).dt.total_seconds()
+    assert result.iloc[0] == expected.dt.total_seconds().iloc[0]
+    assert_eq(expected.dt.total_seconds(), result)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 total_seconds kernel")
+def test_total_seconds_nonblocking_stream(monkeypatch):
+    import pylibcudf as plc
+
+    from cudf.core.column import timedelta
+
+    expected = pd.Series([1234, None], dtype="timedelta64[ms]")
+    series = cudf.from_pandas(expected)
+    kernel = timedelta._total_seconds
+    streams = []
+
+    def capture_stream(*args):
+        streams.append(cp.cuda.get_current_stream().ptr)
+        return kernel(*args)
+
+    monkeypatch.setattr(timedelta, "_total_seconds", capture_stream)
+    stream = cp.cuda.Stream(non_blocking=True)
+    with stream:
+        result = series.dt.total_seconds()
+        assert cp.cuda.get_current_stream() is stream
+    assert streams == [plc.utils._get_stream(None).__cuda_stream__()[1]]
+    assert_eq(result, expected.dt.total_seconds())
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="New pandas 3.1 precision behavior"
+)
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_total_seconds_scalar_precision(unit):
+    values = np.array(
+        [0, 2**53 + 1, -(2**53) - 1, np.iinfo(np.int64).min, 1, 0],
+        dtype=f"m8[{unit}]",
+    )
+    expected = pd.Series(values).iloc[1:].dt.total_seconds()
+    result = cudf.Series(values).iloc[1:].dt.total_seconds()
+    assert_eq(expected, result, check_exact=True)
 
 
 def test_timedelta_series_total_seconds(

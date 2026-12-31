@@ -437,12 +437,27 @@ work merged within 180 days before issue creation. The preview cites the
 matching PR and terms. If no strong match is found or the lookup is
 unavailable, the script explains the stable rotation fallback.
 
-Expert suggestions must belong to a relevant codeowner team. Configure
+When the problem description mentions both pylibcudf and libcudf, an explicit
+standalone libcudf reproduction points to the native component. Existing
+component labels and title evidence still take precedence for that rule.
+
+For reports that implicate both cudf-polars and libcudf, explicit evidence
+in the problem description can resolve a title match. A predicate on a
+column cudf-polars generates after reading points to cudf-polars. A
+fixed-width native result that wraps and is forwarded unchanged points to
+libcudf. A concrete native failure and a description of Python exception
+mapping can also identify libcudf when the Python components are callers.
+If only a Python import points to a component, an explicit pull request
+follow-up can supply stronger evidence when its complete file list contains
+only libcudf implementation changes and tests.
+
+Suggested contacts must belong to a relevant codeowner team. Configure
 volunteers under `triage_duty` in [policy.json](policy.json) as component-to-login
 lists (for example `{"Java": ["maintainer"], "repository": ["triager"]}`).
-The issue author is excluded. Without a configured roster the DM pilot keeps
-the codeowner rotation where available and uses the primary contact as the
-temporary fallback for unresolved cases. Existing assignees suppress a contact suggestion.
+The issue author is excluded. Duty contacts are eligible only if their
+membership in a relevant codeowner team can be verified. Otherwise the script
+uses codeowner rotation when available or leaves the suggestion blank for
+the DM recipient to confirm. Existing assignees suppress a contact suggestion.
 An existing component label together with an assignee suppresses the DM.
 
 Local previews use read-only GitHub calls and write the proposal to a private
@@ -450,10 +465,15 @@ JSON file. Add `--review-report /tmp/cudf-queue/triage-review.md` to the
 local command above for a private Markdown table with one row per issue and a
 column for your verdict and alternate contact. This is a replay using current
 GitHub data, including decisions that would be skipped in Slack. The separate `issue-triage.yml` workflow reads the
-`issues.opened` event, fetches the current issue, and sends one preview to the
-configured primary contact's bot DM. Suggested contacts appear as plain text.
-The workflow does not label or assign the issue. A manual rerun can send
-another preview.
+`issues.opened` event, fetches the current issue, and sends a preview to the
+configured primary contact's bot DM. To add private copies, list observer
+GitHub logins in `issue_triage.observers` and map each login to a Slack user
+ID in `slack.users` in [config.json](config.json). The primary contact receives
+the preview first. Each observer receives the same no-action-requested
+message in their own bot DM. The workflow sends at most one copy per Slack
+user per run, and a failed observer delivery appears in the Actions job
+status. Suggested contacts appear as plain text. The workflow does not
+comment on, label, or assign the issue. A rerun can send another preview.
 
 The workflow reuses the tracking bot token and the Project GitHub token.
 The Project token reads the component codeowner rosters and other repository

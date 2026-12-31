@@ -40,6 +40,7 @@
 #include <cuda/cmath>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/memory_resource>
 #include <cuda/std/algorithm.max.h>
 #include <cuda/std/execution>
 #include <cuda/std/functional>
@@ -1076,7 +1077,7 @@ dst_buf_info* collect_valid_counts(InputIter begin,
 void resolve_valid_counts(cudf::table_view const& input,
                           std::span<dst_buf_info> buf_info,
                           cuda::stream_ref stream,
-                          rmm::device_async_resource_ref temp_mr)
+                          cuda::mr::device_resource_ref temp_mr)
 {
   recount_batches batches;
   collect_valid_counts(input.begin(), input.end(), buf_info.data(), batches);
@@ -1208,7 +1209,7 @@ struct packed_split_indices_and_src_buf_info {
                                         std::size_t num_partitions,
                                         cudf::size_type num_src_bufs,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref temp_mr)
+                                        cuda::mr::device_resource_ref temp_mr)
     : indices_size(
         cudf::detail::round_up_safe((num_partitions + 1) * sizeof(int64_t), split_align)),
       src_buf_info_size(
@@ -1271,7 +1272,7 @@ struct packed_partition_buf_size_and_dst_buf_info {
   packed_partition_buf_size_and_dst_buf_info(std::size_t num_partitions,
                                              std::size_t num_bufs,
                                              cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref temp_mr)
+                                             cuda::mr::device_resource_ref temp_mr)
     : stream(stream),
       buf_sizes_size{
         cudf::detail::round_up_safe(num_partitions * sizeof(std::size_t), split_align)},
@@ -1322,7 +1323,7 @@ struct packed_src_and_dst_pointers {
                               std::size_t num_partitions,
                               cudf::size_type num_src_bufs,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref temp_mr)
+                              cuda::mr::device_resource_ref temp_mr)
     : stream(stream),
       src_bufs_size{cudf::detail::round_up_safe(num_src_bufs * sizeof(uint8_t*), split_align)},
       dst_bufs_size{cudf::detail::round_up_safe(num_partitions * sizeof(uint8_t*), split_align)},
@@ -1384,7 +1385,7 @@ std::unique_ptr<packed_src_and_dst_pointers> setup_src_and_dst_pointers(
   cudf::size_type num_src_bufs,
   std::vector<rmm::device_buffer>& out_buffers,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref temp_mr)
+  cuda::mr::device_resource_ref temp_mr)
 {
   auto src_and_dst_pointers = std::make_unique<packed_src_and_dst_pointers>(
     input, num_partitions, num_src_bufs, stream, temp_mr);
@@ -1421,7 +1422,7 @@ std::unique_ptr<packed_partition_buf_size_and_dst_buf_info> compute_splits(
   cudf::size_type num_src_bufs,
   std::size_t num_bufs,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref temp_mr)
+  cuda::mr::device_resource_ref temp_mr)
 {
   auto partition_buf_size_and_dst_buf_info =
     std::make_unique<packed_partition_buf_size_and_dst_buf_info>(
@@ -1582,7 +1583,7 @@ std::tuple<size_type, std::size_t, std::unique_ptr<packed_partition_buf_size_and
 compute_num_bufs_and_splits(cudf::table_view const& input,
                             std::span<size_type const> splits,
                             cuda::stream_ref stream,
-                            rmm::device_async_resource_ref temp_mr)
+                            cuda::mr::device_resource_ref temp_mr)
 {
   std::size_t const num_partitions = splits.size() + 1;
   auto num_src_bufs                = count_src_bufs(input.begin(), input.end());
@@ -1633,7 +1634,7 @@ struct chunk_iteration_state {
     std::size_t num_partitions,
     std::size_t user_buffer_size,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref temp_mr);
+    cuda::mr::device_resource_ref temp_mr);
 
   /**
    * @brief As of the time of the call, return the starting 1MB batch index, and the
@@ -1693,7 +1694,7 @@ std::unique_ptr<chunk_iteration_state> chunk_iteration_state::create(
   std::size_t num_partitions,
   std::size_t user_buffer_size,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref temp_mr)
+  cuda::mr::device_resource_ref temp_mr)
 {
   cuda::device_buffer<size_type> d_batch_offsets(stream, temp_mr, num_bufs + 1, cuda::no_init);
 
@@ -1902,7 +1903,7 @@ std::unique_ptr<chunk_iteration_state> compute_batches(int num_bufs,
                                                        std::size_t num_partitions,
                                                        std::size_t user_buffer_size,
                                                        cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref temp_mr)
+                                                       cuda::mr::device_resource_ref temp_mr)
 {
   // Since we parallelize at one block per copy, performance is vulnerable to situations where we
   // have small numbers of copies to do (a combination of small numbers of splits and/or columns),
@@ -2028,8 +2029,8 @@ struct contiguous_split_state {
   contiguous_split_state(cudf::table_view const& input,
                          std::size_t user_buffer_size,
                          cuda::stream_ref stream,
-                         std::optional<rmm::device_async_resource_ref> mr,
-                         rmm::device_async_resource_ref temp_mr)
+                         std::optional<cuda::mr::device_resource_ref> mr,
+                         cuda::mr::device_resource_ref temp_mr)
     : contiguous_split_state(input, {}, user_buffer_size, stream, mr, temp_mr)
   {
   }
@@ -2037,8 +2038,8 @@ struct contiguous_split_state {
   contiguous_split_state(cudf::table_view const& input,
                          std::span<size_type const> splits,
                          cuda::stream_ref stream,
-                         std::optional<rmm::device_async_resource_ref> mr,
-                         rmm::device_async_resource_ref temp_mr)
+                         std::optional<cuda::mr::device_resource_ref> mr,
+                         cuda::mr::device_resource_ref temp_mr)
     : contiguous_split_state(input, splits, 0, stream, mr, temp_mr)
   {
   }
@@ -2284,8 +2285,8 @@ struct contiguous_split_state {
                          std::span<size_type const> splits,
                          std::size_t user_buffer_size,
                          cuda::stream_ref stream,
-                         std::optional<rmm::device_async_resource_ref> mr,
-                         rmm::device_async_resource_ref temp_mr)
+                         std::optional<cuda::mr::device_resource_ref> mr,
+                         cuda::mr::device_resource_ref temp_mr)
     : input(input),
       user_buffer_size(user_buffer_size),
       stream(stream),
@@ -2429,11 +2430,11 @@ struct contiguous_split_state {
   cudf::table_view const input;        ///< The input table_view to operate on
   std::size_t const user_buffer_size;  ///< The size of the user buffer for the chunked_pack case
   cuda::stream_ref const stream;
-  std::optional<rmm::device_async_resource_ref> mr;  ///< The resource for any data returned
+  std::optional<cuda::mr::device_resource_ref> mr;  ///< The resource for any data returned
 
   // this resource is the temporary resource of `mr` for the contiguous_split case, but it can be
   // useful for the `chunked_pack` case to allocate scratch/temp memory in a pool
-  rmm::device_async_resource_ref const temp_mr;  ///< The memory resource for scratch/temp space
+  cuda::mr::device_resource_ref const temp_mr;  ///< The memory resource for scratch/temp space
 
   // whether the table was empty to begin with (0 rows or 0 columns) and should be metadata-only
   bool const is_empty;  ///< True if the source table has 0 rows or 0 columns
@@ -2529,7 +2530,7 @@ chunked_pack::chunked_pack(cudf::table_view const& input,
 chunked_pack::chunked_pack(cudf::table_view const& input,
                            std::size_t user_buffer_size,
                            cuda::stream_ref stream,
-                           rmm::device_async_resource_ref temp_mr)
+                           cuda::mr::device_resource_ref temp_mr)
   : chunked_pack(input, user_buffer_size, stream, cudf::memory_resources{temp_mr, temp_mr})
 {
 }
@@ -2565,7 +2566,7 @@ std::unique_ptr<chunked_pack> chunked_pack::create(cudf::table_view const& input
 std::unique_ptr<chunked_pack> chunked_pack::create(cudf::table_view const& input,
                                                    std::size_t user_buffer_size,
                                                    cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref temp_mr)
+                                                   cuda::mr::device_resource_ref temp_mr)
 {
   return create(input, user_buffer_size, stream, cudf::memory_resources{temp_mr, temp_mr});
 }
@@ -2586,7 +2587,7 @@ std::size_t packed_size(cudf::table_view const& input,
 
 std::size_t packed_size(cudf::table_view const& input,
                         cuda::stream_ref stream,
-                        rmm::device_async_resource_ref temp_mr)
+                        cuda::mr::device_resource_ref temp_mr)
 {
   return packed_size(input, stream, cudf::memory_resources{temp_mr, temp_mr});
 }
@@ -3430,7 +3431,7 @@ void set_block_spans(device_span<block_descriptor const> blocks,
                      device_span<device_span<uint8_t>> outputs,
                      device_span<codec_exec_result> results,
                      cuda::stream_ref stream,
-                     rmm::device_async_resource_ref temp_mr)
+                     cuda::mr::device_resource_ref temp_mr)
 {
   thrust::for_each_n(rmm::exec_policy_nosync(stream, temp_mr),
                      cuda::counting_iterator<std::size_t>{0},

@@ -28,6 +28,7 @@ from cudf_polars.dsl.expressions.boolean import BooleanFunction
 from cudf_polars.dsl.expressions.datetime import TemporalFunction
 from cudf_polars.dsl.expressions.list import ListFunction
 from cudf_polars.dsl.expressions.literal import Literal, LiteralColumn
+from cudf_polars.dsl.expressions.ranges import IntRanges
 from cudf_polars.dsl.expressions.rolling import (
     FixedSizeRollingWindow,
     GroupedWindow,
@@ -56,6 +57,7 @@ __all__ = [
     "FixedSizeRollingWindow",
     "Gather",
     "GroupedWindow",
+    "IntRanges",
     "Item",
     "Kurtosis",
     "Len",

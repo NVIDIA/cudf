@@ -65,6 +65,15 @@ auto constexpr stats_cols_per_column = 4;
                                       std::size_t leaf_idx);
 
 /**
+ * @brief Checks whether a leaf column has an UNDEFINED logical type, i.e. an unrecognized one or
+ * one unsupported for its physical type, whose min/max statistics must be ignored
+ *
+ * @param schema Schema element of the leaf column
+ * @return Whether the column's min/max statistics must be ignored
+ */
+[[nodiscard]] bool is_undefined_logical_type(SchemaElement const& schema);
+
+/**
  * @brief Base utilities for converting and casting stats values
  *
  * Derived classes handle row group or page-level statistics as needed.

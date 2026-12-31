@@ -1313,6 +1313,9 @@ def is_function(obj):
 class _FastSlowAttribute:
     """
     A descriptor type used to define attributes of fast-slow proxies.
+
+    Use a custom method proxy to override a method while retaining backend
+    argument conversion when the unbound method is passed as a callback.
     """
 
     _attr: Any
@@ -1323,10 +1326,12 @@ class _FastSlowAttribute:
         *,
         private: bool = False,
         fast_rejection: Callable[..., str | None] | None = None,
+        method_proxy: type[_MethodProxy] | None = None,
     ):
         self._name = name
         self._private = private
         self._fast_rejection = fast_rejection
+        self._method_proxy = method_proxy or _MethodProxy
         self._attr = None
         self._doc = None
         self._dir = None
@@ -1357,7 +1362,7 @@ class _FastSlowAttribute:
                 # The method proxy is shared by all receivers. The receiver's
                 # own fast conversion enforces its current transfer block.
                 if self._fast_rejection is None:
-                    self._attr = _MethodProxy(fast_attr, slow_attr)
+                    self._attr = self._method_proxy(fast_attr, slow_attr)
                 else:
                     self._attr = _CheckedMethodProxy(
                         fast_attr, slow_attr, self._fast_rejection

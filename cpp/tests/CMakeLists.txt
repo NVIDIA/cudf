@@ -182,9 +182,6 @@ target_compile_definitions(
                                 CROARING_COMPILER_SUPPORTS_AVX512=0
 )
 
-# Include directories
-target_include_directories(JIT_PARSER_TEST PRIVATE "$<BUILD_INTERFACE:${CUDF_SOURCE_DIR}/src>")
-
 # Link libraries
 target_link_libraries(DATA_CHUNK_SOURCE_TEST PRIVATE ZLIB::ZLIB)
 if(TARGET DOCS_TEST)
@@ -196,9 +193,11 @@ target_link_libraries(ROARING_BITMAP_TEST PRIVATE roaring roaring_definitions)
 target_link_libraries(STREAM_ROARING_BITMAP_TEST PRIVATE roaring roaring_definitions)
 
 # ##################################################################################################
-# * transform LTO tests
-# -------------------------------------------------------------------------------------
+# * UDF fragments ----------------------------------------------------------------------------------
 rtcx_add_embed(cudf_test_fragments)
+
+add_fragment(cudf_test_fragments FRAGMENT udfs_lto_ir SOURCE fragments/udfs.cu)
+add_fragment(cudf_test_fragments FRAGMENT udfs_ptx SOURCE fragments/udfs.cu PTX)
 
 if(BUILD_DOCS_TESTS)
   add_fragment(
@@ -207,50 +206,39 @@ if(BUILD_DOCS_TESTS)
   )
 endif()
 
-add_fragment(
-  cudf_test_fragments FRAGMENT bankers_rounding SOURCE transform/fragments/bankers_rounding.cu
-)
-
-add_fragment(cudf_test_fragments FRAGMENT distance SOURCE transform/fragments/distance.cu)
-
-add_fragment(cudf_test_fragments FRAGMENT invsqrt SOURCE transform/fragments/invsqrt.cu)
-
-add_fragment(cudf_test_fragments FRAGMENT lehmer_mean SOURCE transform/fragments/lehmer_mean.cu)
-
-add_fragment(
-  cudf_test_fragments FRAGMENT sum_of_squares SOURCE transform/fragments/sum_of_squares.cu
-)
-
-add_fragment(cudf_test_fragments FRAGMENT to_upper SOURCE transform/fragments/to_upper.cu)
-
-add_fragment(cudf_test_fragments FRAGMENT copy_string SOURCE transform/fragments/copy_string.cu)
-
-add_fragment(
-  cudf_test_fragments FRAGMENT ast_udf_callees SOURCE transform/fragments/ast_udf_callees.cu
-)
-
-add_fragment(
-  cudf_test_fragments FRAGMENT join_overflow_filter SOURCE join/fragments/join_overflow_filter.cu
-)
-
-add_fragment(
-  cudf_test_fragments FRAGMENT join_null_aware_filter SOURCE
-  join/fragments/join_null_aware_filter.cu
-)
-
 rtcx_embed(
   cudf_test_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rtcx_embed"
 )
 
-# The generated assembly with the fragments is linked to every test that uses them. AST JIT
-# expressions in AST_TEST, JOIN_TEST and MIXED_JOIN_TEST call LTO callees from the same fragments.
-foreach(test TRANSFORM_LTO_TEST AST_TEST JOIN_TEST MIXED_JOIN_TEST DOCS_TEST)
+# The generated assembly with the fragments is linked only to the tests that use `tests/udf.hpp` or
+# the fragments directly.
+foreach(test AST_TEST DOCS_TEST FILTER_TEST MIXED_JOIN_TEST STREAM_JOIN_TEST
+             STREAM_STREAM_COMPACTION_TEST STREAM_TRANSFORM_TEST TRANSFORM_TEST
+)
   if(TARGET ${test})
     target_sources(${test} PRIVATE ${cudf_test_fragments_SOURCE_DIR}/cudf_test_fragments.s)
     add_dependencies(${test} cudf_test_fragments)
     target_include_directories(${test} PRIVATE ${cudf_test_fragments_SOURCE_DIR})
   endif()
 endforeach()
+
+# ##################################################################################################
+# * reduction LTO tests ---------------------------------------------------------------------------
+rtcx_add_embed(cudf_reduce_test_embed)
+add_fragment(cudf_reduce_test_embed FRAGMENT fragment SOURCE reductions/udfs/udf.cu)
+rtcx_embed_blob(
+  cudf_reduce_test_embed FILE "${CMAKE_CURRENT_SOURCE_DIR}/reductions/udfs/udf.cu" DEST
+  cudf/src/reductions/udfs/udf.cu ID udf_cuda
+)
+rtcx_embed(
+  cudf_reduce_test_embed COMPRESSION none OUTPUT_DIRECTORY
+  "${CMAKE_CURRENT_BINARY_DIR}/reduce_lto_embed"
+)
+target_sources(
+  REDUCTIONS_TEST PRIVATE ${cudf_reduce_test_embed_SOURCE_DIR}/cudf_reduce_test_embed.s
+)
+target_include_directories(REDUCTIONS_TEST PRIVATE ${cudf_reduce_test_embed_SOURCE_DIR})
+add_dependencies(REDUCTIONS_TEST cudf_reduce_test_embed)
 
 # ##################################################################################################
 # Install tests ####################################################################################

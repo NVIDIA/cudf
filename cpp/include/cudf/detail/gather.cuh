@@ -465,9 +465,7 @@ struct column_gatherer_impl<struct_view> {
                    });
 
     auto const nullable =
-      nullify_out_of_bounds || std::any_of(sliced_children.begin(),
-                                           sliced_children.end(),
-                                           [](auto const& col) { return col.nullable(); });
+      nullify_out_of_bounds || std::ranges::any_of(sliced_children, &column_view::nullable);
 
     if (nullable) {
       gather_bitmask(
@@ -510,7 +508,7 @@ template <typename map_type>
 struct index_converter {
   index_converter(size_type n_rows) : n_rows(n_rows) {}
 
-  __device__ map_type operator()(map_type in) const { return ((in % n_rows) + n_rows) % n_rows; }
+  __device__ map_type operator()(map_type in) const { return in < 0 ? in + n_rows : in; }
   size_type n_rows;
 };
 

@@ -95,7 +95,7 @@ def filter_oom(monkeypatch):
 
 @pytest.fixture
 def cpu_calls(monkeypatch):
-    calls: collections.Counter[str] = collections.Counter()
+    calls: collections.Counter[str] = collections.Counter()  # type: ignore[annotation-unchecked]
     lock = threading.Lock()
     original = cpu_evaluate_module.cpu_evaluate
 
@@ -142,7 +142,7 @@ def _expression_names(node) -> set[str]:
 @pytest.fixture
 def cpu_exprs(monkeypatch, cpu_calls):
     """Record the expressions of the nodes evaluated on the CPU."""
-    exprs: set[str] = set()
+    exprs: set[str] = set()  # type: ignore[annotation-unchecked]
     counting = cpu_evaluate_module.cpu_evaluate
 
     def recording(node, *dfs, context):
@@ -1132,7 +1132,7 @@ def test_device_oom(cpu_calls, mode):
                 q.collect(engine=engine)
             assert not cpu_calls
         else:
-            assert_frame_equal(q.collect(engine=engine), q.collect())
+            assert_gpu_result_equal(q, engine=engine)
             # Fails if the limit no longer makes the sort run out of device
             # memory on the GPU.
             assert cpu_calls["Sort"] > 0

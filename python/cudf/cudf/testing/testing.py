@@ -311,9 +311,14 @@ def assert_column_equal(
             dtype = left.dtype
             if left.size == right.size and (
                 type(left) is StringColumn
-                or (isinstance(dtype, np.dtype) and dtype.kind in "biuf")
+                or is_dtype_obj_numeric(dtype, include_decimal=False)
             ):
-                if dtype.kind == "f" and not check_exact:
+                # Exact table equality preserves extension masks and can
+                # short-circuit approximate checks when values already match.
+                if (not check_exact and dtype.kind == "f") or (
+                    type(left) is not StringColumn
+                    and not isinstance(dtype, np.dtype)
+                ):
                     with access_columns(
                         left, right, mode="read", scope="internal"
                     ) as (lcol, rcol):
@@ -826,8 +831,8 @@ def assert_frame_equal(
             if (
                 type(lcol) is StringColumn
                 or (
-                    isinstance(lcol.dtype, np.dtype)
-                    and lcol.dtype.kind in "biu"
+                    is_dtype_obj_numeric(lcol.dtype, include_decimal=False)
+                    and (not check_exact or lcol.dtype.kind != "f")
                 )
             )
             and type(rcol := right._data.get(name)) is type(lcol)

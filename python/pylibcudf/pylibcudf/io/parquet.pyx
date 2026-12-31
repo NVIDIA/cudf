@@ -8,6 +8,7 @@ from libc.stdint cimport int32_t, int64_t, uint8_t
 
 from libcpp cimport bool
 from libcpp.memory cimport unique_ptr, make_unique
+from libcpp.optional cimport optional
 from libcpp.string cimport string
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
@@ -43,6 +44,7 @@ from pylibcudf.libcudf.io.parquet_schema cimport FileMetaData as cpp_FileMetaDat
 from pylibcudf.libcudf.io.types cimport (
     compression_type,
     dictionary_policy as dictionary_policy_t,
+    overflow_policy,
     partition_info,
     statistics_freq,
     table_with_metadata,
@@ -112,6 +114,16 @@ cdef vector[cpp_FileMetaData*] _parquet_metadata_ptrs(
         )
 
     return metadata_ptrs
+
+
+cdef vector[string] _encode_dict32_encoded_columns(list col_names) except *:
+    cdef vector[string] vec
+    vec.reserve(len(col_names))
+    for name in col_names:
+        if not isinstance(name, str):
+            raise TypeError("Dictionary32 column names must be strings")
+        vec.push_back(name.encode())
+    return vec
 
 
 cdef class ParquetReaderOptions:
@@ -374,31 +386,104 @@ cdef class ParquetReaderOptions:
         """
         return self.c_obj.is_enabled_prepend_source_index_column()
 
-    cpdef void enable_output_dict_columns(self, bool val):
+    cpdef void set_dict32_encoded_columns(self, list col_names: list[str]):
         """
-        Sets whether to return flat string columns as DICTIONARY32 columns.
+        Sets names of top-level string columns to read as DICTIONARY32 columns.
+
+        Specified column names are matched against the selected column names
+        and read as DICTIONARY32-encoded iff there is exactly one eligible
+        (flat string column) match. Names are matched case-sensitively or not
+        according to ``case_sensitive_names``. Names with no matches follow the
+        ``ignore_missing_columns`` option, and names with multiple matches or
+        only non-string matches raise.
+        Specifying an empty list simply reads all eligible columns as
+        DICTIONARY32-encoded.
 
         Parameters
         ----------
-        val : bool
-            Enables returning flat string columns as DICTIONARY32 columns
+        col_names : list[str]
+            Names of top-level string columns, or an empty list for all flat
+            string columns
+
+        Raises
+        ------
+        TypeError
+            If any name is not a string.
 
         Returns
         -------
         None
         """
-        self.c_obj.enable_output_dict_columns(val)
+        self.c_obj.set_dict32_encoded_columns(_encode_dict32_encoded_columns(col_names))
 
-    cpdef bool is_enabled_output_dict_columns(self):
+    cpdef list get_dict32_encoded_columns(self):
         """
-        Returns whether flat string columns are returned as DICTIONARY32 columns.
+        Returns configured names of columns to read as DICTIONARY32 columns.
+
+        The names are returned as set, including names that do not match an
+        output column or that match a non-string or nested column.
 
         Returns
         -------
-        bool
-            Whether flat string columns are returned as DICTIONARY32 columns
+        list[str] | None
+            Configured names of columns to read as DICTIONARY32 columns. An
+            empty list means all flat string columns, and ``None`` means no
+            columns.
         """
-        return self.c_obj.is_enabled_output_dict_columns()
+        cdef optional[vector[string]] names = (
+            self.c_obj.get_dict32_encoded_columns()
+        )
+        if not names.has_value():
+            return None
+        return [name.decode() for name in names.value()]
+
+    cpdef void set_timestamp_type(self, DataType type_):
+        """
+        Sets the timestamp type to which all timestamp columns are cast.
+
+        Parameters
+        ----------
+        type_ : DataType
+            The timestamp type to cast all timestamp columns to
+
+        Returns
+        -------
+        None
+        """
+        self.c_obj.set_timestamp_type(type_.c_obj)
+
+    cpdef overflow_policy get_timestamp_overflow_policy(self):
+        """
+        Returns the policy for timestamps that overflow the output timestamp type.
+
+        Returns
+        -------
+        OverflowPolicy
+            The timestamp overflow policy
+        """
+        return self.c_obj.get_timestamp_overflow_policy()
+
+    cpdef void set_timestamp_overflow_policy(
+        self, overflow_policy policy
+    ):
+        """
+        Sets the policy for timestamps that overflow the output timestamp type.
+
+        Applies to INT64 timestamps upscaled to a finer unit and INT96
+        timestamps converted to the output unit (nanoseconds by default).
+
+        Parameters
+        ----------
+        policy : OverflowPolicy
+            ``WRAP`` wraps overflowing values around (default), ``SATURATE``
+            clamps them to the minimum or maximum output value, and ``THROW``
+            throws when an overflowing value is read.
+
+        Returns
+        -------
+        None
+        """
+        self.c_obj.set_timestamp_overflow_policy(policy)
 
 cdef class ParquetReaderOptionsBuilder:
     """Builder to build options for ``read_parquet``."""
@@ -631,21 +716,37 @@ cdef class ParquetReaderOptionsBuilder:
         self.c_obj.prepend_source_index_column(val)
         return self
 
-    cpdef ParquetReaderOptionsBuilder output_dict_columns(self, bool val):
+    cpdef ParquetReaderOptionsBuilder dict32_encoded_columns(
+        self, list col_names: list[str]
+    ):
         """
-        Sets whether to return flat string columns as DICTIONARY32 columns.
+        Sets names of top-level string columns to read as DICTIONARY32 columns.
+
+        Specified column names are matched against the selected column names
+        and read as DICTIONARY32-encoded iff there is exactly one eligible
+        (flat string column) match. Names are matched case-sensitively or not
+        according to ``case_sensitive_names``. Names with no matches follow the
+        ``ignore_missing_columns`` option, and names with multiple matches or
+        only non-string matches raise.
+        Specifying an empty list simply reads all eligible columns as
+        DICTIONARY32-encoded.
 
         Parameters
         ----------
-        val : bool
-            ``True`` to return flat string columns as DICTIONARY32 columns,
-            ``False`` otherwise (default).
+        col_names : list[str]
+            Names of top-level string columns, or an empty list for all flat
+            string columns
+
+        Raises
+        ------
+        TypeError
+            If any name is not a string.
 
         Returns
         -------
         ParquetReaderOptionsBuilder
         """
-        self.c_obj.output_dict_columns(val)
+        self.c_obj.dict32_encoded_columns(_encode_dict32_encoded_columns(col_names))
         return self
 
     cpdef ParquetReaderOptionsBuilder decimal_width(self, type_id width):
@@ -663,6 +764,45 @@ cdef class ParquetReaderOptionsBuilder:
         ParquetReaderOptionsBuilder
         """
         self.c_obj.decimal_width(width)
+        return self
+
+    cpdef ParquetReaderOptionsBuilder timestamp_type(self, DataType type_):
+        """
+        Sets the timestamp type to which all timestamp columns are cast.
+
+        Parameters
+        ----------
+        type_ : DataType
+            The timestamp type to cast all timestamp columns to
+
+        Returns
+        -------
+        ParquetReaderOptionsBuilder
+        """
+        self.c_obj.timestamp_type(type_.c_obj)
+        return self
+
+    cpdef ParquetReaderOptionsBuilder timestamp_overflow_policy(
+        self, overflow_policy policy
+    ):
+        """
+        Sets the policy for timestamps that overflow the output timestamp type.
+
+        Applies to INT64 timestamps upscaled to a finer unit and INT96
+        timestamps converted to the output unit (nanoseconds by default).
+
+        Parameters
+        ----------
+        policy : OverflowPolicy
+            ``WRAP`` wraps overflowing values around (default), ``SATURATE``
+            clamps them to the minimum or maximum output value, and ``THROW``
+            throws when an overflowing value is read.
+
+        Returns
+        -------
+        ParquetReaderOptionsBuilder
+        """
+        self.c_obj.timestamp_overflow_policy(policy)
         return self
 
     cpdef ParquetReaderOptions build(self):

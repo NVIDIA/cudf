@@ -18,7 +18,7 @@ from cudf_polars.dsl import expr as ir_expr
 from cudf_polars.dsl.ir import ConditionalJoin, IRExecutionContext
 from cudf_polars.dsl.translate import Translator
 from cudf_polars.testing.asserts import assert_gpu_result_equal
-from cudf_polars.utils.versions import POLARS_VERSION_LT_21
+from cudf_polars.utils.versions import POLARS_VERSION_LT_21, POLARS_VERSION_LT_22
 
 FUSED_PREDICATE_XFAIL = pytest.mark.xfail(
     POLARS_VERSION_LT_21,
@@ -347,7 +347,10 @@ def test_cross_join(engine: pl.GPUEngine, left, right, zlice):
     if zlice is not None:
         q = q.slice(*zlice)
 
-    assert_gpu_result_equal(q, engine=engine, check_row_order=zlice is not None)
+    # Polars 2.2 drops the no-op slice(0, None), and a cross join with neither
+    # a slice nor maintain_order has no row order to check.
+    keeps_slice = zlice is not None and (zlice != (0, None) or POLARS_VERSION_LT_22)
+    assert_gpu_result_equal(q, engine=engine, check_row_order=keeps_slice)
 
 
 @pytest.mark.parametrize(

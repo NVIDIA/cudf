@@ -917,6 +917,18 @@ bool expect_columns_equal(cudf::column_view const& lhs,
 }
 
 /**
+ * @copydoc cudf::test::detail::expect_columns_equal(cudf::column_view const&, cudf::column_view
+ * const&, cuda::stream_ref, cudf::memory_resources)
+ */
+bool expect_columns_equal(cudf::column_view const& lhs,
+                          cudf::column_view const& rhs,
+                          cuda::stream_ref stream,
+                          cudf::memory_resources mr)
+{
+  return expect_columns_equal(lhs, rhs, debug_output_level::FIRST_ERROR, stream, mr);
+}
+
+/**
  * @copydoc cudf::test::expect_columns_equivalent
  */
 bool expect_columns_equivalent(cudf::column_view const& lhs,

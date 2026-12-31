@@ -11,12 +11,12 @@
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
-#include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/span.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
 #include <cuda/buffer>
@@ -32,8 +32,11 @@
 #include <thrust/uninitialized_fill.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace cudf {
@@ -220,12 +223,18 @@ VectorPair finalize_full_join(VectorPair&& indices,
   if (unmatched == 0) { return std::move(indices); }
 
   // TODO(https://github.com/NVIDIA/cccl/issues/12051): Grow the existing buffers when supported.
-  auto output       = allocate_join_indices(match_total + unmatched, stream, mr);
-  auto const policy = cudf::detail::exec_policy_nosync(stream, mr);
-  thrust::copy(policy, indices.first->begin(), indices.first->end(), output.first->begin());
-  thrust::copy(policy, indices.second->begin(), indices.second->end(), output.second->begin());
-  emit_unmatched(output, match_total, right_table_num_rows, flags, stream, mr);
-  return output;
+  // Replace one buffer at a time so the old and the new pair are never all alive at once.
+  auto const grow = [&](auto& buffer) {
+    auto grown = std::make_unique<cuda::device_buffer<size_type>>(
+      stream, mr.get_output_mr(), match_total + unmatched, cuda::no_init);
+    thrust::copy(
+      cudf::detail::exec_policy_nosync(stream, mr), buffer->begin(), buffer->end(), grown->begin());
+    buffer = std::move(grown);
+  };
+  grow(indices.first);
+  grow(indices.second);
+  emit_unmatched(indices, match_total, right_table_num_rows, flags, stream, mr);
+  return std::move(indices);
 }
 
 void append_full_join_complement(VectorPair const& output,

@@ -621,6 +621,8 @@ class SPMDEngine(StreamingEngine):
         self._quent_worker_runtime: QuentWorkerRuntime | None = None
 
         check_reserved_keys(executor_options, engine_options)
+        # Resolve before binding: it can raise, and the binding cannot be redone.
+        self.rapidsmpf_options = resolve_rapidsmpf_options(rapidsmpf_options)
         hw_binding = cast(
             "HardwareBindingPolicy",
             engine_options.get("hardware_binding", HardwareBindingPolicy()),
@@ -636,7 +638,6 @@ class SPMDEngine(StreamingEngine):
             request_ceiling=executor_options["kvikio_request_ceiling"],
         )
 
-        self.rapidsmpf_options = resolve_rapidsmpf_options(rapidsmpf_options)
         mr_config: MemoryResourceConfig = engine_options.get(
             "memory_resource_config", MemoryResourceConfig.default()
         )
@@ -1052,6 +1053,8 @@ class SPMDEngine(StreamingEngine):
         if self._ctx is None:
             raise RuntimeError("Cannot reset a shut-down engine")
         assert self._comm is not None
+        # Resolve first: it can raise, and a failed reset must leave the engine unchanged.
+        rapidsmpf_options = resolve_rapidsmpf_options(rapidsmpf_options)
         existing_executor_options = self.config.get("executor_options", {})
         if not isinstance(existing_executor_options, dict):
             existing_executor_options = {}
@@ -1086,7 +1089,6 @@ class SPMDEngine(StreamingEngine):
             new_context=new_quent_context,
         )
         quent_changing = new_quent_context != existing_quent_context
-        rapidsmpf_options = resolve_rapidsmpf_options(rapidsmpf_options)
         self.rapidsmpf_options = rapidsmpf_options
 
         executor_options["quent_context"] = new_quent_context

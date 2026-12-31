@@ -4711,6 +4711,10 @@ class _Grouping(Serializable):
 
     def _handle_callable(self, by):
         by = by(self._obj.index)
+        if is_scalar(by):
+            # A callable returning a scalar (e.g. ``lambda _: False``) keys
+            # every row to the same group, matching pandas.
+            by = as_column(by, length=len(self._obj))
         self.__init__(self._obj, by)
 
     def _handle_series(self, by):

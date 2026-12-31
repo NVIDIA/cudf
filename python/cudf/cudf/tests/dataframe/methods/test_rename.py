@@ -184,6 +184,7 @@ def test_rename_for_level_unnamed_MultiIndex_dataframe(level):
         ([10, 20, 30], [0, 1, 2], {"axis": "index"}),
         ([False, True, True], [0, 1, 2], {}),
         ([True], [5], {}),
+        ([10, 20], [False, True], {}),
         (["x"], ["a"], {"axis": "columns"}),
         (["x", "y"], ["a", "b"], {"axis": 1}),
     ],
@@ -196,6 +197,25 @@ def test_dataframe_rename_series_mapper(series_type, data, index, kwargs):
     got = gdf.rename(series_type(data, index=index), **kwargs)
 
     assert_eq(expect, got)
+
+
+def test_dataframe_rename_null_index_label_to_bool():
+    pdf = pd.DataFrame({"a": [1, 2]}, index=[0.0, np.nan])
+    mapper = pd.Series([False, True], index=[0.0, np.nan])
+    gdf = cudf.from_pandas(pdf)
+
+    assert_eq(pdf.rename(mapper), gdf.rename(mapper))
+
+    # A dict leaves the null label as it is, which gives a mixed index.
+    with pytest.raises(NotImplementedError, match="mixed type"):
+        gdf.rename({0.0: False, np.nan: True})
+
+
+def test_dataframe_rename_index_to_bool_pandas_compatible():
+    pdf = pd.DataFrame({"a": [1, 2]})
+    with cudf.option_context("mode.pandas_compatible", True):
+        got = cudf.from_pandas(pdf).rename({0: False, 1: True})
+    assert_eq(pdf.rename({0: False, 1: True}), got)
 
 
 def test_dataframe_rename_series_index_and_columns():

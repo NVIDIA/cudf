@@ -46,6 +46,7 @@ from pylibcudf.libcudf.io.types cimport (
     dictionary_policy as dictionary_policy_t,
     overflow_policy,
     partition_info,
+    source_info,
     statistics_freq,
     table_with_metadata,
 )
@@ -74,6 +75,24 @@ __all__ = [
     "read_parquet",
     "write_parquet",
 ]
+
+
+cdef class _OpenedParquetSources(SourceInfo):
+    """Hold native Parquet sources open while reading their footers and data."""
+
+    cdef SourceInfo _input
+    cdef vector[unique_ptr[datasource]] _opened
+
+    def __init__(self, SourceInfo source not None):
+        cdef vector[datasource*] refs
+        cdef size_t i
+        self._input = source
+        with nogil:
+            self._opened = make_datasources(source.c_obj)
+            refs.reserve(self._opened.size())
+            for i in range(self._opened.size()):
+                refs.push_back(self._opened[i].get())
+            self.c_obj = source_info(refs)
 
 
 def _warn_deprecated(api_name, new_api):

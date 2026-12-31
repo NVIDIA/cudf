@@ -173,6 +173,11 @@ filters : list of tuple, list of lists of tuples, default None
     as a list of tuples. This form is interpreted as a single conjunction.
     To express OR in predicates, one must use the (preferred) notation of
     list of lists of tuples.
+
+    Filtering can discard the original labels of a metadata-only RangeIndex.
+    With PyArrow, pandas assigns new positions when rows are removed. cuDF
+    can also retain file row positions when applying filters after the read.
+    Write with ``index=True`` to preserve the labels of surviving rows.
 row_groups : int, or list, or a list of lists default None
     If not None, specifies, for each input file, which row groups to read.
     If reading multiple inputs, a list of lists should be passed, one list

@@ -895,7 +895,10 @@ CUDF_HOST_DEVICE inline void compute_page_level_decode_sizes(PageInfo const& pag
 [[nodiscard]] CUDF_HOST_DEVICE inline nz_map_kind classify_nz_map_kind(PageInfo const& page,
                                                                        ColumnChunkDesc const& chunk)
 {
-  // The encodings with an nz map consumer.
+  // STRING_DICT is only assigned to flat columns, which have one value per row.
+  if (page.kernel_mask == decode_kernel_mask::STRING_DICT) { return nz_map_kind::DICT_FLAT; }
+
+  // The other encodings with an nz map consumer.
   bool const has_consumer = BitAnd(page.kernel_mask,
                                    BitOr(decode_kernel_mask::DELTA_BINARY,
                                          decode_kernel_mask::DELTA_LENGTH_BA,

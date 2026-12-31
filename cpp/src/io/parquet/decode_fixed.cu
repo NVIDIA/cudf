@@ -12,10 +12,16 @@
 #include <cudf/detail/utilities/cuda.cuh>
 
 #include <cooperative_groups.h>
+#include <cub/block/block_scan.cuh>
+#include <cuda/atomic>
 #include <cuda/cmath>
+#include <cuda/std/algorithm.lower_bound.h>
 #include <cuda/std/algorithm.max.h>
+#include <cuda/std/algorithm.min.h>
+#include <cuda/std/algorithm.upper_bound.h>
 #include <cuda/std/bit>
 #include <cuda/std/iterator>
+#include <cuda/std/utility>
 
 namespace cudf::io::parquet::detail {
 
@@ -1109,6 +1115,12 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
 
   if (!(BitAnd(pages[page_idx].kernel_mask, kernel_mask_t))) { return; }
 
+  // A page with an nz map is decoded by `decode_string_dict_flat_kernel` instead. The reader
+  // selects that kernel's pages with the same test.
+  if constexpr (kernel_mask_t == decode_kernel_mask::STRING_DICT) {
+    if (pp->has_nz_map(nz_map_kind::DICT_FLAT)) { return; }
+  }
+
   // Exit early if the page is pruned
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
 
@@ -1355,6 +1367,548 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
   if (t == 0 and s->setup.error != 0) { set_error(s->setup.error, error_code); }
 }
 
+/**
+ * Run tables over a page's dictionary-index runs, built by one thread for a batch of ranks and
+ * read by the whole block.
+ */
+namespace dict_runs {
+
+/// Most runs of a batch's run table. A batch with more ends early.
+constexpr int max_batch_runs = 256;
+
+/// Bit of a run table start marking a bit-packed run.
+constexpr uint32_t literal_run_flag = 0x8000'0000u;
+
+/**
+ * @brief Returns `width` (at most 32) bits starting `bit` bits into `payload`, in the low bits.
+ *
+ * Uses aligned, read-only 8-byte loads: page data does not change while it is decoded. The reader
+ * pads page buffers to a multiple of 8 bytes, so an aligned word holding at least one in-bounds
+ * byte cannot leave the allocation. Bytes past `end` read as 0.
+ */
+__device__ __forceinline__ uint32_t read_bits(uint8_t const* payload,
+                                              uint8_t const* end,
+                                              uint64_t bit,
+                                              uint32_t width)
+{
+  auto const byte_addr = reinterpret_cast<uintptr_t>(payload + (bit >> 3));
+  auto const word      = byte_addr & ~uintptr_t{sizeof(uint64_t) - 1};
+  auto const end_addr  = reinterpret_cast<uintptr_t>(end);
+  if (word >= end_addr) { return 0; }
+  auto const shift = static_cast<uint32_t>((byte_addr - word) * 8 + (bit & 7));
+  uint64_t value   = __ldg(reinterpret_cast<unsigned long long const*>(word)) >> shift;
+  // `width` is at most 32, so the bits only spill into the next word when `shift` > 32.
+  if (shift + width > 64 and word + sizeof(uint64_t) < end_addr) {
+    value |= static_cast<uint64_t>(
+               __ldg(reinterpret_cast<unsigned long long const*>(word + sizeof(uint64_t))))
+             << (64 - shift);
+  }
+  return static_cast<uint32_t>(value);
+}
+
+/**
+ * @brief Returns the repeated index of an RLE run: `ceil(bits / 8)` little-endian bytes.
+ */
+__device__ __forceinline__ uint32_t read_rle_index(uint8_t const* p,
+                                                   uint8_t const* end,
+                                                   uint32_t bits)
+{
+  uint32_t value = 0;
+  for (uint32_t i = 0; i * 8 < bits and p + i < end; ++i) {
+    value |= static_cast<uint32_t>(p[i]) << (8 * i);
+  }
+  return value;
+}
+
+/**
+ * @brief Cursor over a page's dictionary-index runs. Advanced by one thread.
+ */
+struct run_cursor {
+  uint8_t const* cur_begin;  ///< Start of the index stream
+  uint8_t const* cur;        ///< Next run header
+  uint8_t const* end;        ///< End of the index stream
+  uint8_t const* payload;    ///< Packed data of the current literal run
+  int64_t run_start;         ///< Rank of the current run's first value
+  int64_t run_end;           ///< One past the rank of the current run's last value
+  uint32_t bits;             ///< Index width
+  uint32_t rle_value;        ///< Repeated index of the current RLE run
+  bool is_literal;           ///< Whether the current run is bit-packed
+
+  /// Advances to the next run. Returns false at the end of the stream.
+  __device__ bool next()
+  {
+    run_start = run_end;
+    if (cur >= end) { return false; }
+    uint32_t const header = get_vlq32(cur, end);
+    payload               = cur;
+    is_literal            = (header & 1) != 0;
+    if (is_literal) {
+      auto const groups = static_cast<int64_t>(header >> 1);
+      run_end           = run_start + groups * 8;
+      cur += groups * bits;
+    } else {
+      run_end   = run_start + (header >> 1);
+      rle_value = read_rle_index(cur, end, bits);
+      cur += (bits + 7) / 8;
+    }
+    return true;
+  }
+};
+
+/**
+ * @brief The runs of a batch's dictionary indices, parsed once by one thread for the whole block.
+ *
+ * Entry `j` holds the start rank of a run (with `literal_run_flag` set for a bit-packed run) and
+ * either the offset of its packed data from the index stream's start or its repeated index.
+ */
+struct run_table {
+  uint32_t start[max_batch_runs];
+  uint32_t value[max_batch_runs];
+  int num_runs;   ///< Entries filled
+  int covered;    ///< Ranks below this have a run in the table
+  int batch_end;  ///< One past the last rank of the batch
+};
+
+/**
+ * @brief Parses the runs holding ranks `[begin, end)` into `table`. Called by one thread.
+ *
+ * The batch ends early if the table fills up. Ranks past a truncated stream get no run.
+ */
+__device__ void build_run_table(run_cursor& rc, run_table& table, int begin, int end)
+{
+  int num_runs = 0;
+  int covered  = begin;
+  while (covered < end) {
+    if (rc.run_end <= covered) {
+      if (not rc.next()) { break; }
+      continue;
+    }
+    if (num_runs == max_batch_runs) {
+      end = covered;
+      break;
+    }
+    table.start[num_runs] =
+      static_cast<uint32_t>(rc.run_start) | (rc.is_literal ? literal_run_flag : 0u);
+    table.value[num_runs] =
+      rc.is_literal ? static_cast<uint32_t>(rc.payload - rc.cur_begin) : rc.rle_value;
+    ++num_runs;
+    covered = static_cast<int>(cuda::std::min<int64_t>(rc.run_end, end));
+  }
+  table.num_runs  = num_runs;
+  table.covered   = covered;
+  table.batch_end = end;
+}
+
+/**
+ * @brief Decodes the dictionary indices of `count` consecutive ranks from `first`, through the
+ * batch's run table.
+ *
+ * Ranks at or past `last`, or that the table does not cover, get index 0.
+ */
+template <int count>
+__device__ __forceinline__ void lookup_indices(run_table const& table,
+                                               uint8_t const* data_start,
+                                               uint8_t const* data_end,
+                                               uint32_t bits,
+                                               uint32_t mask,
+                                               int first,
+                                               int last,
+                                               uint32_t (&idx)[count])
+{
+  int const num_runs = table.num_runs;
+  int const covered  = table.covered;
+  auto start_of      = [&](int j) { return static_cast<int>(table.start[j] & ~literal_run_flag); };
+  // The last run starting at or before `first`.
+  int j = 0;
+  if (first < covered) {
+    int lo = 0;
+    int hi = num_runs;
+    while (hi - lo > 1) {
+      int const mid = (lo + hi) / 2;
+      if (start_of(mid) <= first) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    j = lo;
+  }
+  // All `count` ranks in one bit-packed run of narrow indices: one load unpacks them all.
+  if (first < covered and bits * count <= 32) {
+    int const run_end = j + 1 < num_runs ? start_of(j + 1) : covered;
+    auto const start  = table.start[j];
+    if ((start & literal_run_flag) != 0 and first + count <= cuda::std::min(run_end, last)) {
+      auto const packed = read_bits(data_start + table.value[j],
+                                    data_end,
+                                    static_cast<uint64_t>(first - start_of(j)) * bits,
+                                    bits * count);
+#pragma unroll
+      for (int k = 0; k < count; ++k) {
+        idx[k] = (packed >> (k * bits)) & mask;
+      }
+      return;
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < count; ++k) {
+    int const r = first + k;
+    idx[k]      = 0;
+    if (r < last and r < covered) {
+      while (j + 1 < num_runs and start_of(j + 1) <= r) {
+        ++j;
+      }
+      auto const start = table.start[j];
+      auto const value = table.value[j];
+      idx[k] =
+        (start & literal_run_flag) != 0
+          ? read_bits(
+              data_start + value, data_end, static_cast<uint64_t>(r - start_of(j)) * bits, bits) &
+              mask
+          : value;
+    }
+  }
+}
+
+}  // namespace dict_runs
+
+// ---------------------------------------------------------------------------------------------
+// Decoder for flat STRING_DICT pages with an nz map.
+//
+// One block decodes one page in batches of `dict_str::batch_size` valid values. For each batch it
+// unpacks the dictionary indices, looks up each value's (pointer, length) pair, scans the lengths,
+// writes each row's offset (or, for a large-string column, its length) through the page's
+// DICT_FLAT nz map, and then copies the batch's characters, which form one contiguous output
+// range, with aligned 8-byte stores. Null rows are filled while placing the valid ones, so there
+// is no separate zero-fill or lengths-to-offsets pass. The rank of a valid value in the page is
+// also its position in the dictionary-index stream, so definition levels are never decoded here.
+// ---------------------------------------------------------------------------------------------
+namespace dict_str {
+
+/// Threads per block. All of them decode one page.
+constexpr int block_size = 128;
+/// Valid values each thread handles per batch.
+constexpr int items_per_thread = 4;
+/// Valid values per batch.
+constexpr int batch_size = block_size * items_per_thread;
+/// Output words of the owner map, which tells each output word of a batch the string under its
+/// first byte. A batch whose characters span more words finds that string by binary search instead.
+constexpr int owner_map_words = 1408;
+/// Blocks per SM the kernel is built for. Registers and shared memory are both sized for it.
+constexpr int min_blocks_per_sm = 8;
+
+/**
+ * @brief Number of 8-byte-aligned output words that `[dst, dst + total)` touches, and the bytes of
+ * the first word before `dst`.
+ */
+__device__ __forceinline__ cuda::std::pair<int, int> output_words(uint8_t const* dst,
+                                                                  size_type total)
+{
+  auto const head = static_cast<int>(reinterpret_cast<uintptr_t>(dst) & 7);
+  return {cuda::ceil_div(head + total, 8), head};
+}
+
+/**
+ * @brief Records, for each output word whose first byte in the batch belongs to string `i`, that
+ * string in `owner`.
+ *
+ * Word `w` starts at byte `8 * w - head` of the batch, or byte 0 for word 0.
+ */
+__device__ __forceinline__ void mark_owner(
+  uint16_t* owner, int i, size_type off, size_type len, int head)
+{
+  if (len <= 0) { return; }
+  int const first = off == 0 ? 0 : cuda::ceil_div(off + head, 8);
+  int const last  = cuda::ceil_div(off + len + head, 8);  // one past
+  for (int w = first; w < last; ++w) {
+    owner[w] = static_cast<uint16_t>(i);
+  }
+}
+
+/**
+ * @brief Returns `c` (at most 8) bytes starting at `q`, in the low bytes.
+ *
+ * Uses aligned 8-byte loads. The reader pads page buffers to a multiple of 8 bytes, so an aligned
+ * word holding at least one byte of a string cannot leave the allocation.
+ */
+__device__ __forceinline__ uint64_t load_bytes(uintptr_t q, int c)
+{
+  auto const qa = q & ~uintptr_t{7};
+  int const qs  = static_cast<int>(q & 7);
+  uint64_t v    = __ldg(reinterpret_cast<unsigned long long const*>(qa)) >> (8 * qs);
+  if (qs + c > 8) {
+    v |= static_cast<uint64_t>(__ldg(reinterpret_cast<unsigned long long const*>(qa + 8)))
+         << (64 - 8 * qs);
+  }
+  return c < 8 ? v & ((uint64_t{1} << (8 * c)) - 1) : v;
+}
+
+/**
+ * @brief Copies a batch's strings to their contiguous output range `[dst, dst + total)`.
+ *
+ * Each thread fills one 8-byte-aligned output word at a time, so stores are coalesced whatever the
+ * string lengths. It finds the string under the word's first byte in `owner`, or by binary search
+ * over the batch's offsets when `owner` is null, then gathers the word one string segment at a
+ * time with aligned 8-byte loads. Words the range covers only in part are written a byte at a time,
+ * since their other bytes belong to neighboring batches or pages.
+ *
+ * @param str_off Offset of each string in the batch, with `str_off[n] == total`
+ * @param str_src Offset of each string in `dict_chars`
+ * @param owner Owner map built by `mark_owner`, or null
+ */
+__device__ void copy_chars(int t,
+                           uint8_t* dst,
+                           size_type const* str_off,
+                           uint32_t const* str_src,
+                           uint16_t const* owner,
+                           uint8_t const* dict_chars,
+                           int n,
+                           size_type total)
+{
+  if (total <= 0) { return; }
+  auto const [nwords, head] = output_words(dst, total);
+  auto const aligned        = reinterpret_cast<uintptr_t>(dst) - head;
+  auto const chars_base     = reinterpret_cast<uintptr_t>(dict_chars);
+  for (int w = t; w < nwords; w += block_size) {
+    int const word_start = w * 8 - head;  // relative to `dst`
+    int const lo         = cuda::std::max(word_start, 0);
+    int const hi         = cuda::std::min(word_start + 8, total);
+    // The last string starting at or before `lo` holds it: any later one starts past it.
+    int i         = owner != nullptr
+                      ? owner[w]
+                      : static_cast<int>(cuda::std::upper_bound(str_off, str_off + n, lo) - str_off) - 1;
+    uint64_t word = 0;
+    int j         = lo;
+    int s_off     = str_off[i];
+    int s_end     = str_off[i + 1];
+    while (true) {
+      int const c = cuda::std::min(hi, s_end) - j;
+      if (c > 0) {
+        word |= load_bytes(chars_base + str_src[i] + (j - s_off), c) << (8 * (j - word_start));
+        j += c;
+      }
+      if (j >= hi) { break; }
+      ++i;
+      s_off = s_end;
+      s_end = str_off[i + 1];
+    }
+    if (hi - lo == 8) {
+      *reinterpret_cast<uint64_t*>(aligned + w * 8) = word;
+    } else {
+      for (int b = lo; b < hi; ++b) {
+        dst[b] = static_cast<uint8_t>(word >> (8 * (b - word_start)));
+      }
+    }
+  }
+}
+
+}  // namespace dict_str
+
+/**
+ * @brief Decode kernel for flat STRING_DICT pages with an nz map, one block per page.
+ *
+ * Places values through the page's DICT_FLAT nz map, which `precompute_nz_map` must have produced,
+ * along with the column's null mask.
+ *
+ * @param pages List of pages
+ * @param page_list Indices of the pages to decode, one per block
+ * @param chunks List of column chunks
+ * @param min_row Row index to start reading at
+ * @param num_rows Maximum number of rows to read
+ * @param page_mask Boolean vector indicating which pages need to be decoded
+ * @param initial_str_offsets Per input column, the smallest string offset of its pages, for large
+ * string columns
+ * @param error_code Error code to set if an error is encountered
+ */
+CUDF_KERNEL void __launch_bounds__(dict_str::block_size, dict_str::min_blocks_per_sm)
+  decode_string_dict_flat_kernel(PageInfo* pages,
+                                 device_span<int32_t const> page_list,
+                                 device_span<ColumnChunkDesc const> chunks,
+                                 size_t min_row,
+                                 size_t num_rows,
+                                 cudf::device_span<bool const> page_mask,
+                                 cudf::device_span<size_t> initial_str_offsets,
+                                 kernel_error::pointer error_code)
+{
+  using dict_str::batch_size;
+  using dict_str::block_size;
+  using dict_str::items_per_thread;
+  using block_scan = cub::BlockScan<size_type, block_size>;
+
+  __shared__ __align__(16) full_page_decode_state state_g;
+  __shared__ typename block_scan::TempStorage scan_storage;
+  __shared__ dict_runs::run_table runs;
+  __shared__ size_type str_off[batch_size + 1];
+  __shared__ uint32_t str_src[batch_size];
+  __shared__ uint16_t owner[dict_str::owner_map_words];
+
+  auto* const s       = &state_g;
+  auto const t        = static_cast<int>(threadIdx.x);
+  auto const page_idx = page_list[blockIdx.x];
+  if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
+  PageInfo& page = pages[page_idx];
+
+  [[maybe_unused]] null_count_back_copier _{s, t};
+  if (!setup_local_page_info(s,
+                             &page,
+                             chunks,
+                             min_row,
+                             num_rows,
+                             mask_filter{decode_kernel_mask::STRING_DICT},
+                             page_processing_stage::DECODE)) {
+    return;
+  }
+
+  bool const process_nulls = should_process_nulls(s);
+  // Negative only if the producer skipped the page, which `setup_local_page_info` rejects too.
+  int const nz_count = cuda::std::max(0, page.nz_map->nz_count);
+  // A page without nulls has the identity map: its rank is its row.
+  uint32_t const* const row_map = process_nulls ? page.nz_map->nz_idx : nullptr;
+  int const first_row           = s->setup.first_row;
+  int const page_rows           = s->setup.num_rows;
+  int const rank_begin =
+    row_map != nullptr
+      ? static_cast<int>(
+          cuda::std::lower_bound(row_map, row_map + nz_count, static_cast<uint32_t>(first_row)) -
+          row_map)
+      : cuda::std::min(first_row, nz_count);
+  // Output row (relative to the page's first output row) of the value with rank `rank`.
+  auto row_of = [&](int rank) {
+    return (row_map != nullptr ? static_cast<int>(row_map[rank]) : rank) - first_row;
+  };
+
+  auto& ni = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1];
+  if (t == 0) { ni.null_count = process_nulls ? page_rows - (nz_count - rank_begin) : 0; }
+
+  if (s->setup.error == 0) {
+    // A large-string column keeps lengths here and builds 64-bit offsets later; any other gets
+    // final 32-bit offsets, starting at the page's offset into the column's characters.
+    bool const is_large    = s->setup.col.is_large_string_col;
+    auto* const out        = reinterpret_cast<size_type*>(ni.data_out);
+    uint8_t* const chars   = ni.string_out;
+    auto const str_offset  = static_cast<size_type>(s->setup.page.str_offset);
+    auto const* const dict = reinterpret_cast<string_index_pair const*>(s->stream.dict_base);
+    // Every dictionary string points into the dictionary page.
+    uint8_t const* const dict_chars =
+      s->setup.col.dict_page != nullptr ? s->setup.col.dict_page->page_data : nullptr;
+    auto const dict_entries =
+      static_cast<uint32_t>(s->stream.dict_size) / static_cast<uint32_t>(sizeof(string_index_pair));
+    auto const bits = static_cast<uint32_t>(s->stream.dict_bits);
+    auto const mask = bits >= 32 ? ~uint32_t{0} : (uint32_t{1} << bits) - 1;
+    // Only thread 0 advances the cursor.
+    dict_runs::run_cursor rc{s->stream.data_start,
+                             s->stream.data_start,
+                             s->stream.data_end,
+                             nullptr,
+                             0,
+                             0,
+                             bits,
+                             0,
+                             false};
+
+    size_t batch_off = 0;  // offset of the batch's characters from the page's first
+    for (int b = rank_begin; b < nz_count;) {
+      int const want_end = b + cuda::std::min(int{batch_size}, nz_count - b);
+      if (t == 0) {
+        if (bits == 0) {
+          // A zero-width stream holds no runs: every index is 0.
+          runs.num_runs  = 0;
+          runs.covered   = b;
+          runs.batch_end = want_end;
+        } else {
+          dict_runs::build_run_table(rc, runs, b, want_end);
+        }
+      }
+      __syncthreads();
+      int const batch_end = runs.batch_end;
+      int const n         = batch_end - b;
+
+      uint32_t idx[items_per_thread];
+      dict_runs::lookup_indices(runs,
+                                s->stream.data_start,
+                                s->stream.data_end,
+                                bits,
+                                mask,
+                                b + t * items_per_thread,
+                                batch_end,
+                                idx);
+
+      size_type len[items_per_thread];
+      char const* src[items_per_thread];
+#pragma unroll
+      for (int k = 0; k < items_per_thread; ++k) {
+        int const i = t * items_per_thread + k;
+        len[k]      = 0;
+        src[k]      = nullptr;
+        if (i < n and idx[k] < dict_entries) {
+          auto const entry = dict[idx[k]];
+          src[k]           = entry.first;
+          len[k]           = entry.second;
+        }
+      }
+      size_type excl[items_per_thread];
+      size_type batch_total;
+      block_scan(scan_storage).ExclusiveSum(len, excl, batch_total);
+
+      auto* const batch_chars              = chars + batch_off;
+      auto const [batch_words, batch_head] = dict_str::output_words(batch_chars, batch_total);
+      // Block-uniform.
+      bool const use_owner = batch_words <= dict_str::owner_map_words;
+
+#pragma unroll
+      for (int k = 0; k < items_per_thread; ++k) {
+        int const i = t * items_per_thread + k;
+        if (i < n) {
+          int const rank     = b + i;
+          int const row      = row_of(rank);
+          int const prev_row = rank == rank_begin ? -1 : row_of(rank - 1);
+          // Null rows before this value have length 0, and so this value's offset.
+          size_type const offset =
+            is_large ? 0 : str_offset + static_cast<size_type>(batch_off) + excl[k];
+          for (int r = prev_row + 1; r < row; ++r) {
+            out[r] = offset;
+          }
+          out[row]   = is_large ? len[k] : offset;
+          str_off[i] = excl[k];
+          str_src[i] =
+            len[k] > 0
+              ? static_cast<uint32_t>(reinterpret_cast<uint8_t const*>(src[k]) - dict_chars)
+              : 0;
+          if (use_owner) { dict_str::mark_owner(owner, i, excl[k], len[k], batch_head); }
+        }
+      }
+      if (t == 0) { str_off[n] = batch_total; }
+      __syncthreads();
+
+      dict_str::copy_chars(
+        t, batch_chars, str_off, str_src, use_owner ? owner : nullptr, dict_chars, n, batch_total);
+      batch_off += static_cast<size_t>(batch_total);
+      b = batch_end;
+      // The next batch's run table is written only after every thread has read this one, before
+      // the scan's barrier; the barrier after it orders the reuse of the scan storage, `str_off`,
+      // `str_src` and `owner`.
+    }
+
+    // Null rows after the last value.
+    int const last_row         = nz_count > rank_begin ? row_of(nz_count - 1) : -1;
+    size_type const tail_value = is_large ? 0 : str_offset + static_cast<size_type>(batch_off);
+    for (int r = last_row + 1 + t; r < page_rows; r += block_size) {
+      out[r] = tail_value;
+    }
+
+    if (is_large and page_rows > 0 and t == 0) {
+      // page.chunk_idx are ordered by input_col_idx and row_group_idx respectively.
+      auto const input_col_idx = page.chunk_idx % initial_str_offsets.size();
+      cuda::atomic_ref<size_t, cuda::std::thread_scope_device> initial_str_offset_ref{
+        initial_str_offsets[input_col_idx]};
+      initial_str_offset_ref.fetch_min(s->setup.page.str_offset, cuda::std::memory_order_relaxed);
+    }
+  }
+
+  if (t == 0 and s->setup.error != 0) { set_error(s->setup.error, error_code); }
+  // The back-copier reads `ni.null_count`, which thread 0 wrote.
+  __syncthreads();
+}
+
 }  // anonymous namespace
 
 template <decode_kernel_mask mask>
@@ -1485,6 +2039,33 @@ void decode_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
       break;
     default: CUDF_EXPECTS(false, "Kernel type not handled by this function"); break;
   }
+}
+
+/**
+ * @copydoc cudf::io::parquet::detail::decode_string_dict_page_data
+ */
+void decode_string_dict_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
+                                  cudf::detail::hostdevice_span<ColumnChunkDesc const> chunks,
+                                  size_t num_rows,
+                                  size_t min_row,
+                                  cudf::device_span<bool const> page_mask,
+                                  cudf::device_span<int32_t const> page_list,
+                                  cudf::device_span<size_t> initial_str_offsets,
+                                  kernel_error::pointer error_code,
+                                  cuda::stream_ref stream)
+{
+  if (page_list.empty()) { return; }
+  dim3 const dim_block(dict_str::block_size, 1);
+  dim3 const dim_grid(page_list.size(), 1);  // one block per page
+  decode_string_dict_flat_kernel<<<dim_grid, dim_block, 0, stream.get()>>>(pages.device_ptr(),
+                                                                           page_list,
+                                                                           chunks,
+                                                                           min_row,
+                                                                           num_rows,
+                                                                           page_mask,
+                                                                           initial_str_offsets,
+                                                                           error_code);
+  CUDF_CUDA_TRY(cudaGetLastError());
 }
 
 }  // namespace cudf::io::parquet::detail

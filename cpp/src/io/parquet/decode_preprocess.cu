@@ -60,7 +60,8 @@ struct nz_map_page_view {
  * repetition levels, so each value is one row at every depth.
  *
  * @tparam map_kind `DELTA_FLAT` or `DELTA_STRUCT`. A separate flat instantiation keeps the flat
- * kernel's register count, which the struct depth handling roughly doubles.
+ * kernel's register count, which the struct depth handling roughly doubles. The flat instantiation
+ * also maps `DICT_FLAT` pages, whose map is the same.
  *
  * @param[in,out] pages All pages to be processed
  * @param[in] chunks All chunks to be processed
@@ -92,7 +93,11 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   int const page_idx = blockIdx.x;
   int const t        = block.thread_rank();
   PageInfo* const pp = &pages[page_idx];
-  if (!pp->has_nz_map(map_kind)) { return; }
+  if constexpr (map_kind == nz_map_kind::DELTA_FLAT) {
+    if (!pp->has_flat_nz_map()) { return; }
+  } else {
+    if (!pp->has_nz_map(map_kind)) { return; }
+  }
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
 
   constexpr bool is_struct            = map_kind == nz_map_kind::DELTA_STRUCT;

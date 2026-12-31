@@ -800,6 +800,160 @@ TEST_F(ParquetReaderTest, NzMapStructRequiredLeaves)
   }
 }
 
+// TODO: drop the nz map off reads once `LIBCUDF_PARQUET_NZ_MAP` is removed.
+TEST_F(ParquetReaderTest, NzMapStringDict)
+{
+  // Flat dictionary-encoded strings read with the nz map off and on. With it on, their pages go to
+  // `decode_string_dict_flat_kernel`, while the list and struct columns of dictionary strings keep
+  // the level-decoding kernels.
+  constexpr cudf::size_type num_rows  = 20'000;
+  constexpr cudf::size_type page_rows = 1'000;
+
+  // The first half of each page holds long runs of one key, which the writer encodes as RLE runs,
+  // and the second half a different key on every row, which it bit-packs.
+  auto const key = [](cudf::size_type i) {
+    return i % page_rows < page_rows / 2 ? (i / 64) % 5 : (i * 37) % 301;
+  };
+  auto const short_strings = cudf::detail::make_counting_transform_iterator(
+    0, [key](auto i) { return "s" + std::to_string(key(i)) + std::string(key(i) % 9, 'x'); });
+  // Batches of these span more output words than the kernel's owner map holds, so their characters
+  // are copied through the binary search over the batch's offsets instead.
+  auto const long_strings = cudf::detail::make_counting_transform_iterator(0, [](auto i) {
+    return std::string(100 + (i % 50) * 4, static_cast<char>('a' + (i % 26))) +
+           std::to_string(i % 50);
+  });
+  // A key of its own on every row gives 15-bit dictionary indices.
+  auto const unique_strings = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return "v" + std::to_string(i); });
+  // A quarter of the strings are empty, so some batches have no characters to copy.
+  auto const with_empty = cudf::detail::make_counting_transform_iterator(
+    0, [key](auto i) { return key(i) % 4 == 0 ? std::string{} : "e" + std::to_string(key(i)); });
+
+  auto const valids_every = [](int n) {
+    return cudf::detail::make_counting_transform_iterator(0, [n](auto i) { return i % n != 0; });
+  };
+  // Nulls in runs of 6 out of every 20 rows, so a value can follow a long gap.
+  auto const gaps =
+    cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i % 20 >= 6; });
+
+  cudf::test::strings_column_wrapper const nullable_col(
+    short_strings, short_strings + num_rows, valids_every(7));
+  cudf::test::strings_column_wrapper const required_col(short_strings, short_strings + num_rows);
+  cudf::test::strings_column_wrapper const no_nulls_col(
+    short_strings, short_strings + num_rows, cudf::test::iterators::no_nulls());
+  cudf::test::strings_column_wrapper const all_null_col(
+    short_strings, short_strings + num_rows, cudf::test::iterators::all_nulls());
+  cudf::test::strings_column_wrapper const long_col(long_strings, long_strings + num_rows, gaps);
+  cudf::test::strings_column_wrapper const unique_col(
+    unique_strings, unique_strings + num_rows, valids_every(13));
+  cudf::test::strings_column_wrapper const empty_col(
+    with_empty, with_empty + num_rows, valids_every(11));
+  // A list and a struct of dictionary strings, decoded by the level-decoding kernels whether the
+  // map is on or off. They must partition the pages with the map's consumer.
+  auto const list_offsets = cudf::detail::make_counting_transform_iterator(
+    cudf::size_type{0}, [](auto row) { return static_cast<cudf::size_type>(2 * row); });
+  auto const list_col = cudf::make_lists_column(
+    num_rows,
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>(list_offsets,
+                                                            list_offsets + num_rows + 1)
+      .release(),
+    cudf::test::strings_column_wrapper(short_strings, short_strings + (2 * num_rows)).release(),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  cudf::test::strings_column_wrapper struct_child(
+    short_strings, short_strings + num_rows, valids_every(3));
+  cudf::test::structs_column_wrapper const struct_col({struct_child}, valids_every(5));
+
+  auto const expected         = table_view({nullable_col,
+                                            required_col,
+                                            no_nulls_col,
+                                            all_null_col,
+                                            long_col,
+                                            unique_col,
+                                            empty_col,
+                                            list_col->view(),
+                                            struct_col});
+  constexpr int num_flat_cols = 7;
+  auto metadata               = cudf::io::table_input_metadata{expected};
+  metadata.column_metadata[1].set_nullability(false);
+
+  for (bool const v2 : {false, true}) {
+    std::vector<char> buffer;
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+        .metadata(metadata)
+        .write_v2_headers(v2)
+        .dictionary_policy(cudf::io::dictionary_policy::ALWAYS)
+        .max_page_fragment_size(page_rows)
+        .max_page_size_rows(page_rows)
+        .build());
+
+    cudf::io::parquet::FileMetaData footer;
+    read_footer(cudf::io::datasource::create(cudf::host_span{
+                  reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}),
+                &footer);
+    for (int col = 0; col < num_flat_cols; ++col) {
+      expect_column_encoding(footer,
+                             col,
+                             v2 ? cudf::io::parquet::Encoding::RLE_DICTIONARY
+                                : cudf::io::parquet::Encoding::PLAIN_DICTIONARY);
+    }
+
+    for (auto const* const nz_map : {"0", "1"}) {
+      SCOPED_TRACE(std::string{"v2 "} + (v2 ? "1" : "0") + ", nz map " + nz_map);
+      tmp_env_var const env{nz_map_env_var, nz_map};
+      CUDF_TEST_EXPECT_TABLES_EQUAL(
+        expected,
+        cudf::io::read_parquet(buffer_reader_options(buffer, 0, std::nullopt)).tbl->view());
+      // Mid-page across four page boundaries, across one, within one page and at the end.
+      for (auto const [skip, rows] : std::array<std::pair<cudf::size_type, cudf::size_type>, 4>{
+             {{1'500, 4'321}, {999, 2}, {31, 3}, {num_rows - 10, 10}}}) {
+        SCOPED_TRACE("rows " + std::to_string(skip) + " to " + std::to_string(skip + rows));
+        CUDF_TEST_EXPECT_TABLES_EQUAL(
+          cudf::slice(expected, {skip, skip + rows})[0],
+          cudf::io::read_parquet(buffer_reader_options(buffer, skip, rows)).tbl->view());
+      }
+      {
+        SCOPED_TRACE("output chunks");
+        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
+          expected,
+          read_chunked(buffer_reader_options(buffer, 0, std::nullopt), 200'000, 0)->view());
+      }
+      {
+        SCOPED_TRACE("subpasses");
+        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
+          cudf::slice(expected, {1'500, 1'500 + 4'321})[0],
+          read_chunked(buffer_reader_options(buffer, 1'500, 4'321), 0, buffer.size() / 16)->view());
+      }
+      {
+        // A small large-strings threshold makes the kernel write lengths and record each page's
+        // initial offset instead of writing offsets.
+        SCOPED_TRACE("large strings");
+        tmp_env_var const threshold{"LIBCUDF_LARGE_STRINGS_THRESHOLD", "1000"};
+        auto const full = cudf::io::read_parquet(buffer_reader_options(buffer, 0, std::nullopt));
+        EXPECT_EQ(cudf::strings_column_view(full.tbl->view().column(0)).offsets().type(),
+                  cudf::data_type{cudf::type_id::INT64});
+        CUDF_TEST_EXPECT_TABLES_EQUAL(expected, full.tbl->view());
+        CUDF_TEST_EXPECT_TABLES_EQUAL(
+          cudf::slice(expected, {1'500, 1'500 + 4'321})[0],
+          cudf::io::read_parquet(buffer_reader_options(buffer, 1'500, 4'321)).tbl->view());
+      }
+    }
+
+    // Reading the flat columns as DICTIONARY32 turns their STRING_DICT pages into DICT_INT32 pages
+    // after they were given a map, which must then be dropped.
+    std::vector<std::unique_ptr<cudf::table>> dict32_reads;
+    for (auto const* const nz_map : {"0", "1"}) {
+      tmp_env_var const env{nz_map_env_var, nz_map};
+      auto options = buffer_reader_options(buffer, 0, std::nullopt);
+      options.set_dict32_encoded_columns({});
+      dict32_reads.push_back(cudf::io::read_parquet(options).tbl);
+      EXPECT_EQ(dict32_reads.back()->view().column(0).type().id(), cudf::type_id::DICTIONARY32);
+    }
+    CUDF_TEST_EXPECT_TABLES_EQUAL(dict32_reads[0]->view(), dict32_reads[1]->view());
+  }
+}
+
 // TODO: delete the NzMapTypes tests and these helpers once `LIBCUDF_PARQUET_NZ_MAP` is removed.
 namespace {
 

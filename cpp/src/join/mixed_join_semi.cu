@@ -41,54 +41,24 @@
 namespace cudf {
 namespace detail {
 
-std::unique_ptr<cuda::device_buffer<size_type>> mixed_join_semi(
-  table_view const& left_equality,
-  table_view const& right_equality,
-  table_view const& left_conditional,
-  table_view const& right_conditional,
-  ast::expression const& binary_predicate,
-  null_equality compare_nulls,
-  join_kind join_type,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr)
+namespace {
+
+/**
+ * @brief Marks the left rows with at least one right row satisfying both the equality and the
+ * conditional predicates.
+ *
+ * The hash table and the other temporaries are released on return, before the caller allocates the
+ * output indices.
+ */
+cuda::device_buffer<bool> compute_left_table_keep_mask(table_view const& left_equality,
+                                                       table_view const& right_equality,
+                                                       table_view const& left_conditional,
+                                                       table_view const& right_conditional,
+                                                       ast::expression const& binary_predicate,
+                                                       null_equality compare_nulls,
+                                                       cuda::stream_ref stream,
+                                                       cudf::memory_resources mr)
 {
-  CUDF_EXPECTS((join_type != join_kind::INNER_JOIN) and (join_type != join_kind::LEFT_JOIN) and
-                 (join_type != join_kind::FULL_JOIN),
-               "Inner, left, and full joins should use mixed_join.");
-
-  CUDF_EXPECTS(left_conditional.num_rows() == left_equality.num_rows(),
-               "The left conditional and equality tables must have the same number of rows.");
-  CUDF_EXPECTS(right_conditional.num_rows() == right_equality.num_rows(),
-               "The right conditional and equality tables must have the same number of rows.");
-
-  auto const right_num_rows{right_conditional.num_rows()};
-  auto const left_num_rows{left_conditional.num_rows()};
-  auto const outer_num_rows{left_num_rows};
-
-  // We can immediately filter out cases where the right table is empty. In
-  // some cases, we return all the rows of the left table with a corresponding
-  // null index for the right table; in others, we return an empty output.
-  if (right_num_rows == 0) {
-    switch (join_type) {
-      // Anti and semi return all the row indices from left
-      // with a corresponding NULL from the right.
-      case join_kind::LEFT_ANTI_JOIN:
-        return get_trivial_left_join_indices(left_conditional, 0, stream, mr).first;
-      // Inner and left semi joins return empty output because no matches can exist.
-      case join_kind::LEFT_SEMI_JOIN:
-        return std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr());
-      default: CUDF_FAIL("Invalid join kind."); break;
-    }
-  } else if (left_num_rows == 0) {
-    switch (join_type) {
-      // Anti and semi joins both return empty sets.
-      case join_kind::LEFT_ANTI_JOIN:
-      case join_kind::LEFT_SEMI_JOIN:
-        return std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr());
-      default: CUDF_FAIL("Invalid join kind."); break;
-    }
-  }
-
   // If evaluating the expression may produce null outputs we create a nullable
   // output column and follow the null-supporting expression evaluation code
   // path.
@@ -168,17 +138,17 @@ std::unique_ptr<cuda::device_buffer<size_type>> mixed_join_semi(
 
   // skip rows that are null here.
   if ((compare_nulls == null_equality::EQUAL) or (not nullable(right))) {
-    row_set.insert_async(iter, iter + right_num_rows, stream.get());
+    row_set.insert_async(iter, iter + right.num_rows(), stream.get());
   } else {
     cuda::counting_iterator<cudf::size_type> stencil(0);
     auto const [row_bitmask, _] = cudf::detail::bitmask_and(right, stream, mr.as_temporary());
     row_is_valid pred{row_bitmask.data()};
 
     // insert valid rows
-    row_set.insert_if_async(iter, iter + right_num_rows, stencil, pred, stream.get());
+    row_set.insert_if_async(iter, iter + right.num_rows(), stencil, pred, stream.get());
   }
 
-  detail::grid_1d const config(outer_num_rows * hash_set_type::cg_size, DEFAULT_JOIN_BLOCK_SIZE);
+  detail::grid_1d const config(left.num_rows() * hash_set_type::cg_size, DEFAULT_JOIN_BLOCK_SIZE);
   auto const shmem_size_per_block =
     parser.shmem_per_thread *
     cuco::detail::int_div_ceil(config.num_threads_per_block, hash_set_type::cg_size);
@@ -204,6 +174,67 @@ std::unique_ptr<cuda::device_buffer<size_type>> mixed_join_semi(
                          config,
                          shmem_size_per_block,
                          stream);
+
+  return left_table_keep_mask;
+}
+
+}  // anonymous namespace
+
+std::unique_ptr<cuda::device_buffer<size_type>> mixed_join_semi(
+  table_view const& left_equality,
+  table_view const& right_equality,
+  table_view const& left_conditional,
+  table_view const& right_conditional,
+  ast::expression const& binary_predicate,
+  null_equality compare_nulls,
+  join_kind join_type,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
+{
+  CUDF_EXPECTS((join_type != join_kind::INNER_JOIN) and (join_type != join_kind::LEFT_JOIN) and
+                 (join_type != join_kind::FULL_JOIN),
+               "Inner, left, and full joins should use mixed_join.");
+
+  CUDF_EXPECTS(left_conditional.num_rows() == left_equality.num_rows(),
+               "The left conditional and equality tables must have the same number of rows.");
+  CUDF_EXPECTS(right_conditional.num_rows() == right_equality.num_rows(),
+               "The right conditional and equality tables must have the same number of rows.");
+
+  auto const right_num_rows{right_conditional.num_rows()};
+  auto const left_num_rows{left_conditional.num_rows()};
+
+  // We can immediately filter out cases where the right table is empty. In
+  // some cases, we return all the rows of the left table with a corresponding
+  // null index for the right table; in others, we return an empty output.
+  if (right_num_rows == 0) {
+    switch (join_type) {
+      // Anti and semi return all the row indices from left
+      // with a corresponding NULL from the right.
+      case join_kind::LEFT_ANTI_JOIN:
+        return get_trivial_left_join_indices(left_conditional, 0, stream, mr).first;
+      // Inner and left semi joins return empty output because no matches can exist.
+      case join_kind::LEFT_SEMI_JOIN:
+        return std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr());
+      default: CUDF_FAIL("Invalid join kind."); break;
+    }
+  } else if (left_num_rows == 0) {
+    switch (join_type) {
+      // Anti and semi joins both return empty sets.
+      case join_kind::LEFT_ANTI_JOIN:
+      case join_kind::LEFT_SEMI_JOIN:
+        return std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr());
+      default: CUDF_FAIL("Invalid join kind."); break;
+    }
+  }
+
+  auto const left_table_keep_mask = compute_left_table_keep_mask(left_equality,
+                                                                 right_equality,
+                                                                 left_conditional,
+                                                                 right_conditional,
+                                                                 binary_predicate,
+                                                                 compare_nulls,
+                                                                 stream,
+                                                                 mr.as_temporary());
 
   return gather_join_matches(
     left_table_keep_mask, join_type == join_kind::LEFT_SEMI_JOIN, stream, mr);

@@ -35,19 +35,22 @@ namespace detail {
 namespace {
 
 /**
- * @brief Probes the equality hash table for the given join kind.
+ * @brief Joins the equality tables with a hash join of the given kind.
  *
  * The hash table is built on the right equality table and probed with the left equality table,
- * yielding the index pairs that the conditional predicate is subsequently applied to.
+ * yielding the index pairs that the conditional predicate is subsequently applied to. The hash
+ * table is released on return, before the predicate is applied.
  */
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
           std::unique_ptr<cuda::device_buffer<size_type>>>
-equality_join_indices(cudf::hash_join const& hash_joiner,
-                      table_view const& left_equality,
+equality_join_indices(table_view const& left_equality,
+                      table_view const& right_equality,
+                      null_equality compare_nulls,
                       join_kind join_type,
                       cuda::stream_ref stream,
                       cudf::memory_resources mr)
 {
+  auto const hash_joiner = cudf::hash_join{right_equality, compare_nulls, stream, mr};
   switch (join_type) {
     case join_kind::INNER_JOIN: return hash_joiner.inner_join(left_equality, {}, stream, mr);
     case join_kind::LEFT_JOIN: return hash_joiner.left_join(left_equality, {}, stream, mr);
@@ -110,10 +113,8 @@ mixed_join(table_view const& left_equality,
       std::move(left_outer), left_conditional.num_rows(), right_conditional.num_rows(), stream, mr);
   }
 
-  auto const hash_joiner =
-    cudf::hash_join{right_equality, compare_nulls, stream, mr.as_temporary()};
-  auto const [left_indices, right_indices] =
-    equality_join_indices(hash_joiner, left_equality, join_type, stream, mr.as_temporary());
+  auto const [left_indices, right_indices] = equality_join_indices(
+    left_equality, right_equality, compare_nulls, join_type, stream, mr.as_temporary());
 
   auto const output_size = output_size_data.has_value()
                              ? std::optional<std::size_t>{output_size_data->first}
@@ -165,10 +166,8 @@ compute_mixed_join_output_size(table_view const& left_equality,
     return {0, std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr())};
   }
 
-  auto const hash_joiner =
-    cudf::hash_join{right_equality, compare_nulls, stream, mr.as_temporary()};
-  auto const [left_indices, right_indices] =
-    equality_join_indices(hash_joiner, left_equality, join_type, stream, mr.as_temporary());
+  auto const [left_indices, right_indices] = equality_join_indices(
+    left_equality, right_equality, compare_nulls, join_type, stream, mr.as_temporary());
 
   return cudf::filter_join_indices_output_size(left_conditional,
                                                right_conditional,

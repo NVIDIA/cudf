@@ -47,6 +47,13 @@ __all__: list[str] = ["Column", "with_mask_from"]
 # https://en.wikipedia.org/wiki/Double-precision_floating-point_format
 _FLOAT64_DECIMAL_PRECISION = 17
 
+_SIGNED_MIN_DIGITS = {
+    plc.TypeId.INT8: "128",
+    plc.TypeId.INT16: "32768",
+    plc.TypeId.INT32: "2147483648",
+    plc.TypeId.INT64: "9223372036854775808",
+}
+
 
 class Column:
     """An immutable column with sortedness metadata."""
@@ -475,23 +482,39 @@ class Column:
                     f"Unsupported casting from {self.dtype.id()} to {dtype.id()}."
                 )
 
-        type_checker: Callable[[plc.Column, Stream], plc.Column]
         type_caster: Callable[[plc.Column, plc.DataType, Stream], plc.Column]
         if plc.traits.is_floating_point(dtype):
-            type_checker = is_float
+            castable = is_float(self.obj, stream=stream)
             type_caster = to_floats
         elif plc.traits.is_integral_not_bool(dtype):
-            # is_integer has a second optional int_type: plc.DataType | None = None argument
-            # we do not use
-            # unused-ignore for if RMM is missing
-            type_checker = is_integer  # type: ignore[assignment,unused-ignore]
+            # With the target type, out-of-range values are not castable.
+            castable = is_integer(self.obj, dtype, stream=stream)
+            if (min_digits := _SIGNED_MIN_DIGITS.get(dtype.id())) is not None:
+                # is_integer overflows after reading the minimum value's digits
+                # and accepts any digits that follow them.
+                past_min = plc.strings.contains.contains_re(
+                    self.obj,
+                    plc.strings.regex_program.RegexProgram.create(
+                        f"^-0*{min_digits}[0-9]",
+                        plc.strings.regex_flags.RegexFlags.DEFAULT,
+                    ),
+                    stream=stream,
+                )
+                castable = plc.binaryop.binary_operation(
+                    castable,
+                    plc.unary.unary_operation(
+                        past_min, plc.unary.UnaryOperator.NOT, stream=stream
+                    ),
+                    plc.binaryop.BinaryOperator.LOGICAL_AND,
+                    plc.DataType(plc.TypeId.BOOL8),
+                    stream=stream,
+                )
             type_caster = to_integers
         else:
             raise InvalidOperationError(
                 f"Unsupported casting from {self.dtype.id()} to {dtype.id()}."
             )
 
-        castable = type_checker(self.obj, stream=stream)  # type: ignore[call-arg,unused-ignore]
         if not plc.reduce.reduce(
             castable,
             plc.aggregation.all(),

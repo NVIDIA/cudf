@@ -103,7 +103,9 @@ class Lineariser:
         self.context = context
         self.ch_out = ch_out
         self.num_producers = num_producers
-        self.input_channels = [context.create_channel() for _ in range(num_producers)]
+        self.input_channels: list[Channel[TableChunk]] = [
+            context.create_channel() for _ in range(num_producers)
+        ]
         self._producer_slots = [asyncio.Semaphore(1) for _ in range(num_producers)]
 
     async def acquire(self, producer_id: int) -> Channel[TableChunk]:

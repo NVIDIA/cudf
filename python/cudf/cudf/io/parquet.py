@@ -25,7 +25,7 @@ import pylibcudf as plc
 from pylibcudf import expressions as plc_expr
 
 from cudf.api.types import is_list_like
-from cudf.core._compat import PYARROW_GE_26
+from cudf.core._compat import PYARROW_GE_22, PYARROW_GE_26
 from cudf.core.column import (
     ColumnBase,
     access_columns,
@@ -854,19 +854,59 @@ def _process_dataset(
         filters = filters_to_expression(filters)
 
     # Initialize ds.FilesystemDataset
-    # TODO: Remove the if len(paths) workaround after following bug is fixed:
-    # https://issues.apache.org/jira/browse/ARROW-16438
-    dataset = ds.dataset(
-        source=paths[0] if len(paths) == 1 else paths,
-        filesystem=fs,
-        **(
-            dataset_kwargs
-            or {
-                "format": "parquet",
-                "partitioning": "hive",
-            }
-        ),
-    )
+    if PYARROW_GE_22 and filters is None and not dataset_kwargs:
+        # https://github.com/apache/arrow/issues/50891
+        # Listing files and finding hive keys only needs the paths, so
+        # pyarrow does not open a file here: it cannot read every footer
+        # that libcudf can (e.g. the FILE logical type). Before pyarrow 22
+        # the factory cannot skip the footers.
+        from pyarrow.fs import (
+            FileSelector,
+            FSSpecHandler,
+            LocalFileSystem,
+            PyFileSystem,
+        )
+
+        if not isinstance(paths, str) and ioutils._is_local_filesystem(fs):
+            # The factory does not look at the paths, so a directory would
+            # only fail later with a misleading "No such file". Checking
+            # costs a stat here, but a request on remote storage.
+            for path in paths:
+                if fs.isdir(path):
+                    raise IsADirectoryError(
+                        f"Path {path} points to a directory, but a list of "
+                        "paths must be files. To read a directory, pass it "
+                        "as the only path."
+                    )
+
+        factory = ds.FileSystemDatasetFactory(
+            # As ds.dataset does: fsspec's local listing skips symlinks
+            LocalFileSystem()
+            if ioutils._is_local_filesystem(fs)
+            else PyFileSystem(FSSpecHandler(fs)),
+            FileSelector(paths, recursive=True)
+            if isinstance(paths, str)
+            else paths,
+            ds.ParquetFileFormat(),
+            ds.FileSystemFactoryOptions(
+                partitioning=ds.HivePartitioning.discover()
+            ),
+        )
+        dataset = factory.finish(factory.inspect(fragments=0))
+    else:
+        # TODO: Remove the if len(paths) workaround after following bug is
+        # fixed: https://issues.apache.org/jira/browse/ARROW-16438
+        dataset = ds.dataset(
+            source=paths[0] if len(paths) == 1 else paths,
+            filesystem=fs,
+            **(
+                dataset_kwargs
+                or {
+                    "format": "parquet",
+                    "partitioning": "hive",
+                }
+            ),
+        )
 
     file_list = dataset.files
     if len(file_list) == 0:
@@ -948,7 +988,7 @@ def _process_dataset(
 
             # Apply row-group filtering
             selection = row_groups_map.get(path, None)
-            if selection is not None or filters is not None:
+            if filters is not None:
                 filtered_row_groups = [
                     rg_info.id
                     for rg_fragment in file_fragment.split_by_row_group(
@@ -1365,6 +1405,11 @@ def _parquet_to_frame(
         )
         # Add partition columns to the last DataFrame
         for name, value in part_key:
+            if name in dfs[-1]._column_names:
+                raise ValueError(
+                    f"The partition key {name!r} in the path is also a "
+                    "column in the file. Rename one of them."
+                )
             _len = len(dfs[-1])
             if partition_categories and name in partition_categories:
                 # Build the categorical column from `codes`
@@ -2756,22 +2801,20 @@ def _process_metadata(
                 range_index_meta = index_col[0]
 
             if row_groups is not None:
-                import pyarrow.parquet as pq
-
-                per_file_metadata = [
-                    pq.read_metadata(
-                        # Pyarrow cannot read directly from bytes
-                        io.BytesIO(s) if isinstance(s, bytes) else s
-                    )
+                # Not pyarrow, which cannot parse every footer libcudf reads
+                per_file_row_groups = [
+                    plc.io.parquet_metadata.read_parquet_metadata(
+                        plc.io.SourceInfo([s])
+                    ).rowgroup_metadata()
                     for s in filepaths_or_buffers
                 ]
 
                 filtered_idx = []
-                for i, file_meta in enumerate(per_file_metadata):
+                for i, file_row_groups in enumerate(per_file_row_groups):
                     row_groups_i = []
                     start = 0
-                    for row_group in range(file_meta.num_row_groups):
-                        stop = start + file_meta.row_group(row_group).num_rows
+                    for row_group in file_row_groups:
+                        stop = start + row_group["num_rows"]
                         row_groups_i.append((start, stop))
                         start = stop
 

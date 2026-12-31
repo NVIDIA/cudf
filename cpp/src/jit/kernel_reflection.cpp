@@ -58,6 +58,14 @@ std::optional<rtcx::blob> kernel_reflection::get_codec_binder_fragment(
 std::vector<lto_fragment> kernel_reflection::collect_fragments(
   std::span<encoded_column_view const> inputs, std::span<encoder const> encoders)
 {
+  return collect_fragments(inputs, {}, encoders);
+}
+
+std::vector<lto_fragment> kernel_reflection::collect_fragments(
+  std::span<encoded_column_view const> inputs,
+  std::span<encoded_column_view const> filter_inputs,
+  std::span<encoder const> encoders)
+{
   std::vector<lto_fragment> result;
   std::set<__uint128_t> hashes;
 
@@ -67,9 +75,11 @@ std::vector<lto_fragment> kernel_reflection::collect_fragments(
       result.insert(result.end(), group.begin(), group.end());
     }
   };
-  for (auto& input : inputs) {
-    for (auto* descriptor : {&input.value_decoder(), &input.validity_decoder()}) {
-      if (*descriptor) { append(**descriptor); }
+  for (auto columns : {inputs, filter_inputs}) {
+    for (auto& input : columns) {
+      for (auto* descriptor : {&input.value_decoder(), &input.validity_decoder()}) {
+        if (*descriptor) { append(**descriptor); }
+      }
     }
   }
   for (auto& descriptor : encoders) {

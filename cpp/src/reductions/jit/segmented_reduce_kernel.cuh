@@ -38,24 +38,27 @@ template <bool NullAware,
           typename Update,
           typename Merge,
           typename Finalize>
-__device__ void segmented_reduce_kernel(segmented_reduce_phase phase,
-                                        int64_t num_items,
-                                        size_type const* __restrict__ offsets,
-                                        size_type const* __restrict__ scheduled_item_ids,
-                                        segment_chunk const* __restrict__ chunk_ranges,
-                                        size_type const* __restrict__ row_indices,
-                                        column_device_view_core const* __restrict__ inputs,
-                                        column_device_view_core const* __restrict__ filter_inputs,
-                                        mutable_column_device_view_core const* __restrict__ outputs,
-                                        size_type* __restrict__ null_counts,
-                                        State* __restrict__ partials,
-                                        State* __restrict__ scratch,
-                                        packed_evaluation_status* __restrict__ status,
-                                        Init&& init,
-                                        Filter&& filter,
-                                        Update&& update,
-                                        Merge&& merge_fn,
-                                        Finalize&& finalize_fn)
+__device__ void segmented_reduce_kernel(
+  segmented_reduce_phase phase,
+  int64_t num_items,
+  size_type const* __restrict__ offsets,
+  size_type const* __restrict__ scheduled_item_ids,
+  segment_chunk const* __restrict__ chunk_ranges,
+  size_type const* __restrict__ row_indices,
+  encoded_column_device_view const* __restrict__ inputs,
+  bitmask_type const* __restrict__ varying,
+  encoded_column_device_view const* __restrict__ filter_inputs,
+  bitmask_type const* __restrict__ filter_inputs_varying,
+  mutable_column_device_view_core const* __restrict__ outputs,
+  size_type* __restrict__ null_counts,
+  State* __restrict__ partials,
+  State* __restrict__ scratch,
+  packed_evaluation_status* __restrict__ status,
+  Init&& init,
+  Filter&& filter,
+  Update&& update,
+  Merge&& merge_fn,
+  Finalize&& finalize_fn)
 {
   auto thread_status = evaluation_status::success;
 
@@ -70,7 +73,7 @@ __device__ void segmented_reduce_kernel(segmented_reduce_phase phase,
     for (auto pos = begin + lane; pos < end; pos += lanes) {
       auto row   = row_indices[pos];
       auto error = update_row<NullAware, Inputs, FilterInputs>(
-        local, inputs, filter_inputs, row, filter, update);
+        local, inputs, varying, filter_inputs, filter_inputs_varying, row, filter, update);
       status = cuda::std::min(status, evaluation_status::make(error, static_cast<size_type>(row)));
     }
 

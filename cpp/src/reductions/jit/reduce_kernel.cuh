@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cudf/column/column_device_view_base.cuh>
+#include <cudf/detail/accessors.cuh>
 #include <cudf/detail/evaluation_status.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
@@ -38,31 +39,45 @@ template <bool NullAware,
           typename Filter,
           typename Update>
 __device__ errc update_row(State& state,
-                           column_device_view_core const* inputs,
-                           column_device_view_core const* filter_inputs,
+                           encoded_column_device_view const* inputs,
+                           bitmask_type const* varying,
+                           encoded_column_device_view const* filter_inputs,
+                           bitmask_type const* filter_inputs_varying,
                            int64_t row,
                            Filter&& filter,
                            Update&& update)
 {
+  auto index = [&]<typename A>(bitmask_type const* mask) {
+    return codec::detail::test_mask(mask, A::index) ? row : 0;
+  };
   if constexpr (!NullAware) {
-    if (Inputs::any([&]<typename A> { return A::is_null(inputs, row); })) { return errc::SUCCESS; }
-
-    if (FilterInputs::any([&]<typename A> { return A::is_null(filter_inputs, row); })) {
+    if (Inputs::any([&]<typename A> {
+          return A::get(inputs)->is_null(index.template operator()<A>(varying));
+        })) {
+      return errc::SUCCESS;
+    }
+    if (FilterInputs::any([&]<typename A> {
+          return A::get(filter_inputs)
+            ->is_null(index.template operator()<A>(filter_inputs_varying));
+        })) {
       return errc::SUCCESS;
     }
   }
 
   bool selected     = false;
   auto filter_error = FilterInputs::map([&]<typename... A> {
-    return filter(&selected, A::template get<NullAware>(filter_inputs, row)...);
+    return filter(
+      &selected,
+      A::get(filter_inputs)
+        ->template get<NullAware>(index.template operator()<A>(filter_inputs_varying))...);
   });
-
   if (!selected || filter_error != errc::SUCCESS) { return filter_error; }
-
   return Inputs::map([&]<typename... A> {
     return cuda::std::apply(
       [&](auto&... fields) {
-        return update(&fields..., A::template get<NullAware>(inputs, row)...);
+        return update(
+          &fields...,
+          A::get(inputs)->template get<NullAware>(index.template operator()<A>(varying))...);
       },
       state);
   });
@@ -212,8 +227,10 @@ template <bool NullAware,
 __device__ void reduce_kernel(reduce_phase phase,
                               bool finalize_inline,
                               int64_t num_rows,
-                              column_device_view_core const* __restrict__ inputs,
-                              column_device_view_core const* __restrict__ filter_inputs,
+                              encoded_column_device_view const* __restrict__ inputs,
+                              bitmask_type const* __restrict__ varying,
+                              encoded_column_device_view const* __restrict__ filter_inputs,
+                              bitmask_type const* __restrict__ filter_inputs_varying,
                               mutable_column_device_view_core const* __restrict__ outputs,
                               size_type* __restrict__ null_counts,
                               State const* __restrict__ partials,
@@ -249,7 +266,7 @@ __device__ void reduce_kernel(reduce_phase phase,
     }
 
     auto error = detail::update_row<NullAware, Inputs, FilterInputs>(
-      local, inputs, filter_inputs, row, filter, update);
+      local, inputs, varying, filter_inputs, filter_inputs_varying, row, filter, update);
     thread_status = cuda::std::min(
       thread_status, detail::evaluation_status::make(error, static_cast<size_type>(row)));
   }

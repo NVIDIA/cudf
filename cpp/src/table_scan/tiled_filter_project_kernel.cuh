@@ -94,7 +94,7 @@ __device__ void tiled_filter_project_kernel(int64_t rows,
 
   auto column = [&]<typename Accessor>() {
     return tiled_column_view<typename Accessor::type>{
-      static_cast<typename Accessor::type const*>(inputs + Accessor::index),
+      Accessor::get(inputs),
       tile + Accessor::index,
       shared,
       first,

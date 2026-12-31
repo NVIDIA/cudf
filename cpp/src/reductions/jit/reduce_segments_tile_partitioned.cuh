@@ -48,8 +48,10 @@ __device__ packed_evaluation_status
 reduce_segments_tile_partitioned(SegmentAt&& segment_at,
                                  int64_t num_rows,
                                  int32_t num_segments,
-                                 column_device_view_core const* __restrict__ inputs,
-                                 column_device_view_core const* __restrict__ filter_inputs,
+                                 encoded_column_device_view const* __restrict__ inputs,
+                                 bitmask_type const* __restrict__ varying,
+                                 encoded_column_device_view const* __restrict__ filter_inputs,
+                                 bitmask_type const* __restrict__ filter_inputs_varying,
                                  State* __restrict__ results,
                                  Init&& init,
                                  Filter&& filter,
@@ -88,7 +90,7 @@ reduce_segments_tile_partitioned(SegmentAt&& segment_at,
     for (auto position = begins[segment] + lane; position < ends[segment]; position += stride) {
       auto row   = tile_start + row_offsets[position];
       auto error = update_row<NullAware, Inputs, FilterInputs>(
-        local, inputs, filter_inputs, row, filter, update);
+        local, inputs, varying, filter_inputs, filter_inputs_varying, row, filter, update);
 
       status = cuda::std::min(status, evaluation_status::make(error, static_cast<size_type>(row)));
     }

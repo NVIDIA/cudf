@@ -43,8 +43,10 @@ __device__ packed_evaluation_status
 reduce_segments_thread_local(SegmentAt&& segment_at,
                              int64_t num_rows,
                              int32_t num_segments,
-                             column_device_view_core const* __restrict__ inputs,
-                             column_device_view_core const* __restrict__ filter_inputs,
+                             encoded_column_device_view const* __restrict__ inputs,
+                             bitmask_type const* __restrict__ varying,
+                             encoded_column_device_view const* __restrict__ filter_inputs,
+                             bitmask_type const* __restrict__ filter_inputs_varying,
                              State* __restrict__ results,
                              Init&& init,
                              Filter&& filter,
@@ -79,8 +81,14 @@ reduce_segments_thread_local(SegmentAt&& segment_at,
 #pragma unroll
     for (int32_t segment = 0; segment < SegmentsPerThread; ++segment) {
       if (row_segment == segment) {
-        auto error = update_row<NullAware, Inputs, FilterInputs>(
-          local[segment], inputs, filter_inputs, row, filter, update);
+        auto error = update_row<NullAware, Inputs, FilterInputs>(local[segment],
+                                                                 inputs,
+                                                                 varying,
+                                                                 filter_inputs,
+                                                                 filter_inputs_varying,
+                                                                 row,
+                                                                 filter,
+                                                                 update);
         status =
           cuda::std::min(status, evaluation_status::make(error, static_cast<size_type>(row)));
       }

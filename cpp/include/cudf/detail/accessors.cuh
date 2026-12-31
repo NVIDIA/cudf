@@ -22,6 +22,18 @@ template <int32_t Index, typename T>
 struct indexed {
   static constexpr int32_t index = Index;
   using type                     = T;
+
+  template <typename U>
+  [[nodiscard]] CUDF_HOST_DEVICE static constexpr T* get(U* values)
+  {
+    return static_cast<T*>(values + Index);
+  }
+
+  template <typename U>
+  [[nodiscard]] CUDF_HOST_DEVICE static constexpr T const* get(U const* values)
+  {
+    return static_cast<T const*>(values + Index);
+  }
 };
 
 template <concepts::index_type T>
@@ -55,19 +67,12 @@ struct indices_accessor final : encoded_column_device_view {
     return value;
   }
 
-  [[nodiscard]] __device__ cuda::std::optional<value_type> nullable_element(int64_t row) const
-  {
-    return element(row);
-  }
+  [[nodiscard]] __device__ value_type nullable_element(int64_t row) const { return element(row); }
 
   template <bool Nullable>
-  [[nodiscard]] __device__ auto get(int64_t row) const
+  [[nodiscard]] __device__ value_type get(int64_t row) const
   {
-    if constexpr (Nullable) {
-      return nullable_element(row);
-    } else {
-      return element(row);
-    }
+    return element(row);
   }
 };
 

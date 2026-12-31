@@ -53,6 +53,11 @@ struct kernel_reflection {
     std::span<encoded_column_view const> inputs, std::span<codec_binding const> bindings);
 
   [[nodiscard]] static std::vector<lto_fragment> collect_fragments(
+    std::span<encoded_column_view const> inputs,
+    std::span<encoded_column_view const> filter_inputs,
+    std::span<encoder const> encoders);
+
+  [[nodiscard]] static std::vector<lto_fragment> collect_fragments(
     std::span<encoded_column_view const> inputs, std::span<encoder const> encoders = {});
 };
 

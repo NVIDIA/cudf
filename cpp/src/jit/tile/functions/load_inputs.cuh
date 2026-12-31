@@ -31,7 +31,7 @@ struct load_inputs {
     Accessors::map([&]<typename... A> {
       auto load = [&]<typename IndexedAccessor> {
         using Accessor   = typename IndexedAccessor::type;
-        auto* input      = static_cast<Accessor const*>(columns + IndexedAccessor::index);
+        auto* input      = IndexedAccessor::get(columns);
         auto& layout     = tile[IndexedAccessor::index];
         auto varies      = codec::detail::test_mask(varying, IndexedAccessor::index);
         auto input_first = int64_t{varies} * first;

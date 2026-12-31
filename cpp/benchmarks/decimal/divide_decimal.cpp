@@ -23,8 +23,6 @@ void bench_divide_decimal(nvbench::state& state, nvbench::type_list<DecimalType>
 
   auto const num_rows      = static_cast<cudf::size_type>(state.get_int64("num_rows"));
   auto const dividend_bits = state.get_int64("dividend_bits");
-  auto const intermediate =
-    static_cast<cudf::decimal_intermediate>(state.get_int64("intermediate"));
 
   // 64: dividends up to 10^8 rescaled by 10^2 stay below 2^64.
   // 128: dividends from 2 * 10^15 to 10^17 rescaled by 10^4 exceed 2^64.
@@ -71,7 +69,6 @@ void bench_divide_decimal(nvbench::state& state, nvbench::type_list<DecimalType>
                          lhs->type(),
                          cudf::error_policy::NULLIFY,
                          cudf::rounding_method::HALF_UP,
-                         intermediate,
                          stream);
   });
 
@@ -89,5 +86,4 @@ NVBENCH_BENCH_TYPES(bench_divide_decimal, NVBENCH_TYPE_AXES(decimal_types))
   .set_name("divide_decimal")
   .set_type_axes_names({"DecimalType"})
   .add_int64_power_of_two_axis("num_rows", {20, 24})
-  .add_int64_axis("dividend_bits", {64, 128, 256})
-  .add_int64_axis("intermediate", {0, 1});
+  .add_int64_axis("dividend_bits", {64, 128, 256});

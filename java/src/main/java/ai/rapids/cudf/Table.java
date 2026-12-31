@@ -3281,6 +3281,8 @@ public final class Table implements AutoCloseable {
    * @param rightTable the right side table of the join in the join
    * @param condition conditional expression to evaluate during the join
    * @return row count for the join result
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public long conditionalLeftJoinRowCount(Table rightTable, CompiledExpression condition) {
     try {
@@ -3305,6 +3307,8 @@ public final class Table implements AutoCloseable {
    * @param rightTable the right side table of the join in the join
    * @param condition conditional expression to evaluate during the join
    * @return left and right table gather maps
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public GatherMap[] conditionalLeftJoinGatherMaps(Table rightTable,
                                                    CompiledExpression condition) {
@@ -3339,6 +3343,8 @@ public final class Table implements AutoCloseable {
    * @param condition conditional expression to evaluate during the join
    * @param outputRowCount number of output rows in the join result
    * @return left and right table gather maps
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public GatherMap[] conditionalLeftJoinGatherMaps(Table rightTable,
                                                    CompiledExpression condition,
@@ -3368,6 +3374,8 @@ public final class Table implements AutoCloseable {
    * @param condition the inequality condition of the join
    * @param nullEquality whether nulls should compare as equal
    * @return size information for the join
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public static MixedJoinSize mixedLeftJoinSize(Table leftKeys, Table rightKeys,
                                                 Table leftConditional, Table rightConditional,
@@ -3407,6 +3415,8 @@ public final class Table implements AutoCloseable {
    * @param condition the inequality condition of the join
    * @param nullEquality whether nulls should compare as equal
    * @return left and right table gather maps
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public static GatherMap[] mixedLeftJoinGatherMaps(Table leftKeys, Table rightKeys,
                                                     Table leftConditional, Table rightConditional,
@@ -3449,6 +3459,8 @@ public final class Table implements AutoCloseable {
    * @param nullEquality whether nulls should compare as equal
    * @param joinSize mixed join size result
    * @return left and right table gather maps
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public static GatherMap[] mixedLeftJoinGatherMaps(Table leftKeys, Table rightKeys,
                                                     Table leftConditional, Table rightConditional,
@@ -3692,6 +3704,8 @@ public final class Table implements AutoCloseable {
    * @param rightTable the right side table of the join in the join
    * @param condition conditional expression to evaluate during the join
    * @return row count for the join result
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public long conditionalInnerJoinRowCount(Table rightTable,
                                            CompiledExpression condition) {
@@ -3717,6 +3731,8 @@ public final class Table implements AutoCloseable {
    * @param rightTable the right side table of the join
    * @param condition conditional expression to evaluate during the join
    * @return left and right table gather maps
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public GatherMap[] conditionalInnerJoinGatherMaps(Table rightTable,
                                                     CompiledExpression condition) {
@@ -3751,6 +3767,8 @@ public final class Table implements AutoCloseable {
    * @param condition conditional expression to evaluate during the join
    * @param outputRowCount number of output rows in the join result
    * @return left and right table gather maps
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public GatherMap[] conditionalInnerJoinGatherMaps(Table rightTable,
                                                     CompiledExpression condition,
@@ -3780,6 +3798,8 @@ public final class Table implements AutoCloseable {
    * @param condition the inequality condition of the join
    * @param nullEquality whether nulls should compare as equal
    * @return size information for the join
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public static MixedJoinSize mixedInnerJoinSize(Table leftKeys, Table rightKeys,
                                                  Table leftConditional, Table rightConditional,
@@ -3819,6 +3839,8 @@ public final class Table implements AutoCloseable {
    * @param condition the inequality condition of the join
    * @param nullEquality whether nulls should compare as equal
    * @return left and right table gather maps
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public static GatherMap[] mixedInnerJoinGatherMaps(Table leftKeys, Table rightKeys,
                                                      Table leftConditional, Table rightConditional,
@@ -3861,6 +3883,8 @@ public final class Table implements AutoCloseable {
    * @param nullEquality whether nulls should compare as equal
    * @param joinSize mixed join size result
    * @return left and right table gather maps
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public static GatherMap[] mixedInnerJoinGatherMaps(Table leftKeys, Table rightKeys,
                                                      Table leftConditional, Table rightConditional,
@@ -4021,6 +4045,8 @@ public final class Table implements AutoCloseable {
    * @param rightTable the right side table of the join
    * @param condition conditional expression to evaluate during the join
    * @return left and right table gather maps
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public GatherMap[] conditionalFullJoinGatherMaps(Table rightTable,
                                                    CompiledExpression condition) {
@@ -4052,6 +4078,8 @@ public final class Table implements AutoCloseable {
    * @param condition the inequality condition of the join
    * @param nullEquality whether nulls should compare as equal
    * @return left and right table gather maps
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public static GatherMap[] mixedFullJoinGatherMaps(Table leftKeys, Table rightKeys,
                                                     Table leftConditional, Table rightConditional,
@@ -4138,6 +4166,8 @@ public final class Table implements AutoCloseable {
    * @param rightTable the right side table of the join in the join
    * @param condition conditional expression to evaluate during the join
    * @return row count for the join result
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public long conditionalLeftSemiJoinRowCount(Table rightTable,
                                               CompiledExpression condition) {
@@ -4161,6 +4191,8 @@ public final class Table implements AutoCloseable {
    * @param rightTable the right side table of the join
    * @param condition conditional expression to evaluate during the join
    * @return left table gather map
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public GatherMap conditionalLeftSemiJoinGatherMap(Table rightTable,
                                                     CompiledExpression condition) {
@@ -4191,6 +4223,8 @@ public final class Table implements AutoCloseable {
    * @param condition conditional expression to evaluate during the join
    * @param outputRowCount number of output rows in the join result
    * @return left table gather map
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public GatherMap conditionalLeftSemiJoinGatherMap(Table rightTable,
                                                     CompiledExpression condition,
@@ -4223,6 +4257,8 @@ public final class Table implements AutoCloseable {
    * @param condition the inequality condition of the join
    * @param nullEquality whether nulls should compare as equal
    * @return left and right table gather maps
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public static GatherMap mixedLeftSemiJoinGatherMap(Table leftKeys, Table rightKeys,
                                                      Table leftConditional, Table rightConditional,
@@ -4302,6 +4338,8 @@ public final class Table implements AutoCloseable {
    * @param rightTable the right side table of the join in the join
    * @param condition conditional expression to evaluate during the join
    * @return row count for the join result
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public long conditionalLeftAntiJoinRowCount(Table rightTable,
                                               CompiledExpression condition) {
@@ -4325,6 +4363,8 @@ public final class Table implements AutoCloseable {
    * @param rightTable the right side table of the join
    * @param condition conditional expression to evaluate during the join
    * @return left table gather map
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public GatherMap conditionalLeftAntiJoinGatherMap(Table rightTable,
                                                     CompiledExpression condition) {
@@ -4355,6 +4395,8 @@ public final class Table implements AutoCloseable {
    * @param condition conditional expression to evaluate during the join
    * @param outputRowCount number of output rows in the join result
    * @return left table gather map
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public GatherMap conditionalLeftAntiJoinGatherMap(Table rightTable,
                                                     CompiledExpression condition,
@@ -4387,6 +4429,8 @@ public final class Table implements AutoCloseable {
    * @param condition the inequality condition of the join
    * @param nullEquality whether nulls should compare as equal
    * @return left and right table gather maps
+   * @throws CudfException if {@code condition} was produced by
+   *         {@link ai.rapids.cudf.ast.AstExpression#compileJit()}
    */
   public static GatherMap mixedLeftAntiJoinGatherMap(Table leftKeys, Table rightKeys,
                                                      Table leftConditional, Table rightConditional,

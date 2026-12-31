@@ -37,6 +37,12 @@ public final class Table implements AutoCloseable {
   private final long rows;
   private long nativeHandle;
   private ColumnVector[] columns;
+  // Set once the native view has been deleted and column teardown has begun, so
+  // a retry of close() after that point is a no-op. Not set when deleting the
+  // native view fails: that close() can be retried in full. The columns array
+  // itself is kept (with its slots nulled as columns are closed) so that
+  // getNumberOfColumns() and toString() keep working after close(), as before.
+  private boolean closed;
 
   /**
    * Table class makes a copy of the array of {@link ColumnVector}s passed to it. The class
@@ -168,18 +174,75 @@ public final class Table implements AutoCloseable {
     return columns.length;
   }
 
+  /**
+   * Delete the native table view, then close every column, even if closing an earlier column
+   * fails: the first column failure is rethrown after all columns have been closed, with later
+   * failures attached via {@link Throwable#addSuppressed}, and a retry after that is a no-op.
+   * The one exception is a failure to delete the native view itself, which can happen before
+   * the view is freed (for example if CUDA device selection fails): no column is closed on
+   * that attempt, the handle and columns are kept, and {@code close()} can be retried in full
+   * once the failure clears, rather than stranding the view and the columns' device
+   * allocations with no way to free them.
+   */
   @Override
   public void close() {
-    if (nativeHandle != 0) {
-      deleteCudfTable(nativeHandle);
-      nativeHandle = 0;
+    if (closed) {
+      return;
     }
-    if (columns != null) {
-      for (int i = 0; i < columns.length; i++) {
-        columns[i].close();
-        columns[i] = null;
+    // Detach the handle before closing anything, so that a column failure below cannot leave
+    // this table half-closed or double-close the native handle on a retry.
+    long handle = nativeHandle;
+    nativeHandle = 0;
+    ColumnVector[] toClose = columns;
+    Throwable error = null;
+    if (handle != 0) {
+      try {
+        deleteCudfTable(handle);
+      } catch (Throwable t) {
+        // See above: restore the handle and keep the columns unclosed, so a retry of close()
+        // re-attempts the whole teardown. Closing the columns now would be unrecoverable if
+        // device selection is still failing, because each column's cleaner clears its owning
+        // handle even when its native delete fails before freeing the device allocation.
+        nativeHandle = handle;
+        if (t instanceof Error) {
+          throw (Error) t;
+        } else if (t instanceof RuntimeException) {
+          throw (RuntimeException) t;
+        } else {
+          // Fixed message: RuntimeException(Throwable) would call t.toString(),
+          // which a broken Throwable can make throw and mask the real failure.
+          throw new RuntimeException("Checked exception during close", t);
+        }
       }
-      columns = null;
+    }
+    // The view is gone (or there never was one): from here on, teardown is
+    // one-shot, even if a column close below fails.
+    closed = true;
+    if (toClose != null) {
+      for (int i = 0; i < toClose.length; i++) {
+        ColumnVector column = toClose[i];
+        toClose[i] = null;
+        if (column != null) {
+          try {
+            column.close();
+          } catch (Throwable t) {
+            if (error == null) {
+              error = t;
+            } else {
+              // Guarded: recording the failure must not abort closing the
+              // remaining columns (addSuppressed can run out of heap).
+              CleanupHelpers.addSuppressed(error, t);
+            }
+          }
+        }
+      }
+    }
+    if (error instanceof Error) {
+      throw (Error) error;
+    } else if (error instanceof RuntimeException) {
+      throw (RuntimeException) error;
+    } else if (error != null) {
+      throw new RuntimeException("Checked exception during close", error);
     }
   }
 

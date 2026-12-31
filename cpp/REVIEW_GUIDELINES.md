@@ -106,6 +106,15 @@
 - Unnecessary `cudaDeviceSynchronize()`; use `stream.synchronize()` when synchronization is required
 - Operations incorrectly ordered on different streams without events or explicit dependencies
 
+### Binary Size & Compile Time
+Flag these only in code the PR adds or changes. Ask for a measured change in library size instead of guessing one from the source, and never sacrifice compile-time type safety or operator constraints for smaller binaries.
+- Code that includes a heavy `.cuh` header (e.g., `<cudf/detail/gather.cuh>`, sort, hash or reduction implementations) and instantiates its templates again when a precompiled overload in `<cudf/detail/*.hpp>` or an explicitly instantiated function in a `.cu` file already does the job. Exception: a bandwidth-bound path where the precompiled version would need an extra temporary buffer
+- New kernel template parameters for a flag or enum that has the same value for every thread (e.g., column vs scalar operand, sort direction, sorted vs indirect indices). A runtime flag can often replace them and cut the number of instantiations; ask for binary size and runtime numbers
+- Column type independent kernels (e.g., `valid_if` null-mask work) called inside `type_dispatcher` instead of once outside it
+- Aggregations that ignore values (e.g., `COUNT_VALID`, `COUNT_ALL`, `ROW_NUMBER`) instantiated for every input type instead of one fixed type
+- Template code compiled for type or operator combinations that are statically known to never run (e.g., rescaling inside an equal-scale comparator specialization, or type/operator pairs excluded by traits). Constrain that path with `if constexpr` (putting the dead path in `else`) or a `requires` clause so it is not compiled
+- Large per-row functors (e.g., cryptographic hashes) passed to `thrust::for_each`, which inlines the functor twice (full and partial tiles). A simple grid-stride kernel is fine if it measurably shrinks the binary without a measured runtime regression
+
 ### Type Dispatch Patterns
 - New code using `CUDF_ENABLE_IF` or `std::enable_if_t` instead of C++20 concepts and `requires` clauses
 - Constraints written with `is_*<T>()` trait functions where a concept from `cudf/utilities/concepts.hpp` or `cuda::std` exists
@@ -128,6 +137,7 @@
 - Deprecated CUDA API usage
 - Missing Doxygen `@brief`, `@param`, `@return`, `@throw`, `@tparam` tags on public API functions
 - Missing `static_assert` with clear message to prevent template misuse
+- Missing short comment explaining why a template parameter was replaced with a runtime switch, a merged operand path, or a shared launcher to save binary size or compile time
 - Includes that violate "include what you use": a symbol used without directly including its header (relying on a transitive include), an unused header left behind, or incorrect bracket style (`<>` vs `""`)
 
 ## Best Practices to Encourage
@@ -218,6 +228,10 @@ Suggested fix:
 **Boilerplate** (avoid):
 - "CUDA Best Practices: Using streams improves concurrency..."
 - "Memory Management: Proper cleanup of GPU resources is important..."
+
+**Unsafe or regressive binary-size suggestions** (avoid):
+- Sacrificing compile-time type checking to share instantiations (e.g., suggesting `cudf::bit_cast` to treat timestamp or duration columns as their integer type, which bypasses compile-time checks on allowed operators, or `reinterpret_cast` on their storage, which breaks strict aliasing)
+- Suggesting a null-aware iterator (`nullate::DYNAMIC`, `make_optional_iterator`) for a column with no nulls. CUB can vectorize loads from a raw `T const*` but not through such an iterator
 
 **Subjective style** (ignore):
 - "Consider using auto here instead of explicit type"

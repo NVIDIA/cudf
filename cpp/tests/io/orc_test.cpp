@@ -3788,6 +3788,223 @@ TEST_F(OrcWriterTest, MultipleBlocksInStripeFooter)
   CUDF_TEST_EXPECT_TABLE_PROPERTIES_EQUAL(expected, result_view);
 }
 
+// ---------------------------------------------------------------------------
+// Minimal byte-level ORC layout parser, for structural assertions on the
+// on-disk representation (postscript, file footer, stripe footer, and the
+// per-column row index streams).
+//
+// The ORC format requires every stream in a compressed file to be split into
+// blocks of at most `compressionBlockSize` bytes (PostScript field 3), each
+// preceded by a 3-byte header: (payload_length << 1) | 1 for an uncompressed
+// block. These helpers allow the tests below to verify the actual bytes.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct orc_stream_entry {
+  uint32_t kind{};     ///< StreamKind (ROW_INDEX == 6)
+  uint32_t column{};   ///< ORC column id
+  uint64_t length{};   ///< total number of bytes of the stream on disk
+};
+
+uint64_t read_varint(std::vector<uint8_t> const& buf, size_t& pos)
+{
+  uint64_t value = 0;
+  int shift     = 0;
+  while (pos < buf.size()) {
+    uint8_t const byte = buf[pos++];
+    value |= static_cast<uint64_t>(byte & 0x7f) << shift;
+    if ((byte & 0x80) == 0) { break; }
+    shift += 7;
+  }
+  return value;
+}
+
+// Reassembles the payload of a sequence of 3-byte-header uncompressed blocks.
+std::vector<uint8_t> dechunk_blocks(std::vector<uint8_t> const& raw)
+{
+  std::vector<uint8_t> payload;
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    EXPECT_TRUE(pos + 3 <= raw.size()) << "truncated block header";
+    if (pos + 3 > raw.size()) { break; }
+    uint32_t const header = raw[pos] | (raw[pos + 1] << 8) | (raw[pos + 2] << 16);
+    pos += 3;
+    EXPECT_TRUE(header & 1) << "expected an uncompressed block header";
+    size_t const length = header >> 1;
+    EXPECT_TRUE(pos + length <= raw.size()) << "block payload exceeds stream bounds";
+    if (pos + length > raw.size()) { break; }
+    payload.insert(payload.end(), raw.begin() + pos, raw.begin() + pos + length);
+    pos += length;
+  }
+  return payload;
+}
+
+/// Returns the declared compression block size and the ROW_INDEX stream
+/// entries of the first stripe, each paired with its absolute file offset.
+/// Streams appear in the stripe footer in file order, so offsets are derived
+/// by accumulating stream lengths in listing order.
+std::pair<uint64_t, std::vector<std::pair<orc_stream_entry, uint64_t>>>
+parse_first_stripe_index_streams(std::vector<char> const& file)
+{
+  std::vector<uint8_t> bytes(file.size());
+  std::transform(file.begin(), file.end(), bytes.begin(), [](char c) {
+    return static_cast<uint8_t>(c);
+  });
+
+  // PostScript: the last byte holds its length.
+  size_t const ps_len      = bytes.back();
+  size_t const ps_start    = bytes.size() - 1 - ps_len;
+  uint64_t footer_length   = 0;
+  uint64_t block_size      = 0;
+  size_t pos                = ps_start;
+  while (pos < bytes.size() - 1) {
+    uint64_t const key    = read_varint(bytes, pos);
+    uint64_t const field  = key >> 3;
+    uint64_t const wire   = key & 7;
+    if (field == 1 and wire == 0) { footer_length = read_varint(bytes, pos); }
+    else if (field == 3 and wire == 0) { block_size = read_varint(bytes, pos); }
+    else if (wire == 0) { read_varint(bytes, pos); }
+    else if (wire == 2) { pos += read_varint(bytes, pos); }
+    else { break; }
+  }
+
+  // File footer (block-chunked when the file is compressed).
+  EXPECT_GE(ps_start, footer_length);
+  std::vector<uint8_t> const footer = dechunk_blocks(
+    std::vector<uint8_t>(bytes.begin() + ps_start - footer_length, bytes.begin() + ps_start));
+
+  // First stripe descriptor: Footer field 3 = repeated Stripe.
+  uint64_t stripe_offset = 0, index_length = 0, data_length = 0, stripe_footer_length = 0;
+  bool stripe_found      = false;
+  pos                    = 0;
+  while (pos < footer.size()) {
+    uint64_t const key   = read_varint(footer, pos);
+    uint64_t const field = key >> 3;
+    uint64_t const wire  = key & 7;
+    if (field == 3 and wire == 2) {
+      uint64_t const len = read_varint(footer, pos);
+      size_t const end   = pos + len;
+      while (pos < end) {
+        uint64_t const skey  = read_varint(footer, pos);
+        uint64_t const swire = skey & 7;
+        uint64_t const sval  = read_varint(footer, pos);
+        if ((skey >> 3) == 1 and swire == 0) { stripe_offset = sval; }
+        if ((skey >> 3) == 2 and swire == 0) { index_length = sval; }
+        if ((skey >> 3) == 3 and swire == 0) { data_length = sval; }
+        if ((skey >> 3) == 4 and swire == 0) { stripe_footer_length = sval; }
+      }
+      stripe_found = true;
+      break;
+    }
+    if (wire == 2) {
+      pos += read_varint(footer, pos);
+    } else {
+      read_varint(footer, pos);
+    }
+  }
+  EXPECT_TRUE(stripe_found) << "no stripe found in file footer";
+
+  // Stripe footer: repeated Stream entries (field 1: kind=1, column=2, length=3).
+  std::vector<uint8_t> const stripe_footer = dechunk_blocks(std::vector<uint8_t>(
+    bytes.begin() + stripe_offset + index_length + data_length,
+    bytes.begin() + stripe_offset + index_length + data_length + stripe_footer_length));
+
+  std::vector<std::pair<orc_stream_entry, uint64_t>> index_streams;
+  uint64_t stream_offset = stripe_offset;
+  pos                    = 0;
+  while (pos < stripe_footer.size()) {
+    uint64_t const key   = read_varint(stripe_footer, pos);
+    uint64_t const field = key >> 3;
+    uint64_t const wire  = key & 7;
+    if (field == 1 and wire == 2) {
+      uint64_t const len = read_varint(stripe_footer, pos);
+      size_t const end   = pos + len;
+      orc_stream_entry entry;
+      while (pos < end) {
+        uint64_t const skey  = read_varint(stripe_footer, pos);
+        uint64_t const swire = skey & 7;
+        uint64_t const sval  = read_varint(stripe_footer, pos);
+        if ((skey >> 3) == 1 and swire == 0) { entry.kind = sval; }
+        if ((skey >> 3) == 2 and swire == 0) { entry.column = sval; }
+        if ((skey >> 3) == 3 and swire == 0) { entry.length = sval; }
+      }
+      if (entry.kind == 6 /* ROW_INDEX */) {
+        index_streams.emplace_back(entry, stream_offset);
+      }
+      stream_offset += entry.length;
+    } else if (wire == 2) {
+      pos += read_varint(stripe_footer, pos);
+    } else {
+      read_varint(stripe_footer, pos);
+    }
+  }
+  return {block_size, index_streams};
+}
+
+}  // namespace
+
+TEST_F(OrcWriterTest, RowIndexStreamsRespectBlockSize)
+{
+  // Two identical 200,000-byte strings. The row-group statistics min/max each
+  // retain the full string, so the column's row index entry is ~400KB, well
+  // over the default compression block size (256KB). The index stream must be
+  // split into blocks no larger than the block size declared in the PostScript;
+  // readers reject larger blocks, and a single block would overflow the
+  // 23-bit length field of the 3-byte block header for streams over 8MB.
+  std::vector<std::string> vals_col(2, std::string(200000, 'a'));
+  str_col col{vals_col.begin(), vals_col.end()};
+  cudf::column_view col_view = col;
+  table_view expected(std::vector<cudf::column_view>{col_view});
+
+  std::vector<char> out_buffer;
+  cudf::io::orc_writer_options out_opts =
+    cudf::io::orc_writer_options::builder(cudf::io::sink_info{&out_buffer}, expected)
+      .enable_statistics(cudf::io::ORC_STATISTICS_ROW_GROUP);
+  cudf::io::write_orc(out_opts);
+
+  auto const [block_size, index_streams] = parse_first_stripe_index_streams(out_buffer);
+  ASSERT_EQ(index_streams.size(), 2u) << "expected root and string column index streams";
+
+  // The data must still round-trip correctly.
+  {
+    cudf::io::orc_reader_options in_opts =
+      cudf::io::orc_reader_options::builder(cudf::io::source_info{cudf::host_span<std::byte const>{
+        reinterpret_cast<std::byte const*>(out_buffer.data()), out_buffer.size()}});
+    auto result = cudf::io::read_orc(in_opts);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+  }
+
+  for (auto const& [entry, file_offset] : index_streams) {
+    size_t pos       = file_offset;
+    uint64_t remaining            = entry.length;
+    uint64_t blocks               = 0;
+    while (remaining > 0) {
+      ASSERT_LE(pos + 3, out_buffer.size());
+      uint32_t const header = static_cast<uint8_t>(out_buffer[pos]) |
+                              (static_cast<uint8_t>(out_buffer[pos + 1]) << 8) |
+                              (static_cast<uint8_t>(out_buffer[pos + 2]) << 16);
+      pos += 3;
+      ASSERT_EQ(1u, header & 1) << "row index blocks must be uncompressed";
+      uint64_t const payload = header >> 1;
+      EXPECT_LE(payload, block_size)
+        << "row index block exceeds the declared compression block size";
+      EXPECT_LE(payload, (1ull << 23) - 1)
+        << "row index block overflows the 3-byte block header";
+      ASSERT_LE(pos + payload, out_buffer.size());
+      pos += payload;
+      ASSERT_GE(remaining, 3 + payload);
+      remaining -= 3 + payload;
+      ++blocks;
+    }
+    EXPECT_EQ(0u, remaining) << "row index blocks do not add up to the stream length";
+    if (entry.column == 1) {
+      EXPECT_GE(blocks, 2u) << "this input should require more than one index block";
+      EXPECT_GT(entry.length, block_size)
+        << "test input no longer exercises multi-block index streams";
+    }
+  }
+}
+
 TEST_F(OrcReaderTest, DeviceReadAsyncThrows)
 {
   // Create a simple ORC file in memory

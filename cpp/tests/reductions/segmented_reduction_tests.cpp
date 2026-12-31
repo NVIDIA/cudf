@@ -764,6 +764,15 @@ TEST_F(SegmentedReductionTestUntyped, Mean)
   auto const agg         = cudf::make_mean_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::FLOAT32};
 
+  // Non-empty all-valid integer input with floating output must still return a nullable column.
+  auto const all_valid_offsets   = std::vector<cudf::size_type>{0, 9};
+  auto const d_all_valid_offsets = cudf::detail::make_device_buffer_async(
+    all_valid_offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  auto const all_valid_result = cudf::segmented_reduce(
+    input, d_all_valid_offsets, *agg, output_type, cudf::null_policy::EXCLUDE);
+  EXPECT_TRUE(all_valid_result->nullable());
+  EXPECT_EQ(all_valid_result->null_count(), 0);
+
   auto const expected =
     cudf::test::fixed_width_column_wrapper<float>{{10, 0, 30, 70}, {true, false, true, true}};
   auto result =
@@ -793,6 +802,35 @@ TEST_F(SegmentedReductionTestUntyped, MeanNulls)
     cudf::test::fixed_width_column_wrapper<double>{{10, 0, 30, 0}, {true, false, true, false}};
   result = cudf::segmented_reduce(input, d_offsets, *agg, output_type, cudf::null_policy::INCLUDE);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*result, expected);
+}
+
+TEST_F(SegmentedReductionTestUntyped, MeanLarge64Bit)
+{
+  auto const agg         = cudf::make_mean_aggregation<cudf::segmented_reduce_aggregation>();
+  auto const output_type = cudf::data_type{cudf::type_id::FLOAT64};
+  auto const offsets     = std::vector<cudf::size_type>{0, 2, 4};
+  auto const d_offsets   = cudf::detail::make_device_buffer_async(
+    offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  // Sums exceed INT64_MAX; verify floating-point accumulation avoids int64_t overflow.
+  constexpr auto max_i64 = std::numeric_limits<int64_t>::max();
+  auto const i64_input =
+    cudf::test::fixed_width_column_wrapper<int64_t>{max_i64, max_i64, max_i64 - 1, max_i64 - 1};
+  auto const i64_result =
+    cudf::segmented_reduce(i64_input, d_offsets, *agg, output_type, cudf::null_policy::EXCLUDE);
+  auto const i64_expected = cudf::test::fixed_width_column_wrapper<double>{
+    static_cast<double>(max_i64), static_cast<double>(max_i64 - 1)};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*i64_result, i64_expected);
+
+  // Values >= 2^63 must not wrap to negative via signed int64_t accumulation.
+  constexpr auto big_u64 = uint64_t{1} << 63;
+  auto const u64_input =
+    cudf::test::fixed_width_column_wrapper<uint64_t>{big_u64, big_u64, big_u64, big_u64};
+  auto const u64_result =
+    cudf::segmented_reduce(u64_input, d_offsets, *agg, output_type, cudf::null_policy::EXCLUDE);
+  auto const u64_expected = cudf::test::fixed_width_column_wrapper<double>{
+    static_cast<double>(big_u64), static_cast<double>(big_u64)};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*u64_result, u64_expected);
 }
 
 TEST_F(SegmentedReductionTestUntyped, SumOfSquares)

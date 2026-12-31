@@ -81,13 +81,18 @@ plugin = runpy.run_path(
     "<cudf repo>/python/cudf/cudf/pandas/scripts/pandas-testing-plugin.py"
 )
 collected = {line.strip() for line in open("collected.txt") if "::" in line}
+# A [*] entry stays live while any parameter case for that test is collected.
+patterns = {
+    f"{nodeid.partition('[')[0]}[*]" for nodeid in collected if "[" in nodeid
+}
 for name in (
     "NODEIDS_TO_SKIP",
     "NODEIDS_TO_SKIP_WHEN_SHARDED",
     "NODEIDS_THAT_MAY_FAIL",
     "NODEIDS_THAT_FAIL",
 ):
-    for key in sorted(set(plugin[name]) - collected):
+    live = collected | patterns if name == "NODEIDS_TO_SKIP" else collected
+    for key in sorted(set(plugin[name]) - live):
         print(name, key)
 for path in plugin["NODEIDS_PATHS_TO_SKIP"]:
     prefix = path if path.endswith("/") else f"{path}::"
@@ -105,7 +110,7 @@ import runpy
 plugin = runpy.run_path(
     "<cudf repo>/python/cudf/cudf/pandas/scripts/pandas-testing-plugin.py"
 )
-skip = set(plugin["NODEIDS_TO_SKIP"])
+skip_reason = plugin["_nodeid_skip_reason"]
 paths = tuple(
     p if p.endswith("/") else f"{p}::" for p in plugin["NODEIDS_PATHS_TO_SKIP"]
 )
@@ -115,7 +120,9 @@ for name in (
     "NODEIDS_THAT_MAY_FAIL",
     "NODEIDS_THAT_FAIL",
 ):
-    for key in sorted(set(plugin[name]) & skip):
+    for key in sorted(
+        key for key in plugin[name] if skip_reason(key) is not None
+    ):
         print(name, key, "is in NODEIDS_TO_SKIP")
 for name in (
     "NODEIDS_TO_SKIP",

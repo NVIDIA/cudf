@@ -378,6 +378,88 @@ def test_orc_read_skiprows():
     assert_eq(expected, got)
 
 
+@pytest.mark.parametrize(
+    "column,file_version,num_rows,dictionary_threshold",
+    [
+        (column, file_version, num_rows, dictionary_threshold)
+        # The dictionary threshold only affects string columns.
+        for column, dictionary_thresholds in [
+            (pa.array([["aa"], ["aa"], ["aa"]]), [0.0, 1.0]),
+            (pa.array([["a"], ["éé"]]), [0.0, 1.0]),
+            (
+                pa.array(
+                    [
+                        [
+                            1500000000000000000
+                            + (i % 19) * 1000000000
+                            + (i % 7) * 1000000
+                        ]
+                        for i in range(1031)
+                    ],
+                    type=pa.list_(pa.timestamp("ns")),
+                ),
+                [0.0],
+            ),
+        ]
+        for file_version in ["0.11", "0.12"]
+        for num_rows in [1, 129, None]
+        for dictionary_threshold in dictionary_thresholds
+    ]
+    + [
+        # Short nanos batches split seconds runs with a nonzero delta.
+        pytest.param(
+            pa.array(
+                [
+                    [
+                        (1_600_000_000 + (i // 100) * 100_000 + i % 100)
+                        * 10**9
+                        + (
+                            (i % 130 + 1) * 1_000 + 1
+                            if i % 130 < 5
+                            else 7_000_001
+                        )
+                    ]
+                    for i in range(6000)
+                ],
+                type=pa.list_(pa.timestamp("ns")),
+            ),
+            file_version,
+            num_rows,
+            0.0,
+            id=f"resume-nonzero-delta-{file_version}-{num_rows}",
+            # Not run: this case can trigger an illegal memory access that
+            # breaks subsequent tests.
+            marks=pytest.mark.xfail(
+                file_version == "0.12" and num_rows == 129,
+                reason="https://github.com/NVIDIA/cudf/issues/26068",
+                run=False,
+            ),
+        )
+        for file_version in ["0.11", "0.12"]
+        for num_rows in [1, 129, None]
+    ],
+)
+def test_orc_nested_run_prefix(
+    file_version, use_index, num_rows, dictionary_threshold, column
+):
+    table = pa.table({"a": column})
+    buffer = BytesIO()
+    orc.write_table(
+        table,
+        buffer,
+        file_version=file_version,
+        compression="uncompressed",
+        dictionary_key_size_threshold=dictionary_threshold,
+        row_index_stride=1000,
+    )
+    buffer.seek(0)
+    got = cudf.read_orc(
+        buffer, engine="cudf", num_rows=num_rows, use_index=use_index
+    )
+    expected = cudf.DataFrame.from_arrow(table.slice(0, num_rows))
+    assert_eq(expected, got)
+
+
 def test_orc_reader_uncompressed_block(datadir):
     path = datadir / "uncompressed_snappy.orc"
 

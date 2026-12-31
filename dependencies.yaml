@@ -1886,7 +1886,7 @@ dependencies:
           - scipy
           - seaborn
           - stumpy
-          - xgboost>=2.0.1
+          - xgboost
     specific:
       - output_types: conda
         matrices:

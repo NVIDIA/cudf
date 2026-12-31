@@ -271,6 +271,9 @@ TEST_F(StringPrefixSort, SlicedColumnUsesSliceRelativeIndices)
 TEST_F(StringPrefixSort, StableMultiBlockInput)
 {
   constexpr cudf::size_type count = 4097;
+  // The shared stem is longer than the eight-byte prefix, so tied rows compare after a nonzero
+  // common prefix.
+  std::string const stem{"abcdefgh0123456789"};
   std::vector<std::string> const utf8_components{"A",
                                                  bytes({0xc2, 0x80}),
                                                  bytes({0xc3, 0xa9}),
@@ -281,9 +284,9 @@ TEST_F(StringPrefixSort, StableMultiBlockInput)
   strings.reserve(count);
   for (cudf::size_type index = 0; index < count; ++index) {
     if (index % 17 == 0) {
-      strings.emplace_back("abcdefgh-duplicate");
+      strings.push_back(stem + "-duplicate");
     } else {
-      auto value = std::string{"abcdefgh"};
+      auto value = stem;
       value += utf8_components[index % utf8_components.size()];
       value.push_back('-');
       value.push_back(ascii_digits[(index >> 12) & 0x0f]);

@@ -34,10 +34,39 @@ struct indexed {
   {
     return static_cast<T const*>(values + Index);
   }
+
+  [[nodiscard]] static __device__ int64_t map_index(bitmask_type const* varying, int64_t row)
+  {
+    return codec::detail::test_mask(varying, Index) ? row : 0;
+  }
+
+  template <bool Nullable, typename U>
+  [[nodiscard]] static __device__ auto at(U const* cols, bitmask_type const* varying, int64_t row)
+  {
+    return get(cols)->template get<Nullable>(map_index(varying, row));
+  }
+
+  template <typename U>
+  [[nodiscard]] static __device__ auto at(U const* cols, bitmask_type const* varying, int64_t row)
+  {
+    return at<false>(cols, varying, row);
+  }
+
+  template <typename U>
+  [[nodiscard]] static __device__ bool validity_at(U const* cols,
+                                                   bitmask_type const* varying,
+                                                   int64_t row)
+  {
+    bool validity;
+    get(cols)->decode_validity(map_index(varying, row), &validity);
+    return validity;
+  }
 };
 
 template <concepts::index_type T>
 struct indices_accessor final : encoded_column_device_view {
+  static constexpr bool is_native = true;
+
   static constexpr int32_t value_tile_dim    = 1;
   static constexpr int32_t validity_tile_dim = 1;
 
@@ -49,14 +78,13 @@ struct indices_accessor final : encoded_column_device_view {
     *value = static_cast<value_type>((row + _header.indexed.row_offset));
   }
 
+  [[nodiscard]] __device__ bitmask_type const* null_mask() const { return nullptr; }
+
+  [[nodiscard]] __device__ int64_t row_offset() const { return 0; }
+
   __device__ void decode_validity(int64_t, bool* validity) const { *validity = true; }
 
-  [[nodiscard]] __device__ bool is_valid(int64_t row) const
-  {
-    bool validity;
-    decode_validity(row, &validity);
-    return validity;
-  }
+  [[nodiscard]] __device__ bool is_valid(int64_t) const { return true; }
 
   [[nodiscard]] __device__ bool is_null(int64_t row) const { return !is_valid(row); }
 
@@ -78,6 +106,8 @@ struct indices_accessor final : encoded_column_device_view {
 
 template <concepts::fixed_width T>
 struct fixed_width_accessor final : encoded_column_device_view {
+  static constexpr bool is_native = true;
+
   static constexpr int32_t value_tile_dim    = 1;
   static constexpr int32_t validity_tile_dim = 1;
 
@@ -97,18 +127,16 @@ struct fixed_width_accessor final : encoded_column_device_view {
     }
   }
 
-  __device__ void decode_validity(int64_t row, bool* validity) const
+  [[nodiscard]] __device__ bitmask_type const* null_mask() const
   {
-    *validity = codec::detail::test_valid(_header.fixed_width.nullmask,
-                                          (row + _header.fixed_width.row_offset));
+    return _header.fixed_width.nullmask;
   }
 
-  [[nodiscard]] __device__ bool is_valid(int64_t row) const
-  {
-    bool validity;
-    decode_validity(row, &validity);
-    return validity;
-  }
+  [[nodiscard]] __device__ int64_t row_offset() const { return _header.fixed_width.row_offset; }
+
+  __device__ void decode_validity(int64_t row, bool* validity) const { *validity = is_valid(row); }
+
+  [[nodiscard]] __device__ bool is_valid(int64_t row) const { return !is_null(row); }
 
   [[nodiscard]] __device__ bool is_null(int64_t row) const
   {
@@ -143,6 +171,8 @@ struct fixed_width_accessor final : encoded_column_device_view {
 
 template <concepts::index_type Offset>
 struct string_accessor final : encoded_column_device_view {
+  static constexpr bool is_native = true;
+
   static constexpr int32_t value_tile_dim    = 1;
   static constexpr int32_t validity_tile_dim = 1;
 
@@ -160,18 +190,13 @@ struct string_accessor final : encoded_column_device_view {
     *value = value_type(_header.string.chars + first, last - first);
   }
 
-  __device__ void decode_validity(int64_t row, bool* validity) const
-  {
-    *validity =
-      codec::detail::test_valid(_header.string.nullmask, (row + _header.string.row_offset));
-  }
+  [[nodiscard]] __device__ bitmask_type const* null_mask() const { return _header.string.nullmask; }
 
-  [[nodiscard]] __device__ bool is_valid(int64_t row) const
-  {
-    bool validity;
-    decode_validity(row, &validity);
-    return validity;
-  }
+  [[nodiscard]] __device__ int64_t row_offset() const { return _header.string.row_offset; }
+
+  __device__ void decode_validity(int64_t row, bool* validity) const { *validity = is_valid(row); }
+
+  [[nodiscard]] __device__ bool is_valid(int64_t row) const { return !is_null(row); }
 
   [[nodiscard]] __device__ bool is_null(int64_t row) const
   {
@@ -205,6 +230,8 @@ struct string_accessor final : encoded_column_device_view {
 
 template <concepts::fixed_width T, concepts::index_type Index>
 struct fixed_width_dictionary_accessor final : encoded_column_device_view {
+  static constexpr bool is_native = true;
+
   static constexpr int32_t value_tile_dim    = 1;
   static constexpr int32_t validity_tile_dim = 1;
 
@@ -228,18 +255,19 @@ struct fixed_width_dictionary_accessor final : encoded_column_device_view {
     }
   }
 
-  __device__ void decode_validity(int64_t row, bool* validity) const
+  [[nodiscard]] __device__ bitmask_type const* null_mask() const
   {
-    *validity = codec::detail::test_valid(_header.fixed_width_dictionary.nullmask,
-                                          (row + _header.fixed_width_dictionary.row_offset));
+    return _header.fixed_width_dictionary.nullmask;
   }
 
-  [[nodiscard]] __device__ bool is_valid(int64_t row) const
+  [[nodiscard]] __device__ int64_t row_offset() const
   {
-    bool validity;
-    decode_validity(row, &validity);
-    return validity;
+    return _header.fixed_width_dictionary.row_offset;
   }
+
+  __device__ void decode_validity(int64_t row, bool* validity) const { *validity = is_valid(row); }
+
+  [[nodiscard]] __device__ bool is_valid(int64_t row) const { return !is_null(row); }
 
   [[nodiscard]] __device__ bool is_null(int64_t row) const
   {
@@ -274,6 +302,8 @@ struct fixed_width_dictionary_accessor final : encoded_column_device_view {
 
 template <concepts::index_type Index, concepts::index_type Offset>
 struct string_dictionary_accessor final : encoded_column_device_view {
+  static constexpr bool is_native = true;
+
   static constexpr int32_t value_tile_dim    = 1;
   static constexpr int32_t validity_tile_dim = 1;
 
@@ -296,18 +326,19 @@ struct string_dictionary_accessor final : encoded_column_device_view {
     *value = value_type(_header.string_dictionary.chars + first, last - first);
   }
 
-  __device__ void decode_validity(int64_t row, bool* validity) const
+  [[nodiscard]] __device__ bitmask_type const* null_mask() const
   {
-    *validity = codec::detail::test_valid(_header.string_dictionary.nullmask,
-                                          (row + _header.string_dictionary.row_offset));
+    return _header.string_dictionary.nullmask;
   }
 
-  [[nodiscard]] __device__ bool is_valid(int64_t row) const
+  [[nodiscard]] __device__ int64_t row_offset() const
   {
-    bool validity;
-    decode_validity(row, &validity);
-    return validity;
+    return _header.string_dictionary.row_offset;
   }
+
+  __device__ void decode_validity(int64_t row, bool* validity) const { *validity = is_valid(row); }
+
+  [[nodiscard]] __device__ bool is_valid(int64_t row) const { return !is_null(row); }
 
   [[nodiscard]] __device__ bool is_null(int64_t row) const
   {
@@ -343,6 +374,8 @@ struct string_dictionary_accessor final : encoded_column_device_view {
 template <typename T, concepts::index_type Offset>
   requires(concepts::fixed_width<T> || concepts::user_data<T>)
 struct fixed_width_list_accessor final : encoded_column_device_view {
+  static constexpr bool is_native = true;
+
   static constexpr int32_t value_tile_dim    = 1;
   static constexpr int32_t validity_tile_dim = 1;
 
@@ -368,18 +401,19 @@ struct fixed_width_list_accessor final : encoded_column_device_view {
     *value        = elements.subspan(first, end - first);
   }
 
-  __device__ void decode_validity(int64_t row, bool* validity) const
+  [[nodiscard]] __device__ bitmask_type const* null_mask() const
   {
-    *validity = codec::detail::test_valid(_header.fixed_width_list.nullmask,
-                                          (row + _header.fixed_width_list.row_offset));
+    return _header.fixed_width_list.nullmask;
   }
 
-  [[nodiscard]] __device__ bool is_valid(int64_t row) const
+  [[nodiscard]] __device__ int64_t row_offset() const
   {
-    bool validity;
-    decode_validity(row, &validity);
-    return validity;
+    return _header.fixed_width_list.row_offset;
   }
+
+  __device__ void decode_validity(int64_t row, bool* validity) const { *validity = is_valid(row); }
+
+  [[nodiscard]] __device__ bool is_valid(int64_t row) const { return !is_null(row); }
 
   [[nodiscard]] __device__ bool is_null(int64_t row) const
   {
@@ -414,6 +448,8 @@ struct fixed_width_list_accessor final : encoded_column_device_view {
 
 template <concepts::index_type ListOffset, concepts::index_type StringOffset>
 struct string_list_accessor final : encoded_column_device_view {
+  static constexpr bool is_native = true;
+
   static constexpr int32_t value_tile_dim    = 1;
   static constexpr int32_t validity_tile_dim = 1;
 
@@ -439,18 +475,16 @@ struct string_list_accessor final : encoded_column_device_view {
                         list.string_offsets_offset};
   }
 
-  __device__ void decode_validity(int64_t row, bool* validity) const
+  [[nodiscard]] __device__ bitmask_type const* null_mask() const
   {
-    *validity = codec::detail::test_valid(_header.string_list.nullmask,
-                                          (row + _header.string_list.row_offset));
+    return _header.string_list.nullmask;
   }
 
-  [[nodiscard]] __device__ bool is_valid(int64_t row) const
-  {
-    bool validity;
-    decode_validity(row, &validity);
-    return validity;
-  }
+  [[nodiscard]] __device__ int64_t row_offset() const { return _header.string_list.row_offset; }
+
+  __device__ void decode_validity(int64_t row, bool* validity) const { *validity = is_valid(row); }
+
+  [[nodiscard]] __device__ bool is_valid(int64_t row) const { return !is_null(row); }
 
   [[nodiscard]] __device__ bool is_null(int64_t row) const
   {
@@ -484,6 +518,8 @@ struct string_list_accessor final : encoded_column_device_view {
 };
 
 struct user_data_accessor final : encoded_column_device_view {
+  static constexpr bool is_native = true;
+
   static constexpr int32_t value_tile_dim    = 1;
   static constexpr int32_t validity_tile_dim = 1;
 
@@ -495,14 +531,13 @@ struct user_data_accessor final : encoded_column_device_view {
     *value = const_cast<void*>(_header.user_data.data);
   }
 
+  [[nodiscard]] __device__ bitmask_type const* null_mask() const { return nullptr; }
+
+  [[nodiscard]] __device__ int64_t row_offset() const { return 0; }
+
   __device__ void decode_validity(int64_t, bool* validity) const { *validity = true; }
 
-  [[nodiscard]] __device__ bool is_valid(int64_t row) const
-  {
-    bool validity;
-    decode_validity(row, &validity);
-    return validity;
-  }
+  [[nodiscard]] __device__ bool is_valid(int64_t) const { return true; }
 
   [[nodiscard]] __device__ bool is_null(int64_t row) const { return !is_valid(row); }
 
@@ -532,6 +567,8 @@ struct lto_codec {
 
 template <typename T, typename ValueCodec, typename ValidityCodec>
 struct codec_accessor final : encoded_column_device_view {
+  static constexpr bool is_native = false;
+
   static constexpr int32_t value_tile_dim    = ValueCodec::tile_dim;
   static constexpr int32_t validity_tile_dim = ValidityCodec::tile_dim;
 
@@ -558,7 +595,7 @@ struct codec_accessor final : encoded_column_device_view {
     ValidityCodec::decode(1,
                           1,
                           _header.user_defined.validity,
-                          (row + _header.user_defined.row_offset),
+                          row + _header.user_defined.row_offset,
                           1,
                           nullptr,
                           validity);
@@ -592,7 +629,7 @@ struct codec_accessor final : encoded_column_device_view {
     ValidityCodec::decode(rows_per_tile,
                           threads_per_block,
                           _header.user_defined.validity,
-                          (first + _header.user_defined.row_offset),
+                          first + _header.user_defined.row_offset,
                           size,
                           scratch,
                           validity);

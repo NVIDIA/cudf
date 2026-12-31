@@ -17,7 +17,7 @@ namespace cudf::join::jit {
 constexpr cudf::size_type JoinNoMatch = cuda::std::numeric_limits<cudf::size_type>::min();
 
 template <bool is_null_aware, typename Accessors, typename RowOperation>
-__device__ void filter_join_kernel(cudf::thread_index_type num_pairs,
+__device__ void filter_join_kernel(int64_t num_pairs,
                                    cudf::size_type const* __restrict__ left_indices,
                                    cudf::size_type const* __restrict__ right_indices,
                                    cudf::column_device_view_core const* __restrict__ columns,
@@ -25,8 +25,8 @@ __device__ void filter_join_kernel(cudf::thread_index_type num_pairs,
                                    detail::packed_evaluation_status* __restrict__ status,
                                    RowOperation&& operation)
 {
-  auto const start  = cudf::detail::grid_1d::global_thread_id();
-  auto const stride = cudf::detail::grid_1d::grid_stride();
+  int64_t const start  = int64_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  int64_t const stride = int64_t{blockDim.x} * gridDim.x;
 
   auto thread_status = detail::evaluation_status::success;
 
@@ -79,7 +79,7 @@ __device__ transform_udf_type __cudf_transform;
 
 /// @brief The entry point for the kernel. C-ABI is used to reference the kernel independent of ABI
 /// mangling.
-__global__ void __cudf_kernel(thread_index_type num_pairs,
+__global__ void __cudf_kernel(int64_t num_pairs,
                               size_type const* __restrict__ left_indices,
                               size_type const* __restrict__ right_indices,
                               column_device_view_core const* __restrict__ columns,

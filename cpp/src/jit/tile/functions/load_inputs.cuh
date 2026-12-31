@@ -67,10 +67,8 @@ struct load_inputs {
           if (load_validity) {
             auto* validity =
               reinterpret_cast<bool*>(static_cast<char*>(shared) + layout.validity_offset);
-
             for (int64_t offset = 0; offset < input_size; offset += layout.validity_rows_per_tile) {
-              auto count =
-                cuda::std::min<int64_t>(layout.validity_rows_per_tile, input_size - offset);
+              auto count = cuda::std::min(layout.validity_rows_per_tile, input_size - offset);
               input->tiled_decode_validity(layout.validity_rows_per_tile,
                                            blockDim.x,
                                            input_first + offset,
@@ -79,16 +77,9 @@ struct load_inputs {
                                            validity + offset);
               __syncthreads();
             }
-
-            if (!varies) {
-              for (int64_t i = threadIdx.x + 1; i < size; i += blockDim.x) {
-                validity[i] = validity[0];
-              }
-            }
-
-            __syncthreads();
           }
         }
+
       };
 
       (load.template operator()<A>(), ...);

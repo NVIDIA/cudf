@@ -6,6 +6,7 @@
 #include "jit/cache.hpp"
 #include "jit/error.hpp"
 #include "jit/helpers.hpp"
+#include "jit/kernel_reflection.hpp"
 #include "jit/output_columns.hpp"
 #include "jit/reflect.hpp"
 #include "jit/row_ir.hpp"
@@ -15,35 +16,24 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/device_scalar.hpp>
 #include <cudf/detail/evaluation_status.hpp>
-#include <cudf/detail/iterator.cuh>
-#include <cudf/detail/null_mask.cuh>
-#include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/transform.hpp>
-#include <cudf/detail/utilities/buffer_factories.hpp>
-#include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
-#include <cudf/detail/utilities/grid_1d.cuh>
+#include <cudf/detail/utilities/strings.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
+#include <cudf/encoded_table_view.hpp>
 #include <cudf/errc.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/detail/strings_column_factories.cuh>
 #include <cudf/strings/detail/utilities.hpp>
-#include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
-
 #include <cuda/buffer>
 #include <cuda/iterator>
-#include <cuda/std/span>
 #include <cuda/stream>
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/logical.h>
 
 #include <cudf_fragments.hpp>
 #include <rtcx/rtcx.hpp>
@@ -56,8 +46,10 @@
 #include <format>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -77,9 +69,61 @@ using jit::mutable_strings_column;
 using jit::output_column;
 using jit::string_views_column;
 
-using handle = std::variant<
-  std::unique_ptr<column_device_view, std::function<void(column_device_view*)>>,
-  std::unique_ptr<mutable_column_device_view, std::function<void(mutable_column_device_view*)>>>;
+using handle =
+  std::unique_ptr<mutable_column_device_view, std::function<void(mutable_column_device_view*)>>;
+
+std::vector<encoded_column_view> make_encoded_inputs(std::span<transform_input const> inputs,
+                                                     std::optional<size_type> rows)
+{
+  std::vector<encoded_column_view> result;
+  for (auto const& input : inputs) {
+    result.push_back(std::visit(
+      [&](auto const& input) -> encoded_column_view {
+        using T = std::remove_cvref_t<decltype(input)>;
+        if constexpr (std::is_same_v<T, column_view>) {
+          return encoded_column_view::from_column_view(input, rows.value_or(input.size()), true);
+        } else if constexpr (std::is_same_v<T, scalar_column_view>) {
+          return encoded_column_view::from_column_view(
+            input.as_column_view(), rows.value_or(0), false);
+        } else if constexpr (std::is_same_v<T, user_data>) {
+          return encoded_column_view::constant(input, rows.value_or(0));
+        } else if constexpr (std::is_same_v<T, row_index>) {
+          return encoded_column_view::indices<size_type>(0, rows.value_or(0));
+        } else {
+          CUDF_FAIL("Transform inputs cannot reference join row indices", std::invalid_argument);
+        }
+      },
+      input));
+  }
+  return result;
+}
+
+column_view schema_column(transform_input_spec const& spec)
+{
+  std::vector<column_view> children;
+  for (auto const& child : spec.children) {
+    children.push_back(schema_column(child));
+  }
+  return column_view{data_type{spec.type}, 0, nullptr, nullptr, 0, 0, std::move(children)};
+}
+
+std::vector<encoded_column_view> make_encoded_inputs(std::span<transform_input_spec const> inputs)
+{
+  std::vector<encoded_column_view> result;
+  for (auto const& input : inputs) {
+    if (input.is_user_data) {
+      result.push_back(encoded_column_view::constant(user_data{nullptr}, 0));
+    } else if (input.index.has_value()) {
+      CUDF_EXPECTS(std::holds_alternative<row_index>(*input.index),
+                   "Transform inputs cannot reference join row indices",
+                   std::invalid_argument);
+      result.push_back(encoded_column_view::indices<size_type>(0, 0));
+    } else {
+      result.push_back(encoded_column_view::from_column_view(schema_column(input), 0, true));
+    }
+  }
+  return result;
+}
 
 namespace jit_transform {
 
@@ -111,30 +155,90 @@ std::optional<fragment_t> find_precompiled_fragment(std::string_view target)
   return std::nullopt;
 }
 
-kernel get_kernel(transform_udf const& udf, kernel_reflection const& specs)
+using input_spec =
+  std::tuple<std::string, bool, std::optional<__uint128_t>, std::optional<__uint128_t>>;
+
+struct reflection {
+  std::vector<input_spec> inputs;
+  std::string input_accessors;
+  std::string output_accessors;
+  std::vector<std::string> parameters;
+  std::string signature;
+  std::vector<detail::kernel_reflection::codec_binding> bindings;
+  bool is_null_aware;
+};
+
+reflection reflect(null_aware nulls,
+                   std::span<encoded_column_view const> inputs,
+                   kernel_reflection const& outputs)
+{
+  reflection result{.output_accessors = outputs.logical.output_accessors,
+                    .is_null_aware    = nulls == null_aware::YES};
+  auto count = outputs.logical.outputs.size();
+  result.parameters.assign(outputs.logical.parameters.begin(),
+                           outputs.logical.parameters.begin() + count);
+  std::vector<std::string> accessors;
+  for (int32_t i = 0; i < std::ssize(inputs); ++i) {
+    auto const& input = inputs[i];
+    using enum encoded_column_view::accessor_type;
+    CUDF_EXPECTS(input.accessor() == USER_DATA || is_fixed_width(input.decoded_type()) ||
+                   input.decoded_type().id() == type_id::STRING,
+                 "Transforms support fixed-width, string and user-data inputs",
+                 std::invalid_argument);
+    for (auto const* decoder : {&input.value_decoder(), &input.validity_decoder()}) {
+      CUDF_EXPECTS(!decoder->has_value() || (*decoder)->has_tiling(1),
+                   "JIT transform requires TileDim 1 decoding",
+                   std::invalid_argument);
+    }
+    auto reflected = detail::kernel_reflection::reflect_accessor(
+      input, i, detail::accessor_binding{{2 * i, 1, 1}, {2 * i + 1, 1, 1}}, true, true);
+    auto hash = [](std::optional<decoder> const& value) -> std::optional<__uint128_t> {
+      return value.has_value() ? std::optional{value->hash()} : std::nullopt;
+    };
+    result.inputs.emplace_back(reflected.name,
+                               input.is_varying(),
+                               hash(input.value_decoder()),
+                               hash(input.validity_decoder()));
+    accessors.push_back(
+      rtcx::reflect_template("cudf::detail::indexed", rtcx::reflect(i), reflected.name));
+    if (reflected.binding.has_value()) { result.bindings.push_back(*reflected.binding); }
+    auto plain = input.accessor() == USER_DATA || input.accessor() == INDEXED;
+    result.parameters.push_back(
+      result.is_null_aware && !plain
+        ? rtcx::reflect_template("cuda::std::optional", reflected.value_type)
+        : reflected.value_type);
+  }
+  result.input_accessors = rtcx::reflect_template("cudf::jit::type_list", accessors);
+  result.signature =
+    std::format("cudf::errc({})", detail::string_join(result.parameters, {}, ", "));
+  return result;
+}
+
+kernel get_kernel(transform_udf const& udf,
+                  reflection const& specs,
+                  std::span<encoded_column_view const> inputs)
 {
   CUDF_FUNC_RANGE();
 
-  auto name =
-    strip_whitespace(rtcx::reflect_template("cudf::detail::transform_kernel",
-                                            rtcx::reflect(specs.is_null_aware == null_aware::YES),
-                                            specs.physical.input_accessors,
-                                            specs.physical.output_accessors));
+  auto name = strip_whitespace(rtcx::reflect_template("cudf::detail::transform_kernel",
+                                                      rtcx::reflect(specs.is_null_aware),
+                                                      specs.input_accessors,
+                                                      specs.output_accessors));
 
   fragment_t fragment;
 
   if (auto precompiled = find_precompiled_fragment(name)) {
     fragment = *precompiled;
   } else {
-    auto blob = jit::get_udf_kernel_fragment(
-      "cudf/cpp/src/transform/jit/kernel.cu", name, specs.physical.udf_signature);
+    auto blob =
+      jit::get_udf_kernel_fragment("cudf/cpp/src/transform/jit/kernel.cu", name, specs.signature);
     fragment =
       fragment_t{.fragment = lto_fragment{.type = lto_binary_type::LTO_IR, .data = blob->view()},
-                 .name     = jit::kernel_fragment_name(name, specs.physical.udf_signature),
+                 .name     = jit::kernel_fragment_name(name, specs.signature),
                  .owner    = std::move(blob)};
   }
 
-  auto adapter = get_udf_adapter(udf.symbol, jit::transform_entry_point, specs.physical.parameters);
+  auto adapter = get_udf_adapter(udf.symbol, jit::transform_entry_point, specs.parameters);
 
   std::vector<rtcx::memory_fragment> fragments{jit::as_rtcx_fragment(fragment.fragment)};
   fragments.front().name = fragment.name.c_str();
@@ -148,13 +252,45 @@ kernel get_kernel(transform_udf const& udf, kernel_reflection const& specs)
     fragments.push_back(jit::as_rtcx_fragment(fragment));
   }
 
+  auto binder = detail::kernel_reflection::get_codec_binder_fragment(inputs, specs.bindings);
+  if (binder.has_value()) {
+    fragments.push_back(jit::as_rtcx_fragment({lto_binary_type::LTO_IR, (*binder)->view()}));
+  }
+  for (auto const& fragment : detail::kernel_reflection::collect_fragments(inputs)) {
+    fragments.push_back(jit::as_rtcx_fragment(fragment));
+  }
   return get_lto_linked_kernel("cudf/cpp/src/transform/jit/kernel.cu", {}, fragments);
+}
+
+kernel get_stencil_kernel(reflection const& specs, std::span<encoded_column_view const> inputs)
+{
+  auto instance = rtcx::reflect_template("cudf::detail::stencil_kernel", specs.input_accessors);
+  auto config   = std::format("#define CUDF_KERNEL_INSTANCE {}\n", instance);
+  std::array names{"cudf/detail/kernel_instance.cuh"};
+  std::array headers{config.c_str()};
+  auto path     = "cudf/cpp/src/transform/jit/stencil_kernel.cu";
+  auto fragment = get_kernel_fragment(path, path, names, headers, instance);
+  std::vector<rtcx::memory_fragment> fragments{
+    jit::as_rtcx_fragment({lto_binary_type::LTO_IR, fragment->view()})};
+  auto bindings = specs.bindings;
+  for (auto& binding : bindings) {
+    binding.load_value = false;
+  }
+  auto binder = detail::kernel_reflection::get_codec_binder_fragment(inputs, bindings);
+  if (binder.has_value()) {
+    fragments.push_back(jit::as_rtcx_fragment({lto_binary_type::LTO_IR, (*binder)->view()}));
+  }
+  for (auto const& fragment : detail::kernel_reflection::collect_fragments(inputs)) {
+    fragments.push_back(jit::as_rtcx_fragment(fragment));
+  }
+  return get_lto_linked_kernel(path, {}, fragments);
 }
 
 void launch(cudf::kernel const& kernel,
             size_type row_size,
+            encoded_column_device_view const* input_cols,
+            bitmask_type const* varying,
             bitmask_type const* stencil,
-            column_device_view_core const* input_cols,
             mutable_column_device_view_core const* output_cols,
             detail::packed_evaluation_status* status,
             cuda::stream_ref stream)
@@ -169,32 +305,22 @@ void launch(cudf::kernel const& kernel,
                      0,
                      stream,
                      row_size,
-                     stencil,
                      input_cols,
+                     varying,
+                     stencil,
                      output_cols,
                      status);
 }
 
-auto to_args(std::span<transform_input const> inputs,
+auto to_args(std::span<encoded_column_view const> inputs,
              std::span<output_column> outputs,
              cuda::stream_ref stream,
              cudf::memory_resources mr)
 {
   std::vector<handle> handles;
   auto h_args =
-    detail::host_vector<detail::column_device_view_base>({get_pinned_memory_resource(), stream});
-  h_args.reserve(inputs.size() + outputs.size());
-
-  for (auto& in : inputs) {
-    if (auto const* data = std::get_if<user_data>(&in)) {
-      h_args.push_back(column_device_view_core{*data});
-    } else {
-      auto handle = column_device_view::create(jit::as_column_view(in), stream, mr);
-      h_args.push_back(*handle);
-      handles.emplace_back(std::move(handle));
-    }
-  }
-
+    detail::host_vector<mutable_column_device_view_core>({get_pinned_memory_resource(), stream});
+  h_args.reserve(outputs.size());
   for (auto& out : outputs) {
     std::visit(
       [&](auto& col) {
@@ -204,153 +330,65 @@ auto to_args(std::span<transform_input const> inputs,
       },
       out);
   }
-
-  auto d_args = detail::make_device_buffer(h_args, stream, mr);
-
-  return std::make_tuple(std::move(d_args), std::move(handles));
+  auto d_inputs  = encoded_table_view{inputs}.to_device(stream, mr);
+  auto d_outputs = detail::make_device_buffer(h_args, stream, mr);
+  return std::make_tuple(std::move(d_inputs), std::move(d_outputs), std::move(handles));
 }
 
 void run(kernel const& kernel,
          size_type row_size,
-         bitmask_type const* d_stencil,
-         std::span<transform_input const> inputs,
+         std::optional<cudf::kernel> const& stencil_kernel,
+         std::span<encoded_column_view const> inputs,
          std::span<output_column> outputs,
          detail::packed_evaluation_status* d_status,
+         int64_t* null_count,
          cuda::stream_ref stream,
          cudf::memory_resources mr)
 {
-  auto [cols, handles] = to_args(inputs, outputs, stream, mr.as_temporary());
-  auto* input_cols     = reinterpret_cast<column_device_view_core const*>(cols.data());
-  auto* output_cols =
-    reinterpret_cast<mutable_column_device_view_core const*>(input_cols + inputs.size());
-  return launch(kernel, row_size, d_stencil, input_cols, output_cols, d_status, stream);
-}
-
-}  // namespace jit_transform
-
-CUDF_KERNEL void copy_offset_bitmask(bitmask_type* __restrict__ destination,
-                                     bitmask_type const* __restrict__ source,
-                                     size_type source_begin_bit,
-                                     size_type source_end_bit,
-                                     size_type number_of_mask_words)
-{
-  auto const stride = detail::grid_1d::grid_stride();
-  for (thread_index_type destination_word_index = detail::grid_1d::global_thread_id();
-       destination_word_index < number_of_mask_words;
-       destination_word_index += stride) {
-    destination[destination_word_index] = detail::get_mask_offset_word(
-      source, destination_word_index, source_begin_bit, source_end_bit);
-  }
-}
-
-size_type inplace_null_mask_and(bitmask_type* null_mask,
-                                size_type row_size,
-                                std::span<transform_input const> inputs,
-                                cuda::stream_ref stream)
-{
-  CUDF_FUNC_RANGE();
-
-  auto is_nullable = null_mask != nullptr;
-
-  if (!is_nullable) { return 0; }
-
-  if (inputs.empty()) {
-    // no input, set all to valid
-    set_null_mask(null_mask, 0, row_size, true, stream);
-    return 0;
-  }
-
-  auto has_scalars = std::any_of(inputs.begin(), inputs.end(), [](auto& in) {
-    return std::holds_alternative<scalar_column_view>(in);
-  });
-
-  if (has_scalars) {
-    auto scalar_is_null = std::any_of(inputs.begin(), inputs.end(), [](auto& in) {
-      if (auto* scalar = std::get_if<scalar_column_view>(&in)) { return scalar->has_nulls(); }
-      return false;
-    });
-
-    if (scalar_is_null) {
-      // scalar is null, all rows will be null
-      set_null_mask(null_mask, 0, row_size, false, stream);
-      return row_size;
-    }
-  }
-
-  auto has_cols = std::any_of(
-    inputs.begin(), inputs.end(), [](auto& in) { return std::holds_alternative<column_view>(in); });
-
-  if (!has_cols) {
-    // no non-scalar columns, so all rows are valid
-    set_null_mask(null_mask, 0, row_size, true, stream);
-    return 0;
-  }
-
-  // collect the non-scalar nullable columns that contribute to the output nullmask
-  std::vector<bitmask_type const*> nullable_masks;
-  std::vector<size_type> nullable_offsets;
-  std::vector<size_type> nullable_null_counts;
-
-  for (auto& in : inputs) {
-    if (auto* c = std::get_if<column_view>(&in)) {
-      if (c->nullable()) {
-        nullable_masks.push_back(c->null_mask());
-        nullable_offsets.push_back(c->offset());
-        nullable_null_counts.push_back(c->null_count());
+  auto [input_cols, output_cols, handles] = to_args(inputs, outputs, stream, mr.as_temporary());
+  bitmask_type* stencil                   = nullptr;
+  if (stencil_kernel.has_value() && row_size != 0) {
+    for (auto& output : outputs) {
+      auto* mask = std::visit([](auto& column) { return column.null_mask(); }, output);
+      if (mask == nullptr) { continue; }
+      if (stencil == nullptr) {
+        stencil        = mask;
+        auto const cfg = stencil_kernel->max_occupancy_config(0, 0);
+        CUDF_EXPECTS(cfg.block_size % detail::warp_size == 0,
+                     "Expected block size to be a multiple of warp size",
+                     std::runtime_error);
+        stencil_kernel->launch_with({cfg.min_grid_size},
+                                    {cfg.block_size},
+                                    0,
+                                    stream,
+                                    row_size,
+                                    input_cols.columns().data(),
+                                    input_cols.varying().data(),
+                                    stencil,
+                                    null_count);
+      } else {
+        CUDF_CUDA_TRY(detail::memcpy_async(
+          mask, stencil, num_bitmask_words(row_size) * sizeof(bitmask_type), stream));
       }
     }
   }
 
-  if (nullable_masks.empty()) {
-    // we only have non-nullable columns, so all rows are valid
-    set_null_mask(null_mask, 0, row_size, true, stream);
-    return 0;
-  }
-
-  auto num_words               = num_bitmask_words(row_size);
-  auto num_bytes               = num_words * sizeof(bitmask_type);
-  constexpr auto bits_per_word = sizeof(bitmask_type) * 8;
-
-  if (nullable_masks.size() == 1) {
-    // only 1 mask provided, copy it directly to the output
-    auto src_begin = nullable_offsets[0];
-    auto src_end   = src_begin + row_size;
-    if (src_begin % bits_per_word == 0) {
-      CUDF_CUDA_TRY(detail::memcpy_async(
-        null_mask, nullable_masks[0] + (src_begin / bits_per_word), num_bytes, stream));
-    } else {
-      detail::grid_1d config(row_size, 256);
-      copy_offset_bitmask<<<config.num_blocks, config.num_threads_per_block, 0, stream.get()>>>(
-        static_cast<bitmask_type*>(null_mask), nullable_masks[0], src_begin, src_end, num_words);
-      CUDF_CHECK_CUDA(stream.get());
-    }
-    return nullable_null_counts[0];
-  }
-
-  auto num_valid = detail::inplace_bitmask_and(
-    device_span<bitmask_type>{null_mask, static_cast<size_t>(num_words)},
-    nullable_masks,
-    nullable_offsets,
-    row_size,
-    stream);
-
-  return row_size - std::min(num_valid, row_size);
+  launch(kernel,
+         row_size,
+         input_cols.columns().data(),
+         input_cols.varying().data(),
+         stencil,
+         output_cols.data(),
+         d_status,
+         stream);
 }
 
-/**
- * @brief Get the null-mask transformation for the transform operation based on the UDF's parameters
- * and inputs
- *
- * @return input and output null-policies for the UDF kernel
- */
+}  // namespace jit_transform
+
 auto get_null_transformation(null_aware is_null_aware,
-                             std::span<transform_input const> inputs,
+                             bool any_input_nullable,
                              std::span<transform_output const> outputs)
 {
-  auto any_input_nullable = std::any_of(inputs.begin(), inputs.end(), [](auto const& input) {
-    return jit::as_column_view(input).nullable();
-  });
-
   std::vector<char> output_may_be_nullable;
   for (auto& out : outputs) {
     bool may_eval_nulls = true;
@@ -369,20 +407,9 @@ auto get_null_transformation(null_aware is_null_aware,
   return output_may_be_nullable;
 }
 
-void perform_checks(null_aware is_null_aware,
-                    std::optional<size_type> in_row_size,
-                    std::span<transform_input const> inputs,
-                    std::span<transform_output const> outputs,
-                    std::span<std::unique_ptr<column> const> string_offsets)
+void check_native_inputs(std::span<transform_input const> inputs,
+                         std::optional<size_type> in_row_size)
 {
-  CUDF_EXPECTS(std::none_of(outputs.begin(),
-                            outputs.end(),
-                            [](auto& out) {
-                              return !is_fixed_width(out.type) && out.type.id() != type_id::STRING;
-                            }),
-               "Transforms only support output of fixed-width or string types",
-               std::invalid_argument);
-
   static constexpr auto is_input_value_supported = [](auto const& c) {
     return is_fixed_width(c.type()) || c.type().id() == type_id::STRING || is_dictionary(c.type());
   };
@@ -412,6 +439,7 @@ void perform_checks(null_aware is_null_aware,
   }
 
   auto row_size = in_row_size.has_value() ? *in_row_size : jit::get_projection_size(inputs);
+  CUDF_EXPECTS(row_size >= 0, "Transform row size must be nonnegative", std::invalid_argument);
   CUDF_EXPECTS(std::none_of(inputs.begin(),
                             inputs.end(),
                             [&](auto& in) {
@@ -422,64 +450,9 @@ void perform_checks(null_aware is_null_aware,
                             }),
                "All transform input columns must have the same size",
                std::invalid_argument);
-
-  CUDF_EXPECTS(string_offsets.empty() || (string_offsets.size() == outputs.size()),
-               "Number of string offsets must be empty or match the number of outputs (with nulls "
-               "for each non-string column)",
-               std::invalid_argument);
-
-  CUDF_EXPECTS(std::all_of(cuda::counting_iterator(size_t{0}),
-                           cuda::counting_iterator(string_offsets.size()),
-                           [&](auto i) {
-                             if (outputs[i].type.id() == type_id::STRING) { return true; }
-                             return string_offsets.empty() || string_offsets[i] == nullptr;
-                           }),
-               "String offsets must only be provided for string outputs",
-               std::invalid_argument);
 }
 
-std::optional<std::pair<bitmask_type*, size_type>> make_stencil(
-  null_aware is_null_aware,
-  size_type row_size,
-  std::span<transform_input const> inputs,
-  std::span<output_column> outputs,
-  cuda::stream_ref stream)
-{
-  CUDF_FUNC_RANGE();
-
-  // null-aware, no stencil needed
-  if (is_null_aware != null_aware::NO) { return std::nullopt; }
-
-  std::optional<bitmask_type*> stencil = std::nullopt;
-
-  for (auto& out : outputs) {
-    if (auto* mask = std::visit([&](auto& c) { return c.null_mask(); }, out)) { stencil = mask; }
-  }
-
-  // no nullable outputs
-  if (!stencil.has_value()) { return std::pair<bitmask_type*, size_type>{nullptr, 0}; }
-
-  auto stencil_null_count = inplace_null_mask_and(*stencil, row_size, inputs, stream);
-
-  for (auto& out : outputs) {
-    auto* mask = std::visit([&](auto& c) { return c.null_mask(); }, out);
-
-    if (mask != nullptr && mask != *stencil) {
-      CUDF_CUDA_TRY(
-        detail::memcpy_async(mask, *stencil, bitmask_allocation_size_bytes(row_size), stream));
-    }
-
-    auto null_count = (mask == nullptr) ? 0 : stencil_null_count;
-
-    std::visit([&](auto& c) { c.set_null_count(null_count); }, out);
-  }
-
-  return std::pair<bitmask_type*, size_type>{*stencil, stencil_null_count};
-}
-
-auto make_outputs(null_aware is_null_aware,
-                  size_type row_size,
-                  std::span<transform_input const> inputs,
+auto make_outputs(size_type row_size,
                   std::span<transform_output const> outputs,
                   std::span<char const> is_output_nullable,
                   std::vector<std::unique_ptr<column>> string_offsets,
@@ -518,38 +491,38 @@ auto make_outputs(null_aware is_null_aware,
     }
   }
 
-  auto stencil = make_stencil(is_null_aware, row_size, inputs, cols, stream);
-
-  return std::make_tuple(std::move(cols), stencil);
+  return cols;
 }
 
 void update_null_counts(std::span<output_column> outputs,
-                        null_aware is_null_aware,
                         size_type row_size,
+                        std::optional<int64_t> null_count,
                         cuda::stream_ref stream)
 {
-  // update null counts if the function is not null-aware, since we haven't processed nullability
-  // ahead of time (as in the non-null-aware case)
-  if (is_null_aware == null_aware::YES) {
-    std::vector<bitmask_type const*> bitmasks;
-    std::vector<int32_t> indices;
+  std::vector<bitmask_type const*> bitmasks;
+  std::vector<int32_t> indices;
 
-    for (size_t i = 0; i < outputs.size(); i++) {
-      std::visit(
-        [&](auto& c) {
-          if (c.nullable()) {
+  for (size_t i = 0; i < outputs.size(); i++) {
+    std::visit(
+      [&](auto& c) {
+        if (c.nullable()) {
+          if (null_count.has_value()) {
+            c.set_null_count(*null_count);
+          } else {
             indices.push_back(i);
             bitmasks.push_back(c.null_mask());
           }
-        },
-        outputs[i]);
-    }
+        }
+      },
+      outputs[i]);
+  }
 
-    auto null_counts = batch_null_count(bitmasks, 0, row_size, stream);
+  if (bitmasks.empty()) { return; }
 
-    for (size_t i = 0; i < bitmasks.size(); i++) {
-      std::visit([&](auto& c) { c.set_null_count(null_counts[i]); }, outputs[indices[i]]);
-    }
+  auto null_counts = batch_null_count(bitmasks, 0, row_size, stream);
+
+  for (size_t i = 0; i < bitmasks.size(); i++) {
+    std::visit([&](auto& c) { c.set_null_count(null_counts[i]); }, outputs[indices[i]]);
   }
 }
 
@@ -573,15 +546,15 @@ auto finalize_output(string_views_column&& c, cuda::stream_ref stream, cudf::mem
     mr);
 }
 
-auto finalize_outputs(null_aware is_null_aware,
-                      size_type row_size,
+auto finalize_outputs(size_type row_size,
+                      std::optional<int64_t> null_count,
                       std::vector<output_column> outputs,
                       cuda::stream_ref stream,
                       cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
-  update_null_counts(outputs, is_null_aware, row_size, stream);
+  update_null_counts(outputs, row_size, null_count, stream);
 
   std::vector<std::unique_ptr<column>> results;
 
@@ -592,47 +565,129 @@ auto finalize_outputs(null_aware is_null_aware,
   return results;
 }
 
+size_type check_encoded_inputs(std::span<encoded_column_view const> inputs,
+                               std::optional<size_type> requested_rows)
+{
+  CUDF_EXPECTS(requested_rows.has_value() || !inputs.empty(),
+               "Transform needs an input or explicit row size",
+               std::invalid_argument);
+  auto rows = requested_rows.has_value() ? int64_t{*requested_rows} : inputs.front().size();
+  CUDF_EXPECTS(rows >= 0, "Transform row size must be nonnegative", std::invalid_argument);
+  CUDF_EXPECTS(rows <= std::numeric_limits<size_type>::max(),
+               "Transform input exceeds the cuDF row limit",
+               std::overflow_error);
+  for (auto const& input : inputs) {
+    CUDF_EXPECTS(input.size() == rows,
+                 "All transform inputs must have the same logical size",
+                 std::invalid_argument);
+  }
+  return static_cast<size_type>(rows);
+}
+
+bool nullable_inputs(std::span<encoded_column_view const> inputs)
+{
+  return std::ranges::any_of(inputs, [](auto const& input) { return input.has_nulls(); });
+}
+
+bool nullable_inputs(std::span<transform_input const> inputs)
+{
+  return std::ranges::any_of(
+    inputs, [](auto const& input) { return jit::as_column_view(input).nullable(); });
+}
+
+struct transform_status {
+  detail::packed_evaluation_status evaluation;
+  int64_t null_count;
+};
+
 std::unique_ptr<table> execute_transform(kernel const& kernel,
+                                         std::optional<cudf::kernel> const& stencil_kernel,
                                          null_aware is_null_aware,
-                                         std::optional<size_type> in_row_size,
-                                         std::span<transform_input const> inputs,
+                                         size_type row_size,
+                                         std::span<encoded_column_view const> inputs,
+                                         bool any_input_nullable,
                                          std::span<transform_output const> outputs,
                                          std::vector<std::unique_ptr<column>> string_offsets,
                                          std::span<detail::error_operator const> error_operator_map,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr)
 {
-  auto row_size = in_row_size.has_value() ? *in_row_size : jit::get_projection_size(inputs);
-  auto output_may_be_nullable    = get_null_transformation(is_null_aware, inputs, outputs);
-  auto [output_columns, stencil] = make_outputs(is_null_aware,
-                                                row_size,
-                                                inputs,
-                                                outputs,
-                                                output_may_be_nullable,
-                                                std::move(string_offsets),
-                                                stream,
-                                                mr);
-
-  auto stencil_arg       = stencil.has_value() ? stencil->first : nullptr;
-  auto stencil_has_nulls = stencil.has_value() ? (stencil->second > 0) : false;
-
-  detail::device_scalar<detail::packed_evaluation_status> d_status(
-    detail::evaluation_status::success, stream, mr.get_temporary_mr());
-
+  auto output_may_be_nullable = get_null_transformation(is_null_aware, any_input_nullable, outputs);
+  auto output_columns =
+    make_outputs(row_size, outputs, output_may_be_nullable, std::move(string_offsets), stream, mr);
+  detail::device_scalar<transform_status> d_status{
+    transform_status{detail::evaluation_status::success, 0}, stream, mr.get_temporary_mr()};
   jit_transform::run(kernel,
                      row_size,
-                     stencil_has_nulls ? stencil_arg : nullptr,
+                     stencil_kernel,
                      inputs,
                      output_columns,
-                     d_status.data(),
+                     &d_status.data()->evaluation,
+                     &d_status.data()->null_count,
                      stream,
                      mr);
-
+  auto status = d_status.value(stream);
   detail::handle_evaluation_status(
-    d_status.value(stream), error_operator_map, "Transform UDF evaluation");
-
-  auto finalized = finalize_outputs(is_null_aware, row_size, std::move(output_columns), stream, mr);
+    status.evaluation, error_operator_map, "Transform UDF evaluation");
+  auto null_count =
+    is_null_aware == null_aware::NO ? std::optional{status.null_count} : std::nullopt;
+  auto finalized = finalize_outputs(row_size, null_count, std::move(output_columns), stream, mr);
   return std::make_unique<table>(std::move(finalized));
+}
+
+void check_outputs(std::span<transform_output const> outputs,
+                   std::span<std::unique_ptr<column> const> string_offsets)
+{
+  CUDF_EXPECTS(string_offsets.empty() || string_offsets.size() == outputs.size(),
+               "String offsets must be empty or match the output count",
+               std::invalid_argument);
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    CUDF_EXPECTS(is_fixed_width(outputs[i].type) || outputs[i].type.id() == type_id::STRING,
+                 "Transforms support fixed-width or string outputs",
+                 std::invalid_argument);
+    CUDF_EXPECTS(string_offsets.empty() || string_offsets[i] == nullptr ||
+                   outputs[i].type.id() == type_id::STRING,
+                 "String offsets must only be provided for string outputs",
+                 std::invalid_argument);
+  }
+}
+
+std::unique_ptr<table> execute_transform(transform_udf const& udf,
+                                         std::span<encoded_column_view const> inputs,
+                                         std::span<transform_output const> outputs,
+                                         std::vector<std::unique_ptr<column>>&& string_offsets,
+                                         std::optional<size_type> row_size,
+                                         bool any_input_nullable,
+                                         std::span<detail::error_operator const> error_operator_map,
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr)
+{
+  CUDF_EXPECTS(!udf.symbol.empty() && !udf.fragments.empty(),
+               "A transform requires an exported symbol and device modules",
+               std::invalid_argument);
+  auto rows = check_encoded_inputs(inputs, row_size);
+  check_outputs(outputs, string_offsets);
+  auto outputs_spec = kernel_reflection::make(
+    udf.is_null_aware, std::span<transform_input const>{}, outputs, string_offsets);
+  auto specs         = jit_transform::reflect(udf.is_null_aware, inputs, outputs_spec);
+  auto kernel        = jit_transform::get_kernel(udf, specs, inputs);
+  auto needs_stencil = udf.is_null_aware == null_aware::NO && any_input_nullable &&
+                       std::ranges::any_of(outputs, [](auto const& output) {
+                         return output.nullability == output_nullability::PRESERVE;
+                       });
+  auto stencil_kernel =
+    needs_stencil ? std::optional{jit_transform::get_stencil_kernel(specs, inputs)} : std::nullopt;
+  return execute_transform(kernel,
+                           stencil_kernel,
+                           udf.is_null_aware,
+                           rows,
+                           inputs,
+                           any_input_nullable,
+                           outputs,
+                           std::move(string_offsets),
+                           error_operator_map,
+                           stream,
+                           mr);
 }
 
 std::unique_ptr<table> execute_transform(transform_udf const& udf,
@@ -644,19 +699,15 @@ std::unique_ptr<table> execute_transform(transform_udf const& udf,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr)
 {
-  CUDF_FUNC_RANGE();
-  CUDF_EXPECTS(!udf.symbol.empty() && !udf.fragments.empty(),
-               "A transform requires an exported symbol and device modules",
-               std::invalid_argument);
-  perform_checks(udf.is_null_aware, row_size, inputs, outputs, string_offsets);
-  auto specs  = kernel_reflection::make(udf.is_null_aware, inputs, outputs, string_offsets);
-  auto kernel = jit_transform::get_kernel(udf, specs);
-  return execute_transform(kernel,
-                           udf.is_null_aware,
-                           row_size,
-                           inputs,
+  check_native_inputs(inputs, row_size);
+  auto rows    = row_size.has_value() ? *row_size : jit::get_projection_size(inputs);
+  auto encoded = make_encoded_inputs(inputs, rows);
+  return execute_transform(udf,
+                           encoded,
                            outputs,
                            std::move(string_offsets),
+                           rows,
+                           nullable_inputs(inputs),
                            error_operator_map,
                            stream,
                            mr);
@@ -675,6 +726,26 @@ std::unique_ptr<table> transform(transform_udf const& udf,
   CUDF_FUNC_RANGE();
   return execute_transform(
     udf, inputs, outputs, std::move(string_offsets), row_size, {}, stream, mr);
+}
+
+std::unique_ptr<table> transform(transform_udf const& udf,
+                                 std::span<encoded_column_view const> inputs,
+                                 std::span<transform_output const> outputs,
+                                 std::vector<std::unique_ptr<column>>&& string_offsets,
+                                 std::optional<size_type> row_size,
+                                 cuda::stream_ref stream,
+                                 memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return execute_transform(udf,
+                           inputs,
+                           outputs,
+                           std::move(string_offsets),
+                           row_size,
+                           nullable_inputs(inputs),
+                           {},
+                           stream,
+                           mr);
 }
 
 std::unique_ptr<column> compute_column_jit(table_view const& table,
@@ -720,30 +791,57 @@ std::unique_ptr<table> compute_table_jit(
 }
 
 struct transform_program::impl {
-  void validate(std::span<transform_input const> actual_inputs,
-                std::span<transform_output const> actual_outputs,
-                std::span<std::unique_ptr<column> const> string_offsets) const
+  void validate(jit_transform::reflection const& specs) const
   {
-    auto specs =
-      kernel_reflection::make(is_null_aware_, actual_inputs, actual_outputs, string_offsets);
-    CUDF_EXPECTS(input_accessors_ == specs.logical.input_accessors &&
-                   output_accessors_ == specs.logical.output_accessors,
+    CUDF_EXPECTS(input_specs_ == specs.inputs && output_accessors_ == specs.output_accessors,
                  "Transform program specifications do not match the provided inputs and outputs",
                  std::invalid_argument);
   }
 
-  impl(transform_udf const& udf, kernel_reflection const& specs)
-    : input_accessors_{specs.logical.input_accessors},
-      output_accessors_{specs.logical.output_accessors},
+  impl(transform_udf const& udf,
+       jit_transform::reflection const& specs,
+       std::span<encoded_column_view const> inputs)
+    : input_specs_{specs.inputs},
+      output_accessors_{specs.output_accessors},
       is_null_aware_{udf.is_null_aware},
-      kernel_{jit_transform::get_kernel(udf, specs)}
+      kernel_{jit_transform::get_kernel(udf, specs, inputs)},
+      stencil_kernel_{udf.is_null_aware == null_aware::NO
+                        ? std::optional{jit_transform::get_stencil_kernel(specs, inputs)}
+                        : std::nullopt}
   {
   }
 
-  std::string input_accessors_;
+  std::unique_ptr<table> run(std::span<encoded_column_view const> inputs,
+                             std::span<transform_output const> outputs,
+                             std::vector<std::unique_ptr<column>> string_offsets,
+                             std::optional<size_type> requested_rows,
+                             bool any_input_nullable,
+                             cuda::stream_ref stream,
+                             memory_resources mr)
+  {
+    auto rows = check_encoded_inputs(inputs, requested_rows);
+    check_outputs(outputs, string_offsets);
+    auto outputs_spec = kernel_reflection::make(
+      is_null_aware_, std::span<transform_input const>{}, outputs, string_offsets);
+    validate(jit_transform::reflect(is_null_aware_, inputs, outputs_spec));
+    return execute_transform(kernel_,
+                             stencil_kernel_,
+                             is_null_aware_,
+                             rows,
+                             inputs,
+                             any_input_nullable,
+                             outputs,
+                             std::move(string_offsets),
+                             ast_error_operator_map_,
+                             stream,
+                             mr);
+  }
+
+  std::vector<jit_transform::input_spec> input_specs_;
   std::string output_accessors_;
   null_aware is_null_aware_;
   kernel kernel_;
+  std::optional<kernel> stencil_kernel_;
   std::vector<std::unique_ptr<column>> ast_scalar_columns_;
   std::optional<std::vector<std::optional<int32_t>>> ast_input_column_indices_;
   std::vector<data_type> ast_input_types_;
@@ -756,12 +854,23 @@ transform_program::transform_program(transform_udf const& udf,
                                      std::span<transform_input const> inputs,
                                      std::span<transform_output const> outputs,
                                      std::span<std::unique_ptr<column> const> string_offsets)
+  : transform_program(udf, make_encoded_inputs(inputs, std::nullopt), outputs, string_offsets)
+{
+}
+
+transform_program::transform_program(transform_udf const& udf,
+                                     std::span<encoded_column_view const> inputs,
+                                     std::span<transform_output const> outputs,
+                                     std::span<std::unique_ptr<column> const> string_offsets)
 {
   CUDF_EXPECTS(!udf.symbol.empty() && !udf.fragments.empty(),
                "A transform program requires an exported symbol and device modules",
                std::invalid_argument);
-  impl_ = std::make_unique<impl>(
-    udf, kernel_reflection::make(udf.is_null_aware, inputs, outputs, string_offsets));
+  check_outputs(outputs, string_offsets);
+  auto outputs_spec = kernel_reflection::make(
+    udf.is_null_aware, std::span<transform_input const>{}, outputs, string_offsets);
+  auto specs = jit_transform::reflect(udf.is_null_aware, inputs, outputs_spec);
+  impl_      = std::make_unique<impl>(udf, specs, inputs);
 }
 
 transform_program::transform_program(transform_udf const& udf,
@@ -771,10 +880,18 @@ transform_program::transform_program(transform_udf const& udf,
   CUDF_EXPECTS(!udf.symbol.empty() && !udf.fragments.empty(),
                "A transform program requires an exported symbol and device modules",
                std::invalid_argument);
-  impl_ = std::make_unique<impl>(
-    udf,
-    kernel_reflection::make(
-      udf.is_null_aware, {inputs.begin(), inputs.end()}, {outputs.begin(), outputs.end()}));
+  auto encoded = make_encoded_inputs(inputs);
+  auto output_specs =
+    kernel_reflection::make(udf.is_null_aware,
+                            std::vector<transform_input_spec>{},
+                            std::vector<transform_output_spec>{outputs.begin(), outputs.end()});
+  auto specs = jit_transform::reflect(udf.is_null_aware, encoded, output_specs);
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (!inputs[i].is_user_data && !inputs[i].index.has_value()) {
+      std::get<1>(specs.inputs[i]) = !inputs[i].is_scalar;
+    }
+  }
+  impl_ = std::make_unique<impl>(udf, specs, encoded);
 }
 
 transform_program::transform_program(
@@ -796,9 +913,14 @@ transform_program::transform_program(
   auto compiled = get_user_fragment("cudf_row_ir.cu", args.udf.c_str(), {}, {}, {}, true);
   std::vector<lto_fragment> modules(args.lto_fragments.begin(), args.lto_fragments.end());
   modules.push_back({lto_binary_type::LTO_IR, compiled->view()});
+  auto encoded = make_encoded_inputs(args.inputs, std::nullopt);
+  auto specs   = jit_transform::reflect(
+    args.is_null_aware,
+    encoded,
+    kernel_reflection::make(
+      args.is_null_aware, std::span<transform_input const>{}, args.outputs, args.string_offsets));
   impl_ = std::make_unique<impl>(
-    transform_udf{args.udf_expression, modules, args.is_null_aware},
-    kernel_reflection::make(args.is_null_aware, args.inputs, args.outputs, args.string_offsets));
+    transform_udf{args.udf_expression, modules, args.is_null_aware}, specs, encoded);
   impl_->ast_error_operator_map_ = std::move(args.error_operator_map);
   CUDF_EXPECTS(args.inputs.size() == args.input_column_indices.size(),
                "AST transform input metadata size mismatch");
@@ -833,17 +955,23 @@ std::unique_ptr<table> transform_program::run(std::span<transform_input const> i
                                               cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  impl_->validate(inputs, outputs, string_offsets);
-  perform_checks(impl_->is_null_aware_, row_size, inputs, outputs, string_offsets);
-  return execute_transform(impl_->kernel_,
-                           impl_->is_null_aware_,
-                           row_size,
-                           inputs,
-                           outputs,
-                           std::move(string_offsets),
-                           impl_->ast_error_operator_map_,
-                           stream,
-                           mr);
+  check_native_inputs(inputs, row_size);
+  auto rows    = row_size.has_value() ? *row_size : jit::get_projection_size(inputs);
+  auto encoded = make_encoded_inputs(inputs, rows);
+  return impl_->run(
+    encoded, outputs, std::move(string_offsets), rows, nullable_inputs(inputs), stream, mr);
+}
+
+std::unique_ptr<table> transform_program::run(std::span<encoded_column_view const> inputs,
+                                              std::span<transform_output const> outputs,
+                                              std::vector<std::unique_ptr<column>>&& string_offsets,
+                                              std::optional<size_type> row_size,
+                                              cuda::stream_ref stream,
+                                              memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return impl_->run(
+    inputs, outputs, std::move(string_offsets), row_size, nullable_inputs(inputs), stream, mr);
 }
 
 std::unique_ptr<table> transform_program::run(table_view const& table,
@@ -875,6 +1003,47 @@ std::unique_ptr<table> transform_program::run(table_view const& table,
   CUDF_EXPECTS(scalar_index == impl_->ast_scalar_columns_.size(),
                "AST transform scalar input metadata mismatch");
   return run(inputs, impl_->ast_outputs_, {}, table.num_rows(), stream, mr);
+}
+
+transform_program::transform_program(transform_udf const& udf,
+                                     std::initializer_list<transform_input> inputs,
+                                     std::span<transform_output const> outputs,
+                                     std::span<std::unique_ptr<column> const> string_offsets)
+  : transform_program(
+      udf, std::span<transform_input const>{inputs.begin(), inputs.size()}, outputs, string_offsets)
+{
+}
+
+std::unique_ptr<table> transform_program::run(std::initializer_list<transform_input> inputs,
+                                              std::span<transform_output const> outputs,
+                                              std::vector<std::unique_ptr<column>>&& string_offsets,
+                                              std::optional<size_type> row_size,
+                                              cuda::stream_ref stream,
+                                              memory_resources mr)
+{
+  return run(std::span<transform_input const>{inputs.begin(), inputs.size()},
+             outputs,
+             std::move(string_offsets),
+             row_size,
+             stream,
+             mr);
+}
+
+std::unique_ptr<table> transform(transform_udf const& udf,
+                                 std::initializer_list<transform_input> inputs,
+                                 std::span<transform_output const> outputs,
+                                 std::vector<std::unique_ptr<column>>&& string_offsets,
+                                 std::optional<size_type> row_size,
+                                 cuda::stream_ref stream,
+                                 memory_resources mr)
+{
+  return transform(udf,
+                   std::span<transform_input const>{inputs.begin(), inputs.size()},
+                   outputs,
+                   std::move(string_offsets),
+                   row_size,
+                   stream,
+                   mr);
 }
 
 }  // namespace cudf

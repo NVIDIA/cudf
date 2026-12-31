@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cudf/ast/expressions.hpp>
+#include <cudf/encoded_column_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/udf.hpp>
 #include <cudf/udf_input.hpp>
@@ -18,6 +19,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -132,6 +134,17 @@ struct transform_program {
                     std::span<transform_output const> outputs,
                     std::span<std::unique_ptr<column> const> string_offsets);
 
+  /// @brief Constructs a program for encoded inputs whose decoders support TileDim 1.
+  transform_program(transform_udf const& udf,
+                    std::span<encoded_column_view const> inputs,
+                    std::span<transform_output const> outputs,
+                    std::span<std::unique_ptr<column> const> string_offsets);
+
+  transform_program(transform_udf const& udf,
+                    std::initializer_list<transform_input> inputs,
+                    std::span<transform_output const> outputs,
+                    std::span<std::unique_ptr<column> const> string_offsets);
+
   /**
    * @brief Constructs a reusable program from explicit input and output specifications.
    *
@@ -206,6 +219,21 @@ struct transform_program {
                              cuda::stream_ref stream   = cudf::get_default_stream(),
                              cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
+  /// @brief Runs with encoded inputs. Logical input row counts must match and fit size_type.
+  std::unique_ptr<table> run(std::span<encoded_column_view const> inputs,
+                             std::span<transform_output const> outputs,
+                             std::vector<std::unique_ptr<column>>&& string_offsets,
+                             std::optional<size_type> row_size,
+                             cuda::stream_ref stream   = cudf::get_default_stream(),
+                             cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+  std::unique_ptr<table> run(std::initializer_list<transform_input> inputs,
+                             std::span<transform_output const> outputs,
+                             std::vector<std::unique_ptr<column>>&& string_offsets,
+                             std::optional<size_type> row_size,
+                             cuda::stream_ref stream   = cudf::get_default_stream(),
+                             cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
   /**
    * @brief Evaluates the AST expressions used to construct this program on a table.
    *
@@ -269,6 +297,30 @@ struct transform_program {
 std::unique_ptr<table> transform(
   transform_udf const& udf,
   std::span<transform_input const> inputs,
+  std::span<transform_output const> outputs,
+  std::vector<std::unique_ptr<column>>&& string_offsets,
+  std::optional<size_type> row_size,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Applies a transform to encoded inputs using scalar (TileDim 1) decoders.
+ *
+ * Inputs have equal logical row counts, including broadcasts. Input sizes must fit size_type.
+ * Output, nullability, string-offset and UDF contracts are the same as the native-input overload.
+ */
+std::unique_ptr<table> transform(
+  transform_udf const& udf,
+  std::span<encoded_column_view const> inputs,
+  std::span<transform_output const> outputs,
+  std::vector<std::unique_ptr<column>>&& string_offsets,
+  std::optional<size_type> row_size,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+std::unique_ptr<table> transform(
+  transform_udf const& udf,
+  std::initializer_list<transform_input> inputs,
   std::span<transform_output const> outputs,
   std::vector<std::unique_ptr<column>>&& string_offsets,
   std::optional<size_type> row_size,

@@ -27,12 +27,14 @@ __device__ transform_udf_type __cudf_transform;
 /// this fixed C-ABI symbol to reference the kernel and retrieve the `CuFunction` handle of the
 /// kernel.
 __global__ void __cudf_kernel(size_type num_rows,
+                              encoded_column_device_view const* __restrict__ input_cols,
+                              bitmask_type const* __restrict__ varying,
                               bitmask_type const* __restrict__ stencil,
-                              column_device_view_core const* __restrict__ input_cols,
                               mutable_column_device_view_core const* __restrict__ output_cols,
                               detail::packed_evaluation_status* __restrict__ status)
 {
-  CUDF_KERNEL_INSTANCE(num_rows, stencil, input_cols, output_cols, status, __cudf_transform);
+  CUDF_KERNEL_INSTANCE(
+    num_rows, input_cols, varying, stencil, output_cols, status, __cudf_transform);
 }
 }
 

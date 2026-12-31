@@ -24,8 +24,9 @@ struct tiled_column_view {
   [[nodiscard]] __device__ bool is_valid(int64_t row) const
   {
     if constexpr (Accessor::validity_tile_dim > 1) {
-      return reinterpret_cast<bool const*>(static_cast<char const*>(shared) +
-                                           tile->validity_offset)[row];
+      auto* validity =
+        reinterpret_cast<bool const*>(static_cast<char const*>(shared) + tile->validity_offset);
+      return validity[varying ? row : 0];
     } else {
       return column->is_valid(project(row));
     }

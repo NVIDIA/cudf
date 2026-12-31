@@ -9,7 +9,6 @@
 #include <cudf/detail/accessors.cuh>
 #include <cudf/detail/evaluation_status.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
-#include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/errc.hpp>
 #include <cudf/types.hpp>
 
@@ -66,18 +65,14 @@ __device__ errc update_row(State& state,
 
   bool selected     = false;
   auto filter_error = FilterInputs::map([&]<typename... A> {
-    return filter(
-      &selected,
-      A::get(filter_inputs)
-        ->template get<NullAware>(index.template operator()<A>(filter_inputs_varying))...);
+    return filter(&selected,
+                  A::template at<NullAware>(filter_inputs, filter_inputs_varying, row)...);
   });
   if (!selected || filter_error != errc::SUCCESS) { return filter_error; }
   return Inputs::map([&]<typename... A> {
     return cuda::std::apply(
       [&](auto&... fields) {
-        return update(
-          &fields...,
-          A::get(inputs)->template get<NullAware>(index.template operator()<A>(varying))...);
+        return update(&fields..., A::template at<NullAware>(inputs, varying, row)...);
       },
       state);
   });
@@ -249,8 +244,8 @@ __device__ void reduce_kernel(reduce_phase phase,
   auto thread_status =
     detail::evaluation_status::make(init_error, detail::evaluation_status::no_row);
 
-  auto start  = detail::grid_1d::global_thread_id();
-  auto stride = detail::grid_1d::grid_stride();
+  int64_t start  = int64_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  int64_t stride = int64_t{blockDim.x} * gridDim.x;
 
   auto do_merge = [&](auto a, auto const& b) {
     auto error    = detail::merge(a, b, merge);

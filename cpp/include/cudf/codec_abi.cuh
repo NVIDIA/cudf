@@ -9,6 +9,7 @@
 namespace cudf::abi {
 
 // Values are tile-local, including well-formed placeholders for null rows.
+// Validity codecs decode/encode bool values, one per row. All counts and indices are rows.
 using decode = void(int64_t rows_per_tile,
                     int32_t threads_per_block,
                     void const* data,

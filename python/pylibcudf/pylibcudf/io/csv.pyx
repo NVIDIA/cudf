@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 from libcpp cimport bool
+from libcpp.memory cimport unique_ptr
 from libcpp.map cimport map
 from libcpp.string cimport string
 from libcpp.utility cimport move
@@ -21,7 +24,9 @@ from pylibcudf.libcudf.io.csv cimport (
     is_supported_write_csv as cpp_is_supported_write_csv,
 )
 
+from pylibcudf.libcudf.io.data_sink cimport data_sink
 from pylibcudf.libcudf.io.types cimport (
+    sink_info,
     compression_type,
     quote_style,
     table_with_metadata,
@@ -708,6 +713,40 @@ cpdef TableWithMetadata read_csv(
     return tbl_meta
 
 
+cdef class _ScopedFileSink:
+    """Own a native file sink until its CSV export finishes."""
+
+    cdef SinkInfo file
+
+    def __cinit__(self, path):
+        # Keep the appendable sink private to CSV. Formats with absolute
+        # offsets (such as Parquet) cannot reuse a file between writes.
+        cdef str filename = (
+            os.path.expanduser(path) if isinstance(path, os.PathLike) else path
+        )
+        cdef string filepath = filename.encode()
+        cdef SinkInfo file = SinkInfo.__new__(SinkInfo)
+        cdef unique_ptr[data_sink] file_sink
+        with nogil:
+            file_sink = data_sink.create(filepath)
+            file.sink_storage.push_back(move(file_sink))
+            file.c_obj = sink_info(file.sink_storage.back().get())
+        self.file = file
+
+    def close(self):
+        self.file = None
+
+
+cdef SinkInfo _writer_sink(object owner):
+    if isinstance(owner, _ScopedFileSink):
+        if (<_ScopedFileSink>owner).file is None:
+            raise ValueError("CSV file sink is closed")
+        return (<_ScopedFileSink>owner).file
+    if owner is None:
+        raise TypeError("A CSV writer requires a sink")
+    return owner
+
+
 # TODO: Implement the remaining methods
 cdef class CsvWriterOptions:
     """The settings to use for ``write_csv``
@@ -715,14 +754,14 @@ cdef class CsvWriterOptions:
     For details, see :cpp:class:`cudf::io::csv_writer_options`
     """
     @staticmethod
-    def builder(SinkInfo sink, Table table) -> CsvWriterOptionsBuilder:
+    def builder(sink, Table table) -> CsvWriterOptionsBuilder:
         """Create a CsvWriterOptionsBuilder object
 
         For details, see :cpp:func:`cudf::io::csv_writer_options::builder`
 
         Parameters
         ----------
-        sink : SinkInfo
+        sink : SinkInfo or _ScopedFileSink
             The sink used for writer output
         table : Table
             Table to be written to output
@@ -735,7 +774,8 @@ cdef class CsvWriterOptions:
         cdef CsvWriterOptionsBuilder csv_builder = CsvWriterOptionsBuilder.__new__(
             CsvWriterOptionsBuilder
         )
-        csv_builder.c_obj = csv_writer_options.builder(sink.c_obj, table.view())
+        cdef SinkInfo file = _writer_sink(sink)
+        csv_builder.c_obj = csv_writer_options.builder(file.c_obj, table.view())
         csv_builder.table = table
         csv_builder.sink = sink
         return csv_builder
@@ -965,6 +1005,9 @@ cpdef void write_csv(
     """
     cdef Stream s = _get_stream(stream)
     cdef cudaStream_t _cs = s.view().get()
+    # The native options borrow the file. Keep it alive through this call
+    # even if another thread closes the scope while the GIL is released.
+    cdef SinkInfo _file = _writer_sink(options.sink)
     with nogil:
         cpp_write_csv(move(options.c_obj), _cs)
 

@@ -458,3 +458,89 @@ def test_write_csv_na_rep(na_rep):
     pd_result = pa_tbl.to_pandas().to_csv(na_rep=na_rep, index=False)
 
     assert str_result == pd_result
+
+
+def test_reuse_open_file_sink(tmp_path):
+    path = tmp_path / "chunks.csv"
+    path.write_bytes(b"previous contents")
+    sink = plc.io.csv._ScopedFileSink(path)
+    assert path.read_bytes() == b""
+    options = [
+        plc.io.csv.CsvWriterOptions.builder(
+            sink, plc.Table.from_arrow(pa.table({"n": values}))
+        )
+        .names(["n"])
+        .include_header(header)
+        .build()
+        for header, values in [(True, [1, 2]), (False, [3])]
+    ]
+    del sink
+    for option in options:
+        plc.io.csv.write_csv(option)
+    assert path.read_bytes() == b"n\n1\n2\n3\n"
+
+
+def test_csv_file_sink_rejects_parquet_writer(tmp_path):
+    sink = plc.io.csv._ScopedFileSink(tmp_path / "chunks.csv")
+    table = plc.Table.from_arrow(pa.table({"n": [1]}))
+    with pytest.raises(TypeError):
+        plc.io.parquet.ParquetWriterOptions.builder(sink, table)
+
+
+def test_csv_writer_requires_sink():
+    table = plc.Table.from_arrow(pa.table({"n": [1]}))
+    with pytest.raises(TypeError, match="sink"):
+        plc.io.csv.CsvWriterOptions.builder(None, table)
+
+
+def test_csv_writer_rejects_closed_file_scope(tmp_path):
+    path = tmp_path / "scoped.csv"
+    sink = plc.io.csv._ScopedFileSink(path)
+    table = plc.Table.from_arrow(pa.table({"n": [1]}))
+    options = (
+        plc.io.csv.CsvWriterOptions.builder(sink, table).names(["n"]).build()
+    )
+    plc.io.csv.write_csv(options)
+    sink.close()
+    sink.close()
+
+    with pytest.raises(ValueError, match="closed"):
+        plc.io.csv.write_csv(options)
+    with pytest.raises(ValueError, match="closed"):
+        plc.io.csv.CsvWriterOptions.builder(sink, table)
+    assert path.read_bytes() == b"n\n1\n"
+
+
+@pytest.fixture(
+    params=[lambda path: plc.io.SinkInfo([path]), plc.io.csv._ScopedFileSink],
+    ids=["direct", "reusable"],
+)
+def csv_file_sink(request):
+    return request.param
+
+
+def test_csv_file_sink_uses_utf8_path(tmp_path, csv_file_sink):
+    path = tmp_path / "café.csv"
+    sink = csv_file_sink(path)
+    options = (
+        plc.io.csv.CsvWriterOptions.builder(
+            sink, plc.Table.from_arrow(pa.table({"v": [1, 2]}))
+        )
+        .include_header(False)
+        .build()
+    )
+    plc.io.csv.write_csv(options)
+    del options, sink
+    with open(os.fspath(path).encode("utf-8"), "rb") as stream:
+        assert stream.read() == b"1\n2\n"
+
+
+def test_csv_file_sink_rejects_surrogates_before_open(tmp_path, csv_file_sink):
+    path = tmp_path / "invalid-\udcff.csv"
+    raw_path = os.fsencode(path)
+    with open(raw_path, "wb") as stream:
+        stream.write(b"original")
+    with pytest.raises(UnicodeEncodeError):
+        csv_file_sink(path)
+    with open(raw_path, "rb") as stream:
+        assert stream.read() == b"original"

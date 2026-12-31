@@ -226,13 +226,33 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
   std::uint32_t mapped_kernel_mask   = 0;
   std::uint32_t unmapped_kernel_mask = 0;
   std::for_each(subpass.pages.host_begin(), subpass.pages.host_end(), [&](PageInfo const& page) {
-    auto const mapped = _nz_map_enabled && page.has_delta_nz_map();
+    auto const mapped =
+      _nz_map_enabled && (page.has_delta_nz_map() || page.has_nz_map(nz_map_kind::DICT_FLAT));
     has_mapped_pages |= mapped;
-    has_flat_map |= mapped && page.map_kind == nz_map_kind::DELTA_FLAT;
+    has_flat_map |= mapped && page.has_flat_nz_map();
     has_struct_map |= mapped && page.map_kind == nz_map_kind::DELTA_STRUCT;
     (mapped ? mapped_kernel_mask : unmapped_kernel_mask) |=
       static_cast<std::uint32_t>(page.kernel_mask);
   });
+
+  // Indices of the STRING_DICT pages with a map, which `decode_string_dict_page_data` decodes and
+  // the level-decoding STRING_DICT kernel skips. Kept until the streams are joined, since the copy
+  // reads the pinned host buffer when it runs.
+  cudf::detail::hostdevice_vector<int32_t> string_dict_pages;
+  if (BitAnd(mapped_kernel_mask, decode_kernel_mask::STRING_DICT) != 0) {
+    std::vector<int32_t> page_list;
+    for (size_t idx = 0; idx < subpass.pages.size(); ++idx) {
+      auto const& page = subpass.pages[idx];
+      if (page.kernel_mask == decode_kernel_mask::STRING_DICT and
+          page.has_nz_map(nz_map_kind::DICT_FLAT)) {
+        page_list.push_back(static_cast<int32_t>(idx));
+      }
+    }
+    string_dict_pages =
+      cudf::detail::hostdevice_vector<int32_t>(page_list.size(), _stream, _mr.as_temporary());
+    std::copy(page_list.begin(), page_list.end(), string_dict_pages.begin());
+    string_dict_pages.host_to_device_async(_stream);
+  }
 
   // The producer gets its own stream, so the other decoders overlap with it.
   int const nkernels = std::bitset<32>(kernel_mask).count();
@@ -256,13 +276,14 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
 
   // Each consumer gets a stream forked from the producer's, so it runs after the producer while the
   // consumers overlap with each other and with the level-decoding kernels.
-  constexpr std::size_t num_consumers = 3;
+  constexpr std::size_t num_consumers = 4;
   auto const consumer_streams         = has_mapped_pages
                                           ? cudf::detail::fork_streams(nz_map_stream, num_consumers)
                                           : std::vector<cuda::stream_ref>(num_consumers, _stream);
   auto const dlba_consumer_stream     = consumer_streams[0];
   auto const delta_consumer_stream    = consumer_streams[1];
   auto const dba_consumer_stream      = consumer_streams[2];
+  auto const str_dict_consumer_stream = consumer_streams[3];
 
   int s_idx = 0;
 
@@ -295,9 +316,21 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
     decode_data(decode_kernel_mask::STRING_LIST);
   }
 
-  // launch string decoder for dictionary encoded flat columns
-  if (BitAnd(kernel_mask, decode_kernel_mask::STRING_DICT) != 0) {
+  // launch string decoders for dictionary encoded flat columns: the level-decoding kernel for pages
+  // without a map, and the nz map consumer, ordered after the producer, for pages with one
+  if (BitAnd(unmapped_kernel_mask, decode_kernel_mask::STRING_DICT) != 0) {
     decode_data(decode_kernel_mask::STRING_DICT);
+  }
+  if (BitAnd(mapped_kernel_mask, decode_kernel_mask::STRING_DICT) != 0) {
+    decode_string_dict_page_data(subpass.pages,
+                                 pass.chunks,
+                                 num_rows,
+                                 skip_rows,
+                                 subpass_page_mask_span(),
+                                 string_dict_pages,
+                                 initial_str_offsets,
+                                 error_code.data(),
+                                 str_dict_consumer_stream);
   }
 
   // launch string decoder for dictionary encoded nested columns

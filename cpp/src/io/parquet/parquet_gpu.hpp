@@ -346,8 +346,8 @@ struct PageNestingInfo {
  *
  * The nz map producer walks a page's definition levels once up front and precomputes a valid-rank
  * map, so that the decode kernel can place values without decoding levels
- * itself. For now, only the DELTA encodings have a consumer for the map. See
- * `classify_nz_map_kind` in reader_impl_chunking_utils.cuh.
+ * itself. The DELTA encodings and flat dictionary-encoded string columns have a consumer for the
+ * map. See `classify_nz_map_kind` in reader_impl_chunking_utils.cuh.
  *
  * uint8_t to minimize the overhead in PageInfo
  */
@@ -355,6 +355,7 @@ enum class nz_map_kind : uint8_t {
   NONE         = 0,
   DELTA_FLAT   = 1,
   DELTA_STRUCT = 2,  // leaf of non-repeated structs: one value per row, like DELTA_FLAT
+  DICT_FLAT    = 3,  // flat STRING_DICT page, decoded by `decode_string_dict_page_data`
 };
 
 /**
@@ -485,6 +486,16 @@ struct PageInfo {
   [[nodiscard]] CUDF_HOST_DEVICE constexpr bool has_delta_nz_map() const
   {
     return has_nz_map(nz_map_kind::DELTA_FLAT) || has_nz_map(nz_map_kind::DELTA_STRUCT);
+  }
+
+  /**
+   * @brief True when this page carries a flat nz map, which the flat producer computes.
+   *
+   * @return True if the page carries a `DELTA_FLAT` or `DICT_FLAT` nz map
+   */
+  [[nodiscard]] CUDF_HOST_DEVICE constexpr bool has_flat_nz_map() const
+  {
+    return has_nz_map(nz_map_kind::DELTA_FLAT) || has_nz_map(nz_map_kind::DICT_FLAT);
   }
 };
 
@@ -1282,7 +1293,7 @@ void preprocess_levels(cudf::detail::hostdevice_span<PageInfo> pages,
  * @param[in] min_row Minimum row index to read
  * @param[in] num_rows Number of rows to read starting from min_row
  * @param[in] level_type_size Size in bytes of the type for level decoding (1 or 2)
- * @param[in] has_flat_map Whether any page has a `DELTA_FLAT` map
+ * @param[in] has_flat_map Whether any page has a `DELTA_FLAT` or `DICT_FLAT` map
  * @param[in] has_struct_map Whether any page has a `DELTA_STRUCT` map
  * @param[in] stream CUDA stream to use
  */
@@ -1295,6 +1306,34 @@ void precompute_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
                        bool has_flat_map,
                        bool has_struct_map,
                        cuda::stream_ref stream);
+
+/**
+ * @brief Launches the decoder for flat STRING_DICT pages with an nz map
+ *
+ * One block decodes one page: it walks the dictionary-index runs in batches, scans the batch's
+ * string lengths, writes each row's offset (or length, for a large-string column) through the
+ * page's `DICT_FLAT` nz map, filling null rows on the way, and copies the batch's characters. Must
+ * run after `precompute_nz_map`, which also writes the column's null mask.
+ *
+ * @param[in,out] pages All pages to be decoded
+ * @param[in] chunks All chunks to be decoded
+ * @param[in] num_rows Total number of rows to read
+ * @param[in] min_row Minimum number of rows to read
+ * @param[in] page_mask Boolean vector indicating which pages need to be decoded
+ * @param[in] page_list Indices of the STRING_DICT pages with a `DICT_FLAT` nz map
+ * @param[out] initial_str_offsets Vector to store the initial offsets for large string columns
+ * @param[out] error_code Error code for kernel failures
+ * @param[in] stream CUDA stream to use, ordered after the nz map producer
+ */
+void decode_string_dict_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
+                                  cudf::detail::hostdevice_span<ColumnChunkDesc const> chunks,
+                                  size_t num_rows,
+                                  size_t min_row,
+                                  cudf::device_span<bool const> page_mask,
+                                  cudf::device_span<int32_t const> page_list,
+                                  cudf::device_span<size_t> initial_str_offsets,
+                                  kernel_error::pointer error_code,
+                                  cuda::stream_ref stream);
 
 /**
  * @brief Fills output offset entries for pruned string and list pages

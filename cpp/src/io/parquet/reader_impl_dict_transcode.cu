@@ -330,7 +330,12 @@ void reader_impl::prepare_dict_transcode(read_mode mode)
     if (not _dict_transcode_eligible[col_idx]) { return; }
     if (page.kernel_mask == decode_kernel_mask::STRING_DICT) {
       page.kernel_mask = decode_kernel_mask::DICT_INT32;
-      any_rewritten    = true;
+      // The page was classified as STRING_DICT, so it may carry a DICT_FLAT nz map. The DICT_INT32
+      // decoder decodes its own levels, so drop the map: otherwise the producer would also write
+      // the page's null mask.
+      page.map_kind = nz_map_kind::NONE;
+      page.nz_map   = nullptr;
+      any_rewritten = true;
     }
   });
 

@@ -4544,6 +4544,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         columns = (
             mapper if columns is None and axis in (1, "columns") else columns
         )
+        index_from_series = isinstance(index, (pd.Series, Series))
+        index = _rename_mapper_to_dict(index, self.index)
+        columns = _rename_mapper_to_dict(columns, self._data.to_pandas_index)
 
         result = self if inplace else self.copy(deep=copy)
 
@@ -4580,6 +4583,27 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 # keys (positional ints for an unnamed MultiIndex); restore the
                 # original level names so renaming a level does not rename it.
                 out_index.names = self.index.names
+            elif self.index.dtype.kind in "iuf" and all(
+                isinstance(val, (bool, np.bool_)) for val in index.values()
+            ):
+                # find_and_replace would cast booleans to the index dtype.
+                key_dtype = None
+                if not index_from_series:
+                    key_dtype = self.index.dtype
+                    index = _exact_label_mapper(index, key_dtype)
+                positions = Index(
+                    list(index.keys()), dtype=key_dtype
+                ).get_indexer(self.index)
+                renamed = positions != -1
+                if renamed.any():
+                    if not renamed.all():
+                        raise NotImplementedError(
+                            "Implicit conversion of index to "
+                            "mixed type is not yet supported."
+                        )
+                    out_index = Index(
+                        list(index.values()), name=self.index.name
+                    ).take(positions)
             else:
                 to_replace = list(index.keys())
                 vals = list(index.values())
@@ -9790,6 +9814,33 @@ def _align_indices(lhs, rhs):
                 rhs_out[col] = df[col]
 
     return lhs_out, rhs_out
+
+
+def _rename_mapper_to_dict(mapper, labels):
+    """Convert a Series passed to ``DataFrame.rename`` to a dict."""
+    if not isinstance(mapper, (pd.Series, Series)):
+        return mapper
+    if not mapper.index.is_unique:
+        raise ValueError("Cannot rename with a Series with non-unique index.")
+    kinds = {mapper.index.dtype.kind, labels.dtype.kind}
+    if "b" in kinds and kinds & {"i", "u", "f"}:
+        # pandas matches 0 with False in a dict, but not in a Series.
+        return {}
+    return mapper.to_dict()
+
+
+def _exact_label_mapper(mapper, dtype):
+    """Keep the dict entries whose key equals a non-null label of ``dtype``."""
+    to_label = getattr(dtype, "numpy_dtype", dtype).type
+    result = {}
+    for key in mapper:
+        try:
+            label = to_label(key).item()
+        except (OverflowError, TypeError, ValueError):
+            continue
+        if label in mapper:
+            result[label] = mapper[label]
+    return result
 
 
 def _setitem_with_dataframe(

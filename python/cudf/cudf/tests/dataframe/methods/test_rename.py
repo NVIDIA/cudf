@@ -174,3 +174,87 @@ def test_rename_for_level_unnamed_MultiIndex_dataframe(level):
 
     assert_eq(expect, got)
     assert got.index.nlevels == 2
+
+
+@pytest.mark.parametrize("series_type", [pd.Series, cudf.Series])
+@pytest.mark.parametrize(
+    "data, index, kwargs",
+    [
+        ([10, 20], [0, 1], {}),
+        ([10, 20, 30], [0, 1, 2], {"axis": "index"}),
+        ([False, True, True], [0, 1, 2], {}),
+        ([True], [5], {}),
+        ([10, 20], [False, True], {}),
+        (["x"], ["a"], {"axis": "columns"}),
+        (["x", "y"], ["a", "b"], {"axis": 1}),
+    ],
+)
+def test_dataframe_rename_series_mapper(series_type, data, index, kwargs):
+    pdf = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
+    gdf = cudf.from_pandas(pdf)
+
+    expect = pdf.rename(pd.Series(data, index=index), **kwargs)
+    got = gdf.rename(series_type(data, index=index), **kwargs)
+
+    assert_eq(expect, got)
+
+
+def test_dataframe_rename_null_index_label_to_bool():
+    pdf = pd.DataFrame({"a": [1, 2]}, index=[0.0, np.nan])
+    mapper = pd.Series([False, True], index=[0.0, np.nan])
+    gdf = cudf.from_pandas(pdf)
+
+    assert_eq(pdf.rename(mapper), gdf.rename(mapper))
+
+    # A dict leaves the null label as it is, which gives a mixed index.
+    with pytest.raises(NotImplementedError, match="mixed type"):
+        gdf.rename({0.0: False, np.nan: True})
+
+
+@pytest.mark.parametrize(
+    "labels, mapper",
+    [
+        ([0, 1], {0: False, 1: True, None: False, np.nan: True}),
+        ([0, 1], {0: False, 1: True, 2**70: True}),
+        ([2**53 + 1], {float(2**53): False}),
+        ([2**53], {float(2**53): False}),
+        ([float(2**53)], {2**53 + 1: False}),
+        ([float(2**53)], {np.int64(2**53 + 1): False}),
+        ([2**63 + 1], {2**63: False}),
+        ([2**63 + 1], {2**63 + 1: False}),
+    ],
+)
+def test_dataframe_rename_dict_to_bool_matches_exact_labels(labels, mapper):
+    pdf = pd.DataFrame({"a": range(len(labels))}, index=labels)
+    gdf = cudf.from_pandas(pdf)
+
+    assert_eq(pdf.rename(mapper), gdf.rename(mapper))
+
+
+def test_dataframe_rename_index_to_bool_pandas_compatible():
+    pdf = pd.DataFrame({"a": [1, 2]})
+    with cudf.option_context("mode.pandas_compatible", True):
+        got = cudf.from_pandas(pdf).rename({0: False, 1: True})
+    assert_eq(pdf.rename({0: False, 1: True}), got)
+
+
+def test_dataframe_rename_series_index_and_columns():
+    pdf = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
+    gdf = cudf.from_pandas(pdf)
+
+    expect = pdf.rename(index=pdf["a"], columns=pd.Series({"b": "z"}))
+    got = gdf.rename(index=gdf["a"], columns=cudf.Series({"b": "z"}))
+
+    assert_eq(expect, got)
+
+
+def test_dataframe_rename_series_mapper_duplicate_labels():
+    gdf = cudf.DataFrame({"a": [1, 2]})
+    with pytest.raises(ValueError, match="non-unique index"):
+        gdf.rename(cudf.Series([5, 6], index=[0, 0]))
+
+
+def test_dataframe_rename_some_index_labels_to_bool():
+    gdf = cudf.DataFrame({"a": [1, 2]})
+    with pytest.raises(NotImplementedError, match="mixed type"):
+        gdf.rename({0: False})

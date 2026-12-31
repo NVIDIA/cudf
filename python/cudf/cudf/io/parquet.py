@@ -1738,8 +1738,15 @@ def to_parquet(
         )
 
     else:
+        import pyarrow.dataset as ds
         import pyarrow.parquet as pq
 
+        partitioning = partition_cols or kwargs.get("partitioning")
+        partition_fields = (
+            partitioning.schema.names
+            if isinstance(partitioning, ds.Partitioning)
+            else partitioning or ()
+        )
         if partition_offsets is not None:
             warnings.warn(
                 "partition_offsets will be ignored when engine is not cudf"
@@ -1749,7 +1756,26 @@ def to_parquet(
         if index is None:
             index = True
 
-        pa_table = df.to_arrow(preserve_index=index)
+        if (
+            index
+            and df._data._pad_key("__index_level_0__") in df._data
+            and not isinstance(df.index, MultiIndex)
+            and df.index.dtype.kind in "iu"
+        ):
+            # When a data column displaces the range field, keep integer
+            # and range appends on the same physical key. Prefer the
+            # ordinary integer field unless the partition selects the
+            # generated field. Both retain the original logical name.
+            label = df.index.name if df.index.name is not None else "index"
+            ordinary = str(df._data._pad_key(label))
+            remaining = set(partition_fields).difference(
+                map(str, df._column_names)
+            )
+            pa_table = df._to_arrow(
+                index, use_range_field=bool(remaining - {ordinary})
+            )
+        else:
+            pa_table = df.to_arrow(preserve_index=index)
         # Check for conflicting arguments in kwargs
         if "root_path" in kwargs:
             raise ValueError(
@@ -1764,6 +1790,14 @@ def to_parquet(
         # pyarrow accepts both native pyarrow and fsspec filesystems.
         if filesystem is not None:
             kwargs["filesystem"] = filesystem
+        if (
+            partition_fields
+            and pa_table.num_rows
+            and set(pa_table.column_names).issubset(partition_fields)
+        ):
+            raise ValueError(
+                "A Parquet dataset needs at least one non-partition field to preserve its rows"
+            )
         return pq.write_to_dataset(  # type: ignore[misc]
             pa_table,
             root_path=path,
@@ -2709,11 +2743,7 @@ def _process_metadata(
             and index_col is not None
             and index_col_names is None
         ):
-            index_col_names = {}
-            for idx_col in index_col:
-                for c in meta["columns"]:
-                    if c["field_name"] == idx_col:
-                        index_col_names[idx_col] = c["name"]
+            index_col_names = ioutils._pandas_index_names(meta)
 
     if meta is not None:
         # Physical fields are unique even when an index and data column
@@ -2802,17 +2832,14 @@ def _process_metadata(
                 ]
 
             df.index = idx
-        elif set(index_col).issubset(names):
+        elif index_col_names is not None and set(index_col).issubset(names):
             index_data = df[index_col]
-            actual_index_names = iter(index_col_names.values())
             if index_data._num_columns == 1:
                 idx = Index._from_column(
-                    index_data._columns[0], name=next(actual_index_names)
+                    index_data._columns[0], name=index_col_names[0]
                 )
             else:
-                idx = MultiIndex.from_frame(
-                    index_data, names=list(actual_index_names)
-                )
+                idx = MultiIndex.from_frame(index_data, names=index_col_names)
             df = df.drop(columns=index_col)
             df.index = idx
         else:

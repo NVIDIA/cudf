@@ -390,6 +390,12 @@ file_columns : set, optional, default None
 See Also
 --------
 cudf.read_parquet
+
+Notes
+-----
+When writing with ``engine="pyarrow"`` for older cuDF readers, give decimal
+columns and index levels distinct names. Readers that look up precision by
+logical name can fail when the two share a label.
 """
 doc_to_parquet = docfmt_partial(docstring=_docstring_to_parquet)
 
@@ -1525,6 +1531,18 @@ List[str, bytes, BytesIO]
 doc_get_reader_filepath_or_buffer = docfmt_partial(
     docstring=_docstring_get_reader_filepath_or_buffer
 )
+
+
+def _pandas_index_names(metadata: dict) -> list[Hashable]:
+    fields = metadata["index_columns"]
+    # Older pandas metadata has only the logical name.
+    names = {
+        col.get("field_name", col["name"]): col["name"]
+        for col in metadata["columns"]
+    }
+    if len(fields) == 1:
+        names.setdefault("__index_level_0__", None)
+    return [names.get(field, field) for field in fields]
 
 
 def _index_level_name(

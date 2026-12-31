@@ -121,7 +121,6 @@ common interactions with the following Python libraries:
 | Seaborn          | ✅      |
 | Scikit-Learn     | ✅      |
 | SciPy            | ✅      |
-| Tensorflow       | ✅      |
 | XGBoost          | ✅      |
 
 Please review the section on [Known Limitations](#are-there-any-known-limitations)

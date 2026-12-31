@@ -1869,7 +1869,6 @@ dependencies:
           - matrix:
             packages:
   test_cudf_pandas_third_party:
-    # TODO: Re-enable TensorFlow once https://github.com/NVIDIA/cudf/issues/21875 is resolved.
     common:
       - output_types: conda
         packages:

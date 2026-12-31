@@ -84,8 +84,6 @@ main() {
     if (( $# == 0 )); then
         pytest_args=(
             "${TEST_DIR}"
-            # TODO: Re-enable TensorFlow once https://github.com/NVIDIA/cudf/issues/21875 is resolved.
-            "--ignore=${TEST_DIR}/test_tensorflow.py"
             "--ignore=${TEST_DIR}/test_featureengine.py"
         )
     else

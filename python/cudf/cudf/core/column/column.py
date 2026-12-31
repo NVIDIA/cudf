@@ -2245,6 +2245,14 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         rhs = as_column(values, nan_as_null=False)
         # Keep an all-null NaN-backed ``str`` column as is, so that its
         # missing values can still match NaN in the other column.
+        # NumPy-backed numbers never match temporal values, including
+        # NaT. Discard those values before casting either all-null column.
+        if (
+            rhs.dtype.kind in "mM"
+            and isinstance(lhs.dtype, np.dtype)
+            and lhs.dtype.kind in "biuf"
+        ):
+            return lhs, column_empty(0, dtype=lhs.dtype)
         if lhs.is_all_null and not _nan_is_missing_against(rhs, lhs):
             lhs = lhs.astype(rhs.dtype)
         elif rhs.is_all_null and not _nan_is_missing_against(lhs, rhs):

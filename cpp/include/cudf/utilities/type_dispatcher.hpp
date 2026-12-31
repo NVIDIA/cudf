@@ -130,20 +130,20 @@ constexpr inline type_id type_to_id()
  * @param Id The `cudf::type_id` enum
  */
 #ifndef CUDF_TYPE_MAPPING
-#define CUDF_TYPE_MAPPING(Type, Id)                        \
-  template <>                                              \
-  constexpr inline type_id base_type_to_id<Type>()         \
-  {                                                        \
-    return Id;                                             \
-  }                                                        \
-  template <>                                              \
-  inline std::string type_to_name_impl::operator()<Type>() \
-  {                                                        \
-    return CUDF_STRINGIFY(Type);                           \
-  }                                                        \
-  template <>                                              \
-  struct id_to_type_impl<Id> {                             \
-    using type = Type;                                     \
+#define CUDF_TYPE_MAPPING(Type, Id)                                 \
+  template <>                                                       \
+  CUDF_HOST_DEVICE constexpr inline type_id base_type_to_id<Type>() \
+  {                                                                 \
+    return Id;                                                      \
+  }                                                                 \
+  template <>                                                       \
+  inline std::string type_to_name_impl::operator()<Type>()          \
+  {                                                                 \
+    return CUDF_STRINGIFY(Type);                                    \
+  }                                                                 \
+  template <>                                                       \
+  struct id_to_type_impl<Id> {                                      \
+    using type = Type;                                              \
   };
 #endif
 
@@ -186,7 +186,7 @@ CUDF_TYPE_MAPPING(cudf::struct_view, type_id::STRUCT)
  * @return id for 'char' type
  */
 template <>  // CUDF_TYPE_MAPPING(char,INT8) causes duplicate id_to_type_impl definition
-constexpr inline type_id base_type_to_id<char>()
+CUDF_HOST_DEVICE constexpr inline type_id base_type_to_id<char>()
 {
   return type_id::INT8;
 }

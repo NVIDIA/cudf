@@ -1,8 +1,11 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+
+import decimal
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -69,3 +72,11 @@ def test_dataframe_round_dict_decimal_validation():
     df = cudf.DataFrame({"A": [0.12], "B": [0.13]})
     with pytest.raises(TypeError):
         df.round({"A": 1, "B": 0.5})
+
+
+def test_arrow_decimal_round_numpy_integer_precision():
+    dtype = pd.ArrowDtype(pa.decimal128(3, 2))
+    frame = cudf.DataFrame({"a": [decimal.Decimal("1.25")]}, dtype=dtype)
+    for decimals in (-126, np.int8(-126)):
+        with pytest.raises(pa.ArrowInvalid, match="fit in precision"):
+            frame.round({"a": decimals})

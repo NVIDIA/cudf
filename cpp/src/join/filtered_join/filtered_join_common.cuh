@@ -5,12 +5,13 @@
 
 #pragma once
 
+#include "join/join_common_utils.cuh"
+
 #include <cudf/detail/join/filtered_join.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/hashing.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
-#include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
@@ -46,19 +47,6 @@ make_filtered_join_row_bitmask(table_view const& input,
                                cuda::stream_ref stream,
                                cudf::memory_resources mr);
 
-class filtered_join_row_is_valid {
- public:
-  filtered_join_row_is_valid(bitmask_type const* row_bitmask) : _row_bitmask{row_bitmask} {}
-
-  __device__ bool operator()(size_type const& i) const noexcept
-  {
-    return cudf::bit_is_set(_row_bitmask, i);
-  }
-
- private:
-  bitmask_type const* _row_bitmask;
-};
-
 template <int32_t CGSize, typename Iterator, typename Ref>
 void filtered_join::insert_right_table(Iterator right_iter,
                                        Ref const& insert_ref,
@@ -75,7 +63,7 @@ void filtered_join::insert_right_table(Iterator right_iter,
         right_iter,
         _right.num_rows(),
         cuda::counting_iterator<size_type>{0},
-        filtered_join_row_is_valid{bitmask_buffer_and_ptr.second},
+        row_is_valid{bitmask_buffer_and_ptr.second},
         insert_ref);
   } else {
     cuco::detail::open_addressing_ns::insert_if_n<CGSize, cuco::detail::default_block_size()>
@@ -107,7 +95,7 @@ void filtered_join::query_right_table(cudf::table_view const& left,
         left_iter,
         left.num_rows(),
         cuda::counting_iterator<size_type>{0},
-        filtered_join_row_is_valid{bitmask_buffer_and_ptr.second},
+        row_is_valid{bitmask_buffer_and_ptr.second},
         contains_map.begin(),
         query_ref);
   } else {

@@ -381,6 +381,14 @@ def test_timedelta_astype_unicode_dtype_pandas_compat():
         (["0 days 00:00:00.000001", "0 days 00:00:01.123456"], "us"),
         # nanosecond fractions
         (["0 days 00:00:00.000000001", "0 days 00:00:00.123456789"], "ns"),
+        (
+            [
+                "0 days 00:00:00.000000001",
+                "0 days 00:00:00.000001",
+                "0 days 00:00:01",
+            ],
+            "ns",
+        ),
         # nanoseconds that are exact microseconds (trailing zeros stripped)
         (["0 days 00:00:00.000001000", "0 days 00:00:00.100000000"], "us"),
         # mixed fractional and whole seconds
@@ -394,6 +402,7 @@ def test_timedelta_astype_unicode_dtype_pandas_compat():
         "millis",
         "micros",
         "nanos",
+        "mixed_nanos_micros_whole",
         "nanos_exact_micros",
         "mixed_frac_and_whole",
         "mixed_days_and_subday",

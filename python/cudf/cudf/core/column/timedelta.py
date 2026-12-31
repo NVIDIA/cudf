@@ -336,6 +336,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
                 dtype,
                 "%H:%M:%S",
                 has_fraction=self.time_unit != "s",
+                pad_whole_seconds=False,
             )
             return days.concatenate(
                 [clock], " days ", None
@@ -357,6 +358,8 @@ class TimeDeltaColumn(TemporalBaseColumn):
             dtype,
             "%D days %H:%M:%S" if has_subday or has_fraction else "%D days",
             has_fraction=has_fraction,
+            pad_whole_seconds=PANDAS_GE_31,
+            keep_nanos=PANDAS_GE_31 and has_nanos,
         )
 
     def _as_string_pandas_compat(
@@ -365,6 +368,8 @@ class TimeDeltaColumn(TemporalBaseColumn):
         fmt: str,
         *,
         has_fraction: bool,
+        pad_whole_seconds: bool,
+        keep_nanos: bool = False,
     ) -> StringColumn:
         """Convert to string using pandas-compatible formatting."""
         with self.access(mode="read", scope="internal"):
@@ -384,7 +389,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
             )
 
         if has_fraction:
-            if self.time_unit == "ns":
+            if self.time_unit == "ns" and not keep_nanos:
                 # Rows that are exact microseconds: strip the
                 # trailing "000" → 6 digits.
                 plc_result = plc.strings.replace_re.replace_with_backrefs(
@@ -396,17 +401,26 @@ class TimeDeltaColumn(TemporalBaseColumn):
                     r"\1",
                 )
 
-            # Drop fully-zero fractional seconds on rows that
-            # have no sub-second component (keeps HH:MM:SS for
-            # mixed columns).
-            plc_result = plc.strings.replace_re.replace_with_backrefs(
-                plc_result,
-                plc.strings.regex_program.RegexProgram.create(
-                    r"(\d{2}:\d{2}:\d{2})\.000000$",
-                    plc.strings.regex_flags.RegexFlags.DEFAULT,
-                ),
-                r"\1",
-            )
+            # pandas 3.1 pads whole seconds in NumPy-backed arrays with
+            # fractional values. Arrow durations use scalar formatting.
+            if pad_whole_seconds:
+                plc_result = plc.strings.replace_re.replace_with_backrefs(
+                    plc_result,
+                    plc.strings.regex_program.RegexProgram.create(
+                        r"(\d{2}:\d{2}:\d{2})$",
+                        plc.strings.regex_flags.RegexFlags.DEFAULT,
+                    ),
+                    r"\1.000000000" if keep_nanos else r"\1.000000",
+                )
+            else:
+                plc_result = plc.strings.replace_re.replace_with_backrefs(
+                    plc_result,
+                    plc.strings.regex_program.RegexProgram.create(
+                        r"(\d{2}:\d{2}:\d{2})\.000000$",
+                        plc.strings.regex_flags.RegexFlags.DEFAULT,
+                    ),
+                    r"\1",
+                )
 
         return cast(
             "cudf.core.column.string.StringColumn",

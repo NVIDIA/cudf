@@ -88,6 +88,7 @@ from cudf.utils.dtypes import (
     np_dtypes_to_pandas_dtypes,
 )
 from cudf.utils.performance_tracking import _performance_tracking
+from cudf.utils.temporal import unit_to_nanoseconds_conversion
 from cudf.utils.utils import _warn_no_dask_cudf
 
 if TYPE_CHECKING:
@@ -271,6 +272,44 @@ def _unify_categorical_indexes(lhs_index, rhs_index):
         )
         return lhs_index.astype(common), rhs_index.astype(common)
     return lhs_index, rhs_index
+
+
+def _matches_duration_index_freq(
+    index: cudf.DatetimeIndex, freq: pd.tseries.offsets.BaseOffset
+) -> bool:
+    # A gather can leave stale metadata. Check every adjacent pair on
+    # device, using local wall times for calendar offsets across DST.
+    if index.tz is not None and not isinstance(freq, pd.offsets.Tick):
+        index = index.tz_localize(None)
+    labels = index._column
+    if labels.null_count:
+        return False
+    offset: np.timedelta64 | cudf.DateOffset
+    if isinstance(freq, (pd.offsets.Day, pd.offsets.Tick)):
+        # A valid step in the index unit can overflow int64 nanoseconds.
+        unit = cast("Literal['s', 'ms', 'us', 'ns']", index.unit)
+        step, remainder = divmod(
+            freq.nanos, unit_to_nanoseconds_conversion[unit]
+        )
+        if remainder or step > np.iinfo(np.int64).max:
+            return False
+        offset = np.timedelta64(step, unit)
+    elif isinstance(freq, pd.offsets.Week):
+        offset = cudf.DateOffset(weeks=freq.n)
+    elif isinstance(freq, (pd.offsets.MonthEnd, pd.offsets.YearEnd)):
+        # Shifting month ends to the first of the next month avoids
+        # clipping the day when moving between months of different lengths.
+        labels = labels + np.timedelta64(86400, "s")
+        months = 12 if isinstance(freq, pd.offsets.YearEnd) else 1
+        offset = cudf.DateOffset(months=freq.n * months)
+    elif type(freq) is pd.DateOffset:
+        offset = cudf.DateOffset(
+            **{k: v * freq.n for k, v in freq.kwds.items()}
+        )
+    else:
+        return False
+    expected = labels.slice(0, len(labels) - 1) + offset
+    return expected.equals(labels.slice(1, len(labels)))
 
 
 class _FrameIndexer:
@@ -5174,6 +5213,97 @@ class IndexedFrame(Frame):
             f"Sampling from axis 1 is not implemented for {self.__class__}."
         )
 
+    def _align_duration_factors(self, other):
+        from cudf.core.join.join import Merge
+
+        # Join the rows once. Only an unmatched gather position promotes
+        # integer factors, not an existing null or a repeated label.
+        left, right = _unify_categorical_indexes(self.index, other.index)
+        if left.names != right.names and (
+            isinstance(left, cudf.MultiIndex)
+            or isinstance(right, cudf.MultiIndex)
+        ):
+            raise ValueError("cannot join with no overlapping index names")
+        nleft = self._num_columns
+        merge = Merge(
+            cudf.DataFrame._from_data(
+                dict(enumerate(self._columns)), index=left
+            ),
+            cudf.DataFrame._from_data(
+                dict(enumerate(other._columns, nleft)),
+                index=right.set_names(left.names),
+            ),
+            left_index=True,
+            right_index=True,
+            how="outer",
+            sort=True,
+            on=None,
+            left_on=None,
+            right_on=None,
+            indicator=False,
+            suffixes=(None, None),
+        )
+        merge.preserve_key_order = True
+        joined = merge.perform_merge()
+        index = joined.index
+        if left.names != right.names:
+            # pandas normally keeps the left name. An increasing RangeIndex
+            # uses a union when both operands are representable as ranges.
+            if not len(left):
+                index.name = right.name
+            elif (
+                isinstance(left, RangeIndex)
+                and len(right)
+                and left.is_monotonic_increasing
+                and isinstance(right.dtype, np.dtype)
+                and find_common_type([left.dtype, right.dtype]) == left.dtype
+                and right.is_monotonic_increasing
+            ):
+                candidate = left._try_reconstruct_range_index(right)
+                # The reconstructed stop can wrap near the int64 limit.
+                if isinstance(candidate, RangeIndex) and len(candidate) == len(
+                    right
+                ):
+                    index.name = None
+        if isinstance(index, cudf.DatetimeIndex) and index.freq is not None:
+            freq = index.freq if index.freq.n > 0 else -index.freq
+            if index.freq != getattr(right, "freq", None):
+                freq = None
+            elif len(index) > 1 and not _matches_duration_index_freq(
+                index, freq
+            ):
+                freq = None
+            index._freq = freq
+
+        def unpack(frame, partner, columns, unmatched):
+            out = frame._from_columns_like_self(list(columns))
+            out.index = index
+            if unmatched:
+                for name, col in out._column_labels_and_values:
+                    duration = (
+                        partner._column
+                        if partner.ndim == 1
+                        else partner._data.get(name)
+                    )
+                    if (
+                        isinstance(col.dtype, np.dtype)
+                        and col.dtype.kind in "iu"
+                        and duration is not None
+                        and isinstance(duration.dtype, np.dtype)
+                        and duration.dtype.kind == "m"
+                    ):
+                        out._data[name] = col.astype(np.dtype(np.float64))
+            return out
+
+        return (
+            unpack(
+                self, other, joined._columns[:nleft], merge._left_unmatched
+            ),
+            unpack(
+                other, self, joined._columns[nleft:], merge._right_unmatched
+            ),
+        )
+
     def _binaryop(
         self,
         other: Any,
@@ -5184,12 +5314,29 @@ class IndexedFrame(Frame):
         **kwargs,
     ):
         reflect, op = self._check_reflected_op(op)
+        lhs, rhs = self, other
+        if (
+            PANDAS_GE_31
+            and op == "__mul__"
+            and isinstance(other, IndexedFrame)
+            and self.ndim == other.ndim
+            and any(
+                isinstance(col.dtype, np.dtype) and col.dtype.kind == "m"
+                for col in itertools.chain(self._columns, other._columns)
+            )
+            and (
+                self.index.nlevels == other.index.nlevels == 1
+                or self.index.names == other.index.names
+            )
+            and not self.index.equals(other.index)
+        ):
+            lhs, rhs = self._align_duration_factors(other)
         (
             operands,
             out_index,
             ca_attributes,
-        ) = self._make_operands_and_index_for_binop(
-            other, op, fill_value, reflect, can_reindex
+        ) = lhs._make_operands_and_index_for_binop(
+            rhs, op, fill_value, reflect, can_reindex
         )
         if operands is NotImplemented:
             return NotImplemented

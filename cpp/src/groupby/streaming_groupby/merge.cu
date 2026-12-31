@@ -60,8 +60,7 @@ void streaming_groupby::impl::do_merge(impl const& other,
                "Cannot merge streaming_groupby objects with different null handling policies.",
                std::invalid_argument);
 
-  bool insertion_started = false;
-  try {
+  change_state(stream, [&](bool& state_changed) {
     // Source writes and earlier source reads must precede this snapshot. A later source
     // writer/resize observes record_result_read below before these locks are released.
     other._aggregate_done.wait(stream);
@@ -70,7 +69,7 @@ void streaming_groupby::impl::do_merge(impl const& other,
     update_nullable_state(other_key_view);
     if (!_key_set) { create_key_set(stream); }
     _insert_done.wait(stream);
-    insertion_started    = true;
+    state_changed        = true;
     auto const group_ids = probe_and_insert(other_key_view, stream, mr);
     _insert_done.record(stream);
     _results_read_done.wait(stream);
@@ -82,7 +81,7 @@ void streaming_groupby::impl::do_merge(impl const& other,
       if (this == &other) {
         // Partials collapse into the first partial. A self-merge must snapshot first so its first
         // partial cannot observe contributions concurrently arriving from other partials.
-        source_snapshot           = other.gather_agg_results(stream, mr.as_temporary());
+        source_snapshot = other.gather_agg_results(other_distinct_keys, stream, mr.as_temporary());
         source_partials_per_group = 1;
         source_capacity           = other_distinct_keys;
         return source_snapshot->view();
@@ -105,12 +104,7 @@ void streaming_groupby::impl::do_merge(impl const& other,
                             *d_target});
     record_aggregate_completion(stream);
     other.record_result_read(stream);
-  } catch (...) {
-    if (insertion_started) { _invalidated = true; }
-    // Source reads must finish before unlocking source bookkeeping even on failure.
-    synchronize_on_error(stream);
-    throw;
-  }
+  });
 }
 
 }  // namespace cudf::groupby

@@ -1,0 +1,108 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "groupby/streaming_groupby/common.cuh"
+
+#include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/groupby.hpp>
+#include <cudf/table/table_view.hpp>
+#include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/span.hpp>
+
+#include <cuda/memory_resource>
+#include <cuda/stream>
+
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace cudf::groupby {
+
+struct direct_groupby::impl : aggregate_state {
+  size_type _num_groups;
+
+  impl(size_type num_groups,
+       host_span<streaming_aggregation_request const> requests,
+       cuda::mr::any_device_resource mr)
+    : aggregate_state{requests, std::move(mr)}, _num_groups{num_groups}
+  {
+    CUDF_EXPECTS(num_groups > 0, "num_groups must be positive.", std::invalid_argument);
+  }
+
+  void do_aggregate(device_span<size_type const> group_ids,
+                    table_view const& values,
+                    cuda::stream_ref stream,
+                    cudf::memory_resources mr)
+  {
+    ensure_not_invalidated();
+
+    CUDF_EXPECTS(std::cmp_equal(group_ids.size(), values.num_rows()),
+                 "group_ids and values must have the same number of rows.",
+                 std::invalid_argument);
+    if (group_ids.empty()) { return; }
+
+    // Keep host bookkeeping locked until every result use is enqueued and registered.
+    std::lock_guard const lock{_insert_mutex};
+    ensure_not_invalidated();
+    change_state(stream, [&](bool& state_changed) {
+      auto const state_mr = cudf::memory_resources{_mr, mr.get_temporary_mr()};
+      if (!_initialized) { initialize_aggregates(values, stream, state_mr); }
+      _insert_done.wait(stream);
+      // A failed first allocation leaves nothing behind, so the call can be repeated.
+      state_changed = _initialized;
+      update_partial_budget(values.num_rows());
+      reshape_aggregate_results(_num_groups, _num_groups, stream, state_mr);
+      state_changed = true;
+      _insert_done.record(stream);
+      // Only now does finalize() have storage to read.
+      _initialized = true;
+      aggregate_values(values, group_ids, stream, mr);
+    });
+  }
+
+  [[nodiscard]] std::vector<aggregation_result> do_finalize(cuda::stream_ref stream,
+                                                            cudf::memory_resources mr) const
+  {
+    return read_results(stream, [&] {
+      return finalize_gathered(gather_agg_results(_num_groups, stream, mr), stream, mr);
+    });
+  }
+};
+
+direct_groupby::direct_groupby(size_type num_groups,
+                               host_span<streaming_aggregation_request const> requests,
+                               cuda::mr::any_device_resource mr)
+  : _impl{std::make_unique<impl>(num_groups, requests, std::move(mr))}
+{
+}
+
+direct_groupby::~direct_groupby() = default;
+
+direct_groupby::direct_groupby(direct_groupby&&) noexcept = default;
+
+direct_groupby& direct_groupby::operator=(direct_groupby&&) noexcept = default;
+
+void direct_groupby::aggregate(device_span<size_type const> group_ids,
+                               table_view const& values,
+                               cuda::stream_ref stream,
+                               cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  CUDF_EXPECTS(_impl != nullptr, "direct_groupby has been moved from.");
+  _impl->do_aggregate(group_ids, values, stream, mr);
+}
+
+std::vector<aggregation_result> direct_groupby::finalize(cuda::stream_ref stream,
+                                                         cudf::memory_resources mr) const
+{
+  CUDF_FUNC_RANGE();
+  CUDF_EXPECTS(_impl != nullptr, "direct_groupby has been moved from.");
+  return _impl->do_finalize(stream, mr);
+}
+
+}  // namespace cudf::groupby

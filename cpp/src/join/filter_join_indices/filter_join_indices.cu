@@ -6,7 +6,6 @@
 #include "join/filter_join_indices/filter_join_indices_kernel.hpp"
 #include "join/filter_join_indices/filter_join_indices_output_size_kernel.hpp"
 #include "join/filter_join_indices/filter_passing_set.cuh"
-#include "join/filter_join_indices/full_join.hpp"
 #include "join/join_common_utils.hpp"
 
 #include <cudf/ast/detail/expression_parser.hpp>
@@ -56,33 +55,6 @@
 namespace cudf {
 namespace detail {
 
-VectorPair full_to_left_join_indices(device_span<size_type const> left_indices,
-                                     device_span<size_type const> right_indices,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
-{
-  cudf::memory_resources mrs{mr};
-  auto const keep = [left = left_indices.data()] __device__(std::size_t i) -> bool {
-    return left[i] != JoinNoMatch;
-  };
-  auto const begin = cuda::counting_iterator<std::size_t>{0};
-  auto const size =
-    cudf::detail::count_if(begin, begin + left_indices.size(), keep, stream, mrs.as_temporary());
-  auto left_result = std::make_unique<cuda::device_buffer<size_type>>(
-    stream, mr.get_output_mr(), size, cuda::no_init);
-  auto right_result = std::make_unique<cuda::device_buffer<size_type>>(
-    stream, mr.get_output_mr(), size, cuda::no_init);
-  if (size > 0) {
-    auto const input =
-      cuda::make_zip_iterator(cuda::std::tuple{left_indices.begin(), right_indices.begin()});
-    auto const output =
-      cuda::make_zip_iterator(cuda::std::tuple{left_result->begin(), right_result->begin()});
-    cudf::detail::copy_if_async(
-      input, input + left_indices.size(), begin, output, keep, stream, mrs.as_temporary());
-  }
-  return {std::move(left_result), std::move(right_result)};
-}
-
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
           std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices(cudf::table_view const& left,
@@ -114,18 +86,15 @@ filter_join_indices(cudf::table_view const& left,
   if (left_indices.empty()) { return make_empty_result(); }
 
   if (join_kind == join_kind::FULL_JOIN) {
-    auto left_maps =
-      full_to_left_join_indices(left_indices, right_indices, stream, mr.as_temporary());
-    auto filtered_left =
-      cudf::detail::filter_join_indices(left,
-                                        right,
-                                        device_span<size_type const>{*left_maps.first},
-                                        device_span<size_type const>{*left_maps.second},
-                                        predicate,
-                                        join_kind::LEFT_JOIN,
-                                        std::nullopt,
-                                        stream,
-                                        mr);
+    auto filtered_left = cudf::detail::filter_join_indices(left,
+                                                           right,
+                                                           left_indices,
+                                                           right_indices,
+                                                           predicate,
+                                                           join_kind::LEFT_JOIN,
+                                                           std::nullopt,
+                                                           stream,
+                                                           mr);
     if (output_size.has_value()) {
       CUDF_EXPECTS(*output_size >= filtered_left.first->size(),
                    "Precomputed FULL_JOIN output size is smaller than its LEFT_JOIN result",

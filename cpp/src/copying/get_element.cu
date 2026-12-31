@@ -85,8 +85,9 @@ struct get_element_functor {
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
   {
-    auto dict_view    = dictionary_column_view(input);
-    auto indices_iter = detail::indexalator_factory::make_input_iterator(dict_view.indices());
+    auto dict_view = dictionary_column_view(input);
+    auto indices_iter =
+      detail::indexalator_factory::make_input_iterator(dict_view.get_indices_annotated());
     numeric_scalar<size_type> key_index_scalar{index, true, stream, mr.as_temporary()};
     auto d_key_index = get_scalar_device_view(key_index_scalar);
     auto d_col       = column_device_view::create(input, stream, mr.as_temporary());

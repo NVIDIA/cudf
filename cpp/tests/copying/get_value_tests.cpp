@@ -21,6 +21,7 @@
 
 #include <cuda/iterator>
 
+#include <iterator>
 #include <stdexcept>
 
 using namespace cudf::test::iterators;
@@ -180,6 +181,27 @@ TYPED_TEST(DictionaryGetValueTest, GetNull)
   auto s = cudf::get_element(*col, 2);
 
   EXPECT_FALSE(s->is_valid());
+}
+
+TYPED_TEST(DictionaryGetValueTest, GetFromSliced)
+{
+  cudf::test::fixed_width_column_wrapper<TypeParam, int32_t> keys({6, 7, 8, 9});
+  cudf::test::fixed_width_column_wrapper<int32_t> indices(
+    {0, 0, 1, 2, 1, 3, 3, 2}, {false, true, false, true, true, true, false, false});
+  auto col = cudf::make_dictionary_column(keys, indices);
+
+  // Rows [3, 7): the slice keeps the indices child unsliced and records the offset on the parent
+  auto const sliced = cudf::slice(col->view(), {3, 7}).front();
+
+  using ScalarType              = cudf::scalar_type_t<TypeParam>;
+  int32_t const expected_keys[] = {8, 7, 9};
+  for (cudf::size_type i = 0; i < std::ssize(expected_keys); ++i) {
+    auto s       = cudf::get_element(sliced, i);
+    auto typed_s = static_cast<ScalarType const*>(s.get());
+    EXPECT_TRUE(s->is_valid());
+    EXPECT_EQ(cudf::test::make_type_param_scalar<TypeParam>(expected_keys[i]), typed_s->value());
+  }
+  EXPECT_FALSE(cudf::get_element(sliced, 3)->is_valid());
 }
 
 /*

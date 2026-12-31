@@ -9,6 +9,8 @@
 #include <cudf_test/default_stream.hpp>
 #include <cudf_test/memory_resource_utilities.hpp>
 
+#include <cudf/copying.hpp>
+#include <cudf/dictionary/dictionary_factories.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/search.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -115,4 +117,29 @@ TEST_F(DictionarySearchTest, contains_nullable_dictionary)
   fixed_width_column_wrapper<bool> expect{1, 1, 1, 0};
   auto result = cudf::contains(column, needles);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result, expect);
+}
+
+TEST_F(DictionarySearchTest, contains_scalar_sliced_dictionary)
+{
+  fixed_width_column_wrapper<int32_t> keys({6, 7, 8, 9});
+  fixed_width_column_wrapper<int32_t> indices({0, 0, 1, 2, 1, 3, 3, 2},
+                                              {false, true, false, true, true, true, false, false});
+  auto const column = cudf::make_dictionary_column(keys, indices);
+
+  // Rows [3, 7) hold 8, 7, 9 and a null. 6 is only in a valid row before the slice.
+  auto const sliced = cudf::slice(column->view(), {3, 7}).front();
+  EXPECT_TRUE(cudf::contains(sliced, numeric_scalar<int32_t>{7}));
+  EXPECT_TRUE(cudf::contains(sliced, numeric_scalar<int32_t>{9}));
+  EXPECT_FALSE(cudf::contains(sliced, numeric_scalar<int32_t>{6}));
+}
+
+TEST_F(DictionarySearchTest, contains_scalar_key_only_in_null_rows)
+{
+  fixed_width_column_wrapper<int32_t> keys({6, 7, 8, 9});
+  fixed_width_column_wrapper<int32_t> indices({1, 3, 1}, {true, false, true});
+  auto const column = cudf::make_dictionary_column(keys, indices);
+
+  // 9 is a key, and the null row's index points to it, but no valid row holds 9
+  EXPECT_TRUE(cudf::contains(column->view(), numeric_scalar<int32_t>{7}));
+  EXPECT_FALSE(cudf::contains(column->view(), numeric_scalar<int32_t>{9}));
 }

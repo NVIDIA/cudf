@@ -536,6 +536,36 @@ def test_write_chunked_parquet(s3_bucket_public, s3so, fs_kwargs):
     )
 
 
+@pytest.mark.parametrize("compatible", [False, True])
+def test_pyarrow_dataset_uses_configured_endpoint_for_create_and_append(
+    s3_bucket_public, s3so, monkeypatch, compatible
+):
+    import pyarrow.parquet as pq
+
+    uri = f"s3://{s3_bucket_public.name}/range-dataset"
+    fs, _, paths = get_fs_token_paths(uri, storage_options=s3so)
+    write = pq.write_to_dataset
+
+    def write_on_configured_endpoint(*args, filesystem=None, **kwargs):
+        assert filesystem is not None
+        assert (
+            filesystem.client_kwargs["endpoint_url"]
+            == s3so["client_kwargs"]["endpoint_url"]
+        )
+        return write(*args, filesystem=filesystem, **kwargs)
+
+    monkeypatch.setattr(pq, "write_to_dataset", write_on_configured_endpoint)
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        for i in range(3):
+            if i == 2:
+                fs.rm(paths[0], recursive=True)
+            cudf.DataFrame({"value": [i]}).to_parquet(
+                uri, engine="pyarrow", storage_options=s3so
+            )
+            values = pq.read_table(paths[0], filesystem=fs).column("value")
+            assert sorted(values.to_pylist()) == ([0, 1] if i == 1 else [i])
+
+
 def test_filesystem_and_storage_options_are_exclusive(
     s3_bucket_public, s3so, pdf
 ):

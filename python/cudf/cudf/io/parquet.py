@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import datetime
+import inspect
 import io
 import itertools
 import json
 import math
 import operator
+import re
 import shutil
 import tempfile
 import warnings
@@ -20,6 +22,7 @@ from uuid import uuid4
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 import pylibcudf as plc
 from pylibcudf import expressions as plc_expr
@@ -42,6 +45,7 @@ from cudf.core.dtypes import (
 from cudf.core.index import Index, RangeIndex
 from cudf.core.multiindex import MultiIndex
 from cudf.core.reshape import concat
+from cudf.errors import _UnsafeWriteError
 from cudf.options import get_option
 from cudf.utils import ioutils
 from cudf.utils.performance_tracking import _performance_tracking
@@ -1591,6 +1595,230 @@ def _read_parquet(
         )
 
 
+class _UnsafeParquetWriteError(pa.ArrowInvalid, _UnsafeWriteError):
+    """Preserve Arrow's error when retrying could redirect an S3 write."""
+
+
+def _parquet_fsspec_path(path, storage_options):
+    import fsspec
+
+    # Resolve the filesystem without expanding a literal dataset root as a glob.
+    if hasattr(fsspec.core, "url_to_fs"):
+        return fsspec.core.url_to_fs(path, **(storage_options or {}))
+
+    # fsspec 0.6 predates url_to_fs and chained filesystem URLs.
+    from fsspec.utils import update_storage_options
+
+    protocol, _ = fsspec.core.split_protocol(path)
+    cls = fsspec.get_filesystem_class(protocol)
+    options = cls._get_kwargs_from_urls(path)
+    update_storage_options(options, storage_options)
+    return cls(**options), cls._strip_protocol(path)
+
+
+def _pyarrow_destination(path, filesystem, storage_options):
+    from pyarrow import fs
+
+    if filesystem is not None and storage_options:
+        raise ValueError("Cannot combine filesystem and storage_options")
+    if storage_options and (
+        not isinstance(path, str)
+        or not re.match(
+            r"[a-zA-Z][a-zA-Z0-9+.-]*(?:::[a-zA-Z0-9+.-]+)*://", path
+        )
+        or path.startswith(("http://", "https://"))
+    ):
+        raise _UnsafeWriteError(
+            "storage_options passed with buffer, or non-supported URL"
+        )
+    if not isinstance(path, str):
+        return filesystem, path
+    if (
+        path.startswith(("s3://", "s3a://"))
+        and "?" in path
+        and (storage_options or filesystem is not None)
+    ):
+        raise _UnsafeWriteError(
+            "Cannot combine S3 URI parameters with filesystem or storage_options"
+        )
+    if isinstance(filesystem, str):
+        filesystem, prefix = fs.FileSystem.from_uri(filesystem)
+        if prefix:
+            if filesystem.get_file_info(prefix).type != fs.FileType.Directory:
+                raise ValueError(
+                    "The filesystem URI must refer to a directory"
+                )
+            filesystem = fs.SubTreeFileSystem(prefix, filesystem)
+    if filesystem is not None:
+        if not isinstance(filesystem, fs.FileSystem):
+            path = filesystem._strip_protocol(path)
+        return filesystem, path
+    if not storage_options:
+        try:
+            return fs.FileSystem.from_uri(path)
+        except pa.ArrowInvalid as err:
+            if path.startswith(("s3://", "s3a://")) and "?" in path:
+                # s3fs would treat invalid URI options as part of the key.
+                raise _UnsafeParquetWriteError(str(err)) from err
+            if "://" not in path and "::" not in path:
+                return fs.LocalFileSystem(), path
+    return _parquet_fsspec_path(path, storage_options)
+
+
+def _index_only_parquet_table(df, index, partition_fields, flavor):
+    if len(df) and index is False:
+        raise _UnsafeWriteError(
+            "Cannot preserve rows without a physical field"
+        )
+    # pandas supplies only the level metadata. The actual Arrow arrays
+    # retain null masks and categorical, nested and timezone types.
+    empty = df.head(0).to_pandas()
+    attrs = {b"PANDAS_ATTRS": json.dumps(df.attrs)} if df.attrs else {}
+    if index is False or (index is None and isinstance(df.index, RangeIndex)):
+        table = pa.Table.from_pandas(empty, preserve_index=index)
+        return table.replace_schema_metadata(table.schema.metadata | attrs)
+    labels = [
+        n.decode() if isinstance(n, bytes) else n for n in df.index.names
+    ]
+    names = [str(n) if n is not None else None for n in labels]
+    empty.index.names = names
+    reserved = set(names)
+    for i, name in enumerate(names):
+        if (
+            name is None
+            or name in names[:i]
+            or (
+                name not in partition_fields
+                and (
+                    # Arrow drops generated-looking names that match the field.
+                    re.fullmatch(r"__index_level_\d+__", name)
+                    or json.dumps(name, ensure_ascii=False)[1:-1] != name
+                    # Arrow's Spark flavor sanitizes field names without
+                    # updating the corresponding pandas index descriptor.
+                    or (
+                        flavor
+                        and "spark" in flavor
+                        and re.search(r"[ ,;{}()\n\t=]", name)
+                    )
+                )
+            )
+        ):
+            j = i
+            while f"__index_level_{j}__" in reserved:
+                j += 1
+            names[i] = f"__index_level_{j}__"
+            reserved.add(names[i])
+    # Column.to_arrow() converts empty structs to null arrays.
+    arrays = [
+        pa.array([], type=col.dtype.to_arrow())
+        if not len(col) and isinstance(col.dtype, StructDtype)
+        else col.to_arrow()
+        for col in df.index._columns
+    ]
+    metadata = pa.pandas_compat.construct_metadata(
+        columns_to_convert=[],
+        df=empty,
+        column_names=names,
+        index_levels=empty.index.levels
+        if isinstance(empty.index, pd.MultiIndex)
+        else [empty.index],
+        index_descriptors=names,
+        preserve_index=True,
+        types=[col.type for col in arrays],
+    )
+    info = json.loads(metadata[b"pandas"])
+    for col, name in zip(info["columns"], labels, strict=True):
+        if isinstance(name, (int, np.integer)):
+            col["name"] = int(name)
+    return pa.Table.from_arrays(
+        arrays,
+        names=names,
+        metadata={b"pandas": json.dumps(info, ensure_ascii=False), **attrs},
+    )
+
+
+def _parquet_index_table(
+    df,
+    index,
+    options,
+):
+    schema = options.get("schema")
+    table = _index_only_parquet_table(df, index, [], options.get("flavor"))
+    metadata = table.schema.pandas_metadata
+    names = metadata["index_columns"]
+    if not names or isinstance(names[0], dict):
+        return table
+
+    row_index = df.index
+    target = names
+    if isinstance(row_index, RangeIndex) or (
+        not isinstance(row_index, MultiIndex) and row_index.name is None
+    ):
+        if isinstance(row_index, RangeIndex):
+            native = names[0] if df._num_columns else "__index_level_0__"
+        else:
+            native = "index"
+        alias = (
+            str(row_index.name)
+            if row_index.name is not None
+            else "__index_level_0__"
+        )
+        if (
+            not df._num_columns
+            and row_index.name is not None
+            and names[0] != alias
+        ):
+            # Retain the safe field selected for a generated or escaped name.
+            native = alias = names[0]
+        requested = (
+            schema.names[df._num_columns :] if schema is not None else []
+        )
+        target = [
+            alias
+            if alias in requested or (not requested and df._data.multiindex)
+            else native
+        ]
+    if names != target:
+        data_fields = table.column_names[: df._num_columns]
+        if set(target).intersection(data_fields):
+            raise _UnsafeWriteError(
+                "A data column conflicts with the existing Parquet index field"
+            )
+        names = metadata["index_columns"] = target
+        for col, field in zip(
+            metadata["columns"][df._num_columns :], names, strict=True
+        ):
+            col["field_name"] = field
+        table = table.rename_columns(
+            [*data_fields, *names]
+        ).replace_schema_metadata(
+            table.schema.metadata
+            | {b"pandas": json.dumps(metadata, ensure_ascii=False)}
+        )
+    if schema is not None:
+        if not df._num_columns and len(set(schema.names)) != len(names):
+            raise _UnsafeWriteError(
+                "The schema must preserve all index levels"
+            )
+        if schema.names != table.column_names:
+            raise _UnsafeWriteError(
+                "The supplied schema must preserve the existing "
+                f"{type(row_index).__name__} field"
+            )
+        if any(
+            schema.field(name).type != table.schema.field(name).type
+            for name in names
+        ):
+            raise _UnsafeWriteError(
+                "The supplied schema must preserve the index type"
+            )
+        if schema.types != table.schema.types:
+            raise _UnsafeWriteError(
+                "The supplied schema must preserve the data column types"
+            )
+    return table
+
+
 @ioutils.doc_to_parquet()
 @_performance_tracking
 def to_parquet(
@@ -1745,11 +1973,6 @@ def to_parquet(
                 "partition_offsets will be ignored when engine is not cudf"
             )
 
-        # If index is empty set it to the expected default value of True
-        if index is None:
-            index = True
-
-        pa_table = df.to_arrow(preserve_index=index)
         # Check for conflicting arguments in kwargs
         if "root_path" in kwargs:
             raise ValueError(
@@ -1758,6 +1981,61 @@ def to_parquet(
         if "partition_cols" in kwargs:
             raise ValueError(
                 "'partition_cols' should be passed directly to to_parquet(), not in kwargs"
+            )
+        path = ioutils.stringify_pathlike(path)
+        if engine == "pyarrow":
+            filesystem, path = _pyarrow_destination(
+                path, filesystem, storage_options
+            )
+
+        if (
+            engine == "pyarrow"
+            and not df._num_columns
+            and not isinstance(path, str)
+        ):
+            import pyarrow.dataset as ds
+
+            dataset_options = inspect.signature(
+                ds.write_dataset
+            ).parameters.keys() - {
+                "data",
+                "base_dir",
+                "format",
+                "file_options",
+                "schema",
+            }
+            if partition_cols is not None or not kwargs.keys().isdisjoint(
+                dataset_options
+            ):
+                raise _UnsafeWriteError(
+                    "PyArrow dataset options require a directory path"
+                )
+            if index is None and len(df):
+                index = True
+            pa_table = _parquet_index_table(df, index, kwargs)
+            schema = kwargs.pop("schema", None)
+            if schema is not None:
+                pa_table = pa_table.cast(
+                    schema.with_metadata(
+                        (schema.metadata or {}) | pa_table.schema.metadata
+                    )
+                )
+            kwargs["compression"] = compression
+            return_bytes = path is None
+            if return_bytes:
+                path = io.BytesIO()
+            try:
+                kwargs["filesystem"] = filesystem
+                pq.write_table(pa_table, path, *args, **kwargs)
+            except Exception as err:
+                # A pandas retry opens the destination before validating
+                # writer options and can truncate a previously valid file.
+                err._cudf_no_fallback = True  # type: ignore[attr-defined]
+                raise
+            return path.getvalue() if return_bytes else None
+        else:
+            pa_table = df.to_arrow(
+                preserve_index=True if index is None else index
             )
         # Type ignore: mypy complains about potential duplicate arguments from *args
         # but our API design allows passing additional args/kwargs to pyarrow

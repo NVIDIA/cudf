@@ -270,7 +270,7 @@ class aggregation_type {
     } else if constexpr (cuda::std::is_integral_v<T>) {
       return val;
     } else if constexpr (cuda::std::is_floating_point_v<T>) {
-      return cuda::std::isnan(val) ? 0 : val;
+      return val;
     } else if constexpr (cudf::is_fixed_point<T>()) {
       return val.value();
     } else if constexpr (cudf::is_duration<T>()) {
@@ -291,6 +291,8 @@ __inline__ __device__ constexpr T minimum_identity()
     return string_view::max();
   } else if constexpr (std::is_same_v<T, byte_array_view>) {
     return byte_array_view::max();
+  } else if constexpr (std::is_floating_point_v<T>) {
+    return cuda::std::numeric_limits<T>::infinity();
   }
   return cuda::std::numeric_limits<T>::max();
 }
@@ -302,6 +304,8 @@ __inline__ __device__ constexpr T maximum_identity()
     return string_view::min();
   } else if constexpr (std::is_same_v<T, byte_array_view>) {
     return byte_array_view::min();
+  } else if constexpr (std::is_floating_point_v<T>) {
+    return -cuda::std::numeric_limits<T>::infinity();
   }
   return cuda::std::numeric_limits<T>::lowest();
 }

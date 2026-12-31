@@ -8,7 +8,6 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/repeat.hpp>
 #include <cudf/detail/reshape.hpp>
-#include <cudf/filling.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/reshape.hpp>
 #include <cudf/table/table.hpp>
@@ -20,6 +19,7 @@
 #include <cuda/stream>
 
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <stdexcept>

@@ -13,17 +13,25 @@ import pylibcudf as plc
 
 import cudf
 from cudf.core._internals import sorting
-from cudf.core.column import ColumnBase, access_columns
+from cudf.core.column import (
+    CategoricalColumn,
+    ColumnBase,
+    IntervalColumn,
+    access_columns,
+)
 from cudf.core.copy_types import GatherMap
 from cudf.core.dtype.validators import (
     is_dtype_obj_numeric,
     is_dtype_obj_string,
 )
 from cudf.core.join._join_helpers import (
+    _categorical_precision_keys,
     _coerce_to_tuple,
     _ColumnIndexer,
+    _decode_categorical_key,
     _IndexIndexer,
     _match_join_keys,
+    _value_dtype,
 )
 from cudf.options import get_option
 from cudf.utils.dtypes import SIZE_TYPE_DTYPE
@@ -315,6 +323,7 @@ class Merge:
     def perform_merge(self) -> DataFrame:
         left_join_cols = []
         right_join_cols = []
+        output_keys = []
 
         for left_key, right_key in zip(
             self._left_keys, self._right_keys, strict=True
@@ -352,6 +361,29 @@ class Merge:
             # otherwise decategorizes them -- matching pandas, which keeps the
             # result categorical only when the category sets match.
             output_lcol, output_rcol = lcol_casted, rcol_casted
+            if lcol_casted.dtype.kind == "f" or isinstance(
+                lcol_casted, IntervalColumn
+            ):
+                extra = _categorical_precision_keys(lcol, rcol)
+                if extra is not None:
+                    left_join_cols.append(extra[0])
+                    right_join_cols.append(extra[1])
+                # Keep exact integer keys and interval bounds on output.
+                # Sort by decoded values, independent of the category codes.
+                if (
+                    (
+                        isinstance(lcol, CategoricalColumn)
+                        or isinstance(rcol, CategoricalColumn)
+                    )
+                    and _value_dtype(lcol.dtype).kind in "iu"
+                    and _value_dtype(rcol.dtype).kind == "f"
+                    and self.how in {"inner", "left", "leftsemi", "leftanti"}
+                ):
+                    output_lcol = (
+                        _decode_categorical_key(lcol)
+                        if isinstance(lcol, CategoricalColumn)
+                        else lcol
+                    )
 
             # pandas keeps an *empty* key column at its original dtype even when
             # the other (empty) side has a different numeric/object dtype;
@@ -369,6 +401,10 @@ class Merge:
                 if (l_numeric and r_objlike) or (l_objlike and r_numeric):
                     output_lcol, output_rcol = lcol, rcol
 
+            output_keys.append((left_key, right_key, output_lcol, output_rcol))
+
+        # A repeated key must use its original values for every comparison.
+        for left_key, right_key, output_lcol, output_rcol in output_keys:
             left_key.set(self.lhs, output_lcol)
             right_key.set(self.rhs, output_rcol)
 

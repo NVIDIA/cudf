@@ -9,6 +9,12 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from cudf.api.types import is_dtype_equal
+from cudf.core.column import (
+    CategoricalColumn,
+    IntervalColumn,
+    as_column,
+    column_empty,
+)
 from cudf.core.dtype.validators import (
     is_dtype_obj_numeric,
     is_dtype_obj_string,
@@ -18,6 +24,7 @@ from cudf.core.dtypes import (
     Decimal32Dtype,
     Decimal64Dtype,
     Decimal128Dtype,
+    IntervalDtype,
 )
 from cudf.utils.dtypes import (
     find_common_type,
@@ -25,8 +32,8 @@ from cudf.utils.dtypes import (
 )
 
 if TYPE_CHECKING:
+    from cudf._typing import DtypeObj
     from cudf.core.column import ColumnBase
-    from cudf.core.column.categorical import CategoricalColumn
     from cudf.core.dataframe import DataFrame
 
 
@@ -71,39 +78,123 @@ class _IndexIndexer(_Indexer):
             obj.index._data.set_by_label(self.name, value)
 
 
+def _value_dtype(dtype: DtypeObj) -> DtypeObj:
+    if isinstance(dtype, CategoricalDtype):
+        dtype = dtype.categories.dtype
+    if isinstance(dtype, IntervalDtype) and dtype.subtype is not None:
+        return dtype.subtype
+    return dtype
+
+
+def _decode_categorical_key(col: CategoricalColumn) -> ColumnBase:
+    # All-null categoricals otherwise decode to integer codes, losing the
+    # interval endpoints and closure needed for matching.
+    if col.is_all_null and isinstance(col.categories.dtype, IntervalDtype):
+        return column_empty(len(col), dtype=col.categories.dtype)
+    return col._get_decategorized_column()
+
+
+def _integer_float_rounding_mask(values: ColumnBase) -> ColumnBase:
+    if values.null_count:
+        values = values.fillna(0)
+    floats = values.astype(np.dtype("float64"))
+    # The largest integer rounds up, then saturates on conversion back.
+    upper_bound = 2.0 ** (63 if values.dtype.kind == "i" else 64)
+    return (floats.astype(values.dtype) != values) | (floats >= upper_bound)
+
+
+def _categorical_precision_keys(
+    lcol: ColumnBase, rcol: ColumnBase
+) -> tuple[ColumnBase, ColumnBase] | None:
+    """Prevent rounded integers from matching floats in categorical joins."""
+    if not isinstance(lcol, CategoricalColumn) and not isinstance(
+        rcol, CategoricalColumn
+    ):
+        return None
+
+    left = lcol.categories if isinstance(lcol, CategoricalColumn) else lcol
+    right = rcol.categories if isinstance(rcol, CategoricalColumn) else rcol
+    ltype, rtype = left.dtype, right.dtype
+    if isinstance(left, IntervalColumn) and isinstance(right, IntervalColumn):
+        ltype, rtype = left.subtype, right.subtype
+
+    if ltype.kind in "iu" and ltype.itemsize == 8 and rtype.kind == "f":
+        integers, other, values = lcol, rcol, left
+    elif rtype.kind in "iu" and rtype.itemsize == 8 and ltype.kind == "f":
+        integers, other, values = rcol, lcol, right
+    else:
+        return None
+
+    if isinstance(values, IntervalColumn):
+        mask = _integer_float_rounding_mask(
+            values.left
+        ) | _integer_float_rounding_mask(values.right)
+    else:
+        mask = _integer_float_rounding_mask(values)
+    if not mask.any():
+        return None
+
+    # A rounded integer cannot equal any float. Nulls can still match.
+    if isinstance(integers, CategoricalColumn):
+        mask = mask.take(integers.codes.fillna(0), check_bounds=False)
+    if integers.null_count:
+        mask = mask & integers.notnull()
+    other_mask = as_column(False, length=len(other))
+    return (mask, other_mask) if integers is lcol else (other_mask, mask)
+
+
 def _match_join_keys(
     lcol: ColumnBase, rcol: ColumnBase, how: str
 ) -> tuple[ColumnBase, ColumnBase]:
     # Casts lcol and rcol to a common dtype for use as join keys. If no casting
     # is necessary, they are returned as is.
-    common_type = None
+    common_type: DtypeObj | None = None
 
     # cast the keys lcol and rcol to a common dtype
     ltype = lcol.dtype
     rtype = rcol.dtype
 
-    # if either side is categorical, different logic
     left_is_categorical = isinstance(ltype, CategoricalDtype)
     right_is_categorical = isinstance(rtype, CategoricalDtype)
     if left_is_categorical and right_is_categorical:
         return _match_categorical_dtypes_both(lcol, rcol, how)  # type: ignore[arg-type]
     elif left_is_categorical or right_is_categorical:
-        if left_is_categorical:
-            if how in {"leftsemi", "leftanti"}:
-                # Decategorize both sides and find a common type
-                # instead of casting right to left's categorical
-                # type, which would introduce spurious nulls for
-                # right values not in the left categories.
-                common_type = find_common_type(
-                    (ltype.categories.dtype, rtype)  # type: ignore[union-attr]
+        cat, other = (lcol, rcol) if left_is_categorical else (rcol, lcol)
+        assert isinstance(cat, CategoricalColumn)
+        categories = cat.categories.dtype
+
+        # Avoid truncating fractional keys or introducing spurious nulls
+        # in semi/anti joins. Integral floats can use the exact integer type.
+        promote = left_is_categorical and how in {"leftsemi", "leftanti"}
+        if categories.kind in "iu" and other.dtype.kind == "f":
+            # Arrow dtypes do not support the modulo in can_cast_safely.
+            floats = other.astype(
+                getattr(other.dtype, "numpy_dtype", other.dtype)
+            )
+            with floats.access(mode="read", scope="internal"):
+                promote = not (
+                    floats.is_all_null or floats.can_cast_safely(categories)
                 )
-                return lcol.astype(common_type), rcol.astype(common_type)
-            # pandas decategorizes the key when only one side is categorical,
-            # regardless of the join type.
-            common_type = get_dtype_of_same_kind(rtype, ltype.categories.dtype)  # type: ignore[union-attr]
+        if isinstance(other, IntervalColumn) and isinstance(
+            cat.categories, IntervalColumn
+        ):
+            if cat.categories.closed != other.closed:
+                raise ValueError(
+                    "Cannot match intervals with different closures"
+                )
+            # Casting to integer endpoints could truncate a fractional bound.
+            subtype = find_common_type((cat.categories.subtype, other.subtype))
+            common_type = IntervalDtype(subtype, other.closed)
+        elif promote or (categories.kind == "f" and other.dtype.kind in "iu"):
+            # A narrow float category cannot represent all integer keys.
+            common_type = find_common_type((categories, other.dtype))
         else:
-            common_type = get_dtype_of_same_kind(ltype, rtype.categories.dtype)  # type: ignore[union-attr]
-        return lcol.astype(common_type), rcol.astype(common_type)
+            common_type = get_dtype_of_same_kind(other.dtype, categories)
+
+        # Decode first to retain the mask on nullable integer categories.
+        decoded = _decode_categorical_key(cat).astype(common_type)
+        other = other.astype(common_type)
+        return (decoded, other) if left_is_categorical else (other, decoded)
 
     if is_dtype_equal(ltype, rtype):
         return lcol, rcol
@@ -183,6 +274,14 @@ def _match_categorical_dtypes_both(
             "different categories is only valid when "
             "neither side is ordered"
         )
+
+    if (
+        isinstance(lcol.categories, IntervalColumn)
+        and isinstance(rcol.categories, IntervalColumn)
+        and lcol.categories.dtype != rcol.categories.dtype
+    ):
+        # Decode one side to reuse the interval closure and endpoint checks.
+        return _match_join_keys(_decode_categorical_key(lcol), rcol, how)
 
     if how in {"leftsemi", "leftanti"}:
         # These join types have no pandas equivalent; decategorize both sides

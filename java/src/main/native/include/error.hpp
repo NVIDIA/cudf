@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "cuda_error_diagnostics.hpp"
+
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/evaluation_error.hpp>
 
@@ -93,6 +95,24 @@ inline void throw_evaluation_exception(JNIEnv* env, cudf::evaluation_error const
 }
 
 /**
+ * @brief Create a Java string for a CUDA error message, with initialization diagnostics if any.
+ *
+ * Runs inside JNI catch handlers, so it must not throw: if the diagnostic cannot be added, the
+ * original message is used.
+ */
+[[nodiscard]] inline jstring new_cuda_error_message(JNIEnv* const env,
+                                                    char const* message,
+                                                    cudaError_t status) noexcept
+{
+  if (message == nullptr) { message = ""; }
+  try {
+    return env->NewStringUTF(augment_cuda_error_message(message, status).c_str());
+  } catch (...) {
+    return env->NewStringUTF(message);
+  }
+}
+
+/**
  * @brief Create CudaException or CudaFatalException from a given cudaError_t code.
  */
 inline jthrowable cuda_exception(JNIEnv* const env, cudaError_t status, jthrowable cause = nullptr)
@@ -113,7 +133,7 @@ inline jthrowable cuda_exception(JNIEnv* const env, cudaError_t status, jthrowab
     env->GetMethodID(ex_class, "<init>", "(Ljava/lang/String;ILjava/lang/Throwable;)V");
   if (ctor_id == nullptr) { return nullptr; }
 
-  jstring msg = env->NewStringUTF(cudaGetErrorString(status));
+  jstring msg = new_cuda_error_message(env, cudaGetErrorString(status), status);
   if (msg == nullptr) { return nullptr; }
 
   jint err_code = static_cast<jint>(status);
@@ -177,7 +197,8 @@ inline void jni_cuda_check(JNIEnv* const env, cudaError_t cuda_status)
       env->GetMethodID(ex_class, "<init>", "(Ljava/lang/String;Ljava/lang/String;I)V");             \
     if (ctor_id == nullptr) { return ret_val; }                                                     \
     auto const empty_str = std::string{""};                                                         \
-    auto const jmessage  = env->NewStringUTF(message == nullptr ? empty_str.c_str() : message);     \
+    auto const jmessage =                                                                           \
+      cudf::jni::new_cuda_error_message(env, message, static_cast<cudaError_t>(error_code));        \
     if (jmessage == nullptr) { return ret_val; }                                                    \
     auto const jstacktrace =                                                                        \
       env->NewStringUTF(stacktrace == nullptr ? empty_str.c_str() : stacktrace);                    \

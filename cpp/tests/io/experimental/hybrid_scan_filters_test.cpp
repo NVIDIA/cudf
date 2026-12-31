@@ -2292,6 +2292,41 @@ TEST_F(HybridScanFiltersTest, FilterRowGroupsWithDictionaryInt96AndBool)
   }
 }
 
+TEST_F(HybridScanFiltersTest, FilterRowGroupsWithDictionaryNegativeDuration)
+{
+  // INT32 TIME_MILLIS column, shaped as two row groups. Only row group 0 holds negative values.
+  auto const col =
+    cudf::test::fixed_width_column_wrapper<cudf::duration_ms, int64_t>{-1, -2, -1, -2, 1, 2, 1, 2};
+  auto const table = cudf::table_view{{col}};
+  std::vector<char> buffer;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, table)
+      .dictionary_policy(cudf::io::dictionary_policy::ALWAYS)
+      .row_group_size_rows(4)
+      .max_page_fragment_size(4)
+      .build());
+
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+
+  auto const col_ref = cudf::ast::column_reference(0);
+  auto literal_value =
+    cudf::duration_scalar<cudf::duration_ms>(cudf::duration_ms{-1}, true, stream);
+  auto const literal = cudf::ast::literal(literal_value);
+  auto const filter  = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, literal);
+  auto const options = cudf::io::parquet_reader_options::builder().filter(filter).build();
+
+  auto const datasource = cudf::io::datasource::create(cudf::host_span<std::byte const>(
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()));
+  auto const footer     = cudf::io::parquet::fetch_footer_to_host(*datasource);
+  auto const reader =
+    std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(*footer, options);
+
+  EXPECT_EQ(filter_row_groups_with_dictionaries(
+              std::ref(*datasource), std::ref(*reader), options, stream, mr),
+            std::vector<cudf::size_type>{0});
+}
+
 TEST_F(HybridScanFiltersTest, TimestampOverflowNotPruned)
 {
   // INT64 ms column, shaped as two row groups with two pages each. RG0 holds in-range values and

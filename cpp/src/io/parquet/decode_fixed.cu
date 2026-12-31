@@ -204,10 +204,9 @@ __device__ void decode_fixed_width_values(auto* s, state_buf* const sb, int star
         // Reading INT32 TIME_MILLIS into 64-bit DURATION_MILLISECONDS
         // TIME_MILLIS is the only duration type stored as int32:
         // https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#deprecated-time-convertedtype
-        auto const dst_ptr = static_cast<uint32_t*>(dst);
-        read_fixed_width_value_fast(s, sb, src_pos, dst_ptr);
-        // zero out most significant bytes
-        cuda::std::memset(dst_ptr + 1, 0, sizeof(int32_t));
+        uint32_t raw;
+        read_fixed_width_value_fast(s, sb, src_pos, &raw);
+        *static_cast<int64_t*>(dst) = static_cast<int32_t>(raw);
       } else if (s->output_cvt.ts_scale) {
         read_int64_timestamp(s, sb, src_pos, static_cast<int64_t*>(dst));
       } else {
@@ -290,9 +289,9 @@ __device__ inline void decode_fixed_width_split_values(
         // Reading INT32 TIME_MILLIS into 64-bit DURATION_MILLISECONDS
         // TIME_MILLIS is the only duration type stored as int32:
         // https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#deprecated-time-convertedtype
-        gpuOutputByteStreamSplit<int32_t>(dst, src, num_values);
-        // zero out most significant bytes
-        cuda::std::memset(dst + sizeof(int32_t), 0, sizeof(int32_t));
+        int32_t value;
+        gpuOutputByteStreamSplit<int32_t>(reinterpret_cast<uint8_t*>(&value), src, num_values);
+        *reinterpret_cast<int64_t*>(dst) = value;
       } else if (s->output_cvt.ts_scale) {
         if (gpuOutputSplitInt64Timestamp(reinterpret_cast<int64_t*>(dst),
                                          src,

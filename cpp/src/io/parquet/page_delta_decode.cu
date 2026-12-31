@@ -381,8 +381,8 @@ struct delta_byte_array_decoder {
 /**
  * @brief Store a DELTA_BINARY_PACKED decoded value at the output width
  *
- * Deltas wrap around at the physical width, so decimals are first narrowed to their signed physical
- * type, then sign extended or truncated to the output decimal width.
+ * Deltas wrap around at the physical width, so values are first narrowed to their signed physical
+ * type, then sign extended or truncated to the output width.
  *
  * @param dst Pointer to the output value
  * @param val Decoded value
@@ -401,10 +401,10 @@ __device__ inline bool store_delta_binary_value(void* dst,
                                                 int32_t ts_scale,
                                                 cudf::io::overflow_policy ts_overflow_policy)
 {
+  auto const value = dtype_len_in == sizeof(int32_t)
+                       ? static_cast<int64_t>(static_cast<int32_t>(val))
+                       : static_cast<int64_t>(val);
   if (is_decimal) {
-    auto const value = dtype_len_in == sizeof(int32_t)
-                         ? static_cast<int64_t>(static_cast<int32_t>(val))
-                         : static_cast<int64_t>(val);
     store_decimal(dst, dtype_len, [value]<typename T>() { return static_cast<T>(value); });
     return false;
   }
@@ -413,9 +413,8 @@ __device__ inline bool store_delta_binary_value(void* dst,
     case 2: *static_cast<int16_t*>(dst) = val; break;
     case 4: *static_cast<int32_t*>(dst) = val; break;
     case 8: {
-      auto const [scaled, overflow] =
-        scale_timestamp(static_cast<int64_t>(val), ts_scale, ts_overflow_policy);
-      *static_cast<int64_t*>(dst) = scaled;
+      auto const [scaled, overflow] = scale_timestamp(value, ts_scale, ts_overflow_policy);
+      *static_cast<int64_t*>(dst)   = scaled;
       return overflow;
     }
   }

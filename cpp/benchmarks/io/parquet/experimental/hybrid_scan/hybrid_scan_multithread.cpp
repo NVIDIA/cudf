@@ -7,6 +7,7 @@
 
 #include <benchmarks/common/generate_input.hpp>
 #include <benchmarks/common/memory_stats.hpp>
+#include <benchmarks/common/nvtx_ranges.hpp>
 #include <benchmarks/io/cuio_common.hpp>
 #include <benchmarks/io/nvbench_helpers.hpp>
 
@@ -15,8 +16,6 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
-
-#include <nvtx3/nvtx3.hpp>
 
 #include <BS_thread_pool.hpp>
 #include <nvbench/nvbench.cuh>
@@ -119,29 +118,32 @@ void BM_hybrid_scan_multithreaded_read_common(nvbench::state& state,
 
   auto mem_stats_logger = cudf::memory_stats_logger();
 
-  nvtxRangePushA(("(read) " + label).c_str());
-  state.exec(nvbench::exec_tag::sync | nvbench::exec_tag::timer,
-             [&, num_files = num_files](nvbench::launch& launch, auto& timer) {
-               drop_page_cache_if_enabled(filepaths);
+  {
+    cudf::benchmark::scoped_range const range{("(read) " + label).c_str()};
+    state.exec(nvbench::exec_tag::sync | nvbench::exec_tag::timer,
+               [&, num_files = num_files](nvbench::launch& launch, auto& timer) {
+                 drop_page_cache_if_enabled(filepaths);
 
-               auto read_func = [&](int index) {
-                 auto const stream = streams[index % num_threads];
-                 cudf::io::parquet_reader_options read_opts =
-                   cudf::io::parquet_reader_options::builder(source_info_vector[index]);
-                 for (int i = 0; i < num_iterations; ++i) {
-                   hybrid_scan(read_opts, filters, stream, cudf::get_current_device_resource_ref());
-                 }
-               };
+                 auto read_func = [&](int index) {
+                   auto const stream = streams[index % num_threads];
+                   cudf::io::parquet_reader_options read_opts =
+                     cudf::io::parquet_reader_options::builder(source_info_vector[index]);
+                   for (int i = 0; i < num_iterations; ++i) {
+                     hybrid_scan(
+                       read_opts, filters, stream, cudf::get_current_device_resource_ref());
+                   }
+                 };
 
-               threads.pause();
-               threads.detach_sequence(decltype(num_files){0}, num_files, read_func);
-               timer.start();
-               threads.unpause();
-               threads.wait();
-               cudf::detail::join_streams(streams, cudf::get_default_stream());
-               timer.stop();
-             });
-  nvtxRangePop();
+                 threads.pause();
+                 auto reads = threads.submit_sequence(decltype(num_files){0}, num_files, read_func);
+                 timer.start();
+                 threads.unpause();
+                 threads.wait();
+                 cudf::detail::join_streams(streams, cudf::get_default_stream());
+                 timer.stop();
+                 reads.get();
+               });
+  }
 
   auto const time = state.get_summary("nv/cold/time/gpu/mean").get_float64("value");
   state.add_element_count(num_iterations * static_cast<double>(data_size) / time,
@@ -171,9 +173,8 @@ void BM_hybrid_scan_multithreaded_read(nvbench::state& state)
     }
   }();
 
-  nvtxRangePushA(label.c_str());
+  cudf::benchmark::scoped_range const range{label.c_str()};
   BM_hybrid_scan_multithreaded_read_common(state, dtypes, label);
-  nvtxRangePop();
 }
 
 // mixed data types: fixed width and strings

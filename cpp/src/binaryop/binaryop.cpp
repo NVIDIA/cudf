@@ -1,7 +1,7 @@
 /*
  * SPDX-FileCopyrightText: Copyright 2018-2019 BlazingDB, Inc.
  * SPDX-FileCopyrightText: Copyright 2018 Christian Noboa Mardini <christian@blazingdb.com>
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 /*
@@ -223,8 +223,9 @@ std::unique_ptr<column> binary_operation(LhsType const& lhs,
   auto out_view = out->mutable_view();
   cudf::binops::compiled::binary_operation(
     out_view, lhs, rhs, op, semantics, stream, cudf::memory_resources{temp_mr, temp_mr});
-  // TODO: consider having the binary_operation count nulls instead
-  out->set_null_count(cudf::detail::null_count(out_view.null_mask(), 0, out->size(), stream));
+  if (binops::is_null_dependent(op)) {
+    out->set_null_count(cudf::detail::null_count(out_view.null_mask(), 0, out->size(), stream));
+  }
   return out;
 }
 }  // namespace compiled

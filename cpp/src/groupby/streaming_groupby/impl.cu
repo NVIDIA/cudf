@@ -145,8 +145,13 @@ struct is_atomic_aggregation_supported {
   template <typename T, aggregation::Kind K>
   bool operator()() const
   {
-    if constexpr (cudf::is_nested<T>()) {
+    if constexpr (cudf::is_nested<T>() || K == aggregation::ARGMIN || K == aggregation::ARGMAX ||
+                  K == aggregation::SUM_OVERFLOW) {
+      // Row indices are batch-local, and the SUM_OVERFLOW struct cannot be merged across batches.
       return false;
+    } else if constexpr (cudf::is_dictionary<T>()) {
+      // Reached only by the support query: `initialize` checks the type of the dictionary keys.
+      return true;
     } else if constexpr (std::is_same_v<T, numeric::decimal128> &&
                          (K == aggregation::SUM || K == aggregation::MEAN)) {
       // The existing decimal128 SUM implementation provides its own atomic addition.
@@ -164,6 +169,12 @@ struct is_atomic_aggregation_supported {
       return false;
     }
   }
+};
+
+// Decomposing an aggregation needs an object, but the support query receives only its kind.
+struct kind_aggregation final
+  : public cudf::detail::clonable<kind_aggregation>::derived_from<groupby_aggregation> {
+  explicit kind_aggregation(Kind k) : aggregation(k) {}
 };
 
 void validate_requests(host_span<streaming_aggregation_request const> requests)
@@ -288,18 +299,6 @@ void streaming_groupby::impl::initialize(table_view const& data,
   _is_agg_intermediate = std::move(is_agg_intermediate);
   _has_compound_aggs   = has_compound_aggs;
   _value_col_indices   = std::move(value_col_indices);
-
-  // Reject aggregation kinds that are unsupported in streaming after decomposition.
-  for (auto k : _agg_kinds) {
-    CUDF_EXPECTS(k != aggregation::ARGMIN && k != aggregation::ARGMAX,
-                 "Streaming groupby does not support MIN/MAX on variable-width types "
-                 "(internally decomposed to ARGMIN/ARGMAX).",
-                 std::invalid_argument);
-    CUDF_EXPECTS(k != aggregation::SUM_OVERFLOW,
-                 "Streaming groupby does not support SUM_OVERFLOW "
-                 "(struct intermediate cannot be merged across batches).",
-                 std::invalid_argument);
-  }
 
   CUDF_EXPECTS(
     std::all_of(cuda::counting_iterator<size_type>{0},
@@ -726,29 +725,14 @@ size_type streaming_groupby::distinct_keys() const noexcept
 
 bool is_streaming_groupby_supported(data_type values_type, aggregation::Kind kind)
 {
-  switch (kind) {
-    case aggregation::SUM:
-    case aggregation::PRODUCT:
-    case aggregation::COUNT_VALID:
-    case aggregation::COUNT_ALL:
-    case aggregation::MEAN:
-    case aggregation::M2:
-    case aggregation::VARIANCE:
-    case aggregation::STD:
-    case aggregation::SUM_OF_SQUARES: break;
-    case aggregation::MIN:
-    case aggregation::MAX:
-      // Variable-width / compound types decompose to ARGMIN/ARGMAX (unsupported).
-      if (!cudf::is_fixed_width(values_type)) { return false; }
-      break;
-    default: return false;
-  }
-  // DECIMAL128 SUM uses 128-bit atomic addition, but MIN/MAX still lack atomic support.
-  if ((kind == aggregation::MIN || kind == aggregation::MAX) &&
-      values_type.id() == type_id::DECIMAL128) {
-    return false;
-  }
-  return true;
+  return detail::is_hash_aggregation(kind) &&
+         std::ranges::all_of(
+           detail::hash::get_simple_aggregations(
+             kind_aggregation{kind}, values_type, detail::hash::aggregation_mode::STREAMING_ATOMIC),
+           [&](auto k) {
+             return cudf::detail::dispatch_type_and_aggregation(
+               values_type, k, is_atomic_aggregation_supported{});
+           });
 }
 
 }  // namespace cudf::groupby

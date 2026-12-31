@@ -29,6 +29,7 @@
 
 #include <array>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <numeric>
 #include <vector>
@@ -1185,6 +1186,44 @@ TEST_F(FromArrowHostDeviceTest, StringViewType)
   auto sliced_expected =
     cudf::test::strings_column_wrapper(data.begin() + 2, data.begin() + 4, validity.begin() + 2);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(sliced_result->view(), sliced_expected);
+}
+
+TEST_F(FromArrowHostDeviceTest, SlicedBitBuffersStayInBounds)
+{
+  // A host array whose offset is not a multiple of 8 copies `ceil((offset % 8 + length) / 8)`
+  // bytes of validity and BOOL8 data, which can exceed the words the `length`-bit output needs.
+  // A copy past the end of its device allocation fails with cudaErrorInvalidValue. With offset 1
+  // or 9, length 32 copies 5 bytes of BOOL8 data into 4, and length 512 copies 65 bytes of
+  // validity and BOOL8 data into 64. Offset 0 copies exactly the output's bytes.
+  auto const valid =
+    cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i % 5 != 2; });
+  auto const bools =
+    cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i % 3 == 1; });
+  for (cudf::size_type length : {32, 512}) {
+    for (cudf::size_type offset : {0, 1, 9}) {
+      SCOPED_TRACE(std::format("length {} offset {}", length, offset));
+      auto const rows = length + offset;
+      auto const bool_col =
+        cudf::test::fixed_width_column_wrapper<bool>(bools, bools + rows, valid);
+      auto const int_col = cudf::test::fixed_width_column_wrapper<int32_t>(
+        cuda::counting_iterator<int32_t>{0}, cuda::counting_iterator<int32_t>{rows}, valid);
+
+      for (auto const type : {cudf::type_id::BOOL8, cudf::type_id::INT32}) {
+        auto const is_bool  = type == cudf::type_id::BOOL8;
+        auto const full     = is_bool ? cudf::column_view{bool_col} : cudf::column_view{int_col};
+        auto const expected = cudf::slice(full, {offset, rows}).front();
+        nanoarrow::UniqueSchema schema;
+        NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(
+          schema.get(), is_bool ? NANOARROW_TYPE_BOOL : NANOARROW_TYPE_INT32));
+        auto input = cudf::to_arrow_host(full);
+        slice_host_nanoarrow(&input->array, offset, rows);
+        auto got = cudf::from_arrow_host_column(schema.get(), input.get());
+        EXPECT_EQ(got->type().id(), type);
+        EXPECT_EQ(got->null_count(), expected.null_count());
+        CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, got->view());
+      }
+    }
+  }
 }
 
 struct FromArrowHostDeviceTestSlice

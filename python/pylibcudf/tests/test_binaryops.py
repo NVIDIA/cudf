@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import math
@@ -781,3 +781,21 @@ def test_binaryop_nan_semantics(lhs, rhs):
         lhs, rhs, op, bool_type, plc.types.NanSemantics.TOTALLY_ORDERED
     )
     assert_column_eq(pa.array([False, True]), got)
+
+
+@pytest.mark.parametrize(
+    "op, expected",
+    [
+        (plc.binaryop.BinaryOperator.SUB, [8, None, None, None]),
+        (plc.binaryop.BinaryOperator.NULL_MIN, [1, 2, 4, None]),
+    ],
+)
+def test_binaryop_sliced_null_count(op, expected):
+    lhs = plc.Column.from_arrow(pa.array([None, 9, None, 4, None]))
+    rhs = plc.Column.from_arrow(pa.array([10, 11, 1, 2, None, None]))
+    left = plc.copying.slice(lhs, [1, 5])[0]
+    right = plc.copying.slice(rhs, [2, 6])[0]
+
+    result = plc.binaryop.binary_operation(left, right, op, left.type())
+    assert result.null_count() == expected.count(None)
+    assert_column_eq(pa.array(expected), result)

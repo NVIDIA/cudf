@@ -30,7 +30,9 @@ extern "C" __global__ void __cudf_kernel(
   mutable_column_device_view_core const* __restrict__ outputs,
   size_type* __restrict__ null_counts,
   void const* __restrict__ partials,
+  bool const* __restrict__ partials_present,
   void* __restrict__ results,
+  bool* __restrict__ results_present,
   packed_evaluation_status* __restrict__ status)
 {
   CUDF_KERNEL_INSTANCE(phase,
@@ -46,7 +48,9 @@ extern "C" __global__ void __cudf_kernel(
                        outputs,
                        null_counts,
                        static_cast<CUDF_REDUCE_STATE const*>(partials),
+                       partials_present,
                        static_cast<CUDF_REDUCE_STATE*>(results),
+                       results_present,
                        status,
                        __cudf_reduce_init,
                        __cudf_reduce_filter,

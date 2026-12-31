@@ -98,7 +98,6 @@ struct KeyedReduceUdf : cudf::test::BaseFixture {
                                states,
                                outputs,
                                filter_inputs,
-                               std::nullopt,
                                stream(),
                                mr());
   }
@@ -122,18 +121,36 @@ struct KeyedReduceUdf : cudf::test::BaseFixture {
   }
 };
 
-TEST_F(KeyedReduceUdf, SumCountAndAverage)
+// Four groups fit in thread-local states. Eight groups use tile partitioning.
+TEST_F(KeyedReduceUdf, SumCountAndAverageThreadLocal)
 {
-  wrapper<size_type> keys{1, 0, 1, 0, 1};
-  wrapper<int32_t> values{2, 10, 4, 20, 6};
+  wrapper<size_type> keys{0, 1, 2, 3, 0, 1, 2, 3};
+  wrapper<int32_t> values{1, 2, 3, 4, 3, 6, 9, 12};
   cudf::reduce_input const inputs[]{values};
 
-  auto result = reduce(sum_count_avg(), inputs, keys, 2);
+  auto result = reduce(sum_count_avg(), inputs, keys, 4);
 
-  wrapper<size_type> expected_keys{0, 1};
-  wrapper<int64_t> sums{30, 12};
-  wrapper<int64_t> counts{2, 3};
-  wrapper<double> averages{15, 4};
+  wrapper<size_type> expected_keys{0, 1, 2, 3};
+  wrapper<int64_t> sums{4, 8, 12, 16};
+  wrapper<int64_t> counts{2, 2, 2, 2};
+  wrapper<double> averages{2, 4, 6, 8};
+
+  expect_result(
+    result, cudf::table_view{{expected_keys}}, cudf::table_view{{sums, counts, averages}});
+}
+
+TEST_F(KeyedReduceUdf, SumCountAndAverageTilePartitioned)
+{
+  wrapper<size_type> keys{0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
+  wrapper<int32_t> values{1, 2, 3, 4, 5, 6, 7, 8, 3, 6, 9, 12, 15, 18, 21, 24};
+  cudf::reduce_input const inputs[]{values};
+
+  auto result = reduce(sum_count_avg(), inputs, keys, 8);
+
+  wrapper<size_type> expected_keys{0, 1, 2, 3, 4, 5, 6, 7};
+  wrapper<int64_t> sums{4, 8, 12, 16, 20, 24, 28, 32};
+  wrapper<int64_t> counts{2, 2, 2, 2, 2, 2, 2, 2};
+  wrapper<double> averages{2, 4, 6, 8, 10, 12, 14, 16};
 
   expect_result(
     result, cudf::table_view{{expected_keys}}, cudf::table_view{{sums, counts, averages}});
@@ -333,8 +350,8 @@ TEST_F(KeyedReduceUdf, MaxOfDictionaryStrings)
   auto dictionary = cudf::dictionary::encode(values);
   cudf::reduce_input const inputs[]{dictionary->view()};
 
-  // Key 0 has {"z", ""}, key 1 has {"a"}, and key 2 has {null}.
-  wrapper<size_type> keys{1, 0, 0, 2};
+  // Key 0 has {"z", ""}, key 2 has {"a"}, and key 4 has {null}. Keys 1 and 3 are absent.
+  wrapper<size_type> keys{2, 0, 0, 4};
 
   cudf::reduce_udf const udf{.fragments     = lto_fragments(),
                              .init          = "string_max_init",
@@ -345,9 +362,9 @@ TEST_F(KeyedReduceUdf, MaxOfDictionaryStrings)
   data_type const states[]{data_type{type_id::STRING}};
   data_type const outputs[]{states[0], data_type{type_id::INT32}};
 
-  auto result = reduce(udf, inputs, keys, 3, {}, states, outputs);
+  auto result = reduce(udf, inputs, keys, 5, {}, states, outputs);
 
-  wrapper<size_type> expected_keys{0, 1, 2};
+  wrapper<size_type> expected_keys{0, 2, 4};
   cudf::test::strings_column_wrapper maxima{{"z", "a", ""}, {true, true, false}};
   wrapper<int32_t> lengths{{1, 1, 0}, {true, true, false}};
 
@@ -375,7 +392,6 @@ TEST_F(KeyedReduceUdf, DenseKeyTuples)
                                     state_types,
                                     output_types,
                                           {},
-                                    std::nullopt,
                                     stream,
                                     mr());
 

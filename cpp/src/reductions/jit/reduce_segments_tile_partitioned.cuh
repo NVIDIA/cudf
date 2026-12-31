@@ -20,7 +20,7 @@
 
 namespace cudf::detail {
 
-// Partitions the tile's rows into segment ranges and writes one block partial per segment.
+// Partitions the tile's rows into segment ranges and writes a partial for each present segment.
 //
 // This function is similar to `reduce_segments_thread_local` but it supports larger states and
 // segment count by performing reduction in shared memory
@@ -51,6 +51,7 @@ reduce_segments_tile_partitioned(SegmentAt&& segment_at,
                                  column_device_view_core const* __restrict__ inputs,
                                  column_device_view_core const* __restrict__ filter_inputs,
                                  State* __restrict__ results,
+                                 bool* __restrict__ results_present,
                                  Init&& init,
                                  Filter&& filter,
                                  Update&& update,
@@ -78,12 +79,11 @@ reduce_segments_tile_partitioned(SegmentAt&& segment_at,
 
   auto reduce_tile_segment = [&](bool active, int32_t segment, int64_t lane, size_type stride) {
     State local{};
-    auto init_error = cuda::std::apply([&](auto&... fields) { return init(&fields...); }, local);
 
-    // Inactive lanes return the initialized state.
+    auto error = cuda::std::apply([&](auto&... fields) { return init(&fields...); }, local);
+    status     = cuda::std::min(status, evaluation_status::make(error, evaluation_status::no_row));
+
     if (!active) { return local; }
-
-    status = cuda::std::min(status, evaluation_status::make(init_error, evaluation_status::no_row));
 
     for (auto position = begins[segment] + lane; position < ends[segment]; position += stride) {
       auto row   = tile_start + row_offsets[position];
@@ -118,7 +118,11 @@ reduce_segments_tile_partitioned(SegmentAt&& segment_at,
     auto local    = reduce_tile_segment(true, *hot_segment, thread_rank, BlockSize);
     auto combined = block_combine<BlockSize>(local, do_merge);
 
-    if (thread_rank == 0) { results[(*hot_segment) * gridDim.x + block] = combined; }
+    if (thread_rank == 0) {
+      auto index             = (*hot_segment) * gridDim.x + block;
+      results[index]         = combined;
+      results_present[index] = true;
+    }
   }
 
   auto segment = static_cast<int32_t>(thread_rank / LanesPerSegment);
@@ -129,10 +133,11 @@ reduce_segments_tile_partitioned(SegmentAt&& segment_at,
   auto local    = reduce_tile_segment(active, segment, lane, LanesPerSegment);
   auto combined = warp_combine<LanesPerSegment>(local, do_merge, active);
 
-  // Lane 0 writes one partial per segment, including the initial state for empty segments.
-  if (lane == 0 && segment < num_segments) {
-    // The block-wide path already wrote the partial for the hot segment.
-    if (!is_hot) { results[static_cast<int64_t>(segment) * gridDim.x + block] = combined; }
+  // The block-wide path already wrote the partial for the hot segment.
+  if (lane == 0 && segment < num_segments && !is_hot) {
+    auto index             = static_cast<int64_t>(segment) * gridDim.x + block;
+    results_present[index] = active;
+    results[index]         = combined;
   }
 
   return status;

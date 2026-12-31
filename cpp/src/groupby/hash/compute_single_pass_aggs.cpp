@@ -187,7 +187,7 @@ std::vector<std::unique_ptr<column>> compute_single_pass_aggs(
     auto const sum_index = static_cast<std::size_t>(sum - agg_kinds.begin());
     // Without SUM, fuse only direct groups to avoid enlarging long-group partials.
     if (sum == agg_kinds.begin() + end) {
-      if (!grouped.schedule.group_chunks.empty()) { return begin + 1; }
+      if (!grouped.group_chunks.empty()) { return begin + 1; }
       // Keep neighboring same-kind batches intact instead of adding reduction launches.
       if ((begin > 0 && agg_kinds[begin - 1] == agg_kinds[begin]) ||
           (end < num_aggs && agg_kinds[end - 1] == agg_kinds[end])) {

@@ -321,15 +321,13 @@ TEST_F(SegmentedReduceUdf, RowMapCanRepeatAndOmitRows)
   wrapper<int32_t> values{1, 2, 3, 4, 5};
   cudf::reduce_input const inputs[]{values};
 
-  size_type const offsets[]{1, 4, 4, 6};
+  size_type const offsets[]{1, 4, 6};
   size_type const row_indices[]{4, 3, 0, 3, 2, 1, 0};
 
-  // The segments see values {4, 1, 4}, {}, and {3, 2}.
+  // The segments see values {4, 1, 4} and {3, 2}.
   auto result =
     reduce(sum_count_avg(), inputs, offsets, row_indices, {}, state_types, output_types, 3);
 
-  expect_sum_count_avg(*result,
-                       wrapper<int64_t>{{9, 0, 5}, {true, false, true}},
-                       wrapper<int64_t>{3, 0, 2},
-                       wrapper<double>{{3.0, 0.0, 2.5}, {true, false, true}});
+  expect_sum_count_avg(
+    *result, wrapper<int64_t>{9, 5}, wrapper<int64_t>{3, 2}, wrapper<double>{3.0, 2.5});
 }

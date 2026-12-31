@@ -367,15 +367,15 @@ std::unique_ptr<table> reduce(reduce_udf const& udf,
  *
  * The result is a zero-row table of the requested types if either array is empty or
  * `offsets` has one entry. Otherwise, it has `offsets.size() - 1` rows in segment order,
- * even with zero output columns. Empty segments (equal consecutive offsets) and fully
- * filtered segments pass the initial state to `finalize`.
+ * even with zero output columns. Fully filtered segments pass the initial state to `finalize`.
  *
  * A `row_index` in `inputs` or `filter_inputs` passes the original row number as a non-nullable
  * `cudf::size_type`. Filter and update errors report that same number. See @ref reduce for
  * the callback contract.
  *
- * @pre Offsets are nondecreasing and in `[0, row_indices.size()]`. Referenced row numbers
- * are nonnegative and within the bounds of any input columns.
+ * @pre If both arrays are nonempty, offsets are strictly increasing and in
+ * `[0, row_indices.size()]`. Referenced row numbers are nonnegative and within the bounds of any
+ * input columns.
  * @throws std::invalid_argument if the segment count exceeds the maximum value of
  * `cudf::size_type`, input lengths differ, a state or output type is unsupported, or
  * `max_segment_size` is negative
@@ -407,12 +407,12 @@ std::unique_ptr<table> segmented_reduce(
 /**
  * @brief Reduces rows with equal tuples of integer or boolean keys.
  *
- * Each row of the first table contains a group key tuple. The second table contains its
- * finalized result at the same row. Group order is unspecified. A group whose rows are all
- * filtered out finalizes the initial state.
+ * Returns a pair `(group_keys, reductions)`. `group_keys` lists the distinct input key tuples
+ * in unspecified order. `reductions` contains one finalized result row per tuple in the same order.
  *
- * The key ranges are inclusive and dense. For one key, there are `max - min + 1` groups. For
- * multiple keys, every tuple in the Cartesian product of their ranges must occur in `keys`.
+ * If the filter excludes every row for a key, `finalize` receives the initial state.
+ *
+ * The key ranges are inclusive. Values and key combinations within the ranges may be absent.
  * Boolean key bounds use `0` for `false` and `1` for `true`.
  *
  * If `keys` has zero rows or zero columns, both returned tables have zero rows and preserve
@@ -421,8 +421,8 @@ std::unique_ptr<table> segmented_reduce(
  * A `row_index` pseudo-input supplies the original input row. See @ref reduce for the callback
  * contracts.
  *
- * @pre Each bound must equal the corresponding key column's minimum or maximum when the input
- * is nonempty. A mismatch results in undefined behavior.
+ * @pre For nonempty input, `min_keys` and `max_keys` must match the minimum and maximum of
+ * each key column, respectively. A mismatch results in undefined behavior.
  * @throws std::invalid_argument if the inputs or bounds are invalid
  * @throws cudf::evaluation_error for callback failures
  * @param udf Compiled fragments and callback symbols
@@ -433,10 +433,9 @@ std::unique_ptr<table> segmented_reduce(
  * @param state_types State fields in callback order
  * @param outputs Returned types in finalization order
  * @param filter_inputs Inputs for the filter callback
- * @param max_segment_size Upper bound on every group size, or std::nullopt when unknown
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resources used to allocate the returned columns and temporary memory
- * @return A pair of tables containing the group keys and their finalized results
+ * @return The pair `(group_keys, reductions)`
  */
 std::pair<std::unique_ptr<table>, std::unique_ptr<table>> reduce_groups(
   reduce_udf const& udf,
@@ -447,7 +446,6 @@ std::pair<std::unique_ptr<table>, std::unique_ptr<table>> reduce_groups(
   std::span<data_type const> state_types,
   std::span<data_type const> outputs,
   std::span<reduce_input const> filter_inputs = {},
-  std::optional<size_type> max_segment_size   = std::nullopt,
   cuda::stream_ref stream                     = cudf::get_default_stream(),
   cudf::memory_resources mr                   = cudf::get_current_device_resource_ref());
 

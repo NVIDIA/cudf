@@ -46,6 +46,7 @@ reduce_segments_thread_local(SegmentAt&& segment_at,
                              column_device_view_core const* __restrict__ inputs,
                              column_device_view_core const* __restrict__ filter_inputs,
                              State* __restrict__ results,
+                             bool* __restrict__ results_present,
                              Init&& init,
                              Filter&& filter,
                              Update&& update,
@@ -61,6 +62,7 @@ reduce_segments_thread_local(SegmentAt&& segment_at,
 
   auto status = evaluation_status::success;
   State local[SegmentsPerThread]{};
+  bitmask_type seen = 0;
 
 #pragma unroll
   for (int32_t segment = 0; segment < SegmentsPerThread; ++segment) {
@@ -74,6 +76,7 @@ reduce_segments_thread_local(SegmentAt&& segment_at,
 #pragma unroll 1
   for (int64_t row = begin + threadIdx.x; row < end; row += BlockSize) {
     auto row_segment = segment_at(row);
+    seen |= bitmask_type{1} << row_segment;
     // Keep the state index constant at each update so the states can live in registers.
 
 #pragma unroll
@@ -88,14 +91,20 @@ reduce_segments_thread_local(SegmentAt&& segment_at,
   }
 
   __shared__ __align__(alignof(State)) char storage[SegmentsPerThread * warps * sizeof(State)];
+  __shared__ bool warp_present[SegmentsPerThread * warps];
 
   auto* warp_partials = reinterpret_cast<State*>(storage);
 
 #pragma unroll
   for (int32_t segment = 0; segment < SegmentsPerThread; ++segment) {
-    auto partial = warp_combine<warp_size>(local[segment], merge, segment < num_segments);
+    auto present = __any_sync(0xffffffffu, (seen & (bitmask_type{1} << segment)) != 0);
+    auto partial = warp_combine<warp_size>(local[segment], merge, present);
 
-    if (lane == 0 && segment < num_segments) { warp_partials[segment * warps + warp] = partial; }
+    if (lane == 0 && segment < num_segments) {
+      auto index           = segment * warps + warp;
+      warp_partials[index] = partial;
+      warp_present[index]  = present;
+    }
   }
 
   __syncthreads();
@@ -108,10 +117,18 @@ reduce_segments_thread_local(SegmentAt&& segment_at,
 
   if (active) { warp_state = warp_partials[threadIdx.x]; }
 
-  auto combined = warp_combine<warps>(warp_state, merge, active);
+  constexpr auto group_mask = 0xffffffffu >> (warp_size - warps);
+
+  auto first_group_lane = lane - (lane % warps);
+  auto group_lanes      = group_mask << first_group_lane;
+  auto present_lanes    = __ballot_sync(0xffffffffu, active && warp_present[threadIdx.x]);
+  auto present          = (present_lanes & group_lanes) != 0;
+  auto combined         = warp_combine<warps>(warp_state, merge, present);
 
   if (active && threadIdx.x % warps == 0) {
-    results[static_cast<int64_t>(segment) * gridDim.x + block] = combined;
+    auto index             = static_cast<int64_t>(segment) * gridDim.x + block;
+    results_present[index] = present;
+    results[index]         = combined;
   }
 
   return status;

@@ -8,11 +8,13 @@
 #include "compute_single_pass_aggs.hpp"
 #include "extract_single_pass_aggs.hpp"
 #include "hash_compound_agg_finalizer.hpp"
-#include "reductions/segmented_reduction_schedule.hpp"
+#include "reductions/segment_chunk.hpp"
 
 #include <cudf/detail/aggregation/aggregation.hpp>
 #include <cudf/detail/groupby/groupby_helper.hpp>
 #include <cudf/utilities/span.hpp>
+
+#include <cuda/buffer>
 
 #include <algorithm>
 #include <cstddef>
@@ -118,9 +120,13 @@ void compute_groupby(std::span<aggregation_request const> requests,
     results = compute_single_pass_aggs(
       values, agg_kinds, is_agg_intermediate, helper.reduction_groups(stream, mr), stream, mr);
   } else {
-    auto const grouped = grouped_rows{device_span<size_type const>{},
-                                      helper.group_offsets(stream, mr),
-                                      cudf::detail::segmented_reduction_schedule{stream, temp_mr}};
+    auto const grouped =
+      grouped_rows{device_span<size_type const>{},
+                   helper.group_offsets(stream, mr),
+                   cuda::device_buffer<size_type>{stream, temp_mr},
+                   cuda::device_buffer<size_type>{stream, temp_mr},
+                   cuda::device_buffer<cudf::detail::segment_chunk>{stream, temp_mr},
+                   cuda::device_buffer<size_type>{stream, temp_mr}};
     results = compute_single_pass_aggs(values, agg_kinds, is_agg_intermediate, grouped, stream, mr);
   }
   std::vector<mutable_column_view> result_views;

@@ -4,7 +4,7 @@
  */
 #pragma once
 
-#include "reductions/segmented_reduction_schedule.hpp"
+#include "reductions/segment_chunk.hpp"
 
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column.hpp>
@@ -15,10 +15,12 @@
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -63,8 +65,36 @@ bool is_single_pass_agg_supported(data_type values_type, aggregation::Kind kind)
 struct grouped_rows {
   device_span<size_type const> rows;     ///< Input row index at each grouped position
   device_span<size_type const> offsets;  ///< Group boundaries in rows
-  cudf::detail::segmented_reduction_schedule schedule;
+  cuda::device_buffer<size_type>
+    warp_groups;  ///< Group IDs wider than a warp: direct groups, then long groups
+  cuda::device_buffer<size_type>
+    group_chunks;  ///< Offsets of long groups in chunk_ranges, including the final offset
+  cuda::device_buffer<cudf::detail::segment_chunk>
+    chunk_ranges;                              ///< CSR begin/end positions of each long-group chunk
+  cuda::device_buffer<size_type> chunk_order;  ///< Long chunk IDs ordered by first stored input row
+
+  /// Number of groups split into chunks.
+  [[nodiscard]] size_type num_long_groups() const
+  {
+    return group_chunks.empty() ? size_type{0} : static_cast<size_type>(group_chunks.size() - 1);
+  }
 };
+
+/**
+ * @brief Chooses the reduction strategy for the grouped rows and builds its arrays.
+ *
+ * @param rows Input row index at each grouped position
+ * @param offsets `num_groups + 1` offsets delimiting the groups
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resources used to allocate the returned arrays and temporary storage
+ * @param max_segment_size Upper bound on every segment length, or std::nullopt when unknown
+ * @return Grouped rows with the arrays required by the chosen reduction strategy
+ */
+grouped_rows make_grouped_rows(device_span<size_type const> rows,
+                               device_span<size_type const> offsets,
+                               cuda::stream_ref stream,
+                               cudf::memory_resources mr,
+                               std::optional<size_type> max_segment_size = std::nullopt);
 
 /**
  * @brief Computes one single-pass aggregation per values column as a reduction over the grouped

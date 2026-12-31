@@ -462,21 +462,8 @@ rtcx_embed_includes(
 )
 
 rtcx_embed_includes(
-  cudf_cuda_embed SOURCE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/reductions/jit DEST_DIRECTORY
-  cudf/cpp/src/reductions/jit INCLUDE_DIRECTORIES cudf/cpp/src
-)
-
-rtcx_embed_includes(
-  cudf_cuda_embed
-  SOURCE_DIRECTORY
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/reductions
-  DEST_DIRECTORY
-  cudf/cpp/src/reductions
-  INCLUDE_DIRECTORIES
-  cudf/cpp/src
-  FILES
-  segment_chunk.hpp
-  sort_tile_by_segment.cuh
+  cudf_cuda_embed SOURCE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/reductions DEST_DIRECTORY
+  cudf/cpp/src/reductions INCLUDE_DIRECTORIES cudf/cpp/src
 )
 
 get_target_property(LIBCUDACXX_RAW_INCLUDE_DIRS CCCL::libcudacxx INTERFACE_INCLUDE_DIRECTORIES)

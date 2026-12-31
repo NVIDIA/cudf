@@ -17,6 +17,7 @@
 #include <cuda/std/array>
 #include <cuda/std/cstdint>
 #include <cuda/std/tuple>
+#include <cuda/std/utility>
 
 namespace cudf::detail {
 
@@ -36,7 +37,7 @@ __device__ inline int64_t keys_to_segment(__int128_t const* __restrict__ keys,
   for (int64_t i = 0; i < num_keys; ++i) {
     auto min_key = min_keys[i];
     auto digit   = keys[i] - min_key;
-    auto radix   = max_keys[i] - min_key + 1;
+    auto radix   = (max_keys[i] - min_key) + 1;
     segment      = segment * radix + digit;
   }
   return static_cast<int64_t>(segment);
@@ -44,11 +45,11 @@ __device__ inline int64_t keys_to_segment(__int128_t const* __restrict__ keys,
 
 /// Recovers one key from a lexicographic segment ID.
 __device__ inline __int128_t segment_to_key(int64_t segment,
-                                            __int128_t minimum,
+                                            __int128_t min_key,
                                             int64_t width,
                                             int64_t stride)
 {
-  return minimum + segment / stride % width;
+  return min_key + ((segment / stride) % width);
 }
 
 // Executes one phase of a user-defined reduction by key.
@@ -81,7 +82,9 @@ __device__ void reduce_by_key_kernel(keyed_reduce_phase phase,
                                      mutable_column_device_view_core const* __restrict__ outputs,
                                      size_type* __restrict__ null_counts,
                                      State const* __restrict__ partials,
+                                     bool const* __restrict__ partials_present,
                                      State* __restrict__ results,
+                                     bool* __restrict__ results_present,
                                      packed_evaluation_status* __restrict__ status,
                                      Init&& init,
                                      Filter&& filter,
@@ -106,16 +109,20 @@ __device__ void reduce_by_key_kernel(keyed_reduce_phase phase,
   auto merge_partials = [&](int64_t group, int64_t begin, int64_t end) {
     State local{};
 
-    auto error    = cuda::std::apply([&](auto&... fields) { return init(&fields...); }, local);
-    thread_status = evaluation_status::make(error, evaluation_status::no_row);
+    auto error = cuda::std::apply([&](auto&... fields) { return init(&fields...); }, local);
+    thread_status =
+      cuda::std::min(thread_status, evaluation_status::make(error, evaluation_status::no_row));
 
-    auto offset = group * num_partials;
+    auto offset      = group * num_partials;
+    bool has_partial = false;
 
     for (auto index = begin + thread_rank; index < end; index += BlockSize) {
+      has_partial |= partials_present[offset + index];
       local = do_merge(local, partials[offset + index]);
     }
 
-    return block_combine<BlockSize>(local, do_merge);
+    bool present = __syncthreads_or(has_partial);
+    return cuda::std::pair{block_combine<BlockSize>(local, do_merge), present};
   };
 
   switch (phase) {
@@ -139,6 +146,7 @@ __device__ void reduce_by_key_kernel(keyed_reduce_phase phase,
                                                                     inputs,
                                                                     filter_inputs,
                                                                     results,
+                                                                    results_present,
                                                                     init,
                                                                     filter,
                                                                     update,
@@ -156,6 +164,7 @@ __device__ void reduce_by_key_kernel(keyed_reduce_phase phase,
                                                                         inputs,
                                                                         filter_inputs,
                                                                         results,
+                                                                        results_present,
                                                                         init,
                                                                         filter,
                                                                         update,
@@ -164,18 +173,22 @@ __device__ void reduce_by_key_kernel(keyed_reduce_phase phase,
     } break;
 
     case keyed_reduce_phase::MERGE_PARTIAL_CHUNK: {
-      auto group    = block / chunks_per_group;
-      auto begin    = (block % chunks_per_group) * rows_per_tile;
-      auto end      = cuda::std::min(begin + rows_per_tile, static_cast<int64_t>(num_partials));
-      auto combined = merge_partials(group, begin, end);
+      auto group = block / chunks_per_group;
+      auto begin = (block % chunks_per_group) * rows_per_tile;
+      auto end   = cuda::std::min(begin + rows_per_tile, static_cast<int64_t>(num_partials));
+      auto [combined, present] = merge_partials(group, begin, end);
 
-      if (thread_rank == 0) { results[block] = combined; }
+      if (thread_rank == 0) {
+        results_present[block] = present;
+        results[block]         = combined;
+      }
     } break;
 
     case keyed_reduce_phase::FINALIZE_GROUP: {
       // Finalization launches one block per group.
-      auto combined = merge_partials(block, 0, num_partials);
+      auto [combined, present] = merge_partials(block, 0, num_partials);
       if (thread_rank == 0) {
+        results_present[block] = present;
         cuda::std::array<size_type, NullAware ? Outputs::size : 0> counts{};
         auto error =
           finalize<true, NullAware, Outputs>(combined, outputs, counts.data(), block, finalize_fn);

@@ -118,6 +118,20 @@ def _has_constant_step(left, middle, right):
     return cupy.all(right - middle == middle - left)
 
 
+def _categorical_index_repr(index: pd.CategoricalIndex) -> str:
+    if not index.hasnans:
+        return repr(index)
+
+    # pandas leaves quotes in labels and names unescaped, so a missing
+    # value cannot be distinguished from literal text after formatting.
+    class CategoricalIndex(pd.CategoricalIndex):
+        def _formatter_func(self, value):
+            text = super()._formatter_func(value)
+            return str(cudf.NA) if text == "nan" else text
+
+    return repr(CategoricalIndex(index))
+
+
 def _tag_levels(names: list[Hashable]) -> list[tuple[Hashable, int]]:
     """Tag each level name with its occurrence index.
 
@@ -2221,12 +2235,28 @@ class Index(SingleColumnFrame):
         else:
             preprocess = self
 
+        if (
+            PANDAS_GE_31
+            and isinstance(self, DatetimeIndex)
+            and preprocess is self
+        ):
+            # DatetimeIndex.to_pandas may infer an equivalent frequency
+            # with a different spelling, e.g. D instead of 24h.
+            index = Index.to_pandas(self)
+            if self._freq is not None:
+                try:
+                    index.freq = self._freq
+                except ValueError:
+                    # Cached frequencies can be stale after deserialization.
+                    pass
+            return repr(index)
+
         # TODO: Change below usages accordingly to
         # utilize `Index.to_string` once it is implemented
         # related issue : https://github.com/pandas-dev/pandas/issues/35389
         if isinstance(preprocess, CategoricalIndex):
             if preprocess.categories.dtype.kind == "f":
-                output = repr(
+                output = _categorical_index_repr(
                     preprocess.astype(DEFAULT_STRING_DTYPE)
                     .to_pandas()
                     .astype(
@@ -2242,6 +2272,14 @@ class Index(SingleColumnFrame):
                 output = (
                     output[:break_idx].replace("'", "") + output[break_idx:]
                 )
+            elif PANDAS_GE_31 or isinstance(
+                preprocess.dtype.categories.dtype, IntervalDtype
+            ):
+                # Decoding interval categories can lose the mask on pandas 3.0.
+                # pandas 3.1 can wrap categories and ordered metadata onto
+                # separate lines. Splicing their final line into a repr built
+                # from decoded values loses categorical types and ordering.
+                output = _categorical_index_repr(preprocess.to_pandas())
             else:
                 # Too many non-unique categories will cause
                 # the output to take too long. In this case, we
@@ -2249,18 +2287,17 @@ class Index(SingleColumnFrame):
                 # and generate the repr separately and
                 # merge them.
                 pd_cats = pd.Categorical(
-                    preprocess._column._get_decategorized_column().to_pandas()
+                    preprocess._column._get_decategorized_column().to_pandas(),
+                    ordered=preprocess.dtype.ordered,
                 )
                 pd_preprocess = pd.CategoricalIndex(pd_cats)
-                data_repr = repr(pd_preprocess).split("\n")
+                data_repr = _categorical_index_repr(pd_preprocess).split("\n")
                 pd_preprocess.dtype._categories = (
                     preprocess.categories.to_pandas()
                 )
                 pd_preprocess.dtype._ordered = preprocess.dtype.ordered
-                cats_repr = repr(pd_preprocess).split("\n")
+                cats_repr = _categorical_index_repr(pd_preprocess).split("\n")
                 output = "\n".join(data_repr[:-1] + cats_repr[-1:])
-
-            output = output.replace("nan", str(cudf.NA))
         elif preprocess._column.nullable:
             if is_dtype_obj_string(self.dtype):
                 output = repr(
@@ -2285,6 +2322,12 @@ class Index(SingleColumnFrame):
         # string by finding first occurrence of "(" in the output
         index_class_split_index = output.find("(")
         output = self.__class__.__name__ + output[index_class_split_index:]
+
+        if PANDAS_GE_31 and isinstance(self, CategoricalIndex):
+            old_length = f"length={len(preprocess)})"
+            if len(preprocess) != len(self) and output.endswith(old_length):
+                output = output[: -len(old_length)] + f"length={len(self)})"
+            return output
 
         lines = output.split("\n")
 
@@ -2888,6 +2931,8 @@ class RangeIndex(Index):
 
     @_performance_tracking
     def __repr__(self) -> str:
+        if PANDAS_GE_31:
+            return repr(self.to_pandas())
         return (
             f"{self.__class__.__name__}(start={self.start}, stop={self.stop}"
             f", step={self.step}"
@@ -3911,7 +3956,7 @@ class DatetimeIndex(Index):
                    '1970-01-01 00:00:00.000000002',
                    '1970-01-01 00:00:00.000000003',
                    '1970-01-01 00:00:00.000000004'],
-                  dtype='datetime64[ns]', name='a')
+                  dtype='datetime64[ns]', name='a'...)
     """
 
     timestamp_to_timedelta = {
@@ -4999,7 +5044,7 @@ class DatetimeIndex(Index):
         ...     "1999-12-31 18:40:30",
         ... ])
         >>> gIndex.ceil("min")
-        DatetimeIndex(['2020-05-31 08:06:00', '1999-12-31 18:41:00'], dtype='datetime64[us]')
+        DatetimeIndex(['2020-05-31 08:06:00', '1999-12-31 18:41:00'], dtype='datetime64[us]'...)
         """
         return type(self)._from_column(self._column.ceil(freq), name=self.name)
 
@@ -5030,7 +5075,7 @@ class DatetimeIndex(Index):
         ...     "1999-12-31 18:44:59",
         ... ])
         >>> gIndex.floor("min")
-        DatetimeIndex(['2020-05-31 08:59:00', '1999-12-31 18:44:00'], dtype='datetime64[us]')
+        DatetimeIndex(['2020-05-31 08:59:00', '1999-12-31 18:44:00'], dtype='datetime64[us]'...)
         """
         return type(self)._from_column(
             self._column.floor(freq), name=self.name
@@ -5066,11 +5111,11 @@ class DatetimeIndex(Index):
         >>> dt_idx
         DatetimeIndex(['2001-01-01 00:04:45', '2001-01-01 00:04:58',
                        '2001-01-01 00:05:04'],
-                      dtype='datetime64[ns]')
+                      dtype='datetime64[ns]'...)
         >>> dt_idx.round('h')
-        DatetimeIndex(['2001-01-01', '2001-01-01', '2001-01-01'], dtype='datetime64[ns]')
+        DatetimeIndex(['2001-01-01', '2001-01-01', '2001-01-01'], dtype='datetime64[ns]'...)
         >>> dt_idx.round('min')
-        DatetimeIndex(['2001-01-01 00:05:00', '2001-01-01 00:05:00', '2001-01-01 00:05:00'], dtype='datetime64[ns]')
+        DatetimeIndex(['2001-01-01 00:05:00', '2001-01-01 00:05:00', '2001-01-01 00:05:00'], dtype='datetime64[ns]'...)
         """
         return type(self)._from_column(
             self._column.round(freq), name=self.name
@@ -5158,7 +5203,7 @@ class DatetimeIndex(Index):
         DatetimeIndex(['2018-03-01 14:00:00+00:00',
                        '2018-03-02 14:00:00+00:00',
                        '2018-03-03 14:00:00+00:00'],
-                      dtype='datetime64[us, Europe/London]')
+                      dtype='datetime64[us, Europe/London]'...)
         """
         result_col = self._column.tz_convert(tz)
         return DatetimeIndex._from_column(result_col, name=self.name)

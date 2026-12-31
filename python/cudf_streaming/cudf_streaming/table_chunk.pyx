@@ -2,11 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from cpython.object cimport PyObject
+from cpython.pycapsule cimport PyCapsule_GetPointer, PyCapsule_New
 from cython cimport no_gc_clear
 from cython.operator cimport dereference as deref
-from libc.stdint cimport int64_t, uint64_t
+from libc.stdint cimport int32_t, int64_t, uint64_t
 from libcpp.memory cimport make_unique, unique_ptr
+from libcpp.optional cimport optional
+from libcpp.string cimport string
 from libcpp.utility cimport move
+from libcpp.vector cimport vector
 from pylibcudf.libcudf.table.table_view cimport table_view as cpp_table_view
 from pylibcudf.table cimport Table
 from cudf_streaming.stream_ref cimport stream_ref
@@ -23,6 +27,9 @@ from rapidsmpf.streaming.chunks.utils cimport py_deleter
 from rapidsmpf.streaming.core.context cimport Context
 from rapidsmpf.streaming.core.message cimport Message, cpp_Message
 
+from typing import Protocol
+
+from pylibcudf.interop import ColumnMetadata
 from rapidsmpf.memory.buffer import MemoryType as py_MemoryType
 from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 
@@ -32,8 +39,44 @@ cdef extern from "<cudf_streaming/table_chunk.hpp>" nogil:
         (uint64_t sequence_number, unique_ptr[cpp_TableChunk]) except +ex_handler
 
 
+# The Arrow structs are opaque here, only libcudf_streaming reads them.
+cdef extern from "<cudf/interop.hpp>" nogil:
+    cdef struct ArrowSchema:
+        pass
+
+    cdef struct ArrowArray:
+        pass
+
+    cdef struct ArrowArrayStream:
+        pass
+
+
+cdef extern from "<cudf/interop.hpp>" nogil:
+    cdef cppclass cpp_column_metadata "cudf::column_metadata":
+        string name
+        string timezone
+        optional[int32_t] precision
+        vector[cpp_column_metadata] children_meta
+
+
+cdef extern from "<cudf_streaming/table_chunk.hpp>" nogil:
+    cdef cppclass cpp_arrow_host_table "cudf_streaming::arrow_host_table":
+        pass
+    void cpp_delete_arrow_schema \
+        "cudf_streaming::arrow_host_table::delete_schema"(ArrowSchema*) noexcept
+    void cpp_delete_arrow_array \
+        "cudf_streaming::arrow_host_table::delete_array"(ArrowArray*) noexcept
+
+
 cdef extern from * nogil:
     """
+    #include <cudf/interop.hpp>
+
+    #include <cudf_streaming/table_chunk.hpp>
+
+    #include <memory>
+    #include <vector>
+
     namespace cudf_streaming {
     struct python_table_chunk_access {
         static std::unique_ptr<table_chunk> create(
@@ -67,6 +110,22 @@ cdef extern from * nogil:
     }  // namespace cudf_streaming
 
     namespace {
+    using cudf_streaming::arrow_host_table;
+
+    arrow_host_table* arrow_host_table_from_stream(ArrowArrayStream* input) {
+      return new arrow_host_table(arrow_host_table::from_stream(input));
+    }
+
+    arrow_host_table* arrow_host_table_from_array(ArrowSchema* schema, ArrowArray* array) {
+      return new arrow_host_table(arrow_host_table::from_array(schema, array));
+    }
+
+    void delete_arrow_host_table(arrow_host_table* input) { delete input; }
+
+    std::size_t cpp_table_from_arrow_cost(arrow_host_table const* input) {
+      return cudf_streaming::table_chunk::from_arrow_host_cost(*input);
+    }
+
     std::unique_ptr<cudf_streaming::table_chunk>
     cpp_release_table_chunk_from_message(
         rapidsmpf::streaming::Message &&msg
@@ -85,6 +144,30 @@ cdef extern from * nogil:
         );
     }
 
+    std::unique_ptr<cudf_streaming::table_chunk> cpp_table_from_arrow(
+        arrow_host_table const* input,
+        cuda::stream_ref stream,
+        rapidsmpf::MemoryReservation* reservation
+    ) {
+        return std::make_unique<cudf_streaming::table_chunk>(
+            cudf_streaming::table_chunk::from_arrow_host(*input, stream, *reservation)
+        );
+    }
+
+    // Convert to Arrow host data, returning a schema and an array allocated with new,
+    // which `arrow_host_table::delete_schema` and `delete_array` release and delete.
+    void cpp_table_to_arrow(
+        cudf_streaming::table_chunk const* chunk,
+        std::vector<cudf::column_metadata> const& metadata,
+        rapidsmpf::MemoryReservation* reservation,
+        ArrowSchema** schema,
+        ArrowArray** array
+    ) {
+        auto [out_schema, out_array] = chunk->to_arrow_host(metadata, *reservation).release();
+        *schema = out_schema;
+        *array = out_array;
+    }
+
     std::unique_ptr<cudf_streaming::table_chunk> cpp_table_copy(
         std::unique_ptr<cudf_streaming::table_chunk> const& table,
         rapidsmpf::MemoryReservation* reservation
@@ -95,6 +178,26 @@ cdef extern from * nogil:
     }
     }  // namespace
     """
+    cpp_arrow_host_table* arrow_host_table_from_stream(
+        ArrowArrayStream*
+    ) except +ex_handler
+    cpp_arrow_host_table* arrow_host_table_from_array(
+        ArrowSchema*, ArrowArray*
+    ) except +ex_handler
+    void delete_arrow_host_table(cpp_arrow_host_table*) noexcept
+    size_t cpp_table_from_arrow_cost(const cpp_arrow_host_table*) except +ex_handler
+    unique_ptr[cpp_TableChunk] cpp_table_from_arrow(
+        const cpp_arrow_host_table*,
+        stream_ref,
+        cpp_MemoryReservation*,
+    ) except +ex_handler
+    void cpp_table_to_arrow(
+        const cpp_TableChunk*,
+        const vector[cpp_column_metadata]&,
+        cpp_MemoryReservation*,
+        ArrowSchema**,
+        ArrowArray**,
+    ) except +ex_handler
     unique_ptr[cpp_TableChunk] cpp_release_table_chunk_from_message(
         cpp_Message
     ) except +ex_handler
@@ -107,6 +210,130 @@ cdef extern from * nogil:
     unique_ptr[cpp_TableChunk] cpp_table_copy(
         unique_ptr[cpp_TableChunk], cpp_MemoryReservation*
     ) except +ex_handler
+
+
+class ArrowArrayExportable(Protocol):
+    """An object implementing ``__arrow_c_array__`` of the Arrow PyCapsule
+    interface, such as a ``pyarrow.RecordBatch``."""
+
+    def __arrow_c_array__(self, requested_schema=None):
+        ...
+
+
+class ArrowStreamExportable(Protocol):
+    """An object implementing ``__arrow_c_stream__`` of the Arrow PyCapsule
+    interface, such as a ``pyarrow.Table`` or a ``polars.DataFrame``."""
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        ...
+
+
+cdef class ArrowHostArray:
+    """
+    Arrow host data to pack into a TableChunk with :meth:`TableChunk.from_arrow`.
+
+    An Arrow stream can be read only once, so the data is imported once and
+    held, for :meth:`TableChunk.from_arrow_cost` to give the size to reserve
+    and :meth:`TableChunk.from_arrow` to pack it.
+
+    Parameters
+    ----------
+    obj
+        An object implementing ``__arrow_c_stream__``, such as a
+        ``pyarrow.Table`` or a ``polars.DataFrame``, or ``__arrow_c_array__``,
+        such as a ``pyarrow.RecordBatch``. Its type must be a struct, with one
+        child per column. The validity of the struct itself is ignored. A
+        stream must have at most one batch, for example a ``pyarrow.Table``
+        with one chunk.
+
+    Raises
+    ------
+    ValueError
+        If the stream has more than one batch, or if the ArrowHostArray is
+        already initialized.
+    TypeError
+        If ``obj`` implements neither ``__arrow_c_stream__`` nor
+        ``__arrow_c_array__``.
+    RuntimeError
+        If ``obj`` fails to produce its schema or a batch.
+    """
+    cdef cpp_arrow_host_table* c_obj
+
+    def __cinit__(self):
+        self.c_obj = NULL
+
+    def __dealloc__(self):
+        if self.c_obj != NULL:
+            with nogil:
+                delete_arrow_host_table(self.c_obj)
+
+    def __init__(self, obj):
+        cdef ArrowArrayStream* c_stream
+        cdef ArrowSchema* c_schema
+        cdef ArrowArray* c_array
+        if self.c_obj != NULL:
+            raise ValueError("The ArrowHostArray is already initialized")
+        if hasattr(obj, "__arrow_c_stream__"):
+            capsule = obj.__arrow_c_stream__()
+            c_stream = <ArrowArrayStream*>PyCapsule_GetPointer(
+                capsule, "arrow_array_stream"
+            )
+            with nogil:
+                self.c_obj = arrow_host_table_from_stream(c_stream)
+        elif hasattr(obj, "__arrow_c_array__"):
+            schema, array = obj.__arrow_c_array__()
+            c_schema = <ArrowSchema*>PyCapsule_GetPointer(schema, "arrow_schema")
+            c_array = <ArrowArray*>PyCapsule_GetPointer(array, "arrow_array")
+            with nogil:
+                self.c_obj = arrow_host_table_from_array(c_schema, c_array)
+        else:
+            raise TypeError(
+                f"Object of type {type(obj)} implements neither "
+                "__arrow_c_stream__ nor __arrow_c_array__"
+            )
+
+
+cdef void _delete_schema_capsule(object capsule) noexcept:
+    """Release and delete the ArrowSchema of a PyCapsule."""
+    cpp_delete_arrow_schema(
+        <ArrowSchema*>PyCapsule_GetPointer(capsule, "arrow_schema")
+    )
+
+
+cdef void _delete_array_capsule(object capsule) noexcept:
+    """Release and delete the ArrowArray of a PyCapsule."""
+    cpp_delete_arrow_array(<ArrowArray*>PyCapsule_GetPointer(capsule, "arrow_array"))
+
+
+cdef cpp_column_metadata _to_cpp_column_metadata(meta):
+    """Convert a ``ColumnMetadata`` or a column name to ``cudf::column_metadata``."""
+    cdef cpp_column_metadata ret
+    if isinstance(meta, str):
+        meta = ColumnMetadata(meta)
+    ret.name = meta.name.encode()
+    ret.timezone = meta.timezone.encode()
+    if meta.precision is not None:
+        ret.precision = <int32_t>meta.precision
+    for child in meta.children_meta:
+        ret.children_meta.push_back(_to_cpp_column_metadata(child))
+    return ret
+
+
+cdef class _ArrowHostData:
+    """Arrow host data of a TableChunk, exported once through the Arrow
+    PyCapsule interface."""
+    cdef object _schema
+    cdef object _array
+
+    def __arrow_c_array__(self, requested_schema=None):
+        # Schema requests are best effort in the Arrow PyCapsule interface, so the
+        # data is exported as is
+        if self._array is None:
+            raise RuntimeError("The Arrow data has already been exported")
+        result = (self._schema, self._array)
+        self._schema = None
+        self._array = None
+        return result
 
 
 @no_gc_clear
@@ -229,6 +456,100 @@ cdef class TableChunk:
         This takes ownership of the data in the PackedData object, which is left empty.
         """
         return TableChunk.from_handle(make_unique[cpp_TableChunk](move(pd.c_obj)), br)
+
+    @staticmethod
+    def from_arrow(
+        obj,
+        Stream stream not None,
+        *,
+        MemoryReservation reservation not None,
+        BufferResource br not None,
+    ):
+        """
+        Construct a TableChunk from Arrow host data, packed into host memory.
+
+        The data of ``obj`` is packed into a buffer allocated from
+        ``reservation``, without using the device. The new chunk holds
+        packed data in host memory, like a chunk spilled to host memory, so it
+        is unavailable until it is made available.
+
+        Parameters
+        ----------
+        obj
+            An :class:`ArrowHostArray`, or an object implementing
+            ``__arrow_c_stream__`` or ``__arrow_c_array__``, such as a
+            ``polars.DataFrame`` or a ``pyarrow.Table``. A stream must have at
+            most one batch. Pass an ``ArrowHostArray`` to compute the size to
+            reserve with :meth:`from_arrow_cost` first. A stream is consumed
+            even if the call fails, so pass an ``ArrowHostArray`` to retry
+            with a larger reservation.
+        stream
+            The CUDA stream to associate with the new chunk.
+        reservation
+            Host or pinned host memory reservation of at least
+            :meth:`from_arrow_cost` bytes.
+        br
+            The buffer resource to keep alive with the chunk.
+
+        Returns
+        -------
+        A new, unavailable TableChunk.
+
+        Raises
+        ------
+        ValueError
+            If ``reservation`` is not for host or pinned host memory, if the
+            stream of ``obj`` has more than one batch, or if the data is not a
+            struct, is invalid or has a type that cannot be packed.
+        RuntimeError
+            If ``obj`` fails to produce its schema or a batch.
+        OverflowError
+            If the data exceeds the row or size limits of cudf.
+        ReservationError
+            If ``reservation`` is too small.
+        """
+        cdef ArrowHostArray host = (
+            obj if isinstance(obj, ArrowHostArray) else ArrowHostArray(obj)
+        )
+        if host.c_obj == NULL:
+            raise ValueError("The ArrowHostArray is not initialized")
+        cdef const cpp_arrow_host_table* c_host = host.c_obj
+        cdef stream_ref _stream = stream.view()
+        cdef cpp_MemoryReservation* res = reservation._handle.get()
+        cdef unique_ptr[cpp_TableChunk] ret
+        with nogil:
+            ret = cpp_table_from_arrow(c_host, _stream, res)
+        return TableChunk.from_handle(move(ret), br)
+
+    @staticmethod
+    def from_arrow_cost(ArrowHostArray host not None):
+        """
+        Return the host memory :meth:`from_arrow` reserves for the packed data.
+
+        Parameters
+        ----------
+        host
+            The Arrow host data to pack.
+
+        Returns
+        -------
+        The cost in bytes.
+
+        Raises
+        ------
+        ValueError
+            If ``host`` is not initialized, or if the data is not a struct, is
+            invalid or has a type that cannot be packed.
+        OverflowError
+            If the data exceeds the row or size limits of cudf.
+        """
+        if host.c_obj == NULL:
+            raise ValueError("The ArrowHostArray is not initialized")
+        cdef const cpp_arrow_host_table* c_host = host.c_obj
+        cdef size_t ret
+        with nogil:
+            ret = cpp_table_from_arrow_cost(c_host)
+        return ret
 
     @staticmethod
     def from_message(Message message not None, BufferResource br not None):
@@ -559,6 +880,87 @@ cdef class TableChunk:
         cdef unique_ptr[cpp_TableChunk] handle = self.release_handle()
         with nogil:
             handle.reset()
+
+    def to_arrow_host_cost(self):
+        """
+        Return the host memory :meth:`to_arrow` reserves to read packed data from disk.
+
+        Zero unless the packed data is on disk. Does not include the memory of
+        the Arrow arrays.
+
+        Returns
+        -------
+        The cost in bytes.
+        """
+        return deref(self.handle_ptr()).to_arrow_host_cost()
+
+    def to_arrow(self, *, column_metadata, MemoryReservation reservation not None):
+        """
+        Copy the table to Arrow host data.
+
+        Packed data in host memory is converted on the host, without device
+        memory. An available table is copied from the device. Packed data on
+        disk is first read into host memory from ``reservation``.
+
+        The chunk is left unchanged.
+
+        Parameters
+        ----------
+        column_metadata
+            Names and other metadata of the columns, as a list of
+            ``ColumnMetadata`` or ``str`` with one entry per column, as for
+            :meth:`pylibcudf.Table.to_arrow`. A ``str`` gives only the name,
+            so a timestamp column needs ``ColumnMetadata`` to keep its time
+            zone, and a struct column needs it for the names of its fields.
+        reservation
+            Host memory reservation of at least :meth:`to_arrow_host_cost`
+            bytes.
+
+        Returns
+        -------
+        An object implementing ``__arrow_c_array__``, which returns a struct
+        array with one child per column. It can be exported once, for example
+        with ``polars.DataFrame(result)`` or ``pyarrow.table(result)``.
+
+        Raises
+        ------
+        ValueError
+            If the packed data is on disk and ``reservation`` is not for host
+            or pinned host memory, or if the packed data is compressed.
+        RuntimeError
+            If ``column_metadata`` does not have one entry per column.
+        ReservationError
+            If ``reservation`` is too small.
+        """
+        cdef vector[cpp_column_metadata] c_metadata
+        for meta in column_metadata:
+            c_metadata.push_back(_to_cpp_column_metadata(meta))
+        cdef cpp_MemoryReservation* res = reservation._handle.get()
+        cdef const cpp_TableChunk* handle = self.handle_ptr()
+        cdef ArrowSchema* schema
+        cdef ArrowArray* array
+        with nogil:
+            cpp_table_to_arrow(handle, c_metadata, res, &schema, &array)
+        cdef _ArrowHostData result
+        try:
+            schema_capsule = PyCapsule_New(
+                <void*>schema, "arrow_schema", _delete_schema_capsule
+            )
+        except BaseException:
+            cpp_delete_arrow_schema(schema)
+            cpp_delete_arrow_array(array)
+            raise
+        try:
+            array_capsule = PyCapsule_New(
+                <void*>array, "arrow_array", _delete_array_capsule
+            )
+        except BaseException:
+            cpp_delete_arrow_array(array)
+            raise
+        result = _ArrowHostData.__new__(_ArrowHostData)
+        result._schema = schema_capsule
+        result._array = array_capsule
+        return result
 
     def is_spillable(self):
         """

@@ -26,6 +26,7 @@ cdef extern from "<cudf_streaming/table_chunk.hpp>" nogil:
         bool_t is_available() noexcept
         size_t make_available_cost() noexcept
         size_t into_packed_data_cost() noexcept
+        size_t to_arrow_host_cost() noexcept
         cpp_table_view table_view() except +ex_handler
         bool_t is_spillable() noexcept
         cpp_TableChunk copy(cpp_MemoryReservation& reservation) except +ex_handler

@@ -8,10 +8,12 @@
 
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/cudf_gtest.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/contiguous_split.hpp>
+#include <cudf/interop.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 
@@ -21,6 +23,9 @@
 
 #include <cuda/stream>
 
+#include <nanoarrow/nanoarrow.h>
+#include <nanoarrow/nanoarrow.hpp>
+#include <nanoarrow/nanoarrow_device.h>
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/owning_wrapper.hpp>
 #include <rapidsmpf/streaming/core/channel.hpp>
@@ -28,6 +33,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -837,4 +844,269 @@ TEST_P(StreamingTableChunk, ToMessageCopy)
   EXPECT_EQ(m2.content_description().content_size(spill_mem_type), expected_packed_size);
   EXPECT_EQ(m2.content_description().content_size(rapidsmpf::MemoryType::DEVICE), 0);
   EXPECT_EQ(m2.sequence_number(), seq);
+}
+
+namespace {
+
+/**
+ * @brief A table with nulls, strings, lists and structs.
+ */
+std::unique_ptr<cudf::table> make_nested_table()
+{
+  auto ints = cudf::test::fixed_width_column_wrapper<int64_t>({1, 2, 3, 4, 5}, {1, 0, 1, 1, 0});
+  auto strs =
+    cudf::test::strings_column_wrapper({"a", "", "bcd", "efghijklmnop", "q"}, {1, 1, 0, 1, 1});
+  auto lists = cudf::test::lists_column_wrapper<int32_t>{{1, 2}, {}, {3}, {4, 5, 6}, {7}};
+  auto child = cudf::test::fixed_width_column_wrapper<double>({1.5, 2.5, 3.5, 4.5, 5.5});
+  auto bools = cudf::test::fixed_width_column_wrapper<bool>({true, false, true, true, false});
+  auto strct = cudf::test::structs_column_wrapper({child, bools}, {1, 1, 1, 0, 1});
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  cols.push_back(ints.release());
+  cols.push_back(strs.release());
+  cols.push_back(lists.release());
+  cols.push_back(strct.release());
+  return std::make_unique<cudf::table>(std::move(cols));
+}
+
+/**
+ * @brief Column metadata named @p name for @p col, with the children `cudf::to_arrow_schema` needs.
+ */
+cudf::column_metadata metadata_of(cudf::column_view const& col, std::string name)
+{
+  auto meta = cudf::column_metadata{std::move(name)};
+  switch (col.type().id()) {
+    case cudf::type_id::STRUCT:
+      for (cudf::size_type i = 0; i < col.num_children(); ++i) {
+        meta.children_meta.push_back(metadata_of(col.child(i), "f" + std::to_string(i)));
+      }
+      break;
+    case cudf::type_id::LIST:
+      meta.children_meta = {cudf::column_metadata{"offsets"}, metadata_of(col.child(1), "element")};
+      break;
+    case cudf::type_id::DICTIONARY32:
+      if (col.num_children() == 2) { meta.children_meta = {metadata_of(col.child(1), "keys")}; }
+      break;
+    default: break;
+  }
+  return meta;
+}
+
+/**
+ * @brief Column metadata named c0, c1, ... for @p table.
+ */
+std::vector<cudf::column_metadata> names_of(cudf::table_view const& table)
+{
+  std::vector<cudf::column_metadata> meta;
+  for (cudf::size_type i = 0; i < table.num_columns(); ++i) {
+    meta.push_back(metadata_of(table.column(i), "c" + std::to_string(i)));
+  }
+  return meta;
+}
+
+/**
+ * @brief Recursively compare the formats, names and flags of two schemas.
+ */
+void expect_same_schema(ArrowSchema const* expected, ArrowSchema const* actual)
+{
+  ASSERT_EQ(std::string(expected->format), std::string(actual->format));
+  EXPECT_EQ(std::string(expected->name ? expected->name : ""),
+            std::string(actual->name ? actual->name : ""));
+  EXPECT_EQ(expected->flags, actual->flags);
+  ASSERT_EQ(expected->n_children, actual->n_children);
+  for (int64_t i = 0; i < expected->n_children; ++i) {
+    expect_same_schema(expected->children[i], actual->children[i]);
+  }
+}
+
+/**
+ * @brief Copy `chunk` to Arrow host data, reserving `to_arrow_host_cost()` bytes of host memory.
+ */
+arrow_host_table to_arrow(table_chunk const& chunk,
+                          std::span<cudf::column_metadata const> metadata,
+                          rapidsmpf::BufferResource& br)
+{
+  auto res = br.reserve_or_fail(chunk.to_arrow_host_cost(), rapidsmpf::MemoryType::HOST);
+  return chunk.to_arrow_host(metadata, res);
+}
+
+}  // namespace
+
+TEST_P(StreamingTableChunk, ToArrowHost)
+{
+  auto const [spill_mem_type, ncols, nrows] = GetParam();
+  if (spill_mem_type == rapidsmpf::MemoryType::PINNED_HOST &&
+      !rapidsmpf::is_pinned_memory_resources_supported()) {
+    GTEST_SKIP() << "MemoryType::PINNED_HOST isn't supported on the system.";
+  }
+  for (auto const& expect : {std::make_unique<cudf::table>(random_table(42, nrows, ncols, 0, 10)),
+                             make_nested_table()}) {
+    auto const names = names_of(expect->view());
+    table_chunk dev_chunk{std::make_unique<cudf::table>(*expect), stream};
+    auto const size = dev_chunk.data_alloc_size(rapidsmpf::MemoryType::DEVICE);
+    auto res        = br->reserve_or_fail(size, spill_mem_type);
+    auto chunk      = dev_chunk.copy(res);
+    ASSERT_FALSE(chunk.is_available());
+
+    // Only data on disk needs host memory to be read back.
+    auto const disk = spill_mem_type == rapidsmpf::MemoryType::DISK;
+    EXPECT_EQ(chunk.to_arrow_host_cost(), disk ? size : 0);
+    auto host_res = br->reserve_or_fail(chunk.to_arrow_host_cost(), rapidsmpf::MemoryType::HOST);
+    std::optional<arrow_host_table> arrow;
+    {
+      // Host data is converted without the device
+      auto harness     = cudf::test::memory_resource_test_harness{};
+      auto const scope = harness.fail_on_current_device_resource_use();
+      arrow            = chunk.to_arrow_host(names, host_res);
+    }
+    EXPECT_EQ(host_res.size(), 0);
+    ASSERT_EQ(arrow->schema->n_children, expect->num_columns());
+    for (cudf::size_type i = 0; i < expect->num_columns(); ++i) {
+      EXPECT_EQ(std::string(arrow->schema->children[i]->name), names[i].name);
+    }
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
+      *cudf::from_arrow_host(arrow->schema.get(), arrow->array.get(), stream), *expect);
+
+    // The chunk is left unchanged
+    EXPECT_FALSE(chunk.is_available());
+    EXPECT_EQ(chunk.data_alloc_size(spill_mem_type), size);
+
+    auto const again = to_arrow(chunk, names, *br);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
+      *cudf::from_arrow_host(again.schema.get(), again.array.get(), stream), *expect);
+    if (disk && size > 0) {
+      // Reading from disk takes host memory from the reservation
+      auto too_small = br->reserve_or_fail(0, rapidsmpf::MemoryType::HOST);
+      EXPECT_THROW(std::ignore = chunk.to_arrow_host(names, too_small),
+                   rapidsmpf::reservation_error);
+    }
+
+    // An available chunk uses `cudf::to_arrow_host`
+    auto const from_device = to_arrow(dev_chunk, names, *br);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
+      *cudf::from_arrow_host(from_device.schema.get(), from_device.array.get(), stream), *expect);
+  }
+}
+
+TEST_P(StreamingTableChunk, FromArrowHost)
+{
+  auto const [mem_type, ncols, nrows] = GetParam();
+  if (mem_type == rapidsmpf::MemoryType::PINNED_HOST &&
+      !rapidsmpf::is_pinned_memory_resources_supported()) {
+    GTEST_SKIP() << "MemoryType::PINNED_HOST isn't supported on the system.";
+  }
+  for (auto const& expect :
+       {std::make_unique<cudf::table>(random_table(7, nrows, ncols, 0, 10)), make_nested_table()}) {
+    table_chunk dev_chunk{std::make_unique<cudf::table>(*expect), stream};
+    auto const arrow = to_arrow(dev_chunk, names_of(expect->view()), *br);
+    auto const size  = table_chunk::from_arrow_host_cost(arrow);
+
+    auto res = br->reserve_or_fail(size, mem_type);
+    if (mem_type == rapidsmpf::MemoryType::DISK) {
+      EXPECT_THROW(std::ignore = table_chunk::from_arrow_host(arrow, stream, res),
+                   std::invalid_argument);
+      continue;
+    }
+    std::unique_ptr<table_chunk> chunk;
+    {
+      // Packing Arrow data into host memory does not use the device
+      auto harness     = cudf::test::memory_resource_test_harness{};
+      auto const scope = harness.fail_on_current_device_resource_use();
+      chunk = std::make_unique<table_chunk>(table_chunk::from_arrow_host(arrow, stream, res));
+    }
+    EXPECT_EQ(res.size(), 0);
+    EXPECT_FALSE(chunk->is_available());
+    EXPECT_TRUE(chunk->is_spillable());
+    EXPECT_EQ(chunk->stream().get(), stream.get());
+    EXPECT_EQ(chunk->shape(), std::make_pair(expect->num_rows(), expect->num_columns()));
+    EXPECT_EQ(chunk->data_alloc_size(mem_type), size);
+    EXPECT_EQ(chunk->data_alloc_size(rapidsmpf::MemoryType::DEVICE), 0);
+    EXPECT_EQ(chunk->make_available_cost(), size);
+    // Already packed, so no device memory is needed to send it
+    EXPECT_EQ(chunk->into_packed_data_cost(), 0);
+
+    // Back to Arrow without the device
+    auto const back = to_arrow(*chunk, names_of(expect->view()), *br);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
+      *cudf::from_arrow_host(back.schema.get(), back.array.get(), stream), *expect);
+
+    // Through a message, a copy to host memory, a spill to disk and back to the device
+    auto msg      = to_message(1, std::move(chunk));
+    auto host_res = br->reserve_or_fail(msg.copy_cost(), rapidsmpf::MemoryType::HOST);
+    auto copied   = msg.copy(host_res);
+    auto disk_res = br->reserve_or_fail(size, rapidsmpf::MemoryType::DISK);
+    auto on_disk  = copied.release<table_chunk>().move(disk_res);
+    EXPECT_EQ(on_disk.data_alloc_size(rapidsmpf::MemoryType::DISK), size);
+    auto available = on_disk.make_available(
+      br->reserve_or_fail(on_disk.make_available_cost(), rapidsmpf::MemoryType::DEVICE));
+    ASSERT_TRUE(available.is_available());
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(available.table_view(), *expect);
+  }
+}
+
+TEST_F(StreamingTableChunk, ToArrowHostNames)
+{
+  auto const expect = make_nested_table();
+  table_chunk dev_chunk{std::make_unique<cudf::table>(*expect), stream};
+  auto res           = br->reserve_or_fail(dev_chunk.data_alloc_size(rapidsmpf::MemoryType::DEVICE),
+                                 rapidsmpf::MemoryType::HOST);
+  auto chunk         = dev_chunk.copy(res);
+  auto const meta    = names_of(expect->view());
+  auto const arrow   = to_arrow(chunk, meta, *br);
+  auto const& schema = arrow.schema;
+  ASSERT_EQ(schema->n_children, 4);
+  EXPECT_EQ(std::string(schema->children[0]->name), "c0");
+  EXPECT_EQ(std::string(schema->children[1]->format), "u");
+  EXPECT_EQ(std::string(schema->children[2]->format), "+l");
+  EXPECT_EQ(std::string(schema->children[2]->children[0]->name), "element");
+  EXPECT_EQ(std::string(schema->children[3]->format), "+s");
+  ASSERT_EQ(schema->children[3]->n_children, 2);
+  EXPECT_EQ(std::string(schema->children[3]->children[1]->name), "f1");
+  // An available table gets the same schema as packed data in host memory.
+  expect_same_schema(to_arrow(dev_chunk, meta, *br).schema.get(), schema.get());
+
+  // The metadata must have one entry per column.
+  auto const too_few = std::span<cudf::column_metadata const>{meta}.first(meta.size() - 1);
+  EXPECT_THROW(std::ignore = to_arrow(chunk, too_few, *br), cudf::logic_error);
+  EXPECT_THROW(std::ignore = to_arrow(dev_chunk, too_few, *br), cudf::logic_error);
+}
+
+TEST_F(StreamingTableChunk, ArrowHostTableImport)
+{
+  // Arrow data released to another library, and imported again from an array and from a stream
+  auto const expect = make_nested_table();
+  table_chunk dev_chunk{std::make_unique<cudf::table>(*expect), stream};
+  auto const names = names_of(expect->view());
+
+  auto [schema, array]  = to_arrow(dev_chunk, names, *br).release();
+  auto const from_array = arrow_host_table::from_array(schema, array);
+  arrow_host_table::delete_schema(schema);
+  arrow_host_table::delete_array(array);
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
+    *cudf::from_arrow_host(from_array.schema.get(), from_array.array.get(), stream), *expect);
+
+  // A stream with `num_batches` copies of the table
+  auto const make_stream = [&](int64_t num_batches) {
+    auto first = to_arrow(dev_chunk, names, *br);
+    nanoarrow::UniqueArrayStream out;
+    NANOARROW_THROW_NOT_OK(ArrowBasicArrayStreamInit(out.get(), first.schema.get(), num_batches));
+    for (int64_t i = 0; i < num_batches; ++i) {
+      auto batch = to_arrow(dev_chunk, names, *br);
+      ArrowBasicArrayStreamSetArray(out.get(), i, &batch.array->array);
+    }
+    return out;
+  };
+  auto one               = make_stream(1);
+  auto const from_stream = arrow_host_table::from_stream(one.get());
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
+    *cudf::from_arrow_host(from_stream.schema.get(), from_stream.array.get(), stream), *expect);
+
+  // A stream without batches is a table without rows
+  auto none              = make_stream(0);
+  auto const empty       = arrow_host_table::from_stream(none.get());
+  auto const empty_table = cudf::from_arrow_host(empty.schema.get(), empty.array.get(), stream);
+  EXPECT_EQ(empty_table->num_rows(), 0);
+  EXPECT_EQ(empty_table->num_columns(), expect->num_columns());
+
+  auto two = make_stream(2);
+  EXPECT_THROW(std::ignore = arrow_host_table::from_stream(two.get()), std::invalid_argument);
 }

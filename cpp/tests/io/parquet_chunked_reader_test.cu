@@ -2832,3 +2832,20 @@ TEST_F(ParquetChunkedReaderTest, ReadStringsWithRowBounds)
     CUDF_TEST_EXPECT_TABLES_EQUAL(expected[0], result->view());
   }
 }
+
+TEST_F(ParquetChunkedReaderTest, ReadRequiredPlainStringsWithNumRows)
+{
+  auto const strings  = strings_col{"abcdefgh", "ijklmnop"};
+  auto const expected = cudf::table_view{{strings, strings}};
+  auto const filepath = temp_env->get_temp_filepath("ReadRequiredPlainStringsWithNumRows.parquet");
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
+      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+      .build());
+
+  auto const options =
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath}).num_rows(1).build();
+  auto const [result, num_chunks] = chunked_read(options, 1'024);
+  EXPECT_EQ(num_chunks, 1);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {0, 1})[0], result->view());
+}

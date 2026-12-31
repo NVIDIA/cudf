@@ -1022,7 +1022,7 @@ void compute_page_sizes(cudf::detail::hostdevice_span<PageInfo> pages,
  * @param[in] min_row crop all rows below min_row
  * @param[in] num_rows Maximum number of rows to read
  * @param[in] kernel_mask Mask of kernels to run
- * @param[in] all_rows If true, all rows will be read, regardless of `min_row` and `num_rows`
+ * @param[in] all_rows If true, rows before `min_row` are also read
  * @param[in] level_type_size Size in bytes of the type for level decoding
  * @param[out] error_code Error code set to `PAGE_STRING_SIZE_OVERFLOW` if a page's string data
  * size does not fit in `PageInfo::str_bytes`

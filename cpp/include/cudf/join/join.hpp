@@ -197,7 +197,7 @@ struct join_partition_context {
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *
- * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
+ * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing an inner join between two tables with `left_keys` and `right_keys`
  * as the join keys .
  */
@@ -238,7 +238,7 @@ inner_join(cudf::table_view const& left_keys,
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *
- * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
+ * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a left join between two tables with `left_keys` and `right_keys`
  * as the join keys .
  */
@@ -279,7 +279,7 @@ left_join(cudf::table_view const& left_keys,
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *
- * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
+ * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a full join between two tables with `left_keys` and `right_keys`
  * as the join keys .
  */
@@ -391,8 +391,9 @@ std::unique_ptr<cudf::table> cross_join(
  * @param predicate An AST expression that returns a boolean for each pair of rows.
  * @param join_kind The type of join operation. Must be INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
  * @param output_size Optional precomputed number of output rows. When provided, skips the internal
- *        size-counting pass. Behavior is undefined if it differs from the size the function would
- *        otherwise produce for the same inputs.
+ *        size-counting pass for INNER_JOIN and LEFT_JOIN; FULL_JOIN always counts its output.
+ *        Behavior is undefined if it differs from the size the function would otherwise produce for
+ *        the same inputs.
  * @param stream CUDA stream used for kernel launches and memory operations.
  * @param mr Device memory resource used to allocate output indices.
  *

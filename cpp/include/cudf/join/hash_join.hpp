@@ -138,8 +138,8 @@ class hash_join {
    * @param mr Device memory resource used to allocate the returned table and columns' device
    * memory.
    *
-   * @return A pair of columns [`left_indices`, `right_indices`] that can be used to construct
-   * the result of performing an inner join between two tables with `left` and `right`
+   * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to
+   * construct the result of performing an inner join between two tables with `left` and `right`
    * as the join keys .
    */
   [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
@@ -167,8 +167,8 @@ class hash_join {
    * @param mr Device memory resource used to allocate the returned table and columns' device
    * memory.
    *
-   * @return A pair of columns [`left_indices`, `right_indices`] that can be used to construct
-   * the result of performing a left join between two tables with `left` and `right`
+   * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to
+   * construct the result of performing a left join between two tables with `left` and `right`
    * as the join keys.
    */
   [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
@@ -196,8 +196,8 @@ class hash_join {
    * @param mr Device memory resource used to allocate the returned table and columns' device
    * memory.
    *
-   * @return A pair of columns [`left_indices`, `right_indices`] that can be used to construct
-   * the result of performing a full join between two tables with `left` and `right`
+   * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to
+   * construct the result of performing a full join between two tables with `left` and `right`
    * as the join keys .
    */
   [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,

@@ -37,7 +37,7 @@ namespace CUDF_EXPORT cudf {
  * output pair.
  *
  * @note Behavior is undefined if any key value is not less than `capacity`, or if the right keys
- * contain duplicates.
+ * contain duplicates. With duplicates, the returned right indices may be out of bounds.
  *
  * @throw cudf::data_type_error if the key columns are not of type UINT32
  * @throw std::invalid_argument if the key columns contain nulls

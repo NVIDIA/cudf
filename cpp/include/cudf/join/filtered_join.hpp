@@ -120,7 +120,7 @@ class filtered_join {
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the returned table and columns' device memory
    *
-   * @return A vector `left_indices` that can be used to construct
+   * @return A device buffer `left_indices` that can be used to construct
    * the result of performing a left semi join
    */
   [[nodiscard]] std::unique_ptr<cuda::device_buffer<size_type>> semi_join(
@@ -145,7 +145,7 @@ class filtered_join {
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the returned table and columns' device memory
    *
-   * @return A vector `left_indices` that can be used to construct
+   * @return A device buffer `left_indices` that can be used to construct
    * the result of performing a left anti join
    */
   [[nodiscard]] std::unique_ptr<cuda::device_buffer<size_type>> anti_join(

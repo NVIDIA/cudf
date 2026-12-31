@@ -86,6 +86,22 @@ def test_multiindex_repr_range_level_with_missing_code():
     assert repr(result) == repr(expected)
 
 
+@pytest.mark.parametrize("step", [1, -1])
+def test_multiindex_repr_large_range_with_missing_code(step):
+    start = step * (2**53 + 1)
+    level = cudf.RangeIndex(start, start + 3 * step, step)
+    codes = [[0, -1, 2], [0, 0, 0]]
+    result = cudf.MultiIndex(levels=[level, ["x"]], codes=codes)
+    expected = pd.MultiIndex(
+        levels=[
+            pd.Index([start, start + step, start + 2 * step], dtype="Int64"),
+            ["x"],
+        ],
+        codes=codes,
+    )
+    assert repr(result) == repr(expected)
+
+
 @pytest.mark.parametrize("from_pandas", [False, True])
 def test_multiindex_repr_duplicate_levels(from_pandas):
     kwargs = {

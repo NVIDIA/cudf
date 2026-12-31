@@ -174,3 +174,47 @@ def test_rename_for_level_unnamed_MultiIndex_dataframe(level):
 
     assert_eq(expect, got)
     assert got.index.nlevels == 2
+
+
+@pytest.mark.parametrize("series_type", [pd.Series, cudf.Series])
+@pytest.mark.parametrize(
+    "data, index, kwargs",
+    [
+        ([10, 20], [0, 1], {}),
+        ([10, 20, 30], [0, 1, 2], {"axis": "index"}),
+        ([False, True, True], [0, 1, 2], {}),
+        ([True], [5], {}),
+        (["x"], ["a"], {"axis": "columns"}),
+        (["x", "y"], ["a", "b"], {"axis": 1}),
+    ],
+)
+def test_dataframe_rename_series_mapper(series_type, data, index, kwargs):
+    pdf = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
+    gdf = cudf.from_pandas(pdf)
+
+    expect = pdf.rename(pd.Series(data, index=index), **kwargs)
+    got = gdf.rename(series_type(data, index=index), **kwargs)
+
+    assert_eq(expect, got)
+
+
+def test_dataframe_rename_series_index_and_columns():
+    pdf = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
+    gdf = cudf.from_pandas(pdf)
+
+    expect = pdf.rename(index=pdf["a"], columns=pd.Series({"b": "z"}))
+    got = gdf.rename(index=gdf["a"], columns=cudf.Series({"b": "z"}))
+
+    assert_eq(expect, got)
+
+
+def test_dataframe_rename_series_mapper_duplicate_labels():
+    gdf = cudf.DataFrame({"a": [1, 2]})
+    with pytest.raises(ValueError, match="non-unique index"):
+        gdf.rename(cudf.Series([5, 6], index=[0, 0]))
+
+
+def test_dataframe_rename_some_index_labels_to_bool():
+    gdf = cudf.DataFrame({"a": [1, 2]})
+    with pytest.raises(NotImplementedError, match="mixed type"):
+        gdf.rename({0: False})

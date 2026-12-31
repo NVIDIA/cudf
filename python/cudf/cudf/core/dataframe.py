@@ -4544,6 +4544,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         columns = (
             mapper if columns is None and axis in (1, "columns") else columns
         )
+        index = _rename_mapper_to_dict(index)
+        columns = _rename_mapper_to_dict(columns)
 
         result = self if inplace else self.copy(deep=copy)
 
@@ -4594,6 +4596,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             for name, col in self.index._column_labels_and_values
                         }
                     )
+                    if self.index.dtype.kind in "iuf" and all(
+                        isinstance(val, (bool, np.bool_)) for val in vals
+                    ):
+                        # find_and_replace casts booleans to the index dtype.
+                        renamed = self.index.isin(to_replace)
+                        if renamed.any():
+                            if not renamed.all():
+                                raise NotImplementedError(
+                                    "Implicit conversion of index to "
+                                    "mixed type is not yet supported."
+                                )
+                            out_index = out_index.astype("bool")
                 except OverflowError:
                     pass
 
@@ -9790,6 +9804,15 @@ def _align_indices(lhs, rhs):
                 rhs_out[col] = df[col]
 
     return lhs_out, rhs_out
+
+
+def _rename_mapper_to_dict(mapper):
+    """Convert a Series passed to ``DataFrame.rename`` to a dict."""
+    if not isinstance(mapper, (pd.Series, Series)):
+        return mapper
+    if not mapper.index.is_unique:
+        raise ValueError("Cannot rename with a Series with non-unique index.")
+    return mapper.to_dict()
 
 
 def _setitem_with_dataframe(

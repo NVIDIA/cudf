@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import warnings
+import zoneinfo
 from decimal import Decimal
 from functools import lru_cache
 from typing import TYPE_CHECKING, Literal, Self, cast
@@ -901,6 +902,33 @@ class DateOffset:
         return pd.DateOffset(**self.kwds, n=1)
 
 
+def _date_range_timezone(start, end, tz):
+    # DatetimeTZDtype compares timezone definitions across timezone providers.
+    def dtype(zone):
+        return (
+            pd.DatetimeTZDtype(unit="ns", tz=zone)
+            if zone is not None
+            else None
+        )
+
+    inferred = dtype(start.tz if start is not None else None)
+    if end is not None:
+        end_dtype = dtype(end.tz)
+        if start is not None and inferred != end_dtype:
+            raise TypeError(
+                "Start and end cannot both be tz-aware with different timezones"
+            )
+        inferred = end_dtype
+    if tz is not None:
+        requested = dtype(tz)
+        if inferred is not None and inferred != requested:
+            raise AssertionError(
+                "Inferred time zone not equal to passed time zone"
+            )
+        return requested.tz
+    return inferred.tz if inferred is not None else None
+
+
 def date_range(
     start=None,
     end=None,
@@ -966,6 +994,15 @@ def date_range(
     have periods linearly spaced elements between start and end (inclusive on both
     sides).
 
+    For sub-day ticks and linear interpolation, a naive endpoint in a
+    daylight saving gap or repeated hour raises ``ValueError``. Supply a
+    timezone-aware endpoint to distinguish repeated instants.
+
+    For spans whose relative tick count reaches the signed 64-bit limit
+    when rounded to a float, cuDF interpolates with exact integer arithmetic.
+    With at least two periods, cuDF always preserves both endpoints.
+    This can differ from pandas when a floating-point span loses precision.
+
     cudf supports `freq` specified with either fixed-frequency offset
     (such as weeks, days, hours, minutes...) or non-fixed frequency offset
     (such as years and months). Specifying `freq` with a mixed fixed and
@@ -1006,30 +1043,52 @@ def date_range(
             "three must be specified"
         )
 
-    if periods is not None and not is_integer(periods):
-        raise TypeError(f"periods must be an integer, got {periods}")
+    if periods is not None:
+        if not is_integer(periods):
+            raise TypeError(f"periods must be an integer, got {periods}")
+        # NumPy integer divisors would narrow wide spans to fixed-width ticks.
+        periods = int(periods)
 
     _unit = _infer_date_range_unit(freq, unit, start, end)
     dtype: np.dtype = np.dtype(f"datetime64[{_unit}]")
+    start = pd.Timestamp(start) if start is not None else None
+    end = pd.Timestamp(end) if end is not None else None
+    tz = _date_range_timezone(start, end, tz)
 
     if freq is None:
+        # Interpolate elapsed time, including across DST boundaries.
+        if tz is not None and start.tz is None:
+            start = start.tz_localize(tz)
+            end = end.tz_localize(tz)
         # `start`, `end`, `periods` is specified, we treat the timestamps as
         # integers and divide the number range evenly with `periods` elements.
-        start = (
-            pd.Timestamp(start)
-            .as_unit(_unit)
-            .to_numpy()
-            .astype(np.dtype(np.int64))
-        )
-        end = (
-            pd.Timestamp(end)
-            .as_unit(_unit)
-            .to_numpy()
-            .astype(np.dtype(np.int64))
-        )
-        arr = np.linspace(start=start, stop=end, num=periods).astype(dtype)
-        result = as_column(arr)
-        return DatetimeIndex._from_column(result, name=name).tz_localize(tz)
+        start = start.as_unit(_unit).to_numpy().astype(np.dtype(np.int64))
+        end = end.as_unit(_unit).to_numpy().astype(np.dtype(np.int64))
+        # Small intervals near modern dates cannot retain nanoseconds when
+        # absolute epoch ticks are passed through floating-point interpolation.
+        span = int(end) - int(start)
+        if float(abs(span)) >= float(2**63) and periods >= 0:
+            # Both endpoints fit even though their difference does not.
+            arr = np.fromiter(
+                (
+                    int(start) + i * span // max(periods - 1, 1)
+                    for i in range(periods)
+                ),
+                dtype="int64",
+                count=periods,
+            ).view(dtype)
+        else:
+            ticks = np.linspace(0, span, num=periods, dtype="int64")
+            if periods > 1:
+                # Even an int64 span may not be exactly representable as a float.
+                ticks[-1] = span
+            arr = (ticks + start).view(dtype)
+        result = DatetimeIndex._from_column(as_column(arr), name=name)
+        if tz is not None:
+            result = result.tz_localize(zoneinfo.ZoneInfo("UTC")).tz_convert(
+                tz
+            )
+        return result
 
     # The code logic below assumes `freq` is defined. It is first normalized
     # into `DateOffset` for further computation with timestamps.
@@ -1038,6 +1097,21 @@ def date_range(
         offset = freq
     elif isinstance(freq, str):
         offset = pd.tseries.frequencies.to_offset(freq)
+        if isinstance(offset, pd.offsets.Week) and offset.weekday is not None:
+            if start is not None:
+                roll_start = (
+                    offset.rollforward if offset.n >= 0 else offset.rollback
+                )
+                start = roll_start(start.tz_localize(None))
+            if end is not None:
+                end = end.tz_localize(None)
+                if start is None:
+                    roll_end = (
+                        offset.rollback
+                        if offset.n >= 0
+                        else offset.rollforward
+                    )
+                    end = roll_end(end)
         if not isinstance(
             offset,
             (pd.tseries.offsets.Tick, pd.offsets.Day, pd.tseries.offsets.Week),
@@ -1049,6 +1123,23 @@ def date_range(
         offset = DateOffset._from_pandas_ticks_or_weeks(offset)
     else:
         raise TypeError("`freq` must be a `str` or cudf.DateOffset object.")
+
+    # A tick represents elapsed time, including across daylight-saving
+    # transitions. Generate these ranges in UTC and convert only the result.
+    utc_ticks = tz is not None and isinstance(
+        offset._maybe_as_fast_pandas_offset(), pd.offsets.Tick
+    )
+    if utc_ticks:
+        if start is not None and start.tz is None:
+            start = start.tz_localize(tz)
+        if end is not None and end.tz is None:
+            end = end.tz_localize(tz)
+    elif tz is not None:
+        # Calendar steps operate on local wall time, not UTC ticks.
+        if start is not None:
+            start = start.tz_localize(None)
+        if end is not None:
+            end = end.tz_localize(None)
 
     if _has_fixed_frequency(offset) and _has_non_fixed_frequency(offset):
         raise NotImplementedError(
@@ -1140,9 +1231,21 @@ def date_range(
             dtype
         )
 
-    return DatetimeIndex._from_column(res, name=name, freq=freq).tz_localize(
-        tz
-    )
+    naive = DatetimeIndex._from_column(res, name=name, freq=freq)
+    if utc_ticks:
+        localized = naive.tz_localize(zoneinfo.ZoneInfo("UTC")).tz_convert(tz)
+        localized._freq = naive.freq
+        return localized
+    localized = naive.tz_localize(tz)
+    # Calendar ranges keep their wall-time frequency across UTC offset
+    # changes when every generated timestamp exists.
+    if (
+        tz is not None
+        and isinstance(naive.freq, (pd.offsets.Day, pd.offsets.Week))
+        and not localized._column.null_count
+    ):
+        localized._freq = naive.freq
+    return localized
 
 
 def _has_fixed_frequency(freq: DateOffset) -> bool:

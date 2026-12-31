@@ -1,9 +1,12 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 
+from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -24,6 +27,44 @@ def test_date_range_tz():
     result = pd.date_range("2020-01-01", "2020-01-02", periods=2, tz="UTC")
     expected = cudf.date_range("2020-01-01", "2020-01-02", periods=2, tz="UTC")
     assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("start", ["2020-03-07", "2020-10-31"])
+@pytest.mark.parametrize("freq", [None, "D", "2D", "-1D"])
+def test_date_range_calendar_freq_across_dst(start, freq):
+    kwargs = {"start": start, "periods": 4, "tz": "US/Pacific"}
+    if freq is not None:
+        kwargs["freq"] = freq
+    result = cudf.date_range(**kwargs)
+    expected = pd.date_range(**kwargs)
+    assert result.to_arrow().equals(pa.Array.from_pandas(expected))
+    assert result.freq == expected.freq
+
+
+@pytest.mark.parametrize(
+    "bounds,freq",
+    [
+        ({"start": "2024-03-10 00:30", "periods": 5}, "h"),
+        ({"end": "2024-11-03 03:30", "periods": 5}, "h"),
+        ({"start": "2024-11-03 03:30", "end": "2024-11-03 00:30"}, "-30min"),
+        ({"start": "2024-03-09 12:00", "periods": 3}, "24h"),
+    ],
+)
+@pytest.mark.parametrize("aware_bounds", [False, True])
+def test_date_range_ticks_keep_elapsed_time_across_dst(
+    bounds, freq, aware_bounds
+):
+    zone = "US/Eastern"
+    if aware_bounds:
+        bounds = {
+            key: pd.Timestamp(value, tz=zone) if key != "periods" else value
+            for key, value in bounds.items()
+        }
+    kwargs = {**bounds, "freq": freq, "tz": None if aware_bounds else zone}
+    actual = cudf.date_range(**kwargs)
+    expected = pd.date_range(**kwargs)
+    assert actual.to_arrow().equals(pa.Array.from_pandas(expected))
+    assert actual.freq == expected.freq
 
 
 def test_date_range_start_end_divisible_by_freq():
@@ -216,3 +257,209 @@ def test_date_range_noniso_start_end_string():
     result = cudf.date_range("20161101", "20161130", freq="4h")
     expected = pd.date_range("20161101", "20161130", freq="4h")
     assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("freq", ["W", "2W-WED", "-1W-THU"])
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        {"start": "2024-03-26", "periods": 3},
+        {"end": "2024-04-10", "periods": 3},
+        {"start": "2024-03-26", "end": "2024-04-10"},
+    ],
+)
+def test_date_range_weekly_anchor(bounds, freq):
+    kwargs = {**bounds, "freq": freq, "tz": "Europe/London"}
+    actual = cudf.date_range(**kwargs)
+    expected = pd.date_range(**kwargs)
+    if "start" not in bounds and len(expected) != bounds["periods"]:
+        # pandas 3.0.0 computes the start before aligning an off-anchor
+        # end, losing the first date for W and -1W-THU.
+        expected = pd.date_range(**{**kwargs, "end": expected[-1]})
+    assert actual.to_arrow().equals(pa.Array.from_pandas(expected))
+    assert actual.freq == expected.freq
+
+
+def test_date_range_weekly_infers_endpoint_timezone():
+    start = pd.Timestamp("2025-06-05 09:00", tz="Europe/London")
+    kwargs = {"start": start, "periods": 3, "freq": "W-WED"}
+    assert (
+        cudf.date_range(**kwargs)
+        .to_arrow()
+        .equals(pa.Array.from_pandas(pd.date_range(**kwargs)))
+    )
+
+
+@pytest.mark.parametrize(
+    "start,end",
+    [
+        ("2010-01-01", "2010-01-02"),
+        ("1960-01-02", "1960-01-01"),
+    ],
+)
+def test_date_range_interpolates_relative_nanoseconds(start, end):
+    kwargs = {
+        "start": start,
+        "end": end,
+        "periods": 23,
+        "tz": "UTC",
+        "unit": "ns",
+    }
+    assert_eq(cudf.date_range(**kwargs), pd.date_range(**kwargs))
+
+
+@pytest.mark.parametrize("freq", ["h", "W-WED", "D", None])
+@pytest.mark.parametrize(
+    "start_tz,end_tz,tz",
+    [
+        (None, None, "Europe/Paris"),
+        ("Europe/Paris", "Europe/Paris", None),
+        ("UTC", "UTC", "UTC"),
+        (None, "UTC", None),
+        ("UTC", None, None),
+        ("UTC", None, "UTC"),
+        (None, "UTC", "UTC"),
+        ("Europe/Paris", "UTC", None),
+        ("Europe/Paris", "Europe/Paris", "UTC"),
+    ],
+)
+def test_date_range_endpoint_timezone_agreement(freq, start_tz, end_tz, tz):
+    start = pd.Timestamp("2025-10-24", tz=start_tz)
+    end = pd.Timestamp("2025-11-06", tz=end_tz)
+    kwargs = {"start": start, "end": end, "freq": freq, "tz": tz}
+    if freq is None:
+        kwargs["periods"] = 5
+    try:
+        expected = pd.date_range(**kwargs)
+    except (TypeError, AssertionError) as error:
+        with pytest.raises(type(error)) as actual:
+            cudf.date_range(**kwargs)
+        assert str(actual.value) == str(error)
+    else:
+        assert (
+            cudf.date_range(**kwargs)
+            .to_arrow()
+            .equals(pa.Array.from_pandas(expected))
+        )
+
+
+@pytest.mark.parametrize(
+    "start,end",
+    [("1900", "2200"), ("2200", "1900"), (pd.Timestamp(0), pd.Timestamp.max)],
+)
+@pytest.mark.parametrize("periods", [0, 1, 2, 4, np.int64(4), np.uint32(4)])
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_date_range_interpolates_wide_spans(
+    start, end, periods, pandas_compatible
+):
+    start_tick = pd.Timestamp(start).as_unit("ns").value
+    end_tick = pd.Timestamp(end).as_unit("ns").value
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        actual = cudf.date_range(start, end, periods=periods, unit="ns")
+    expected = [
+        start_tick + (end_tick - start_tick) * i // max(int(periods) - 1, 1)
+        for i in range(periods)
+    ]
+    np.testing.assert_array_equal(actual.to_pandas().asi8, expected)
+
+
+@pytest.mark.parametrize("bound", ["start", "end"])
+def test_date_range_daily_infers_endpoint_zone(bound):
+    endpoint = pd.Timestamp(
+        "2024-03-09" if bound == "start" else "2024-03-12", tz="US/Pacific"
+    )
+    kwargs = {bound: endpoint, "periods": 4, "freq": "D"}
+    expected = pd.date_range(**kwargs)
+    actual = cudf.date_range(**kwargs)
+    assert actual.to_arrow().equals(pa.Array.from_pandas(expected))
+    assert actual.freq == expected.freq
+
+
+@pytest.mark.parametrize("periods", [0, 1, 2, 4])
+@pytest.mark.parametrize("start,end", [(-(10**18), 1), (1, -(10**18))])
+def test_date_range_interpolation_keeps_exact_endpoint(start, end, periods):
+    result = cudf.date_range(
+        np.datetime64(start, "ns"), np.datetime64(end, "ns"), periods=periods
+    )
+    ticks = result.to_pandas().asi8
+    assert len(ticks) == periods
+    if periods:
+        assert ticks[0] == start
+    if periods > 1:
+        assert ticks[-1] == end
+
+
+def test_date_range_interpolates_elapsed_time_across_dst():
+    kwargs = {
+        "start": pd.Timestamp("2024-03-09", tz="US/Pacific"),
+        "end": pd.Timestamp("2024-03-12", tz="US/Pacific"),
+        "periods": 4,
+    }
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.date_range(**kwargs)
+    assert actual.to_arrow().equals(
+        pa.Array.from_pandas(pd.date_range(**kwargs))
+    )
+
+
+def test_date_range_ticks_in_pandas_compatible_mode():
+    kwargs = {
+        "start": "2024-03-31",
+        "periods": 4,
+        "freq": "h",
+        "tz": ZoneInfo("Europe/Paris"),
+    }
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.date_range(**kwargs)
+    expected = pd.date_range(**kwargs)
+    assert actual.to_arrow().equals(pa.Array.from_pandas(expected))
+    assert actual.freq == expected.freq
+
+
+@pytest.mark.parametrize(
+    "freq",
+    [cudf.DateOffset(weeks=1), cudf.DateOffset(weeks=-2), "W", "2W-SAT"],
+)
+def test_date_range_serializes_weekday(freq):
+    index = cudf.date_range("2024-01-06", periods=3, freq=freq)
+    header, frames = index.serialize()
+    result = cudf.DatetimeIndex.deserialize(header, frames)
+    assert result.to_arrow().equals(index.to_arrow())
+    assert result.freq == index.freq
+
+
+def test_date_range_repeated_hour_after_reading_local_time():
+    kwargs = {
+        "start": "2016-11-06",
+        "periods": 5,
+        "freq": "h",
+        "tz": "US/Eastern",
+    }
+    source = cudf.Series(cudf.date_range(**kwargs))
+    expected = pd.Series(pd.date_range(**kwargs))
+    assert_eq(source.dt.tz_localize(None), expected.dt.tz_localize(None))
+    assert_eq(source, expected)
+
+
+@pytest.mark.parametrize("weekday", [None, 3, 6])
+def test_index_from_pandas_week_offset(weekday):
+    source = pd.date_range(
+        "2024-01-04", periods=3, freq=pd.offsets.Week(weekday=weekday)
+    )
+    actual = cudf.Index(source)
+    assert actual.freq == source.freq
+    assert actual.to_arrow().equals(pa.Array.from_pandas(source))
+
+
+@pytest.mark.parametrize(
+    "start,reason",
+    [("2024-03-10 02:30", "nonexistent"), ("2024-11-03 01:30", "ambiguous")],
+)
+@pytest.mark.parametrize(
+    "bounds", [{"freq": "h"}, {"end": "2024-11-07 00:00"}]
+)
+def test_date_range_invalid_naive_endpoint(start, reason, bounds):
+    kwargs = {"start": start, "tz": "US/Eastern", "periods": 3, **bounds}
+    for make_range in (pd.date_range, cudf.date_range):
+        with pytest.raises(ValueError, match=reason):
+            make_range(**kwargs)

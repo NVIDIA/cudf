@@ -4587,11 +4587,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 isinstance(val, (bool, np.bool_)) for val in index.values()
             ):
                 # find_and_replace would cast booleans to the index dtype.
-                positions = Index(list(index.keys())).get_indexer(self.index)
-                renamed = positions != -1
+                key_dtype = None
                 if not index_from_series:
-                    # pandas matches null labels in a Series, not in a dict.
-                    renamed &= self.index.notna()
+                    key_dtype = self.index.dtype
+                    index = _exact_label_mapper(index, key_dtype)
+                positions = Index(
+                    list(index.keys()), dtype=key_dtype
+                ).get_indexer(self.index)
+                renamed = positions != -1
                 if renamed.any():
                     if not renamed.all():
                         raise NotImplementedError(
@@ -9824,6 +9827,20 @@ def _rename_mapper_to_dict(mapper, labels):
         # pandas matches 0 with False in a dict, but not in a Series.
         return {}
     return mapper.to_dict()
+
+
+def _exact_label_mapper(mapper, dtype):
+    """Keep the dict entries whose key equals a non-null label of ``dtype``."""
+    to_label = getattr(dtype, "numpy_dtype", dtype).type
+    result = {}
+    for key in mapper:
+        try:
+            label = to_label(key).item()
+        except (OverflowError, TypeError, ValueError):
+            continue
+        if label in mapper:
+            result[label] = mapper[label]
+    return result
 
 
 def _setitem_with_dataframe(

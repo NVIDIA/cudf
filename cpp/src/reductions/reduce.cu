@@ -90,14 +90,24 @@ constexpr int32_t max_tile_block_size = 256;
 constexpr int32_t max_groups_per_thread  = 4;
 constexpr size_t max_private_state_bytes = 48;
 
-constexpr auto state_buffer_env =
-  cuda::std::execution::prop{cuda::allocation_alignment, alignof(cuda::std::max_align_t)};
-
 struct reduction_launch_config {
   int32_t block_size = default_block_size;
   size_t state_bytes = 0;
   bool warp_reduce   = true;
 };
+
+cuda::device_buffer<std::byte> make_state_buffer(size_t count,
+                                                 size_t state_bytes,
+                                                 cuda::stream_ref stream,
+                                                 cuda::mr::device_resource_ref mr)
+{
+  return cuda::device_buffer<std::byte>{
+    stream,
+    mr,
+    count * state_bytes,
+    cuda::no_init,
+    cuda::std::execution::prop{cuda::allocation_alignment, alignof(cuda::std::max_align_t)}};
+}
 
 void perform_checks(reduce_udf const& udf,
                     std::span<reduce_input const> inputs,
@@ -470,14 +480,12 @@ struct scope_t {
   std::vector<handle> handles;
   cuda::device_buffer<column_device_view_core> input_views;
   cuda::device_buffer<column_device_view_core> key_views;
-  cuda::device_buffer<__int128_t> min_keys;
-  cuda::device_buffer<__int128_t> max_keys;
+  cuda::device_buffer<__int128_t> key_bounds;
   cuda::device_buffer<mutable_column_device_view_core> output_views;
   std::vector<output_t> outputs;
   cuda::host_buffer<column_device_view_core> host_inputs;
   cuda::host_buffer<column_device_view_core> host_keys;
-  cuda::host_buffer<__int128_t> host_min_keys;
-  cuda::host_buffer<__int128_t> host_max_keys;
+  cuda::host_buffer<__int128_t> host_key_bounds;
   cuda::host_buffer<mutable_column_device_view_core> host_outputs;
   cuda::host_buffer<size_type> host_null_counts;
   cuda::device_buffer<size_type> null_counts;
@@ -514,19 +522,16 @@ struct scope_t {
           bool nullable,
           cuda::stream_ref stream,
           memory_resources mr,
-          std::span<column_view const> keys      = {},
-          std::span<__int128_t const> key_minima = {},
-          std::span<__int128_t const> key_maxima = {})
+          std::span<column_view const> keys  = {},
+          std::span<__int128_t const> bounds = {})
     : input_views(
         stream, mr.get_temporary_mr(), inputs.size() + filter_inputs.size(), cuda::no_init),
       key_views(stream, mr.get_temporary_mr(), keys.size(), cuda::no_init),
-      min_keys(stream, mr.get_temporary_mr(), keys.size(), cuda::no_init),
-      max_keys(stream, mr.get_temporary_mr(), keys.size(), cuda::no_init),
+      key_bounds(stream, mr.get_temporary_mr(), bounds.size(), cuda::no_init),
       output_views(stream, mr.get_temporary_mr(), types.size(), cuda::no_init),
       host_inputs(stream, get_pinned_memory_resource(), input_views.size(), cuda::no_init),
       host_keys(stream, get_pinned_memory_resource(), keys.size(), cuda::no_init),
-      host_min_keys(stream, get_pinned_memory_resource(), keys.size(), cuda::no_init),
-      host_max_keys(stream, get_pinned_memory_resource(), keys.size(), cuda::no_init),
+      host_key_bounds(stream, get_pinned_memory_resource(), key_bounds.size(), cuda::no_init),
       host_outputs(stream, get_pinned_memory_resource(), output_views.size(), cuda::no_init),
       host_null_counts(
         stream, get_pinned_memory_resource(), nullable ? types.size() : 0, cuda::no_init),
@@ -553,16 +558,15 @@ struct scope_t {
     stage_inputs(filter_inputs, host_inputs.data() + filter_offset);
     if (!keys.empty()) {
       stage_inputs(keys, host_keys.data());
-      std::ranges::copy(key_minima, host_min_keys.data());
-      std::ranges::copy(key_maxima, host_max_keys.data());
+      std::ranges::copy(bounds, host_key_bounds.data());
       detail::cuda_memcpy_async<column_device_view_core>(
         key_views,
         host_span<column_device_view_core const>{host_keys.data(), keys.size(), true},
         stream);
       detail::cuda_memcpy_async<__int128_t>(
-        min_keys, host_span<__int128_t const>{host_min_keys.data(), keys.size(), true}, stream);
-      detail::cuda_memcpy_async<__int128_t>(
-        max_keys, host_span<__int128_t const>{host_max_keys.data(), keys.size(), true}, stream);
+        key_bounds,
+        host_span<__int128_t const>{host_key_bounds.data(), host_key_bounds.size(), true},
+        stream);
     }
     outputs.reserve(output_views.size());
 
@@ -653,13 +657,10 @@ void launch_reduce(kernel_ref kernel,
       : std::min<int32_t>(cuda::ceil_div(num_rows, config.block_size), occupancy.min_grid_size);
 
   // Deallocation is stream ordered, so these buffers outlive the launches below.
-  auto make_states = [&](size_t count) {
-    return cuda::device_buffer<std::byte>(
-      stream, mr, count * config.state_bytes, cuda::no_init, state_buffer_env);
-  };
-  auto partials = make_states(grid);
-  auto result   = make_states(1);
-  auto scratch  = make_states(config.warp_reduce ? 0 : grid * config.block_size);
+  auto partials = make_state_buffer(grid, config.state_bytes, stream, mr);
+  auto result   = make_state_buffer(1, config.state_bytes, stream, mr);
+  auto scratch  = make_state_buffer(
+    config.warp_reduce ? 0 : grid * config.block_size, config.state_bytes, stream, mr);
 
   auto launch = [&](detail::reduce_phase phase,
                     bool finalize_inline,
@@ -713,14 +714,9 @@ void launch_segmented_reduce(kernel_ref kernel,
   auto scratch_blocks =
     config.warp_reduce ? 0 : std::min(max_grid_dim, std::max(direct_groups, chunks));
 
-  cuda::device_buffer<std::byte> partials(
-    stream, mr, static_cast<size_t>(chunks) * config.state_bytes, cuda::no_init, state_buffer_env);
-  cuda::device_buffer<std::byte> scratch(
-    stream,
-    mr,
-    static_cast<size_t>(scratch_blocks) * config.block_size * config.state_bytes,
-    cuda::no_init,
-    state_buffer_env);
+  auto partials = make_state_buffer(chunks, config.state_bytes, stream, mr);
+  auto scratch  = make_state_buffer(
+    static_cast<size_t>(scratch_blocks) * config.block_size, config.state_bytes, stream, mr);
 
   auto launch = [&](detail::segmented_reduce_phase phase,
                     int64_t num_items,
@@ -836,9 +832,8 @@ void launch_keyed_reduce(kernel_ref kernel,
 
   // Each tile owns one state per group. Merge launches read consecutive tile states for a group.
   auto num_tile_partials = static_cast<size_t>(num_groups) * tiles;
-  auto partials          = cuda::device_buffer<std::byte>(
-    stream, mr, num_tile_partials * config.state_bytes, cuda::no_init, state_buffer_env);
-  auto partials_present = cuda::device_buffer<bool>(stream, mr, num_tile_partials, cuda::no_init);
+  auto partials          = make_state_buffer(num_tile_partials, config.state_bytes, stream, mr);
+  auto partials_present  = cuda::device_buffer<bool>(stream, mr, num_tile_partials, cuda::no_init);
 
   auto launch = [&](detail::keyed_reduce_phase phase,
                     size_type blocks,
@@ -858,8 +853,7 @@ void launch_keyed_reduce(kernel_ref kernel,
                        num_partials,
                        chunks_per_group,
                        scope.key_views.data(),
-                       scope.min_keys.data(),
-                       scope.max_keys.data(),
+                       scope.key_bounds.data(),
                        scope.input_views.data(),
                        scope.input_views.data() + scope.filter_offset,
                        scope.output_views.data(),
@@ -871,23 +865,20 @@ void launch_keyed_reduce(kernel_ref kernel,
                        scope.status.data());
   };
 
-  if (tiles != 0) {
-    launch(detail::keyed_reduce_phase::REDUCE_TILE,
-           tiles,
-           0,
-           0,
-           nullptr,
-           nullptr,
-           partials.data(),
-           partials_present.data());
-  }
+  launch(detail::keyed_reduce_phase::REDUCE_TILE,
+         tiles,
+         0,
+         0,
+         nullptr,
+         nullptr,
+         partials.data(),
+         partials_present.data());
 
   // Keep enough blocks active when a few groups have many partials to merge.
   auto chunks = detail::div_rounding_up_safe(tiles, rows_per_tile);
   if (chunks > 1) {
-    auto blocks = num_groups * chunks;
-    auto merged = cuda::device_buffer<std::byte>(
-      stream, mr, blocks * config.state_bytes, cuda::no_init, state_buffer_env);
+    auto blocks         = num_groups * chunks;
+    auto merged         = make_state_buffer(blocks, config.state_bytes, stream, mr);
     auto merged_present = cuda::device_buffer<bool>(stream, mr, blocks, cuda::no_init);
     launch(detail::keyed_reduce_phase::MERGE_PARTIAL_CHUNK,
            blocks,
@@ -975,15 +966,15 @@ std::unique_ptr<table> make_empty_reduction_result(std::span<data_type const> ty
 }
 
 /// Counts the key combinations for validated ranges, or returns nullopt above max_groups.
-std::optional<int64_t> dense_group_count(std::span<__int128_t const> min_keys,
-                                         std::span<__int128_t const> max_keys,
-                                         int64_t max_groups)
+std::optional<int64_t> dense_group_count(std::span<__int128_t const> key_bounds, int64_t max_groups)
 {
   if (max_groups <= 0) { return std::nullopt; }
 
   auto num_groups = int64_t{1};
-  for (size_t i = 0; i < min_keys.size(); ++i) {
-    auto distance = static_cast<__uint128_t>(max_keys[i]) - static_cast<__uint128_t>(min_keys[i]);
+  for (size_t i = 0; i < key_bounds.size(); i += 2) {
+    __uint128_t min_key          = key_bounds[i];
+    __uint128_t max_key          = key_bounds[i + 1];
+    auto distance                = max_key - min_key;
     __uint128_t remaining_groups = max_groups / num_groups;
     if (distance >= remaining_groups) { return std::nullopt; }
     num_groups *= distance + 1;
@@ -1006,14 +997,13 @@ struct make_group_key_column {
     if constexpr (cudf::is_integral<Key>()) {
       auto result = make_numeric_column(type, num_groups, mask_state::UNALLOCATED, stream, mr);
       auto data   = result->mutable_view().data<Key>();
-      thrust::tabulate(
-        rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
-        data,
-        data + num_groups,
-        [segment_ids, min_key, width, stride] __device__(size_type group) -> Key {
-          auto segment = segment_ids.empty() ? group : segment_ids[group];
-          return static_cast<Key>(detail::segment_to_key(segment, min_key, width, stride));
-        });
+      thrust::tabulate(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+                       data,
+                       data + num_groups,
+                       [segment_ids, min_key, width, stride] __device__(size_type group) -> Key {
+                         auto segment = segment_ids.empty() ? group : segment_ids[group];
+                         return detail::segment_to_key(segment, min_key, width, stride);
+                       });
       return result;
     } else {
       CUDF_FAIL("Segment keys must be integer or boolean columns", std::invalid_argument);
@@ -1024,8 +1014,7 @@ struct make_group_key_column {
 /// Builds the key table in result order using the key types, bounds, and optional segment IDs.
 std::unique_ptr<table> make_group_keys(table_view const& keys,
                                        size_type num_groups,
-                                       std::span<__int128_t const> min_keys,
-                                       std::span<__int128_t const> max_keys,
+                                       std::span<__int128_t const> key_bounds,
                                        cuda::stream_ref stream,
                                        memory_resources mr,
                                        device_span<size_type const> segment_ids = {})
@@ -1034,11 +1023,13 @@ std::unique_ptr<table> make_group_keys(table_view const& keys,
 
   // Each key stays constant across all combinations of the keys to its right.
   int64_t stride = 1;
-  for (auto i = keys.num_columns(); i > 0; --i) {
+  for (size_type i = keys.num_columns(); i > 0; --i) {
     auto index     = i - 1;
     auto type      = keys.column(index).type();
-    auto min_key   = min_keys[index];
-    auto width     = static_cast<int64_t>((max_keys[index] - min_key) + 1);
+    auto offset    = size_t{2} * index;
+    auto min_key   = key_bounds[offset];
+    auto max_key   = key_bounds[offset + 1];
+    int64_t width  = (max_key - min_key) + 1;
     columns[index] = type_dispatcher(type,
                                      make_group_key_column{},
                                      type,
@@ -1148,8 +1139,7 @@ std::pair<std::unique_ptr<table>, std::unique_ptr<table>> reduce_groups(
   reduce_udf const& udf,
   std::span<reduce_input const> inputs,
   table_view const& keys,
-  std::span<__int128_t const> min_keys,
-  std::span<__int128_t const> max_keys,
+  std::span<__int128_t const> key_bounds,
   std::span<data_type const> state_types,
   std::span<data_type const> types,
   std::span<reduce_input const> filter_inputs,
@@ -1164,23 +1154,26 @@ std::pair<std::unique_ptr<table>, std::unique_ptr<table>> reduce_groups(
     return {empty_like(keys), make_empty_reduction_result(types)};
   }
 
-  CUDF_EXPECTS(min_keys.size() == num_keys && max_keys.size() == num_keys,
+  CUDF_EXPECTS(key_bounds.size() == 2 * num_keys,
                "Each key column requires a minimum and maximum key",
                std::invalid_argument);
 
   perform_checks(udf, inputs, filter_inputs, state_types, types, num_rows);
 
-  for (size_type i = 0; i < keys.num_columns(); ++i) {
-    auto& key = keys.column(i);
+  for (size_t i = 0; i < num_keys; ++i) {
+    auto& key = keys.column(static_cast<size_type>(i));
     CUDF_EXPECTS(is_integral(key.type()) && !key.nullable(),
                  "Segment keys must be non-nullable integer or boolean columns",
                  std::invalid_argument);
-    CUDF_EXPECTS(min_keys[i] <= max_keys[i],
+    auto offset  = 2 * i;
+    auto min_key = key_bounds[offset];
+    auto max_key = key_bounds[offset + 1];
+    CUDF_EXPECTS(min_key <= max_key,
                  "Minimum key must be less than or equal to the maximum key",
                  std::invalid_argument);
   }
 
-  auto dense_group_size = dense_group_count(min_keys, max_keys, max_tile_block_size);
+  auto dense_group_size = dense_group_count(key_bounds, max_tile_block_size);
   auto optional_values  = udf.is_null_aware == null_aware::YES;
   auto state_bytes      = reflection::state_layout(state_types, optional_values).size;
 
@@ -1208,16 +1201,8 @@ std::pair<std::unique_ptr<table>, std::unique_ptr<table>> reduce_groups(
 
   size_type num_slots = *dense_group_size;
   auto key_columns    = std::span<column_view const>{keys.begin(), keys.end()};
-  scope_t scope(inputs,
-                filter_inputs,
-                types,
-                num_slots,
-                optional_values,
-                stream,
-                mr,
-                key_columns,
-                min_keys,
-                max_keys);
+  scope_t scope(
+    inputs, filter_inputs, types, num_slots, optional_values, stream, mr, key_columns, key_bounds);
 
   auto groups_present =
     cuda::host_buffer<bool>(stream, get_pinned_memory_resource(), num_slots, cuda::no_init);
@@ -1241,16 +1226,14 @@ std::pair<std::unique_ptr<table>, std::unique_ptr<table>> reduce_groups(
   }
 
   if (num_groups == num_slots) {
-    return {make_group_keys(keys, num_groups, min_keys, max_keys, stream, mr), std::move(results)};
+    return {make_group_keys(keys, num_groups, key_bounds, stream, mr), std::move(results)};
   }
 
-  auto slots =
-    detail::make_device_buffer(std::span{observed_slots.data(), static_cast<size_t>(num_groups)},
-                               stream,
-                               mr.get_temporary_mr());
+  auto slots = detail::make_device_buffer(
+    std::span{observed_slots}.first(num_groups), stream, mr.get_temporary_mr());
   auto slot_rows =
     column_view{data_type{type_to_id<size_type>()}, num_groups, slots.data(), nullptr, 0};
-  return {make_group_keys(keys, num_groups, min_keys, max_keys, stream, mr, slots),
+  return {make_group_keys(keys, num_groups, key_bounds, stream, mr, slots),
           cudf::gather(*results, slot_rows, out_of_bounds_policy::DONT_CHECK, stream, mr)};
 }
 

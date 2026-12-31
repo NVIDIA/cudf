@@ -421,15 +421,15 @@ std::unique_ptr<table> segmented_reduce(
  * A `row_index` pseudo-input supplies the original input row. See @ref reduce for the callback
  * contracts.
  *
- * @pre For nonempty input, `min_keys` and `max_keys` must match the minimum and maximum of
- * each key column, respectively. A mismatch results in undefined behavior.
+ * @pre For nonempty input, each pair in `key_bounds` must match the exact minimum and maximum
+ * of its key column. A mismatch results in undefined behavior.
  * @throws std::invalid_argument if the inputs or bounds are invalid
  * @throws cudf::evaluation_error for callback failures
  * @param udf Compiled fragments and callback symbols
  * @param inputs Inputs in callback order
  * @param keys Table of non-nullable integer or boolean key columns
- * @param min_keys Exact minimum of each key column
- * @param max_keys Exact maximum of each key column
+ * @param key_bounds Bounds in key column order as `[min0, max0, min1, max1, ...]`, with two
+ * entries per key column for nonempty input
  * @param state_types State fields in callback order
  * @param outputs Returned types in finalization order
  * @param filter_inputs Inputs for the filter callback
@@ -441,8 +441,7 @@ std::pair<std::unique_ptr<table>, std::unique_ptr<table>> reduce_groups(
   reduce_udf const& udf,
   std::span<reduce_input const> inputs,
   table_view const& keys,
-  std::span<__int128_t const> min_keys,
-  std::span<__int128_t const> max_keys,
+  std::span<__int128_t const> key_bounds,
   std::span<data_type const> state_types,
   std::span<data_type const> outputs,
   std::span<reduce_input const> filter_inputs = {},

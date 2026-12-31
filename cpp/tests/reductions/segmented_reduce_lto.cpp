@@ -29,6 +29,7 @@
 
 #include <cudf_reduce_test_embed.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <iterator>
 #include <memory>
@@ -106,20 +107,6 @@ struct SegmentedReduceUdf : cudf::test::BaseFixture {
                                   mr());
   }
 };
-
-TEST_F(SegmentedReduceUdf, SumCountAndAverage)
-{
-  wrapper<int32_t> values{2, 4, 6, 10, 20};
-  cudf::reduce_input const inputs[]{values};
-
-  size_type const offsets[]{0, 3, 5};
-  size_type const rows[]{0, 1, 2, 3, 4};
-
-  auto result = reduce(sum_count_avg(), inputs, offsets, rows);
-
-  expect_sum_count_avg(
-    *result, wrapper<int64_t>{12, 30}, wrapper<int64_t>{3, 2}, wrapper<double>{4, 15});
-}
 
 TEST_F(SegmentedReduceUdf, BroadcastScalar)
 {
@@ -204,14 +191,18 @@ TEST_F(SegmentedReduceUdf, ShortMediumAndLongSegments)
   std::vector<size_type> row_indices(offsets[3]);
   std::iota(row_indices.begin(), row_indices.end(), 0);
 
-  std::vector<int32_t> ones(row_indices.size(), 1);
-  wrapper<int32_t> values(ones.begin(), ones.end());
+  std::vector<int32_t> host_values(row_indices.size(), 5);
+  std::fill_n(host_values.begin(), offsets[2], 3);
+  host_values.front() = 2;
+  wrapper<int32_t> values(host_values.begin(), host_values.end());
   cudf::reduce_input const inputs[]{values};
 
   auto result = reduce(sum_count_avg(), inputs, offsets, row_indices);
 
-  wrapper<int64_t> lengths{1, 65, 4097};
-  expect_sum_count_avg(*result, lengths, lengths, wrapper<double>{1, 1, 1});
+  expect_sum_count_avg(*result,
+                       wrapper<int64_t>{2, 65 * 3, 4097 * 5},
+                       wrapper<int64_t>{1, 65, 4097},
+                       wrapper<double>{2, 3, 5});
 }
 
 TEST_F(SegmentedReduceUdf, CallbackErrorCodesAndRowNumbers)

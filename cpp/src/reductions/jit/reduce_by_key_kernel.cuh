@@ -27,20 +27,20 @@ enum class keyed_reduce_phase : int8_t {
   FINALIZE_GROUP      = 2   ///< Merge a group's remaining partial states and write its output row.
 };
 
-/// Maps bounded keys to their lexicographic segment ID.
+/// Maps keys to their lexicographic segment IDs.
 __device__ inline int64_t keys_to_segment(__int128_t const* __restrict__ keys,
-                                          __int128_t const* __restrict__ min_keys,
-                                          __int128_t const* __restrict__ max_keys,
+                                          __int128_t const* __restrict__ key_bounds,
                                           int64_t num_keys)
 {
   __int128_t segment = 0;
   for (int64_t i = 0; i < num_keys; ++i) {
-    auto min_key = min_keys[i];
+    auto min_key = key_bounds[2 * i];
+    auto max_key = key_bounds[2 * i + 1];
     auto digit   = keys[i] - min_key;
-    auto radix   = (max_keys[i] - min_key) + 1;
+    auto radix   = (max_key - min_key) + 1;
     segment      = segment * radix + digit;
   }
-  return static_cast<int64_t>(segment);
+  return segment;
 }
 
 /// Recovers one key from a lexicographic segment ID.
@@ -75,8 +75,7 @@ __device__ void reduce_by_key_kernel(keyed_reduce_phase phase,
                                      size_type num_partials,
                                      size_type chunks_per_group,
                                      column_device_view_core const* __restrict__ keys,
-                                     __int128_t const* __restrict__ min_keys,
-                                     __int128_t const* __restrict__ max_keys,
+                                     __int128_t const* __restrict__ key_bounds,
                                      column_device_view_core const* __restrict__ inputs,
                                      column_device_view_core const* __restrict__ filter_inputs,
                                      mutable_column_device_view_core const* __restrict__ outputs,
@@ -130,7 +129,7 @@ __device__ void reduce_by_key_kernel(keyed_reduce_phase phase,
       auto segment_at = [&](int64_t row) {
         return Keys::map([&]<typename... Key> {
           __int128_t const key[]{Key::element(keys, row)...};
-          return keys_to_segment(key, min_keys, max_keys, sizeof...(Key));
+          return keys_to_segment(key, key_bounds, sizeof...(Key));
         });
       };
 

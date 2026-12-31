@@ -87,14 +87,12 @@ struct KeyedReduceUdf : cudf::test::BaseFixture {
                       std::span<data_type const> states                 = state_types,
                       std::span<data_type const> outputs                = output_types)
   {
-    __int128_t const min_keys[]{0};
-    __int128_t const max_keys[]{std::max(0, num_groups - 1)};
+    __int128_t const key_bounds[]{0, std::max(0, num_groups - 1)};
 
     return cudf::reduce_groups(udf,
                                inputs,
                                cudf::table_view{{keys}},
-                               min_keys,
-                               max_keys,
+                               key_bounds,
                                states,
                                outputs,
                                filter_inputs,
@@ -121,26 +119,9 @@ struct KeyedReduceUdf : cudf::test::BaseFixture {
   }
 };
 
-// Four groups fit in thread-local states. Eight groups use tile partitioning.
-TEST_F(KeyedReduceUdf, SumCountAndAverageThreadLocal)
-{
-  wrapper<size_type> keys{0, 1, 2, 3, 0, 1, 2, 3};
-  wrapper<int32_t> values{1, 2, 3, 4, 3, 6, 9, 12};
-  cudf::reduce_input const inputs[]{values};
-
-  auto result = reduce(sum_count_avg(), inputs, keys, 4);
-
-  wrapper<size_type> expected_keys{0, 1, 2, 3};
-  wrapper<int64_t> sums{4, 8, 12, 16};
-  wrapper<int64_t> counts{2, 2, 2, 2};
-  wrapper<double> averages{2, 4, 6, 8};
-
-  expect_result(
-    result, cudf::table_view{{expected_keys}}, cudf::table_view{{sums, counts, averages}});
-}
-
 TEST_F(KeyedReduceUdf, SumCountAndAverageTilePartitioned)
 {
+  // Eight groups use tile partitioning.
   wrapper<size_type> keys{0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
   wrapper<int32_t> values{1, 2, 3, 4, 5, 6, 7, 8, 3, 6, 9, 12, 15, 18, 21, 24};
   cudf::reduce_input const inputs[]{values};
@@ -373,33 +354,31 @@ TEST_F(KeyedReduceUdf, MaxOfDictionaryStrings)
 
 TEST_F(KeyedReduceUdf, DenseKeyTuples)
 {
-  // All four combinations occur, with the input rows in reverse key order.
+  // Four groups fit in thread-local states. Each tuple occurs twice in reverse key order.
   constexpr auto maximum = std::numeric_limits<uint64_t>::max();
-  wrapper<uint64_t> first{maximum, maximum, maximum - 1, maximum - 1};
-  wrapper<bool> second{true, false, true, false};
-  wrapper<int32_t> values{4, 3, 2, 1};
+  constexpr auto minimum = maximum - 1;
+  wrapper<uint64_t> first{maximum, maximum, minimum, minimum, maximum, maximum, minimum, minimum};
+  wrapper<bool> second{true, false, true, false, true, false, true, false};
+  wrapper<int32_t> values{4, 3, 2, 1, 12, 9, 6, 3};
 
-  __int128_t const min_keys[]{maximum - 1, 0};
-  __int128_t const max_keys[]{maximum, 1};
+  __int128_t const key_bounds[]{minimum, maximum, 0, 1};
   cudf::reduce_input const inputs[]{values};
 
-  auto const stream = cudf::test::get_default_stream();
-  auto result       = cudf::reduce_groups(sum_count_avg(),
+  auto result = cudf::reduce_groups(sum_count_avg(),
                                     inputs,
                                     cudf::table_view{{first, second}},
-                                    min_keys,
-                                    max_keys,
+                                    key_bounds,
                                     state_types,
                                     output_types,
-                                          {},
-                                    stream,
+                                    {},
+                                    stream(),
                                     mr());
 
-  wrapper<uint64_t> expected_first{maximum - 1, maximum - 1, maximum, maximum};
+  wrapper<uint64_t> expected_first{minimum, minimum, maximum, maximum};
   wrapper<bool> expected_second{false, true, false, true};
-  wrapper<int64_t> sums{1, 2, 3, 4};
-  wrapper<int64_t> counts{1, 1, 1, 1};
-  wrapper<double> averages{1, 2, 3, 4};
+  wrapper<int64_t> sums{4, 8, 12, 16};
+  wrapper<int64_t> counts{2, 2, 2, 2};
+  wrapper<double> averages{2, 4, 6, 8};
 
   expect_result(result,
                 cudf::table_view{{expected_first, expected_second}},

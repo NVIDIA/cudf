@@ -27,10 +27,10 @@ enum class keyed_reduce_phase : int8_t {
 };
 
 /// Maps bounded keys to their lexicographic segment ID.
-__device__ inline int64_t key_to_segment(__int128_t const* __restrict__ keys,
-                                         __int128_t const* __restrict__ min_keys,
-                                         __int128_t const* __restrict__ max_keys,
-                                         int64_t num_keys)
+__device__ inline int64_t keys_to_segment(__int128_t const* __restrict__ keys,
+                                          __int128_t const* __restrict__ min_keys,
+                                          __int128_t const* __restrict__ max_keys,
+                                          int64_t num_keys)
 {
   __int128_t segment = 0;
   for (int64_t i = 0; i < num_keys; ++i) {
@@ -40,6 +40,15 @@ __device__ inline int64_t key_to_segment(__int128_t const* __restrict__ keys,
     segment      = segment * radix + digit;
   }
   return static_cast<int64_t>(segment);
+}
+
+/// Recovers one key from a lexicographic segment ID.
+__device__ inline __int128_t segment_to_key(int64_t segment,
+                                            __int128_t minimum,
+                                            int64_t width,
+                                            int64_t stride)
+{
+  return minimum + segment / stride % width;
 }
 
 // Executes one phase of a user-defined reduction by key.
@@ -114,7 +123,7 @@ __device__ void reduce_by_key_kernel(keyed_reduce_phase phase,
       auto segment_at = [&](int64_t row) {
         return Keys::map([&]<typename... Key> {
           __int128_t const key[]{Key::element(keys, row)...};
-          return key_to_segment(key, min_keys, max_keys, sizeof...(Key));
+          return keys_to_segment(key, min_keys, max_keys, sizeof...(Key));
         });
       };
 

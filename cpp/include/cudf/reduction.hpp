@@ -22,6 +22,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 
 /**
  * @file
@@ -361,39 +362,34 @@ std::unique_ptr<table> reduce(reduce_udf const& udf,
 /**
  * @brief Reduces each segment to a row in a table with one column per output type.
  *
- * Segment `i` covers positions from `offsets[i]` up to the exclusive end `offsets[i + 1]`.
- * The nonempty `row_indices` array lists the original input rows in segment order.
- * At each position `p`, `row_indices[p]` selects the input row to reduce. Row numbers may
- * be unsorted or repeated.
+ * Segment `i` reduces the rows listed at positions `[offsets[i], offsets[i + 1])` in
+ * `row_indices`. Row numbers may be out of order or repeated.
  *
- * Offsets must contain at least one entry. They must be nonnegative, nondecreasing, and within
- * `row_indices.size()`. The first offset may be nonzero, and the last may be smaller than
- * `row_indices.size()`. Each referenced row number must be nonnegative and within the input
- * column bounds when columns are present.
+ * The result is a zero-row table of the requested types if either array is empty or
+ * `offsets` has one entry. Otherwise, it has `offsets.size() - 1` rows in segment order,
+ * even with zero output columns. Empty segments (equal consecutive offsets) and fully
+ * filtered segments pass the initial state to `finalize`.
  *
- * The returned table has `offsets.size() - 1` rows, even when no output types are requested.
- * Row `i` holds the result for segment `i`. Equal consecutive offsets define an empty segment.
- * A single offset defines zero segments and returns one empty column of each requested output
- * type. Empty segments and segments whose rows are all filtered out finalize the initial state.
+ * A `row_index` in `inputs` or `filter_inputs` passes the original row number as a non-nullable
+ * `cudf::size_type`. Filter and update errors report that same number. See @ref reduce for
+ * the callback contract.
  *
- * A `row_index` pseudo-input in `inputs` or `filter_inputs` supplies the original input row
- * number as a non-nullable `cudf::size_type`. Errors from filter and update callbacks report
- * that same row number. Init, merge, and finalize use the signatures described in @ref reduce.
- * Broadcast scalars, user data, and other callback requirements also follow @ref reduce.
- *
- * @throws std::invalid_argument for mismatched lengths, unsupported state/output types,
- * empty row indices, empty/oversized offsets, or a negative maximum-length hint
+ * @pre Offsets are nondecreasing and in `[0, row_indices.size()]`. Referenced row numbers
+ * are nonnegative and within the bounds of any input columns.
+ * @throws std::invalid_argument if the segment count exceeds the maximum value of
+ * `cudf::size_type`, input lengths differ, a state or output type is unsupported, or
+ * `max_segment_size` is negative
  * @throws cudf::evaluation_error for callback failures
  * @param udf Compiled fragments and callback symbols
  * @param inputs Inputs in callback order
  * @param offsets Segment start positions and the exclusive end of the last segment
- * @param row_indices Nonempty device array of original input row numbers in segment order
+ * @param row_indices Device array of original input row numbers in segment order
  * @param state_types State fields in callback order
  * @param outputs Returned types in finalization order
  * @param filter_inputs Inputs for the filter callback
  * @param max_segment_size Upper bound on every segment length, or std::nullopt when unknown
- * @param stream Execution stream
- * @param mr Output and temporary memory resources
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resources used to allocate the returned columns and temporary memory
  * @return A table with columns in output type order and rows in segment order
  */
 std::unique_ptr<table> segmented_reduce(
@@ -411,37 +407,38 @@ std::unique_ptr<table> segmented_reduce(
 /**
  * @brief Reduces rows with equal tuples of integer or boolean keys.
  *
- * Output rows cover the Cartesian product of the inclusive key ranges in lexicographic order,
- * with the last key varying fastest. Missing combinations and groups whose rows are all filtered
- * out finalize the initial state. Pass a one-column table for a single key. Empty input produces
- * zero rows.
+ * Each row of the first table contains a group key tuple. The second table contains its
+ * finalized result at the same row. Group order is unspecified. A group whose rows are all
+ * filtered out finalizes the initial state.
  *
- * Small key ranges and states may be reduced by mapping the key tuple to a group inside the
- * reduction kernel. The bounds can represent all signed and unsigned 64-bit keys.
- * Boolean bounds use `0` for `false` and `1` for `true`.
+ * The key ranges are inclusive and dense. For one key, there are `max - min + 1` groups. For
+ * multiple keys, every tuple in the Cartesian product of their ranges must occur in `keys`.
+ * Boolean key bounds use `0` for `false` and `1` for `true`.
+ *
+ * If `keys` has zero rows or zero columns, both returned tables have zero rows and preserve
+ * their respective column types.
  *
  * A `row_index` pseudo-input supplies the original input row. See @ref reduce for the callback
  * contracts.
  *
  * @pre Each bound must equal the corresponding key column's minimum or maximum when the input
  * is nonempty. A mismatch results in undefined behavior.
- * @throws std::invalid_argument if the inputs or bounds are invalid or the total key range
- * requires more rows than `size_type` can represent
+ * @throws std::invalid_argument if the inputs or bounds are invalid
  * @throws cudf::evaluation_error for callback failures
  * @param udf Compiled fragments and callback symbols
  * @param inputs Inputs in callback order
- * @param keys One or more columns of non-nullable integer or boolean keys
+ * @param keys Table of non-nullable integer or boolean key columns
  * @param min_keys Exact minimum of each key column
  * @param max_keys Exact maximum of each key column
  * @param state_types State fields in callback order
  * @param outputs Returned types in finalization order
  * @param filter_inputs Inputs for the filter callback
  * @param max_segment_size Upper bound on every group size, or std::nullopt when unknown
- * @param stream Execution stream
- * @param mr Output and temporary memory resources
- * @return A table with columns in output type order and rows in lexicographic key order
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resources used to allocate the returned columns and temporary memory
+ * @return A pair of tables containing the group keys and their finalized results
  */
-std::unique_ptr<table> reduce_by_key(
+std::pair<std::unique_ptr<table>, std::unique_ptr<table>> reduce_groups(
   reduce_udf const& udf,
   std::span<reduce_input const> inputs,
   table_view const& keys,

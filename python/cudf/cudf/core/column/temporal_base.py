@@ -162,6 +162,22 @@ class TemporalBaseColumn(ColumnBase, Scannable):
                 raise TypeError(
                     f"Invalid value '{value}' for dtype '{self.dtype}'"
                 )
+        if (
+            not is_scalar(value)
+            and getattr(getattr(value, "dtype", None), "kind", None)
+            == self.dtype.kind
+        ):
+            # Check exactness before scattering. A coarser unit can truncate
+            # fractional values and a finer unit can overflow.
+            original = as_column(value)
+            if original.dtype == self.dtype:
+                return original
+            converted = original.astype(self.dtype)
+            if not converted.astype(original.dtype).equals(original):
+                raise TypeError(
+                    f"Invalid value '{value}' for dtype '{self.dtype}'"
+                )
+            return converted
         return super()._cast_setitem_value(value)
 
     def _process_values_for_isin(

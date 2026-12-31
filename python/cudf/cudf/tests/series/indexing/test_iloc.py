@@ -11,6 +11,27 @@ from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal
 
 
+@pytest.mark.parametrize("kind", ["datetime64", "timedelta64"])
+@pytest.mark.parametrize("fraction", [0, 1])
+def test_iloc_reverse_series_precision(kind, fraction):
+    expected = pd.Series(np.arange(3).astype(f"{kind}[s]"))
+    actual = cudf.from_pandas(expected)
+    values = pd.Series(
+        np.array([10**9 + fraction, None, 2 * 10**9], dtype=f"{kind}[ns]")
+    )
+    replacement = cudf.from_pandas(values)
+    # pandas 3.0 miscounts negative slices, so use the equivalent positions.
+    if fraction:
+        with pytest.raises(TypeError, match="Invalid value"):
+            expected.iloc[[2, 1, 0]] = values
+        with pytest.raises(TypeError, match="Invalid value"):
+            actual.iloc[::-1] = replacement
+    else:
+        expected.iloc[[2, 1, 0]] = values
+        actual.iloc[::-1] = replacement
+    assert_eq(actual, expected)
+
+
 def test_series_setitem_singleton_range():
     sr = cudf.Series([1, 2, 3], dtype=np.int64)
     psr = sr.to_pandas()
@@ -333,3 +354,39 @@ def test_series_iloc_scalar_interval_return_pd_scalar(idx_method, key):
         result = getattr(obj, idx_method)[key]
     expected = getattr(obj.to_pandas(), idx_method)[key]
     assert result == expected
+
+
+@pytest.mark.parametrize(
+    "indexer",
+    [
+        slice(None, None, -1),
+        slice(None, None, -2),
+        slice(3, None, -1),
+        slice(-1, 0, -2),
+        slice(1, 4, -1),
+    ],
+)
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("dtype", ["int64", "datetime64[ns]"])
+def test_series_iloc_reverse_assignment(indexer, scalar, dtype):
+    values = np.arange(5, dtype="int64").astype(dtype)
+    expected = values.copy()
+    size = len(expected[indexer])
+    replacement = np.arange(10, 10 + size, dtype="int64").astype(dtype)
+    if scalar:
+        replacement = np.array(10, dtype="int64").astype(dtype)[()]
+    expected[indexer] = replacement
+    actual = cudf.Series(values)
+    actual.iloc[indexer] = replacement
+    assert_eq(pd.Series(expected), actual)
+
+
+@pytest.mark.parametrize("key", [slice(2, 0), slice(0, 2, -1)])
+def test_iloc_empty_slice_checks_value_length(key):
+    expected = pd.Series([1, 2, 3])
+    actual = cudf.from_pandas(expected)
+    for series in (expected, actual):
+        with pytest.raises(ValueError):
+            series.iloc[key] = [8, 9]
+        series.iloc[key] = 8
+    assert_eq(actual, expected)

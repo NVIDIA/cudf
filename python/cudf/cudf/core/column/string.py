@@ -149,7 +149,7 @@ class StringColumn(ColumnBase, Scannable):
 
     def _cast_setitem_value(self, value: Any) -> plc.Scalar | ColumnBase:
         if cudf.get_option("mode.pandas_compatible"):
-            # pandas string dtype rejects non-string values (int/float/bool).
+            # pandas string dtype rejects non-string values.
             if is_scalar(value):
                 if (
                     value is not None
@@ -159,21 +159,26 @@ class StringColumn(ColumnBase, Scannable):
                     raise TypeError(
                         f"Invalid value '{value}' for dtype '{self.dtype}'"
                     )
-            elif isinstance(value, ColumnBase):
-                if value.dtype.kind in {"i", "u", "f", "b"}:
-                    raise TypeError(
-                        f"Invalid value '{value}' for dtype '{self.dtype}'"
-                    )
             elif getattr(getattr(value, "dtype", None), "kind", None) in {
                 "i",
                 "u",
                 "f",
                 "b",
+                "M",
+                "m",
             }:
+                # ArrowDtype accepts all-NaT arrays, unlike StringDtype.
+                if (
+                    isinstance(self.dtype, pd.ArrowDtype)
+                    and value.dtype.kind in "Mm"
+                ):
+                    col = as_column(value)
+                    if col.null_count == len(col):
+                        return super()._cast_setitem_value(col)
                 raise TypeError(
                     f"Invalid value '{value}' for dtype '{self.dtype}'"
                 )
-            else:
+            elif not isinstance(value, ColumnBase):
                 # Plain Python sequences without a dtype attribute (e.g.
                 # list/tuple): inspect element types.
                 try:

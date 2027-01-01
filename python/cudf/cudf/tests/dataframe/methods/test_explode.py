@@ -6,6 +6,7 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+from cudf.testing._utils import assert_exceptions_equal
 
 
 def test_explode_preserve_categorical():
@@ -77,3 +78,24 @@ def test_explode(data, labels, ignore_index, p_index, label_to_explode):
     got = gdf.explode(label_to_explode, ignore_index)
 
     assert_eq(expect, got)
+
+
+@pytest.mark.parametrize("ignore_index", [True, False])
+def test_explode_single_label_list(ignore_index):
+    pdf = pd.DataFrame({"a": [[1, 2], [3]], "b": [4, 5]})
+    gdf = cudf.from_pandas(pdf)
+
+    # pandas keeps the exploded list values as object dtype
+    expect = pdf.explode(["a"], ignore_index).astype({"a": "int64"})
+
+    assert_eq(expect, gdf.explode(["a"], ignore_index))
+
+
+@pytest.mark.parametrize("column", [[], ["a", "a"]])
+def test_explode_invalid_list(column):
+    pdf = pd.DataFrame({"a": [[1, 2]]})
+    gdf = cudf.from_pandas(pdf)
+
+    assert_exceptions_equal(
+        pdf.explode, gdf.explode, ([column], {}), ([column], {})
+    )

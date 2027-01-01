@@ -108,6 +108,21 @@ std::unique_ptr<scalar> reduce(InputIterator d_in,
   return std::make_unique<cudf::string_scalar>(dev_result.value(stream), true, stream, mr);
 }
 
+// Named functor independent of InputIterator so post-reduction scalar finalization instantiates
+// once per (Op, OutputType, IntermediateType) instead of once per input column type and iterator.
+template <typename Op, typename OutputType, typename IntermediateType>
+struct compound_finalize_fn {
+  OutputType* dres;
+  op::compound_op<Op> op;
+  cudf::size_type valid_count;
+  cudf::size_type ddof;
+
+  __device__ void operator()(IntermediateType const& i) const
+  {
+    *dres = op.template compute_result<OutputType>(i, valid_count, ddof);
+  }
+};
+
 /**
  * @brief compute reduction by the compound operator (reduce and transform)
  *
@@ -163,12 +178,11 @@ std::unique_ptr<scalar> reduce(InputIterator d_in,
   // compute the result value from intermediate value in device
   using ScalarType = cudf::scalar_type_t<OutputType>;
   auto result      = std::make_unique<ScalarType>(OutputType{0}, true, stream, mr);
-  thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
-                     intermediate_result.data(),
-                     1,
-                     [dres = result->data(), op, valid_count, ddof] __device__(auto i) {
-                       *dres = op.template compute_result<OutputType>(i, valid_count, ddof);
-                     });
+  thrust::for_each_n(
+    cudf::detail::exec_policy_nosync(stream, mr),
+    intermediate_result.data(),
+    1,
+    compound_finalize_fn<Op, OutputType, IntermediateType>{result->data(), op, valid_count, ddof});
   return result;
 }
 

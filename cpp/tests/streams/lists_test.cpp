@@ -20,6 +20,7 @@
 #include <cudf/lists/set_operations.hpp>
 #include <cudf/lists/sorting.hpp>
 #include <cudf/lists/stream_compaction.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
 
 class ListTest : public cudf::test::BaseFixture {};
@@ -58,6 +59,14 @@ TEST_F(ListTest, ContainsSearchKeys)
   cudf::test::lists_column_wrapper<int> list_col{{0, 1}, {2, 3}, {4, 5}};
   cudf::test::fixed_width_column_wrapper<int> search_keys({1, 2, 3});
   cudf::lists::contains(list_col, search_keys, cudf::test::get_default_stream());
+}
+
+TEST_F(ListTest, ContainsListScalarSearchKeys)
+{
+  cudf::test::fixed_width_column_wrapper<int> elements({0, 1, 2});
+  cudf::list_scalar list(elements, true, cudf::test::get_default_stream());
+  cudf::test::fixed_width_column_wrapper<int> search_keys({1, 2, 3});
+  cudf::lists::contains(list, search_keys, cudf::test::get_default_stream());
 }
 
 TEST_F(ListTest, IndexOfSearchKey)

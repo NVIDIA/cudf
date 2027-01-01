@@ -8,6 +8,7 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
+#include <cudf/detail/search.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/lists/contains.hpp>
@@ -338,6 +339,36 @@ std::unique_ptr<column> contains(lists_column_view const& lists,
   return to_contains(std::move(key_indices), stream, mr);
 }
 
+std::unique_ptr<column> contains(cudf::list_scalar const& list,
+                                 column_view const& search_keys,
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
+{
+  auto const elements = list.view();
+  CUDF_EXPECTS(cudf::type_dispatcher(search_keys.type(), is_supported_type_fn{}),
+               "Unsupported type in `cudf::lists::contains` function.",
+               cudf::data_type_error);
+  CUDF_EXPECTS(cudf::have_same_types(elements, search_keys),
+               "Type/Scale of search key does not match list element type.",
+               cudf::data_type_error);
+
+  auto const num_rows = search_keys.size();
+  if (num_rows == 0) { return make_empty_column(data_type{type_id::BOOL8}); }
+  if (!list.is_valid(stream)) {
+    return make_numeric_column(
+      data_type{type_id::BOOL8},
+      num_rows,
+      cudf::detail::create_null_mask(num_rows, mask_state::ALL_NULL, stream, mr),
+      num_rows,
+      stream,
+      mr);
+  }
+
+  // Hash-based search of the list elements: null keys produce null output rows,
+  // null list elements never match a valid key, and NaNs compare equal.
+  return cudf::detail::contains(elements, search_keys, stream, mr);
+}
+
 std::unique_ptr<column> contains_nulls(lists_column_view const& lists,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr)
@@ -387,6 +418,15 @@ std::unique_ptr<column> contains(lists_column_view const& lists,
 {
   CUDF_FUNC_RANGE();
   return detail::contains(lists, search_keys, stream, mr);
+}
+
+std::unique_ptr<column> contains(cudf::list_scalar const& list,
+                                 column_view const& search_keys,
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return detail::contains(list, search_keys, stream, mr);
 }
 
 std::unique_ptr<column> contains_nulls(lists_column_view const& lists,

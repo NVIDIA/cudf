@@ -70,6 +70,41 @@ std::unique_ptr<column> contains(
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
+ * @brief Create a column of `bool` values indicating whether each row of `search_keys`
+ * is an element of the given list scalar
+ *
+ * The output column has as many elements as the `search_keys` column.
+ * Output `column[i]` is set to true if `list` contains the value in `search_keys[i]`.
+ * Otherwise, it is set to false.
+ *
+ * Output `column[i]` is set to null if one or more of the following are true:
+ *   1. The row `search_keys[i]` is null
+ *   2. The `list` scalar is null
+ *
+ * Null elements in `list` never match a search key.
+ * Floating-point NaN values are considered equal to each other.
+ *
+ * @code{.pseudo}
+ * list        = [1, 3, null]
+ * search_keys = [3, 2, 1, null]
+ * result      = [true, false, true, null]
+ * @endcode
+ *
+ * @throw cudf::data_type_error If `search_keys` type does not match the element type of `list`
+ *
+ * @param list List scalar whose elements are to be searched
+ * @param search_keys Column of `n` keys to be looked up in `list`
+ * @param stream CUDA stream used for device memory operations and kernel launches.
+ * @param mr Device memory resource used to allocate the returned column's device memory
+ * @return BOOL8 column of `n` rows with the result of the lookup
+ */
+std::unique_ptr<column> contains(
+  cudf::list_scalar const& list,
+  cudf::column_view const& search_keys,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
  * @brief Create a column of `bool` values indicating whether each row in the `lists` column
  * contains at least one null element.
  *

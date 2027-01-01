@@ -8932,8 +8932,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         Parameters
         ----------
-        column : str
-            Column to explode.
+        column : label or list
+            Column to explode. A list must hold exactly one column label;
+            exploding several columns at once is not supported yet.
         ignore_index : bool, default False
             If True, the resulting index will be labeled 0, 1, …, n - 1.
 
@@ -8964,6 +8965,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         3     4  44
         3     5  44
         """
+        if isinstance(column, list):
+            if not column:
+                raise ValueError("column must be nonempty")
+            if len(set(column)) < len(column):
+                raise ValueError("column must be unique")
+            if len(column) == 1:
+                column = column[0]
         return super()._explode(column, ignore_index)
 
     def nunique(self, axis=0, dropna: bool = True) -> Series:

@@ -466,6 +466,24 @@ rtcx_embed_includes(
   cudf/cpp/src/reductions/jit INCLUDE_DIRECTORIES cudf/cpp/src
 )
 
+rtcx_embed_includes(
+  cudf_cuda_embed
+  SOURCE_DIRECTORY
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/reductions
+  DEST_DIRECTORY
+  cudf/cpp/src/reductions
+  INCLUDE_DIRECTORIES
+  cudf/cpp/src
+  FILES
+  segment_chunk.hpp
+  sort_tile_by_segment.cuh
+)
+
+rtcx_embed_includes(
+  cudf_cuda_embed SOURCE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/table_scan DEST_DIRECTORY
+  cudf/cpp/src/table_scan INCLUDE_DIRECTORIES cudf/cpp/src
+)
+
 get_target_property(LIBCUDACXX_RAW_INCLUDE_DIRS CCCL::libcudacxx INTERFACE_INCLUDE_DIRECTORIES)
 
 foreach(INC_DIR IN LISTS LIBCUDACXX_RAW_INCLUDE_DIRS)
@@ -475,6 +493,18 @@ foreach(INC_DIR IN LISTS LIBCUDACXX_RAW_INCLUDE_DIRS)
     cudf_cuda_embed SOURCE_DIRECTORY ${INC_DIR} DEST_DIRECTORY CCCL/libcudacxx/${INC_DIR_NAME}
     INCLUDE_DIRECTORIES CCCL/libcudacxx/${INC_DIR_NAME}
   )
+endforeach()
+
+# The JIT keyed reduction uses CUB's block radix sort, which also includes Thrust headers.
+foreach(PACKAGE IN ITEMS CUB Thrust)
+  string(TOLOWER "${PACKAGE}" HEADER_DIRECTORY)
+  get_target_property(PACKAGE_INCLUDE_DIRS ${PACKAGE}::${PACKAGE} INTERFACE_INCLUDE_DIRECTORIES)
+  foreach(INC_DIR IN LISTS PACKAGE_INCLUDE_DIRS)
+    rtcx_embed_includes(
+      cudf_cuda_embed SOURCE_DIRECTORY ${INC_DIR}/${HEADER_DIRECTORY} DEST_DIRECTORY
+      CCCL/${HEADER_DIRECTORY} INCLUDE_DIRECTORIES CCCL
+    )
+  endforeach()
 endforeach()
 
 if(BUILD_TESTS AND BUILD_DOCS_TESTS)
@@ -499,11 +529,11 @@ rtcx_add_embed(cudf_fragments)
 # types. This helps amortize the cost of JIT compilation for kernels that have matching signatures
 # and reduces the amount of time spent on source-based runtime JIT compilation for LTO-based JIT.
 function(precompile_fixed_width_kernel_fragments)
-  list(APPEND CUDF_PRECOMPILE_PHYSICAL_TYPES uint8_t uint16_t uint32_t uint64_t numeric::decimal32
-       numeric::decimal64 numeric::decimal128
+  list(APPEND CUDF_PRECOMPILE_TRANSFORM_TYPES bool int8_t uint8_t int16_t uint16_t int32_t uint32_t
+       int64_t uint64_t float double numeric::decimal32 numeric::decimal64 numeric::decimal128
   )
   # Pre-compile unary-op kernel fragments for fixed-width types.
-  foreach(TYPE IN ITEMS ${CUDF_PRECOMPILE_PHYSICAL_TYPES})
+  foreach(TYPE IN ITEMS ${CUDF_PRECOMPILE_TRANSFORM_TYPES})
     set(FRAGMENT_NAME transform_kernel)
     get_property(
       FILE_INDEX
@@ -512,7 +542,7 @@ function(precompile_fixed_width_kernel_fragments)
     )
     set(VARIANT_NAME transform_kernel_${FILE_INDEX})
     set(INSTANCE
-        "cudf::detail::transform_kernel<false, cudf::jit::type_list<cudf::jit::column_accessor<0, ${TYPE}, false, 0>>, cudf::jit::type_list<cudf::jit::column_accessor<0, ${TYPE}, false, 0>>>"
+        "cudf::detail::transform_kernel<false, cudf::jit::type_list<cudf::detail::indexed<0, cudf::detail::fixed_width_accessor<${TYPE}>>>, cudf::jit::type_list<cudf::jit::column_accessor<0, ${TYPE}, false, 0>>>"
     )
     add_fragment(
       cudf_fragments
@@ -535,36 +565,34 @@ function(precompile_fixed_width_kernel_fragments)
   endforeach()
 
   # Precompile binary-op kernel fragments for fixed-width types.
-  foreach(TYPE IN ITEMS ${CUDF_PRECOMPILE_PHYSICAL_TYPES})
-    foreach(RHS_IS_SCALAR IN ITEMS "false" "true")
-      set(FRAGMENT_NAME transform_kernel)
-      get_property(
-        FILE_INDEX
-        TARGET cudf_fragments__embed_props
-        PROPERTY EMBED_FILE_INDEX
-      )
-      set(VARIANT_NAME transform_kernel_${FILE_INDEX})
-      set(INSTANCE
-          "cudf::detail::transform_kernel<false, cudf::jit::type_list<cudf::jit::column_accessor<0, ${TYPE}, false, 0>, cudf::jit::column_accessor<1, ${TYPE}, ${RHS_IS_SCALAR}, 0>>, cudf::jit::type_list<cudf::jit::column_accessor<0, ${TYPE}, false, 0>>>"
-      )
-      add_fragment(
-        cudf_fragments
-        FRAGMENT
-        ${VARIANT_NAME}
-        SOURCE
-        src/transform/jit/kernel.cu
-        KERNEL_INSTANCE
-        ${INSTANCE}
-        UDF_TYPE
-        "cudf::errc(${TYPE} *, ${TYPE}, ${TYPE})"
-        ARRAY_IDS
-        ${FRAGMENT_NAME}_FILE_INDEX
-        ${FRAGMENT_NAME}_INSTANCE
-        ARRAY_VALUES
-        ${FILE_INDEX}
-        "${INSTANCE}"
-      )
-    endforeach()
+  foreach(TYPE IN ITEMS ${CUDF_PRECOMPILE_TRANSFORM_TYPES})
+    set(FRAGMENT_NAME transform_kernel)
+    get_property(
+      FILE_INDEX
+      TARGET cudf_fragments__embed_props
+      PROPERTY EMBED_FILE_INDEX
+    )
+    set(VARIANT_NAME transform_kernel_${FILE_INDEX})
+    set(INSTANCE
+        "cudf::detail::transform_kernel<false, cudf::jit::type_list<cudf::detail::indexed<0, cudf::detail::fixed_width_accessor<${TYPE}>>, cudf::detail::indexed<1, cudf::detail::fixed_width_accessor<${TYPE}>>>, cudf::jit::type_list<cudf::jit::column_accessor<0, ${TYPE}, false, 0>>>"
+    )
+    add_fragment(
+      cudf_fragments
+      FRAGMENT
+      ${VARIANT_NAME}
+      SOURCE
+      src/transform/jit/kernel.cu
+      KERNEL_INSTANCE
+      ${INSTANCE}
+      UDF_TYPE
+      "cudf::errc(${TYPE} *, ${TYPE}, ${TYPE})"
+      ARRAY_IDS
+      ${FRAGMENT_NAME}_FILE_INDEX
+      ${FRAGMENT_NAME}_INSTANCE
+      ARRAY_VALUES
+      ${FILE_INDEX}
+      "${INSTANCE}"
+    )
   endforeach()
 endfunction()
 
@@ -598,7 +626,7 @@ function(precompile_string_kernel_fragments)
       list(JOIN OUTPUT_ACCESSORS " ," OUTPUT_ACCESSORS_STR)
       list(JOIN OUTPUT_POINTERS " ," OUTPUT_POINTERS_STR)
       set(INSTANCE
-          "cudf::detail::transform_kernel<false, cudf::jit::type_list<cudf::jit::column_accessor<0, cudf::string_view, false, 0>>, cudf::jit::type_list<${OUTPUT_ACCESSORS_STR}>>"
+          "cudf::detail::transform_kernel<false, cudf::jit::type_list<cudf::detail::indexed<0, cudf::detail::string_accessor<int32_t>>>, cudf::jit::type_list<${OUTPUT_ACCESSORS_STR}>>"
       )
       add_fragment(
         cudf_fragments
@@ -626,6 +654,17 @@ precompile_string_kernel_fragments()
 
 rtcx_embed(cudf_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/embed")
 
+find_path(CUDF_JITPACK_INCLUDE_DIR jitpack/dbcompiler.hpp
+          HINTS "${CUDF_SOURCE_DIR}/../../jitpack/include" REQUIRED
+)
+
+rtcx_add_embed(cudf_codecs_fragments)
+add_fragment(cudf_codecs_fragments FRAGMENT encodings SOURCE src/codecs/encodings/fragments.cu)
+target_include_directories(cudf_codecs_fragments_encodings PRIVATE "${CUDF_JITPACK_INCLUDE_DIR}")
+rtcx_embed(
+  cudf_codecs_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/embed"
+)
+
 # ##################################################################################################
 # * library targets -------------------------------------------------------------------------------
 add_library(cudf)
@@ -636,11 +675,13 @@ rapids_cmake_target_sources(cudf JSON srcs.json)
 # Generated assembly stubs are not listed in srcs.json as their location is only known at configure
 # time.
 target_sources(
-  cudf PRIVATE ${cudf_cuda_embed_SOURCE_DIR}/cudf_cuda_embed.s
-               ${cudf_fragments_SOURCE_DIR}/cudf_fragments.s
+  cudf
+  PRIVATE ${cudf_cuda_embed_SOURCE_DIR}/cudf_cuda_embed.s
+          ${cudf_fragments_SOURCE_DIR}/cudf_fragments.s
+          ${cudf_codecs_fragments_SOURCE_DIR}/cudf_codecs_fragments.s
 )
 
-add_dependencies(cudf cudf_cuda_embed cudf_fragments)
+add_dependencies(cudf cudf_cuda_embed cudf_fragments cudf_codecs_fragments)
 
 set_property(
   SOURCE src/io/parquet/writer_impl.cu
@@ -713,6 +754,8 @@ target_include_directories(
           "$<BUILD_INTERFACE:${ZSTD_INCLUDE_DIR}>"
           "$<BUILD_INTERFACE:${cudf_cuda_embed_INCLUDE_DIRS}>"
           "$<BUILD_INTERFACE:${cudf_fragments_INCLUDE_DIRS}>"
+          "$<BUILD_INTERFACE:${cudf_codecs_fragments_SOURCE_DIR}>"
+          "$<BUILD_INTERFACE:${CUDF_JITPACK_INCLUDE_DIR}>"
   INTERFACE "$<INSTALL_INTERFACE:include>"
 )
 

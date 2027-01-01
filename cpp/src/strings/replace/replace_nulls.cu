@@ -45,10 +45,12 @@ std::unique_ptr<column> replace_nulls(strings_column_view const& input,
 
   // build offsets column
   auto offsets_transformer_itr = cudf::detail::make_counting_transform_iterator(
-    0, cuda::proclaim_return_type<size_type>([d_strings, d_repl] __device__(size_type idx) {
-      return d_strings.is_null(idx) ? d_repl.size_bytes()
-                                    : d_strings.element<string_view>(idx).size_bytes();
-    }));
+    0,
+    cuda::proclaim_return_type<string_view::size_type>(
+      [d_strings, d_repl] __device__(size_type idx) {
+        return d_strings.is_null(idx) ? d_repl.size_bytes()
+                                      : d_strings.element<string_view>(idx).size_bytes();
+      }));
   auto [offsets_column, bytes] = cudf::strings::detail::make_offsets_child_column(
     offsets_transformer_itr, offsets_transformer_itr + strings_count, stream, mr);
   auto d_offsets = cudf::detail::offsetalator_factory::make_input_iterator(offsets_column->view());

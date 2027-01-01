@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include "reductions/segmented_reduction_schedule.hpp"
+
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/detail/aggregation/aggregation.hpp>
@@ -13,8 +15,6 @@
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 
-#include <cuda/buffer>
-#include <cuda/std/array>
 #include <cuda/stream>
 
 #include <cstdint>
@@ -63,28 +63,8 @@ bool is_single_pass_agg_supported(data_type values_type, aggregation::Kind kind)
 struct grouped_rows {
   device_span<size_type const> rows;     ///< Input row index at each grouped position
   device_span<size_type const> offsets;  ///< Group boundaries in rows
-  cuda::device_buffer<size_type>
-    warp_groups;  ///< Group IDs wider than a warp: direct groups, then long groups
-  cuda::device_buffer<size_type>
-    group_chunks;  ///< Offsets of long groups in chunk_ranges, including the final offset
-  cuda::device_buffer<cuda::std::array<size_type, 2>>
-    chunk_ranges;                              ///< CSR begin/end positions of each long-group chunk
-  cuda::device_buffer<size_type> chunk_order;  ///< Long chunk IDs ordered by first stored input row
+  cudf::detail::segmented_reduction_schedule schedule;
 };
-
-/**
- * @brief Chooses the reduction strategy for the grouped rows and builds its arrays.
- *
- * @param rows Input row index at each grouped position
- * @param offsets `num_groups + 1` offsets delimiting the groups
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resources used to allocate the returned arrays and temporary storage
- * @return Grouped rows with the arrays required by the chosen reduction strategy
- */
-grouped_rows make_grouped_rows(device_span<size_type const> rows,
-                               device_span<size_type const> offsets,
-                               cuda::stream_ref stream,
-                               cudf::memory_resources mr);
 
 /**
  * @brief Computes one single-pass aggregation per values column as a reduction over the grouped

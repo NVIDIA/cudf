@@ -265,7 +265,7 @@ struct parse_datetime {
     for (auto item : d_format_items) {
       if (item.value != 'f')
         item.length =
-          static_cast<int8_t>(cuda::std::min(static_cast<size_type>(item.length), length));
+          static_cast<int8_t>(cuda::std::min<string_view::size_type>(item.length, length));
 
       if (item.item_type == format_char_type::literal) {
         // static character we'll just skip;
@@ -586,7 +586,7 @@ struct check_datetime_format {
       // allow for specifiers to be truncated
       if (item.value != 'f')
         item.length =
-          static_cast<int8_t>(cuda::std::min(static_cast<size_type>(item.length), length));
+          static_cast<int8_t>(cuda::std::min<string_view::size_type>(item.length, length));
 
       // special logic for each specifier
       // reference: https://man7.org/linux/man-pages/man3/strptime.3.html

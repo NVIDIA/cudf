@@ -89,6 +89,7 @@ add_custom_command(
 
 rtcx_add_embed(cudf_benchmark_fragments)
 add_fragment(cudf_benchmark_fragments FRAGMENT benchmark_udfs SOURCE fragments/udfs.cu)
+add_fragment(cudf_benchmark_fragments FRAGMENT table_scan SOURCE fragments/filter_project.cu)
 rtcx_embed(
   cudf_benchmark_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/embed"
 )
@@ -445,6 +446,8 @@ ConfigureNVBench(
 # ##################################################################################################
 # * transform benchmark
 # ---------------------------------------------------------------------------------
+ConfigureNVBench(TABLE_SCAN_NVBENCH table_scan/filter_project.cpp UDF_FRAGMENTS)
+
 ConfigureNVBench(
   TRANSFORM_NVBENCH
   transform/encode.cpp

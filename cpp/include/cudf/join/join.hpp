@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cudf/ast/expressions.hpp>
+#include <cudf/encoded_table_view.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
@@ -550,6 +551,38 @@ filter_join_indices_jit(table_view const& left,
                         std::span<transform_input const> extra_inputs = {},
                         cuda::stream_ref stream                       = cudf::get_default_stream(),
                         cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Filters join indices using encoded inputs and a JIT-compiled predicate.
+ *
+ * The predicate receives left columns, right columns, then extra inputs. Left and right
+ * columns are read at their respective join indices; extra inputs are read at the pair
+ * position. Broadcast inputs retain their encoded-view broadcast semantics. Decoders must
+ * support TileDim 1. Join indices and table row counts retain cuDF's size_type limit.
+ * Join semantics and evaluation errors match the native-table overload.
+ *
+ * @param left Encoded left table
+ * @param right Encoded right table
+ * @param left_indices Left join indices
+ * @param right_indices Right join indices
+ * @param predicate Selection UDF
+ * @param join_kind INNER_JOIN, LEFT_JOIN, or FULL_JOIN
+ * @param extra_inputs Additional encoded inputs with one logical row per pair
+ * @param stream CUDA stream
+ * @param mr Memory resources
+ * @return Filtered left and right join indices
+ */
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
+filter_join_indices_jit(encoded_table_view const& left,
+                        encoded_table_view const& right,
+                        device_span<size_type const> left_indices,
+                        device_span<size_type const> right_indices,
+                        transform_udf const& predicate,
+                        join_kind join_kind,
+                        std::span<encoded_column_view const> extra_inputs = {},
+                        cuda::stream_ref stream                           = get_default_stream(),
+                        memory_resources mr = get_current_device_resource_ref());
 
 /**
  * @brief Filters join indices using a JIT-compiled predicate from an AST expression.

@@ -41,7 +41,8 @@ namespace detail {
  * @param bytes Number of bytes in str.
  * @return The number of characters in the array.
  */
-__device__ inline size_type characters_in_string(char const* str, size_type bytes)
+__device__ inline string_view::size_type characters_in_string(char const* str,
+                                                              string_view::size_type bytes)
 {
   if ((str == nullptr) || (bytes == 0)) return 0;
   auto ptr = reinterpret_cast<uint8_t const*>(str);
@@ -49,8 +50,8 @@ __device__ inline size_type characters_in_string(char const* str, size_type byte
   return thrust::count_if(
     thrust::seq, ptr, ptr + bytes, [](uint8_t chr) { return is_begin_utf8_char(chr); });
 #else
-  size_type chars = 0;
-  auto const end  = ptr + bytes;
+  string_view::size_type chars = 0;
+  auto const end               = ptr + bytes;
   while (ptr < end) {
     chars += is_begin_utf8_char(*ptr++);
   }
@@ -62,8 +63,9 @@ __device__ inline size_type characters_in_string(char const* str, size_type byte
  * @brief Byte offset reached while locating a UTF-8 character position and the remaining count.
  */
 struct character_position_result {
-  size_type byte_offset          = 0;  ///< Byte offset reached in the string.
-  size_type remaining_characters = 0;  ///< Characters still needed to reach the requested position.
+  string_view::size_type byte_offset = 0;  ///< Byte offset reached in the string.
+  string_view::size_type remaining_characters =
+    0;  ///< Characters still needed to reach the requested position.
 };
 
 /**
@@ -78,11 +80,11 @@ struct character_position_result {
  * @return The number of bytes and the left over non-counted position value
  */
 __device__ inline character_position_result bytes_to_character_position(string_view d_str,
-                                                                        size_type pos)
+                                                                        string_view::size_type pos)
 {
-  size_type bytes    = 0;
-  auto ptr           = d_str.data();
-  auto const end_ptr = ptr + d_str.size_bytes();
+  string_view::size_type bytes = 0;
+  auto ptr                     = d_str.data();
+  auto const end_ptr           = ptr + d_str.size_bytes();
   while ((pos > 0) && (ptr < end_ptr)) {
     auto const width = strings::detail::bytes_in_utf8_byte(static_cast<uint8_t>(*ptr));
     if (width) { --pos; }
@@ -136,7 +138,7 @@ CUDF_HOST_DEVICE inline string_view string_view::max()
   return {psentinel, 4};
 }
 
-__device__ inline size_type string_view::length() const
+__device__ inline string_view::size_type string_view::length() const
 {
   if (_length == UNKNOWN_STRING_LENGTH)
     _length = strings::detail::characters_in_string(_data, _bytes);
@@ -284,9 +286,15 @@ __device__ inline char_utf8 string_view::const_iterator::operator*() const
   return chr;
 }
 
-__device__ inline size_type string_view::const_iterator::position() const { return char_pos; }
+__device__ inline string_view::size_type string_view::const_iterator::position() const
+{
+  return char_pos;
+}
 
-__device__ inline size_type string_view::const_iterator::byte_offset() const { return byte_pos; }
+__device__ inline string_view::size_type string_view::const_iterator::byte_offset() const
+{
+  return byte_pos;
+}
 
 __device__ inline string_view::const_iterator string_view::begin() const { return {*this, 0, 0}; }
 
@@ -305,7 +313,7 @@ __device__ inline char_utf8 string_view::operator[](size_type pos) const
   return chr;
 }
 
-__device__ inline size_type string_view::byte_offset(size_type pos) const
+__device__ inline string_view::size_type string_view::byte_offset(size_type pos) const
 {
   if (length() == size_bytes()) return pos;
   return strings::detail::bytes_to_character_position(*this, pos).byte_offset;
@@ -415,18 +423,18 @@ __device__ inline bool string_view::operator>=(string_view const& rhs) const
   return (rc == 0) || (rc > 0);
 }
 
-__device__ inline size_type string_view::find(string_view const& str,
-                                              size_type pos,
-                                              size_type count) const
+__device__ inline string_view::size_type string_view::find(string_view const& str,
+                                                           size_type pos,
+                                                           size_type count) const
 {
   return find(str.data(), str.size_bytes(), pos, count);
 }
 
 template <bool forward>
-__device__ inline size_type string_view::find_impl(char const* str,
-                                                   size_type bytes,
-                                                   size_type pos,
-                                                   size_type count) const
+__device__ inline string_view::size_type string_view::find_impl(char const* str,
+                                                                size_type bytes,
+                                                                size_type pos,
+                                                                size_type count) const
 {
   // An empty target may have a null data pointer, for example when it comes from
   // a strings column with no character data; it is still found at pos.
@@ -454,37 +462,41 @@ __device__ inline size_type string_view::find_impl(char const* str,
   return npos;
 }
 
-__device__ inline size_type string_view::find(char const* str,
-                                              size_type bytes,
-                                              size_type pos,
-                                              size_type count) const
+__device__ inline string_view::size_type string_view::find(char const* str,
+                                                           size_type bytes,
+                                                           size_type pos,
+                                                           size_type count) const
 {
   return find_impl<true>(str, bytes, pos, count);
 }
 
-__device__ inline size_type string_view::find(char_utf8 chr, size_type pos, size_type count) const
+__device__ inline string_view::size_type string_view::find(char_utf8 chr,
+                                                           size_type pos,
+                                                           size_type count) const
 {
   char str[sizeof(char_utf8)];  // NOLINT
   size_type chwidth = strings::detail::from_char_utf8(chr, str);
   return find(str, chwidth, pos, count);
 }
 
-__device__ inline size_type string_view::rfind(string_view const& str,
-                                               size_type pos,
-                                               size_type count) const
+__device__ inline string_view::size_type string_view::rfind(string_view const& str,
+                                                            size_type pos,
+                                                            size_type count) const
 {
   return rfind(str.data(), str.size_bytes(), pos, count);
 }
 
-__device__ inline size_type string_view::rfind(char const* str,
-                                               size_type bytes,
-                                               size_type pos,
-                                               size_type count) const
+__device__ inline string_view::size_type string_view::rfind(char const* str,
+                                                            size_type bytes,
+                                                            size_type pos,
+                                                            size_type count) const
 {
   return find_impl<false>(str, bytes, pos, count);
 }
 
-__device__ inline size_type string_view::rfind(char_utf8 chr, size_type pos, size_type count) const
+__device__ inline string_view::size_type string_view::rfind(char_utf8 chr,
+                                                            size_type pos,
+                                                            size_type count) const
 {
   char str[sizeof(char_utf8)];  // NOLINT
   size_type chwidth = strings::detail::from_char_utf8(chr, str);
@@ -503,7 +515,7 @@ __device__ inline string_view string_view::substr(size_type pos, size_type count
   return ss;
 }
 
-__device__ inline size_type string_view::character_offset(size_type bytepos) const
+__device__ inline string_view::size_type string_view::character_offset(size_type bytepos) const
 {
   if (length() == size_bytes()) return bytepos;
   return strings::detail::characters_in_string(data(), bytepos);

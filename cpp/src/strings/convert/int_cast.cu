@@ -63,7 +63,7 @@ struct cast_to_integer_fn {
   {
     if (d_strings.is_null(idx)) { return; }
     auto const d_str = d_strings.element<string_view>(idx);
-    auto const size  = cuda::std::min(d_str.size_bytes(), output_type_size);
+    auto const size  = cuda::std::min<string_view::size_type>(d_str.size_bytes(), output_type_size);
 
     auto value = uint64_t{0};
     auto data  = reinterpret_cast<u_char const*>(d_str.data());

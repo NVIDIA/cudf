@@ -34,12 +34,14 @@ using char_utf8 = uint32_t;  ///< UTF-8 characters are 1-4 bytes
  */
 class string_view {
  public:
+  using size_type = int64_t;
+
   /**
    * @brief The string length is initialized to this value as a place-holder
    *
    * The number of characters in a string is computed on-demand.
    */
-  static constexpr cudf::size_type UNKNOWN_STRING_LENGTH{-1};
+  static constexpr size_type UNKNOWN_STRING_LENGTH{-1};
 
   /**
    * @brief Return the number of bytes in this string
@@ -364,7 +366,7 @@ class string_view {
    *
    * Used when specifying or returning an invalid or unknown character position value.
    */
-  static inline cudf::size_type const npos{-1};
+  static inline size_type const npos{-1};
 
  private:
   char const* _data{};          ///< Pointer to device memory contain char array for this string

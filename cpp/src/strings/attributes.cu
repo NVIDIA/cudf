@@ -164,7 +164,7 @@ std::unique_ptr<column> count_characters(strings_column_view const& input,
   if ((input.size() == input.null_count()) ||
       ((input.chars_size(stream) / (input.size() - input.null_count())) <
        AVG_CHAR_BYTES_THRESHOLD)) {
-    auto ufn = cuda::proclaim_return_type<size_type>(
+    auto ufn = cuda::proclaim_return_type<string_view::size_type>(
       [] __device__(string_view const& d_str) { return d_str.length(); });
     return counts_fn(input, ufn, stream, mr);
   }
@@ -176,7 +176,7 @@ std::unique_ptr<column> count_bytes(strings_column_view const& input,
                                     cuda::stream_ref stream,
                                     cudf::memory_resources mr)
 {
-  auto ufn = cuda::proclaim_return_type<size_type>(
+  auto ufn = cuda::proclaim_return_type<string_view::size_type>(
     [] __device__(string_view const& d_str) { return d_str.size_bytes(); });
   return counts_fn(input, ufn, stream, mr);
 }

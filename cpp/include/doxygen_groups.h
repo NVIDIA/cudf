@@ -185,6 +185,7 @@
  *   @defgroup label_bins Bin Labeling
  * @}
  * @defgroup expressions Expression Evaluation
+ * @defgroup codec Codec APIs
  * @defgroup udfs User-defined Functions
  * @defgroup tdigest tdigest APIs
  */

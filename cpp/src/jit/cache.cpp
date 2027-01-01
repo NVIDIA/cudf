@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "xxhash_builder.hpp"
+
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/strings.hpp>
 #include <cudf/udf.hpp>
@@ -15,10 +17,7 @@
 #include <jit/helpers.hpp>
 #include <rtcx/rtcx.hpp>
 #include <runtime/context.hpp>
-
-#define XXH_INLINE_ALL
 #include <unistd.h>
-#include <xxhash.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -42,59 +41,6 @@
 namespace CUDF_EXPORT cudf {
 
 namespace {
-
-struct xxhash_builder {
-  xxhash_builder()
-  {
-    XXH3_INITSTATE(&_state);
-    XXH3_128bits_reset(&_state);
-  }
-
-  void add(std::span<char const> input)
-  {
-    XXH3_128bits_update(&_state, input.data(), input.size());
-  }
-
-  void add(std::span<char const* const> inputs)
-  {
-    for (auto const* input : inputs) {
-      XXH3_128bits_update(&_state, input, std::strlen(input));
-      XXH3_128bits_update(&_state, "\0", 1);  // null terminator
-    }
-  }
-
-  void add(std::span<rtcx::file_fragment const> file_fragments)
-  {
-    for (auto const& fragment : file_fragments) {
-      XXH3_128bits_update(&_state, fragment.path, std::strlen(fragment.path));
-      XXH3_128bits_update(&_state, "\0", 1);  // null terminator
-    }
-  }
-
-  void add(std::span<rtcx::memory_fragment const> memory_fragments)
-  {
-    for (auto const& fragment : memory_fragments) {
-      if (fragment.name != nullptr) {
-        XXH3_128bits_update(&_state, fragment.name, std::strlen(fragment.name));
-        XXH3_128bits_update(&_state, "\0", 1);  // null terminator
-      } else {
-        // The bytes are linked as the given type, so both identify an unnamed fragment.
-        XXH3_128bits_update(&_state, &fragment.type, sizeof(fragment.type));
-        XXH3_128bits_update(&_state, fragment.data.data(), fragment.data.size());
-        XXH3_128bits_update(&_state, "\0", 1);  // null terminator
-      }
-    }
-  }
-
-  [[nodiscard]] rtcx::hash128 digest() const
-  {
-    auto const result = XXH3_128bits_digest(&_state);
-    return {result.high64, result.low64};
-  }
-
- private:
-  XXH3_state_t _state;
-};
 
 void install_file_set(std::string_view target_dir,
                       std::span<uint8_t const> compressed_binary,
@@ -330,14 +276,13 @@ void append_cccl_options(std::vector<std::string>& options)
 
 std::vector<std::string> make_lto_compile_options(char const* name,
                                                   std::span<char const* const> include_paths,
-                                                  bool use_pch)
+                                                  bool use_pch,
+                                                  bool use_minimal = true)
 {
   auto& ctx = cudf::get_context();
   auto& cfg = ctx.config();
 
   auto nvrtc_version = ctx.nvrtc_version().value();
-
-  auto use_minimal = nvrtc_version >= MIN_NVRTC_VERSION_MINIMAL;
 
   std::vector<std::string> options;
   // Let callers override bundled headers through their include directories.
@@ -362,7 +307,9 @@ std::vector<std::string> make_lto_compile_options(char const* name,
   options.emplace_back("--dopt=on");
   options.emplace_back("--dlink-time-opt");
 
-  if (use_minimal) { options.emplace_back("--minimal"); }
+  if (use_minimal && nvrtc_version >= MIN_NVRTC_VERSION_MINIMAL) {
+    options.emplace_back("--minimal");
+  }
 
   // suppress warnings if not in verbose mode
   if (!cfg.jit_verbose) { options.emplace_back("--disable-warnings"); }
@@ -409,11 +356,12 @@ rtcx::blob compile_fragment(char const* name,
 rtcx::blob compile_kernel_fragment(char const* name,
                                    char const* cuda_code,
                                    std::span<char const* const> header_include_names,
-                                   std::span<char const* const> headers)
+                                   std::span<char const* const> headers,
+                                   bool use_minimal)
 {
   CUDF_FUNC_RANGE();
 
-  auto options = make_lto_compile_options(name, {}, true);
+  auto options = make_lto_compile_options(name, {}, true, use_minimal);
 
   return compile_fragment(name, cuda_code, header_include_names, headers, options);
 }
@@ -433,6 +381,56 @@ rtcx::blob compile_user_fragment(char const* name,
 }
 
 }  // namespace
+
+size_t kernel_ref::available_dynamic_shared_memory(uint32_t threads_per_block,
+                                                   uint32_t blocks_per_sm) const
+{
+  void const* function = _kernel.get();
+  cudaFuncAttributes attributes{};
+  CUDF_CUDA_TRY(cudaFuncGetAttributes(&attributes, function));
+
+  CUDF_EXPECTS(threads_per_block > 0 &&
+                 threads_per_block <= static_cast<uint32_t>(attributes.maxThreadsPerBlock),
+               "Thread count exceeds the kernel limit",
+               std::invalid_argument);
+  CUDF_EXPECTS(blocks_per_sm > 0 && active_blocks_per_sm(threads_per_block, 0) >= blocks_per_sm,
+               "Requested kernel residency is unavailable",
+               std::invalid_argument);
+
+  size_t available;
+  CUDF_CUDA_TRY(cudaOccupancyAvailableDynamicSMemPerBlock(
+    &available, function, blocks_per_sm, threads_per_block));
+  auto block_limit = get_context().get_device_properties().max_shared_memory_per_block;
+
+  CUDF_EXPECTS(attributes.sharedSizeBytes <= block_limit,
+               "Kernel static shared memory exceeds the block limit",
+               std::invalid_argument);
+
+  return std::min({available,
+                   block_limit - attributes.sharedSizeBytes,
+                   static_cast<size_t>(attributes.maxDynamicSharedSizeBytes)});
+}
+
+uint32_t kernel_ref::active_blocks_per_sm(uint32_t threads_per_block,
+                                          size_t dynamic_shared_memory_bytes) const
+{
+  void const* function = _kernel.get();
+  int blocks;
+  CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+    &blocks, function, threads_per_block, dynamic_shared_memory_bytes));
+  return blocks;
+}
+
+bool kernel_ref::can_launch(uint32_t threads_per_block, size_t dynamic_shared_memory_bytes) const
+{
+  void const* function = _kernel.get();
+  cudaFuncAttributes attributes{};
+  CUDF_CUDA_TRY(cudaFuncGetAttributes(&attributes, function));
+  return threads_per_block > 0 &&
+         threads_per_block <= static_cast<uint32_t>(attributes.maxThreadsPerBlock) &&
+         dynamic_shared_memory_bytes <= static_cast<size_t>(attributes.maxDynamicSharedSizeBytes) &&
+         active_blocks_per_sm(threads_per_block, dynamic_shared_memory_bytes) != 0;
+}
 
 void kernel_ref::launch(rtcx::cuda_dim3 grid_dim,
                         rtcx::cuda_dim3 block_dim,
@@ -476,7 +474,7 @@ rtcx::blob get_user_fragment(char const* name,
     ctx.jit_bundle().get_hash(),
     use_pch);
 
-  xxhash_builder builder;
+  detail::xxhash_builder builder;
   builder.add(spec);
   builder.add("include_names: ");
   builder.add(header_include_names);
@@ -566,7 +564,8 @@ rtcx::blob get_kernel_fragment(std::string const& name,
                                std::string const& source_file_id,
                                std::span<char const* const> header_include_names,
                                std::span<char const* const> headers,
-                               std::string const& kernel_instance)
+                               std::string const& kernel_instance,
+                               bool use_minimal)
 {
   CUDF_FUNC_RANGE();
 
@@ -589,6 +588,7 @@ arch={}
 bundle={}
 source_file={}
 kernel_instance={}
+use_minimal={}
 )***",
                           name,
                           runtime,
@@ -596,9 +596,10 @@ kernel_instance={}
                           LTO_ARCHITECTURE,
                           bundle_hash,
                           source_file,
-                          kernel_instance);
+                          kernel_instance,
+                          use_minimal);
 
-  xxhash_builder builder;
+  detail::xxhash_builder builder;
   builder.add(spec);
   builder.add("header_include_names: ");
   builder.add(header_include_names);
@@ -610,7 +611,8 @@ kernel_instance={}
   auto compile = [&] {
     auto bundle_dir = cudf::get_context().jit_bundle().get_directory();
     auto source     = read_file_string(source_file.c_str());
-    return compile_kernel_fragment(name.c_str(), source.c_str(), header_include_names, headers);
+    return compile_kernel_fragment(
+      name.c_str(), source.c_str(), header_include_names, headers, use_minimal);
   };
 
   auto fut = cache.get_or_add_blob(key, rtcx::blob_compile_func::from_functor(compile));
@@ -633,6 +635,7 @@ std::tuple<rtcx::library, rtcx::blob> link_library_uncached(
   std::vector<std::string> options;
 
   options.emplace_back("-lto");
+  options.emplace_back("-O3");
   options.emplace_back(std::format("-kernels-used={}", jit::kernel_entry_point));
   options.emplace_back("-optimize-unused-variables");
   options.emplace_back(std::format("-arch=sm_{}", sm));
@@ -704,7 +707,7 @@ bundle={}
                           sm,
                           bundle_hash);
 
-  xxhash_builder builder;
+  detail::xxhash_builder builder;
   builder.add(spec);
   builder.add("file_fragments: ");
   builder.add(file_fragments);

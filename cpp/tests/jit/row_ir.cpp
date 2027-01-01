@@ -91,7 +91,12 @@ struct RowIRCudaCodeGenTest : public ::testing::Test {
     cudf::test::fixed_width_column_wrapper<int32_t>({1, 2, 3}).release();
   std::unique_ptr<cudf::column> b8 =
     cudf::test::fixed_width_column_wrapper<bool>({true, false, true}).release();
-  cudf::table_view table = cudf::table_view({*f32, *f64, *d32, *i32});
+  cudf::encoded_table_view table{cudf::table_view{{*f32, *f64, *d32, *i32}}};
+
+  cudf::encoded_column_view encoded(cudf::column const& column)
+  {
+    return cudf::encoded_column_view::from_column_view(column.view(), column.size(), true);
+  }
 };
 
 TEST_F(RowIRCudaCodeGenTest, GetInput)
@@ -101,7 +106,7 @@ TEST_F(RowIRCudaCodeGenTest, GetInput)
   {
     row_ir::instance_context ctx{cudf::get_default_stream(),
                                  cudf::get_current_device_resource_ref()};
-    [[maybe_unused]] auto in0 = ctx.add_input(*i32);
+    [[maybe_unused]] auto in0 = ctx.add_input(encoded(*i32));
     row_ir::code_sink sink;
     row_ir::node get_input_0{row_ir::input_reference{0}};
     get_input_0.instantiate(ctx);
@@ -116,8 +121,8 @@ TEST_F(RowIRCudaCodeGenTest, GetInput)
     row_ir::instance_context ctx{cudf::get_default_stream(),
                                  cudf::get_current_device_resource_ref()};
     row_ir::code_sink sink;
-    [[maybe_unused]] auto in0 = ctx.add_input(*i32);
-    [[maybe_unused]] auto in1 = ctx.add_input(*f32);
+    [[maybe_unused]] auto in0 = ctx.add_input(encoded(*i32));
+    [[maybe_unused]] auto in1 = ctx.add_input(encoded(*f32));
     row_ir::node get_input_1{row_ir::input_reference{1}};
     get_input_1.instantiate(ctx);
     get_input_1.emit_code(ctx, target_info, sink);
@@ -136,8 +141,8 @@ TEST_F(RowIRCudaCodeGenTest, SetOutput)
     row_ir::instance_context ctx{cudf::get_default_stream(),
                                  cudf::get_current_device_resource_ref()};
 
-    [[maybe_unused]] auto in0  = ctx.add_input(*i32);
-    [[maybe_unused]] auto in1  = ctx.add_input(*f32);
+    [[maybe_unused]] auto in0  = ctx.add_input(encoded(*i32));
+    [[maybe_unused]] auto in1  = ctx.add_input(encoded(*f32));
     [[maybe_unused]] auto out0 = ctx.add_output();
     [[maybe_unused]] auto out1 = ctx.add_output();
     row_ir::code_sink sink;
@@ -159,8 +164,8 @@ int32_t tmp_1 = tmp_0;
     row_ir::instance_context ctx{cudf::get_default_stream(),
                                  cudf::get_current_device_resource_ref()};
     row_ir::code_sink sink;
-    [[maybe_unused]] auto in0  = ctx.add_input(*i32);
-    [[maybe_unused]] auto in1  = ctx.add_input(*f32);
+    [[maybe_unused]] auto in0  = ctx.add_input(encoded(*i32));
+    [[maybe_unused]] auto in1  = ctx.add_input(encoded(*f32));
     [[maybe_unused]] auto out0 = ctx.add_output();
     [[maybe_unused]] auto out1 = ctx.add_output();
     row_ir::node set_output_1{row_ir::output_reference{1},
@@ -185,8 +190,8 @@ TEST_F(RowIRCudaCodeGenTest, UnaryOperation)
   {
     row_ir::instance_context ctx{cudf::get_default_stream(),
                                  cudf::get_current_device_resource_ref()};
-    [[maybe_unused]] auto in0 = ctx.add_input(*i32);
-    [[maybe_unused]] auto in1 = ctx.add_input(*f32);
+    [[maybe_unused]] auto in0 = ctx.add_input(encoded(*i32));
+    [[maybe_unused]] auto in1 = ctx.add_input(encoded(*f32));
 
     row_ir::code_sink sink;
     row_ir::node op{row_ir::opcode::IDENTITY,
@@ -207,8 +212,8 @@ int32_t tmp_1 = cudf::detail::row_ir::evaluate<cudf::detail::row_ir::opcode::IDE
   {
     row_ir::instance_context ctx{cudf::get_default_stream(),
                                  cudf::get_current_device_resource_ref()};
-    [[maybe_unused]] auto in0 = ctx.add_input(*i32);
-    [[maybe_unused]] auto in1 = ctx.add_input(*d32);
+    [[maybe_unused]] auto in0 = ctx.add_input(encoded(*i32));
+    [[maybe_unused]] auto in1 = ctx.add_input(encoded(*d32));
     row_ir::code_sink sink;
     row_ir::node op{row_ir::opcode::IDENTITY,
                     std::nullopt,
@@ -233,8 +238,8 @@ TEST_F(RowIRCudaCodeGenTest, BinaryOperation)
   {
     row_ir::instance_context ctx{cudf::get_default_stream(),
                                  cudf::get_current_device_resource_ref()};
-    [[maybe_unused]] auto in0 = ctx.add_input(*i32);
-    [[maybe_unused]] auto in1 = ctx.add_input(*d32);
+    [[maybe_unused]] auto in0 = ctx.add_input(encoded(*i32));
+    [[maybe_unused]] auto in1 = ctx.add_input(encoded(*d32));
     row_ir::code_sink sink;
     row_ir::node op{row_ir::opcode::ADD,
                     std::nullopt,
@@ -255,8 +260,8 @@ int32_t tmp_1 = cudf::detail::row_ir::evaluate<cudf::detail::row_ir::opcode::ADD
   {
     row_ir::instance_context ctx{cudf::get_default_stream(),
                                  cudf::get_current_device_resource_ref()};
-    [[maybe_unused]] auto in0 = ctx.add_input(*i32);
-    [[maybe_unused]] auto in1 = ctx.add_input(*d32);
+    [[maybe_unused]] auto in0 = ctx.add_input(encoded(*i32));
+    [[maybe_unused]] auto in1 = ctx.add_input(encoded(*d32));
     row_ir::code_sink sink;
     row_ir::node op{row_ir::opcode::ADD,
                     std::nullopt,
@@ -282,8 +287,8 @@ TEST_F(RowIRCudaCodeGenTest, BinaryOperationOverflow)
   {
     row_ir::instance_context ctx{cudf::get_default_stream(),
                                  cudf::get_current_device_resource_ref()};
-    [[maybe_unused]] auto in0 = ctx.add_input(*i32);
-    [[maybe_unused]] auto in1 = ctx.add_input(*d32);
+    [[maybe_unused]] auto in0 = ctx.add_input(encoded(*i32));
+    [[maybe_unused]] auto in1 = ctx.add_input(encoded(*d32));
     row_ir::code_sink sink;
     row_ir::node op{row_ir::opcode::ADD_OVERFLOW,
                     std::nullopt,
@@ -305,8 +310,8 @@ CUDF_ROW_IR_PROPAGATE_ERROR(int32_t, tmp_1, 0, cudf::detail::row_ir::evaluate<cu
     row_ir::instance_context ctx{cudf::get_default_stream(),
                                  cudf::get_current_device_resource_ref()};
     ctx.set_has_nulls(true);  // needed for error_policy::NULLIFY
-    [[maybe_unused]] auto in0 = ctx.add_input(*i32);
-    [[maybe_unused]] auto in1 = ctx.add_input(*d32);
+    [[maybe_unused]] auto in0 = ctx.add_input(encoded(*i32));
+    [[maybe_unused]] auto in1 = ctx.add_input(encoded(*d32));
     row_ir::code_sink sink;
     row_ir::node op{row_ir::opcode::ADD_OVERFLOW,
                     std::nullopt,
@@ -360,8 +365,8 @@ TEST_F(RowIRCudaCodeGenTest, VectorLengthOperation)
   {
     row_ir::instance_context ctx{cudf::get_default_stream(),
                                  cudf::get_current_device_resource_ref()};
-    [[maybe_unused]] auto in0  = ctx.add_input(*f64);
-    [[maybe_unused]] auto in1  = ctx.add_input(*f64);
+    [[maybe_unused]] auto in0  = ctx.add_input(encoded(*f64));
+    [[maybe_unused]] auto in1  = ctx.add_input(encoded(*f64));
     [[maybe_unused]] auto out0 = ctx.add_output();
     row_ir::code_sink sink;
 
@@ -405,32 +410,27 @@ TEST_F(RowIRCudaCodeGenTest, AstConversionBasic)
     row_ir::ast_converter::compute_table(row_ir::target::CUDA,
                                          output_expressions,
                                          {},
-                                         cudf::table_view{{*column}},
-                                         cudf::table_view{},
+                                         cudf::encoded_table_view{cudf::table_view{{*column}}},
+                                         {},
                                          "expression",
                                          cudf::get_default_stream(),
                                          cudf::get_current_device_resource_ref());
 
-  ASSERT_EQ(transform_args.scalar_columns.size(), 1);
-  ASSERT_EQ(transform_args.scalar_columns[0]->view().size(), 1);
   EXPECT_EQ(transform_args.is_null_aware, cudf::null_aware::NO);
   EXPECT_EQ(transform_args.outputs.size(), 1);
   EXPECT_EQ(transform_args.outputs[0].nullability, cudf::output_nullability::ALL_VALID);
   EXPECT_EQ(transform_args.outputs[0].type, cudf::data_type{cudf::type_id::INT32});
   ASSERT_EQ(transform_args.inputs.size(), 2);
 
-  /// The first input should be a scalar value of 42
-  ASSERT_TRUE(std::holds_alternative<cudf::scalar_column_view>(transform_args.inputs[0]));
-  EXPECT_EQ(std::get<cudf::scalar_column_view>(transform_args.inputs[0]).type(),
-            cudf::data_type{cudf::type_id::INT32});
-  EXPECT_EQ(std::get<cudf::scalar_column_view>(transform_args.inputs[0]).null_count(), 0);
+  EXPECT_FALSE(transform_args.inputs[0].is_varying());
+  EXPECT_EQ(transform_args.inputs[0].decoded_type(), cudf::data_type{cudf::type_id::INT32});
+  EXPECT_EQ(transform_args.inputs[0].null_count(), 0);
+  EXPECT_EQ(transform_args.inputs[0].size(), column->size());
 
-  /// The input column should be the second column in the transform args
-  ASSERT_TRUE(std::holds_alternative<cudf::column_view>(transform_args.inputs[1]));
-  ASSERT_EQ(std::get<cudf::column_view>(transform_args.inputs[1]).size(), column->size());
-  EXPECT_EQ(std::get<cudf::column_view>(transform_args.inputs[1]).type(), column->type());
-  EXPECT_EQ(std::get<cudf::column_view>(transform_args.inputs[1]).null_count(),
-            column->null_count());
+  EXPECT_TRUE(transform_args.inputs[1].is_varying());
+  EXPECT_EQ(transform_args.inputs[1].size(), column->size());
+  EXPECT_EQ(transform_args.inputs[1].decoded_type(), column->type());
+  EXPECT_EQ(transform_args.inputs[1].null_count(), column->null_count());
 
   auto expected_udf =
     R"***(#include <jit/pch.cuh>
@@ -467,7 +467,7 @@ TEST_F(RowIRCudaCodeGenTest, FilterPredicate)
   {
     row_ir::instance_context ctx{cudf::get_default_stream(),
                                  cudf::get_current_device_resource_ref()};
-    [[maybe_unused]] auto in0 = ctx.add_input(*b8);
+    [[maybe_unused]] auto in0 = ctx.add_input(encoded(*b8));
     row_ir::code_sink sink;
     row_ir::node filter_predicate(row_ir::opcode::PREDICATE,
                                   std::nullopt,
@@ -486,7 +486,7 @@ bool tmp_1 = cudf::detail::row_ir::evaluate<cudf::detail::row_ir::opcode::PREDIC
   {
     row_ir::instance_context ctx{cudf::get_default_stream(),
                                  cudf::get_current_device_resource_ref()};
-    [[maybe_unused]] auto in0 = ctx.add_input(*b8);
+    [[maybe_unused]] auto in0 = ctx.add_input(encoded(*b8));
     row_ir::code_sink sink;
     row_ir::node filter_predicate(row_ir::opcode::PREDICATE,
                                   std::nullopt,

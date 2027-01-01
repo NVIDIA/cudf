@@ -5,8 +5,11 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/strings/detail/strings_column_factories.cuh>
+#include <cudf/strings/string_view.cuh>
+#include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
@@ -16,9 +19,38 @@
 #include <cuda/std/utility>
 #include <cuda/stream>
 
+#include <utility>
+
 namespace cudf {
 
 namespace strings::detail {
+
+std::unique_ptr<column> make_strings_column(device_span<string_view const> strings,
+                                            cuda::device_buffer<bitmask_type> null_mask,
+                                            size_type null_count,
+                                            cuda::stream_ref stream,
+                                            cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  auto const size = static_cast<size_type>(strings.size());
+  if (size == 0) { return make_empty_column(type_id::STRING); }
+
+  auto pairs = cudf::detail::make_counting_transform_iterator(
+    size_type{0},
+    [views = strings.data(),
+     mask  = null_mask.data()] __device__(size_type row) -> string_index_pair {
+      if (mask != nullptr && !bit_is_set(mask, row)) { return {nullptr, 0}; }
+      auto const value = views[row];
+      return {value.data(), value.size_bytes()};
+    });
+  auto sizes = cuda::transform_iterator(
+    pairs, [] __device__(string_index_pair value) -> size_type { return value.second; });
+  auto [offsets, bytes] = make_offsets_child_column(sizes, sizes + size, stream, mr);
+  auto chars            = make_chars_buffer(offsets->view(), bytes, pairs, size, stream, mr);
+
+  return cudf::make_strings_column(
+    size, std::move(offsets), std::move(chars), null_count, std::move(null_mask));
+}
 
 CUDF_EXPORT std::pair<std::unique_ptr<column>, int64_t> make_offsets_child_column(
   device_span<size_type const> sizes, cuda::stream_ref stream, cudf::memory_resources mr)

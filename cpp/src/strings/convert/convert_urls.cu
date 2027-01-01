@@ -226,8 +226,8 @@ CUDF_KERNEL void url_decode_char_counter(column_device_view const in_strings,
     size_type escape_char_count = 0;
 
     for (size_type block_idx = 0; block_idx < nblocks; block_idx++) {
-      auto const string_length_block =
-        cuda::std::min(char_block_size, string_length - char_block_size * block_idx);
+      auto const string_length_block = cuda::std::min<string_view::size_type>(
+        char_block_size, string_length - char_block_size * block_idx);
 
       // Each warp collectively loads input characters of the current block to the shared memory.
       // When testing whether a location is the start of an escaped character, we need to access
@@ -316,8 +316,8 @@ CUDF_KERNEL void url_decode_char_replacer(column_device_view const in_strings,
     if (warp_lane == cudf::detail::warp_size - 1) { out_idx[local_warp_id] = 0; }
 
     for (size_type block_idx = 0; block_idx < nblocks; block_idx++) {
-      auto const string_length_block =
-        cuda::std::min(char_block_size, string_length - char_block_size * block_idx);
+      auto const string_length_block = cuda::std::min<string_view::size_type>(
+        char_block_size, string_length - char_block_size * block_idx);
 
       // Each warp collectively loads input characters of the current block to shared memory.
       // Two halo cells before and after the block are added. The halo cells are used to test

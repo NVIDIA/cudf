@@ -9,10 +9,10 @@
 
 #include <cudf/ast/detail/operators.hpp>
 #include <cudf/ast/expressions.hpp>
-#include <cudf/column/column_factories.hpp>
+#include <cudf/column/column.hpp>
 #include <cudf/detail/row_ir/opcode.hpp>
+#include <cudf/encoded_table_view.hpp>
 #include <cudf/io/types.hpp>
-#include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
@@ -24,6 +24,7 @@
 
 #include <ast/jit/expressions.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -75,32 +76,24 @@ struct target_info {
   target id = target::CUDA;  ///< The target identifier
 };
 
-///< The scalar value represented as a column with a single element or a prepared scalar column
-///< view.
-using scalar_input = std::variant<std::unique_ptr<column>, scalar_column_view>;
-
-struct column_input {
-  column_view column                  = {};  ///< The column input
+struct input {
+  encoded_column_view column;
   std::optional<int32_t> table_source = std::nullopt;
   std::optional<int32_t> column_index = std::nullopt;
 };
-
-using input = std::variant<scalar_input, column_input>;
 
 /**
  * @brief The arguments needed to invoke a `cudf::transform`
  */
 struct [[nodiscard]] transform_args {
-  // Keeps materialized scalar inputs alive; borrowed scalar_column_views retain external owners.
-  std::vector<std::unique_ptr<column>> scalar_columns      = {};
   std::vector<std::optional<int32_t>> input_table_sources  = {};
   std::vector<std::optional<int32_t>> input_column_indices = {};
   std::string udf                                          = {};
   null_aware is_null_aware                                 = null_aware::NO;
-  std::vector<transform_input> inputs                      = {};
+  std::vector<encoded_column_view> inputs                  = {};
   std::vector<transform_output> outputs                    = {};
   std::vector<std::unique_ptr<column>> string_offsets      = {};
-  std::optional<size_type> row_size                        = std::nullopt;
+  std::optional<int64_t> row_size                          = std::nullopt;
   std::string udf_expression = {};  ///< The generated function, which the kernel calls by name
   // Borrowed modules: descriptors and their bytes must stay valid until the kernel is retrieved.
   cudf::lto_fragments lto_fragments = {};
@@ -120,6 +113,7 @@ struct [[nodiscard]] instance_context {
   std::string tmp_prefix_ = "tmp_";  ///< The prefix for temporary variable identifiers
   bool has_nulls_         = false;   ///< If expressions involve null values
   std::vector<error_operator> error_operator_map_;  ///< Maps packed indices to error context
+  int64_t rows_;                                    ///< Logical row count for scalar broadcasts
   std::vector<input> inputs_;                       ///< The inputs for the IR
   std::vector<var_info> input_vars_;                ///< The input variables for the IR
   std::vector<untyped_var_info> output_vars_;       ///< The output variables for the IR
@@ -132,8 +126,8 @@ struct [[nodiscard]] instance_context {
   friend struct ast_converter;
   friend struct node;
 
-  instance_context(cuda::stream_ref stream, cudf::memory_resources mr)
-    : stream_(stream), mr_(std::move(mr))
+  instance_context(cuda::stream_ref stream, cudf::memory_resources mr, int64_t rows = 1)
+    : rows_(rows), stream_(stream), mr_(std::move(mr))
   {
   }
 
@@ -166,17 +160,12 @@ struct [[nodiscard]] instance_context {
 
   [[nodiscard]] int32_t add_input(scalar const& scalar)
   {
-    return add_input(scalar_input{make_column_from_scalar(scalar, 1, stream_, mr_)});
+    return add_input(encoded_column_view::constant(scalar, rows_, stream_));
   }
 
-  [[nodiscard]] int32_t add_input(scalar_column_view const& column)
+  [[nodiscard]] int32_t add_input(encoded_column_view column)
   {
-    return add_input(scalar_input{column});
-  }
-
-  [[nodiscard]] int32_t add_input(column_view const& column)
-  {
-    return add_input(column_input{.column = column});
+    return add_input(input{.column = std::move(column)});
   }
 
   /**
@@ -521,8 +510,8 @@ struct [[nodiscard]] ast_converter {
   cudf::memory_resources
     mr_;  ///< Device memory resource used to allocate the returned table's device memory
   instance_context instance_;  ///< The instance context used during the IR generation
-  table_view left_table_;      ///< The left input table for the expression
-  table_view right_table_;     ///< The right input table for the expression
+  encoded_table_view left_table_;   ///< The left input table for the expression
+  encoded_table_view right_table_;  ///< The right input table for the expression
   std::unordered_map<ast::jit::detail::udf_call const*, row_ir::node const*>
     calls_;  ///< The node converted from the first reference to each AST call
 
@@ -536,11 +525,11 @@ struct [[nodiscard]] ast_converter {
    */
   ast_converter(cuda::stream_ref stream,
                 cudf::memory_resources mr,
-                table_view left_table,
-                table_view right_table)
+                encoded_table_view left_table,
+                encoded_table_view right_table)
     : stream_(std::move(stream)),
       mr_(std::move(mr)),
-      instance_(stream_, mr_),
+      instance_(stream_, mr_, std::max(left_table.num_rows(), right_table.num_rows())),
       left_table_(std::move(left_table)),
       right_table_(std::move(right_table))
   {
@@ -602,8 +591,8 @@ struct [[nodiscard]] ast_converter {
     target target,
     std::span<std::reference_wrapper<ast::expression const> const> expressions,
     cudf::lto_fragments fragments,
-    table_view const& left_table,
-    table_view const& right_table,
+    encoded_table_view const& left_table,
+    encoded_table_view const& right_table,
     std::string_view function_name,
     cuda::stream_ref stream,
     cudf::memory_resources mr);
@@ -623,8 +612,8 @@ struct [[nodiscard]] ast_converter {
   static transform_args filter(target target,
                                ast::expression const& expr,
                                cudf::lto_fragments fragments,
-                               table_view const& left_table,
-                               table_view const& right_table,
+                               encoded_table_view const& left_table,
+                               encoded_table_view const& right_table,
                                std::string_view function_name,
                                cuda::stream_ref stream,
                                cudf::memory_resources mr);

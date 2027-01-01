@@ -202,7 +202,7 @@ TEST_F(TransformProgramTest, RejectsIncompatibleTable)
 
   EXPECT_THROW((void)program.run(table), std::invalid_argument);
 
-  auto nullable_input = column_wrapper<int32_t>{{10, 20, 30}, {1, 1, 1}};
+  auto nullable_input = column_wrapper<int32_t>{{10, 20, 30}, {1, 0, 1}};
   auto nullable_table = cudf::table_view{{nullable_input}};
   EXPECT_THROW((void)program.run(nullable_table), std::invalid_argument);
 }

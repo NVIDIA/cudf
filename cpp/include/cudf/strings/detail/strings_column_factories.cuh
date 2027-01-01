@@ -19,6 +19,7 @@
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/span.hpp>
 
 #include <cub/block/block_reduce.cuh>
 #include <cuda/atomic>
@@ -44,6 +45,25 @@ namespace detail {
  * data in device memory.
  */
 using string_index_pair = cuda::std::pair<char const*, size_type>;
+
+/**
+ * @brief Copies string views into a strings column using an existing null mask.
+ *
+ * The mask determines which rows are null. A valid empty string may have a null data pointer.
+ * The returned column takes ownership of the mask.
+ *
+ * @param strings Device string views
+ * @param null_mask Validity mask, or an empty buffer for non-nullable output
+ * @param null_count Number of null rows
+ * @param stream CUDA stream used for device memory operations
+ * @param mr Memory resources used for temporary allocations and the returned column
+ * @return New strings column
+ */
+std::unique_ptr<column> make_strings_column(device_span<string_view const> strings,
+                                            cuda::device_buffer<bitmask_type> null_mask,
+                                            size_type null_count,
+                                            cuda::stream_ref stream,
+                                            cudf::memory_resources mr);
 
 /**
  * @brief Create a strings-type column from iterators of pointer/size pairs

@@ -48,6 +48,15 @@ struct [[nodiscard]] kernel_ref {
     return _kernel.max_occupancy_config(dynamic_shared_memory_bytes, block_size_limit);
   }
 
+  [[nodiscard]] size_t available_dynamic_shared_memory(uint32_t threads_per_block,
+                                                       uint32_t blocks_per_sm) const;
+
+  [[nodiscard]] uint32_t active_blocks_per_sm(uint32_t threads_per_block,
+                                              size_t dynamic_shared_memory_bytes) const;
+
+  [[nodiscard]] bool can_launch(uint32_t threads_per_block,
+                                size_t dynamic_shared_memory_bytes) const;
+
   void launch(rtcx::cuda_dim3 grid_dim,
               rtcx::cuda_dim3 block_dim,
               uint32_t shared_mem_bytes,
@@ -111,12 +120,14 @@ rtcx::blob get_user_fragment(char const* name,
  * @param headers Contents of any additional embedded header files to include during compilation
  * @param kernel_instance String identifier for the specific kernel instance being requested (used
  * for caching)
+ * @param use_minimal Whether to use NVRTC's minimal prelude when supported
  */
 rtcx::blob get_kernel_fragment(std::string const& name,
                                std::string const& source_file_id,
                                std::span<char const* const> header_include_names,
                                std::span<char const* const> headers,
-                               std::string const& kernel_instance);
+                               std::string const& kernel_instance,
+                               bool use_minimal = true);
 
 /// @brief Describes a kernel-facing callback and the UDF it forwards to.
 struct udf_adapter {

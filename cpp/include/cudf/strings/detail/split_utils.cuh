@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -44,8 +44,8 @@ __device__ inline size_type count_tokens_whitespace(
 
 // JIT has trouble including thrust/pair.h
 struct position_pair {
-  size_type first;
-  size_type second;
+  string_view::size_type first;
+  string_view::size_type second;
 };
 
 /**
@@ -142,9 +142,9 @@ struct whitespace_string_tokenizer {
   string_view const d_str;
   bool spaces;  // true if current position is whitespace
   cudf::string_view::const_iterator itr;
-  size_type start_position;
-  size_type end_position;
-  size_type current_position;
+  string_view::size_type start_position;
+  string_view::size_type end_position;
+  string_view::size_type current_position;
 };
 
 }  // namespace detail

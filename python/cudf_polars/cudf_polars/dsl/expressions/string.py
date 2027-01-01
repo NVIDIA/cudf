@@ -638,6 +638,17 @@ class StringFunction(Expr):
                     plc.Column.all_null_like(column.obj, 1, stream=df.stream),
                     dtype=self.dtype,
                 )
+            if column.null_count == column.size:
+                # libcudf returns null for an all-null column and no rows for
+                # an empty one, polars returns an empty string for both.
+                return Column(
+                    plc.Column.from_scalar(
+                        plc.Scalar.from_py("", self.dtype.plc_type, stream=df.stream),
+                        1,
+                        stream=df.stream,
+                    ),
+                    dtype=self.dtype,
+                )
             return Column(
                 plc.strings.combine.join_strings(
                     column.obj,

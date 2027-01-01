@@ -637,6 +637,21 @@ files:
       pandas_compat_version: ["3.0"]
     includes:
       - test_cudf_pandas_compat
+  test_cudf_pandas_third_party:
+    output: none
+    includes:
+      - cuda_version
+      - py_version
+      - numpy_run
+      - run_common
+      - test_python_common
+      - depends_on_cudf
+      - depends_on_pylibcudf
+      - depends_on_libcudf
+      - depends_on_cuml
+      - depends_on_cugraph
+      - depends_on_pytorch
+      - test_cudf_pandas_third_party
   test_cudf_polars_compat:
     output: none
     matrix:
@@ -1084,7 +1099,7 @@ dependencies:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
         packages:
-          - pytest<9.1.0
+          - pytest
           - pytest-cov
           - pytest-xdist
   test_python_cudf_common:
@@ -1214,7 +1229,6 @@ dependencies:
       - output_types: [conda, requirements]
         packages:
           - pytest-benchmark
-          - pytest-cases>=3.8.2
   test_python_cudf_polars:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
@@ -1680,6 +1694,14 @@ dependencies:
               - pytorch>=2.10.0
           - matrix:
             packages:
+      - output_types: conda
+        matrices:
+          - matrix:
+              require_gpu: "true"
+            packages:
+              - pytorch-gpu
+          - matrix:
+            packages:
   depends_on_rapids_logger:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
@@ -1693,6 +1715,10 @@ dependencies:
           - ipython
           # Used in cudf/ci/cudf_pandas_scripts/pandas-tests/run.sh
           - pytest-reportlog
+      # TODO: Remove once PyTables no longer reads `bool` columns of legacy HDF5 files as `uint8`
+      - output_types: [requirements, constraints, pyproject]
+        packages:
+          - tables<3.12
       - output_types: [pyproject]
         packages:
           - pandas[test, pyarrow, performance, computation, fss, excel, parquet, feather, hdf5, spss, html, xml, plot, output-formatting, clipboard, compression]
@@ -1723,8 +1749,8 @@ dependencies:
           - pyarrow
           - pyqt
           - pyreadstat
-          - pytables
-          - pytest<9.1.0
+          - pytables<3.12
+          - pytest
           - pytest-xdist
           - python-calamine
           - pyxlsb
@@ -1784,6 +1810,11 @@ dependencies:
       - output_types: conda
         packages:
           - cuml==27.2.*,>=0.0.0a0
+  depends_on_cugraph:
+    common:
+      - output_types: conda
+        packages:
+          - cugraph==27.2.*,>=0.0.0a0
   depends_on_cudf_polars:
     common:
       - output_types: conda
@@ -1835,5 +1866,32 @@ dependencies:
               polars_compat_version: "2.2"
             packages:
               - polars==2.2.*
+          - matrix:
+            packages:
+  test_cudf_pandas_third_party:
+    common:
+      - output_types: conda
+        packages:
+          - catboost
+          - dask
+          - holoviews
+          - hvplot
+          - hypothesis
+          - ibis-duckdb
+          - matplotlib-base
+          - networkx
+          - plotly
+          - scikit-learn
+          - scipy
+          - seaborn
+          - stumpy
+          - xgboost
+    specific:
+      - output_types: conda
+        matrices:
+          - matrix:
+              require_gpu: "true"
+            packages:
+              - libxgboost=*=cuda*
           - matrix:
             packages:

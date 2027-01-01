@@ -5,16 +5,25 @@
 
 #include "common.cuh"
 #include "hash_csr_kernels.cuh"
+#include "hash_join_impl.cuh"
 #include "join/join_common_utils.hpp"
 #include "join/join_match_state.hpp"
 
 #include <cudf/detail/copy.hpp>
+#include <cudf/detail/join/hash_join.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/types.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/buffer>
+#include <cuda/stream>
+
+#include <memory>
+#include <stdexcept>
+#include <utility>
 
 namespace cudf::detail {
 

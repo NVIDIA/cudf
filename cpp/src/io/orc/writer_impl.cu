@@ -390,6 +390,7 @@ CUDF_KERNEL void copy_string_data(char* string_pool,
     for (thread_index_type i = threadIdx.x; i < str_val.length; i += blockDim.x) {
       dst[i] = src[i];
     }
+    __syncthreads();
     if (threadIdx.x == 0) { str_val.ptr = dst; }
   }
 }

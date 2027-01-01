@@ -286,8 +286,7 @@ jobs:
       sha: ${{ inputs.sha }}
       node_type: "gpu-rtxpro6000-latest-1"
       container_image: "rapidsai/ci-conda:27.02-latest"
-      script: |
-        ci/cudf_pandas_scripts/third-party-integration/test.sh python/cudf/cudf_pandas_tests/third_party_integration_tests/dependencies.yaml
+      script: "ci/cudf_pandas_scripts/third-party-integration/test.sh"
       continue-on-error: true
   cuml-compat-tests:
     permissions:

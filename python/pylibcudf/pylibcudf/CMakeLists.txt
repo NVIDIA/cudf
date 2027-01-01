@@ -26,6 +26,7 @@ set(cython_sources
     json.pyx
     labeling.pyx
     lists.pyx
+    memory_resources.pyx
     merge.pyx
     null_mask.pyx
     partitioning.pyx

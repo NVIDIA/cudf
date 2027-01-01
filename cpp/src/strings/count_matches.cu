@@ -68,7 +68,7 @@ std::unique_ptr<column> count_matches(column_device_view const& d_strings,
 
   // Glushkov's engine always requires the begin/end positional check; the Thompson
   // engine can skip it (cheaper) when an empty match is not possible for this pattern.
-  if constexpr (std::is_same_v<ProgDevice, gkprog_device>) {
+  if constexpr (std::is_base_of_v<gkprog_device, ProgDevice>) {
     launch_transform_kernel(count_fn<positional::BEGIN_END>{d_strings},
                             d_prog,
                             d_results,
@@ -102,6 +102,12 @@ template std::unique_ptr<column> count_matches<reprog_device>(
 template std::unique_ptr<column> count_matches<gkprog_device>(
   column_device_view const&, gkprog_device&, size_type, cuda::stream_ref, cudf::memory_resources);
 
+template std::unique_ptr<column> count_matches<gkprog_anchored_device>(column_device_view const&,
+                                                                       gkprog_anchored_device&,
+                                                                       size_type,
+                                                                       cuda::stream_ref,
+                                                                       cudf::memory_resources);
+
 std::unique_ptr<column> count_matches(column_device_view const& d_strings,
                                       regex_program const& prog,
                                       cuda::stream_ref stream,
@@ -109,8 +115,10 @@ std::unique_ptr<column> count_matches(column_device_view const& d_strings,
 {
   auto const strings_count = d_strings.size();
   if (regex_device_builder::glushkov_fast_path_supported(prog)) {
-    auto d_prog = regex_device_builder::create_gkprog_device(prog, stream, mr.as_temporary());
-    return count_matches(d_strings, *d_prog, strings_count, stream, mr);
+    return regex_device_builder::visit_gkprog_device(
+      prog, stream, mr.as_temporary(), [&](auto& d_prog) {
+        return count_matches(d_strings, d_prog, strings_count, stream, mr);
+      });
   }
   auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
   return count_matches(d_strings, *d_prog, strings_count, stream, mr);

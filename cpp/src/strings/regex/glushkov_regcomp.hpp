@@ -26,8 +26,12 @@
  * positions.  Each step costs only a few bitwise operations, compared to the
  * list-management overhead of the Thompson NFA.
  *
+ * Anchors: a `^` before the first character and a `$` before the end of the pattern are
+ * supported as conditions on starting and on accepting a match (first_bol_set and
+ * accept_eol_mask).
+ *
  * Limitations (patterns that fall back to Thompson NFA):
- *   - Zero-width assertions: ^  $  \\b  \\B
+ *   - Zero-width assertions elsewhere: ^ or $ inside the pattern, \\b, \\B
  *   - More than GLUSHKOV_MAX_STATES character-consuming positions
  *   - capture-group extraction (uses Thompson NFA always)
  */
@@ -48,6 +52,12 @@ struct gkprog {
   uint32_t num_states{};           ///< Number of character-consuming positions
   glushkov_state_t first_set{};    ///< Bitmask: positions reachable before first character
   glushkov_state_t accept_mask{};  ///< Bitmask: positions whose match completes the pattern
+  /// Bitmask: positions that are first only at a line start (reached through `^`)
+  glushkov_state_t first_bol_set{};
+  /// Bitmask: positions that complete the pattern only at a line end (reached through `$`)
+  glushkov_state_t accept_eol_mask{};
+  char bol_type{};  ///< Variant of the pattern's `^` (its BOL instruction's u1.c), or 0
+  char eol_type{};  ///< Variant of the pattern's `$` (its EOL instruction's u1.c), or 0
 
   /// follow_table[p] = bitmask of positions that can immediately follow position p.
   std::array<glushkov_state_t, GLUSHKOV_MAX_STATES> follow_table{};
@@ -97,7 +107,8 @@ struct gkprog {
  * @brief Attempt to compile a Glushkov NFA from a fully compiled Thompson NFA.
  *
  * Returns nullptr when the pattern cannot be handled by the Glushkov path:
- *   - Pattern contains zero-width assertions (BOL, EOL, BOW, NBOW).
+ *   - Pattern contains a word boundary (BOW, NBOW), a `^` (BOL) after a character, a `$` (EOL)
+ *     before a character, or anchors of different variants.
  *   - Pattern has more than GLUSHKOV_MAX_STATES character-consuming positions.
  *   - Pattern is nullable (matches the empty string): priority semantics cannot
  *     be faithfully represented without an ε-position for the empty match.

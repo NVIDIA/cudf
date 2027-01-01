@@ -125,7 +125,18 @@ struct gkprog_device {
   [[nodiscard]] __device__ inline match_result find(int32_t const thread_idx,
                                                     string_view const d_str,
                                                     string_view::const_iterator begin,
-                                                    cudf::size_type end = -1) const;
+                                                    cudf::size_type end = -1) const
+  {
+    return find_impl<P, false>(d_str, begin, end);
+  }
+
+  /**
+   * @brief Returns true if the pattern has a `^` or `$`
+   *
+   * Such a program is searched through gkprog_anchored_device so that the anchor checks are
+   * compiled only into the kernels that need them.
+   */
+  [[nodiscard]] bool has_anchors() const { return (first_bol_set | accept_eol_mask) != 0; }
 
   uint32_t num_states{};                      ///< Number of Glushkov positions (≤ 64)
   uint32_t shift_count{};                     ///< Number of shift slots (≤ GLUSHKOV_MAX_SHIFTS_DEV)
@@ -145,6 +156,12 @@ struct gkprog_device {
   std::size_t _prog_size{};  ///< Total buffer size (for potential shmem loading)
   int32_t _thread_count{};   ///< Used for strided kernel loops
 
+  // Anchors; kept after the members the search loops use for every pattern
+  glushkov_state_t first_bol_set{};    ///< Initial positions allowed only at a line start (`^`)
+  glushkov_state_t accept_eol_mask{};  ///< Positions that complete the pattern only at a line end
+  char bol_type{};                     ///< Variant of the pattern's `^` (see regex.inl BOL)
+  char eol_type{};                     ///< Variant of the pattern's `$` (see regex.inl EOL)
+
   [[nodiscard]] __device__ glushkov_state_t priority_kill(glushkov_state_t const state,
                                                           glushkov_state_t const accept_mask) const;
   [[nodiscard]] __device__ bool position_matches(reinst const& pos,
@@ -153,16 +170,67 @@ struct gkprog_device {
                                                  uint8_t const* codepoint_flags) const;
   [[nodiscard]] __device__ glushkov_state_t compute_follow_impl(glushkov_state_t const state) const;
   [[nodiscard]] __device__ glushkov_state_t compute_reach_impl(char32_t const c) const;
+  [[nodiscard]] __device__ bool at_line_start(string_view::const_iterator itr,
+                                              int32_t const pos) const;
+  [[nodiscard]] __device__ bool at_line_end(string_view const d_str,
+                                            string_view::const_iterator itr,
+                                            char32_t const prev_c) const;
+  template <bool Anchors>
+  [[nodiscard]] __device__ glushkov_state_t starts_at(string_view::const_iterator itr,
+                                                      int32_t const pos) const;
+  template <bool Anchors>
+  [[nodiscard]] __device__ glushkov_state_t accepting(glushkov_state_t const state,
+                                                      string_view const d_str,
+                                                      string_view::const_iterator itr) const;
+
+ protected:
+  template <positional P, bool Anchors>
+  [[nodiscard]] __device__ match_result find_impl(string_view const d_str,
+                                                  string_view::const_iterator begin,
+                                                  cudf::size_type end) const;
+
+ private:
+  template <bool Anchors>
   [[nodiscard]] __device__ match_result rescan_starts(string_view const d_str,
                                                       string_view::const_iterator itr,
                                                       int32_t pos,
                                                       int32_t end_pos,
                                                       int64_t max_steps,
                                                       bool& exhausted) const;
+  template <bool Anchors>
   [[nodiscard]] __device__ match_result cohort_find(string_view const d_str,
                                                     string_view::const_iterator scan_itr,
                                                     int32_t scan_pos,
                                                     match_result const phase1_match) const;
+};
+
+/**
+ * @brief Glushkov program for a pattern with a `^` or `$` (gkprog_device::has_anchors)
+ *
+ * The same program as gkprog_device; its find also checks the anchors. Keeping the checks out
+ * of gkprog_device::find keeps them from adding registers to the kernels for other patterns.
+ */
+struct gkprog_anchored_device : gkprog_device {
+  gkprog_anchored_device() = default;
+  CUDF_HOST_DEVICE explicit gkprog_anchored_device(gkprog_device const& prog) : gkprog_device(prog)
+  {
+  }
+
+  [[nodiscard]] __device__ static inline gkprog_anchored_device load(
+    gkprog_anchored_device const prog, void* buffer)
+  {
+    return gkprog_anchored_device{gkprog_device::load(prog, buffer)};
+  }
+
+  /// @copydoc gkprog_device::find
+  template <positional P = positional::BEGIN_END>
+  [[nodiscard]] __device__ inline match_result find(int32_t const,
+                                                    string_view const d_str,
+                                                    string_view::const_iterator begin,
+                                                    cudf::size_type end = -1) const
+  {
+    return find_impl<P, true>(d_str, begin, end);
+  }
 };
 
 /**
@@ -187,6 +255,11 @@ struct gkprog_device {
  *     the start position is not needed so phase 2 is skipped.
  *
  * Anchored (end >= 0): inner-loop from start_pos, already O(n) per string.
+ *
+ * Anchors: a `^` before the first character and a `$` before the end of the pattern
+ * are conditions on the edges of a match.  Positions in first_bol_set are injected only
+ * where a `^` matches (starts_at) and positions in accept_eol_mask complete a match only
+ * where a `$` matches (accepting).
  *
  *
  * The shift-and follow computation (Hyperscan-style):
@@ -292,6 +365,95 @@ gkprog_device::compute_reach_impl(char32_t const c) const
 }
 
 /**
+ * @brief Returns true if a `^` matches before the character at @p itr
+ *
+ * Mirrors the BOL instruction in the Thompson NFA (regex.inl).
+ *
+ * @param itr Iterator to the character
+ * @param pos Character position of @p itr
+ */
+__device__ __forceinline__ bool gkprog_device::at_line_start(string_view::const_iterator itr,
+                                                             int32_t const pos) const
+{
+  if (pos == 0) { return true; }
+  if (bol_type != '^' && bol_type != 'S') { return false; }  // only at the start of the string
+  auto const c      = *itr;
+  auto const prev_c = *(--itr);
+  // For EXT_NEWLINE, \r\n is a single terminator: ^ matches after the \n, not between them.
+  return (bol_type == '^') ? (prev_c == '\n')
+                           : (is_newline(prev_c) && !((prev_c == '\r') && (c == '\n')));
+}
+
+/**
+ * @brief Returns true if a `$` matches before the character at @p itr
+ *
+ * Mirrors the EOL instruction in the Thompson NFA (regex.inl).
+ *
+ * @param d_str The string
+ * @param itr Iterator to the character after the match; may be the end of @p d_str
+ * @param prev_c The character before @p itr
+ */
+__device__ __forceinline__ bool gkprog_device::at_line_end(string_view const d_str,
+                                                           string_view::const_iterator itr,
+                                                           char32_t const prev_c) const
+{
+  auto const size_bytes = d_str.size_bytes();
+  if (itr.byte_offset() >= size_bytes) { return true; }
+  if (eol_type == 'Z') { return false; }  // only at the end of the string
+  auto const c   = *itr;
+  bool const ext = (eol_type == 'S' || eol_type == 'N');
+  if (!(ext ? is_newline(c) : (c == '\n'))) { return false; }
+  // For EXT_NEWLINE, \r\n is a single terminator: $ matches before the \r, not between them.
+  if (ext && (c == '\n') && (prev_c == '\r')) { return false; }
+  // MULTILINE matches before any terminator; otherwise only the final one
+  if (eol_type == '$' || eol_type == 'S') { return true; }
+  if (itr.byte_offset() + bytes_in_char_utf8(c) == size_bytes) { return true; }
+  if (ext && (c == '\r')) {
+    // a CR beginning a trailing CRLF also ends the string
+    ++itr;
+    return (itr.byte_offset() + 1 == size_bytes) && (*itr == '\n');
+  }
+  return false;
+}
+
+/**
+ * @brief Returns the positions that can start a match at the character at @p itr
+ *
+ * @param itr Iterator to the character
+ * @param pos Character position of @p itr
+ */
+template <bool Anchors>
+__device__ __forceinline__ glushkov_state_t
+gkprog_device::starts_at(string_view::const_iterator itr, int32_t const pos) const
+{
+  if constexpr (!Anchors) {
+    return first_set;
+  } else {
+    return at_line_start(itr, pos) ? (first_set | first_bol_set) : first_set;
+  }
+}
+
+/**
+ * @brief Returns the positions in @p state that complete a match after the character at @p itr
+ *
+ * @param state Positions active after the character at @p itr
+ * @param d_str The string
+ * @param itr Iterator to the character just matched
+ */
+template <bool Anchors>
+__device__ __forceinline__ glushkov_state_t gkprog_device::accepting(
+  glushkov_state_t const state, string_view const d_str, string_view::const_iterator itr) const
+{
+  auto result = state & accept_mask;
+  if constexpr (!Anchors) { return result; }
+  if (state & accept_eol_mask) {
+    auto const c = *itr;
+    if (at_line_end(d_str, ++itr, c)) { result |= state & accept_eol_mask; }
+  }
+  return result;
+}
+
+/**
  * @brief Glushkov NFA find: locate the leftmost (greedy) match in @p d_str.
  *
  * Semantics match reprog_device::find (Thompson NFA) as closely as possible:
@@ -305,7 +467,8 @@ gkprog_device::compute_reach_impl(char32_t const c) const
  * state was last 0) to find the leftmost valid start for that match end.
  *
  *
- * @tparam P     Positional mode (BEGIN_END or END_ONLY)
+ * @tparam P       Positional mode (BEGIN_END or END_ONLY)
+ * @tparam Anchors Check the pattern's `^` and `$` (gkprog_anchored_device)
  *
  * @param d_str  Input string.
  * @param begin  Iterator to the first character to consider.
@@ -314,11 +477,10 @@ gkprog_device::compute_reach_impl(char32_t const c) const
  *               (used by matches_re / beginning_only)
  * @return       Match pair or nullopt.
  */
-template <positional P>
-__device__ __forceinline__ match_result gkprog_device::find(int32_t const,
-                                                            string_view const d_str,
-                                                            string_view::const_iterator begin,
-                                                            cudf::size_type end) const
+template <positional P, bool Anchors>
+__device__ __forceinline__ match_result gkprog_device::find_impl(string_view const d_str,
+                                                                 string_view::const_iterator begin,
+                                                                 cudf::size_type end) const
 {
   auto const size_bytes = static_cast<int32_t>(d_str.size_bytes());  // O(1)
 
@@ -339,14 +501,13 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
         }
         if (outer_itr.byte_offset() >= size_bytes) { break; }
         if (start >= end) { break; }
-      } else {
-        char32_t const first_c = *outer_itr;
-        if ((compute_reach_impl(first_c) & first_set) == 0) { continue; }
       }
+      auto const seeds = starts_at<Anchors>(outer_itr, start);
+      if ((compute_reach_impl(*outer_itr) & seeds) == 0) { continue; }
 
       match_result cur_match{};
 
-      glushkov_state_t state = first_set;
+      glushkov_state_t state = seeds;
       auto inner_itr         = outer_itr;
       for (int32_t pos = start; inner_itr.byte_offset() < size_bytes; ++pos, ++inner_itr) {
         char32_t const c = *inner_itr;
@@ -356,13 +517,13 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
           state = compute_follow_impl(state) & compute_reach_impl(c);
         }
         if (state == 0) { break; }
-        if (state & accept_mask) {
+        if (auto const accepted = accepting<Anchors>(state, d_str, inner_itr); accepted) {
           if constexpr (P == positional::BEGIN_END) {
             cur_match = match_pair{start, pos + 1};
           } else {
             cur_match = match_pair{-1, pos + 1};
           }
-          state = priority_kill(state, accept_mask);
+          state = priority_kill(state, accepted);
         }
       }
       if (cur_match) { return cur_match; }
@@ -396,6 +557,10 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
   for (int32_t pos = start_pos; itr.byte_offset() < size_bytes; ++pos, ++itr) {
     // Fast skip when no active states and no match found yet.
     if (state == 0 && !cur_match) {
+      // A pattern that can only start at the beginning of the string cannot start here.
+      if constexpr (Anchors) {
+        if (first_set == 0 && pos > 0 && bol_type != '^' && bol_type != 'S') { break; }
+      }
       if (startchar.has_value()) {
         // Tight byte scan for the literal start character.
         while (itr.byte_offset() < size_bytes && *itr != startchar.value()) {
@@ -415,7 +580,7 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
     glushkov_state_t state_next = (state != 0) ? compute_follow_impl(state) : glushkov_state_t{0};
 
     // Inject fresh starts unless in greedy-extension mode.
-    if (!cur_match) { state_next |= first_set; }
+    if (!cur_match) { state_next |= starts_at<Anchors>(itr, pos); }
 
     state = state_next & reach;
 
@@ -425,7 +590,7 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
     }
 
     // Detect match: any active state reaching accept.
-    if (state & accept_mask) {
+    if (auto const accepted = accepting<Anchors>(state, d_str, itr); accepted) {
       if constexpr (P == positional::BEGIN_END) {
         cur_match = match_pair{inject_start_pos, pos + 1};  // start is provisional
       } else {
@@ -433,7 +598,7 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
       }
       // Greedy: continue extending.  Fresh start injection stops via
       // the !cur_match gate above.
-      state = priority_kill(state, accept_mask);
+      state = priority_kill(state, accepted);
     }
   }
 
@@ -455,12 +620,12 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
   // based on the length of the region phase 1 scanned rather than on the match end.
   auto const budget = 2 * static_cast<int64_t>(itr.position() - inject_start_pos) + 32;
   bool exhausted    = false;
-  auto const quick =
-    rescan_starts(d_str, inject_start_itr, inject_start_pos, cur_match->second, budget, exhausted);
+  auto const quick  = rescan_starts<Anchors>(
+    d_str, inject_start_itr, inject_start_pos, cur_match->second, budget, exhausted);
   if (!exhausted) { return quick ? quick : cur_match; }
 
   // The per-start rescan ran out of budget: use the linear cohort scan instead.
-  return cohort_find(d_str, inject_start_itr, inject_start_pos, cur_match);
+  return cohort_find<Anchors>(d_str, inject_start_itr, inject_start_pos, cur_match);
 }
 
 /**
@@ -475,6 +640,7 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
  * @param[out] exhausted Set to true if the search stopped because of @p max_steps
  * @return The leftmost match or nullopt
  */
+template <bool Anchors>
 __device__ __forceinline__ match_result
 gkprog_device::rescan_starts(string_view const d_str,
                              string_view::const_iterator itr,
@@ -486,14 +652,14 @@ gkprog_device::rescan_starts(string_view const d_str,
   auto const size_bytes = d_str.size_bytes();
   int64_t steps         = 0;
   for (int32_t s = pos; s < end_pos; ++s, ++itr) {
-    glushkov_state_t seed = first_set & compute_reach_impl(*itr);
+    glushkov_state_t seed = starts_at<Anchors>(itr, s) & compute_reach_impl(*itr);
     if (seed == 0) { continue; }
 
     // Check immediate accept (single-position pattern, e.g. `\d`).
     int32_t greedy_end = -1;
-    if (seed & accept_mask) {
+    if (auto const accepted = accepting<Anchors>(seed, d_str, itr); accepted) {
       greedy_end = s + 1;
-      seed       = priority_kill(seed, accept_mask);
+      seed       = priority_kill(seed, accepted);
     }
 
     // Advance the single-seed NFA forward.
@@ -503,9 +669,9 @@ gkprog_device::rescan_starts(string_view const d_str,
     for (; run_itr.byte_offset() < size_bytes; ++p, ++run_itr) {
       seed = compute_follow_impl(seed) & compute_reach_impl(*run_itr);
       if (seed == 0) { break; }
-      if (seed & accept_mask) {
+      if (auto const accepted = accepting<Anchors>(seed, d_str, run_itr); accepted) {
         greedy_end = p + 1;
-        seed       = priority_kill(seed, accept_mask);
+        seed       = priority_kill(seed, accepted);
       }
     }
 
@@ -546,6 +712,7 @@ gkprog_device::rescan_starts(string_view const d_str,
  *        and it is returned if no match is found
  * @return The leftmost match
  */
+template <bool Anchors>
 __device__ __forceinline__ match_result
 gkprog_device::cohort_find(string_view const d_str,
                            string_view::const_iterator scan_itr,
@@ -582,8 +749,9 @@ gkprog_device::cohort_find(string_view const d_str,
 
     // start a cohort at this position until a match is found
     if (best_start < 0) {
-      auto const seed = first_set & reach & ~held;
+      auto const seed = starts_at<Anchors>(itr, pos) & reach & ~held;
       if (seed) {
+        held |= seed;
         cohort_state[num_cohorts] = seed;
         cohort_start[num_cohorts] = pos;
         ++num_cohorts;
@@ -591,11 +759,12 @@ gkprog_device::cohort_find(string_view const d_str,
     }
 
     // the earliest accepting cohort becomes the best match; later cohorts can no longer win
+    auto const accept_here = accepting<Anchors>(held, d_str, itr);
     for (int i = 0; i < num_cohorts; ++i) {
-      if (cohort_state[i] & accept_mask) {
+      if (cohort_state[i] & accept_here) {
         best_start      = cohort_start[i];
         best_end        = pos + 1;
-        cohort_state[i] = priority_kill(cohort_state[i], accept_mask);
+        cohort_state[i] = priority_kill(cohort_state[i], accept_here);
         num_cohorts     = i + 1;
         break;
       }

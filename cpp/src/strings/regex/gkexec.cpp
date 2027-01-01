@@ -81,6 +81,10 @@ std::unique_ptr<gkprog_device, std::function<void(gkprog_device*)>> gkprog_devic
   d_prog->shift_count      = h_gp.shift_count;
   d_prog->first_set        = h_gp.first_set;
   d_prog->accept_mask      = h_gp.accept_mask;
+  d_prog->first_bol_set    = h_gp.first_bol_set;
+  d_prog->accept_eol_mask  = h_gp.accept_eol_mask;
+  d_prog->bol_type         = h_gp.bol_type;
+  d_prog->eol_type         = h_gp.eol_type;
   d_prog->exception_mask   = h_gp.exception_mask;
   d_prog->startchar        = h_gp.startchar;
   d_prog->_codepoint_flags = get_character_flags_table(stream);

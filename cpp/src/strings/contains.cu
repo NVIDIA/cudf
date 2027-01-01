@@ -66,13 +66,14 @@ std::unique_ptr<column> contains_impl(strings_column_view const& input,
   auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   if (regex_device_builder::glushkov_fast_path_supported(prog)) {
-    auto d_prog = regex_device_builder::create_gkprog_device(prog, stream, mr.as_temporary());
-    launch_transform_kernel(contains_fn{*d_strings, beginning_only},
-                            *d_prog,
-                            d_results,
-                            input.size(),
-                            stream,
-                            mr.as_temporary());
+    regex_device_builder::visit_gkprog_device(prog, stream, mr.as_temporary(), [&](auto& d_prog) {
+      launch_transform_kernel(contains_fn{*d_strings, beginning_only},
+                              d_prog,
+                              d_results,
+                              input.size(),
+                              stream,
+                              mr.as_temporary());
+    });
   } else {
     auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
     launch_transform_kernel(contains_fn{*d_strings, beginning_only},

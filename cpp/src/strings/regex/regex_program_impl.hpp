@@ -55,6 +55,28 @@ struct regex_device_builder {
     CUDF_EXPECTS(glushkov_fast_path_supported(p), "fast-path not supported");
     return detail::gkprog_device::create(*p._impl->glushkov_prog, stream, mr);
   }
+
+  /**
+   * @brief Calls @p fn with the Glushkov device program for @p p
+   *
+   * The program is passed as a gkprog_anchored_device if the pattern has a `^` or `$` and as a
+   * gkprog_device otherwise, so @p fn is instantiated for both.
+   *
+   * @return The result of @p fn
+   */
+  template <typename Fn>
+  static auto visit_gkprog_device(regex_program const& p,
+                                  cuda::stream_ref stream,
+                                  cudf::memory_resources mr,
+                                  Fn&& fn)
+  {
+    auto d_prog = create_gkprog_device(p, stream, mr);
+    if (d_prog->has_anchors()) {
+      auto d_anchored = detail::gkprog_anchored_device{*d_prog};
+      return fn(d_anchored);
+    }
+    return fn(*d_prog);
+  }
 };
 
 }  // namespace strings

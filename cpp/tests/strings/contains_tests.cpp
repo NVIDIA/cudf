@@ -21,6 +21,7 @@
 #include <cudf/strings/extract.hpp>
 #include <cudf/strings/findall.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
+#include <cudf/strings/replace_re.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -29,6 +30,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <memory>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <string>
@@ -1870,5 +1874,121 @@ TEST_F(StringsContainsTests, CountMatchesFindall)
     auto matches  = cudf::strings::findall(sv, *prog);
     auto expected = cudf::lists::count_elements(cudf::lists_column_view(matches->view()));
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, *expected);
+  }
+}
+
+namespace {
+// Sets LIBCUDF_DISABLE_GLUSHKOV for its lifetime and then restores the original value
+struct disable_glushkov_guard {
+  static constexpr auto name = "LIBCUDF_DISABLE_GLUSHKOV";
+  std::optional<std::string> original;
+  disable_glushkov_guard()
+  {
+    if (auto const* value = std::getenv(name); value != nullptr) { original = value; }
+    setenv(name, "1", 1);
+  }
+  disable_glushkov_guard(disable_glushkov_guard const&)            = delete;
+  disable_glushkov_guard& operator=(disable_glushkov_guard const&) = delete;
+  ~disable_glushkov_guard()
+  {
+    if (original.has_value()) {
+      setenv(name, original->c_str(), 1);
+    } else {
+      unsetenv(name);
+    }
+  }
+};
+
+// Creates a program for the Thompson engine
+std::unique_ptr<cudf::strings::regex_program> create_thompson_program(
+  std::string const& pattern, cudf::strings::regex_flags flags)
+{
+  disable_glushkov_guard guard;
+  return cudf::strings::regex_program::create(pattern, flags);
+}
+}  // namespace
+
+TEST_F(StringsContainsTests, AnchorsMatchThompson)
+{
+  // Patterns with ^ before the first character and $ at the end run on the Glushkov engine.
+  // Each result is compared with the Thompson engine, which is selected by setting
+  // LIBCUDF_DISABLE_GLUSHKOV while the program is created (see create_thompson_program).
+  if (std::getenv(disable_glushkov_guard::name) != nullptr) {
+    GTEST_SKIP() << "LIBCUDF_DISABLE_GLUSHKOV is set so there is no Glushkov program to compare";
+  }
+  auto input = cudf::test::strings_column_wrapper({"abc",
+                                                   "xabc",
+                                                   "abcx",
+                                                   "abc\n",
+                                                   "abc\r\n",
+                                                   "x\nabc",
+                                                   "abc\nabc",
+                                                   "abc\r\nabc\r\n",
+                                                   "abc\rabc\r",
+                                                   "",
+                                                   "aaa",
+                                                   "aab\n",
+                                                   "b",
+                                                   "ba\nb",
+                                                   "\n",
+                                                   "say \"hi\"",
+                                                   "a b \"c\"\n",
+                                                   "GET ERROR \"x\"",
+                                                   "z\nGET ERROR \"y\"\n",
+                                                   "\u00e9 abc",
+                                                   "abc \u00e9",
+                                                   "123\n456",
+                                                   "123\r\n456\r\n",
+                                                   "ab\nc"});
+  auto sv    = cudf::strings_column_view(input);
+
+  auto const patterns = std::vector<std::string>{"^abc",
+                                                 "abc$",
+                                                 "^abc$",
+                                                 "^a+",
+                                                 "a+$",
+                                                 "b$",
+                                                 "(\\w+)\"$",
+                                                 "(\\w+) (\\w+)$",
+                                                 "^\\S+ ERROR .*\"$",
+                                                 "^a|b$",
+                                                 "a$|b",
+                                                 "^(ab|a)c",
+                                                 "(?:^a|^b)\\w",
+                                                 "\\d+$",
+                                                 "^\\d+",
+                                                 "[a-z]+\\s*$",
+                                                 "\\Aab",
+                                                 "bc\\Z",
+                                                 "^.+$",
+                                                 "\u00e9|c$"};
+  auto const flags    = std::vector<cudf::strings::regex_flags>{
+    cudf::strings::regex_flags::DEFAULT,
+    cudf::strings::regex_flags::MULTILINE,
+    cudf::strings::regex_flags::EXT_NEWLINE,
+    static_cast<cudf::strings::regex_flags>(cudf::strings::regex_flags::MULTILINE |
+                                            cudf::strings::regex_flags::EXT_NEWLINE)};
+  auto const repl = cudf::string_scalar("#");
+
+  for (auto const& pattern : patterns) {
+    for (auto const f : flags) {
+      SCOPED_TRACE(pattern + " flags=" + std::to_string(static_cast<int>(f)));
+      auto const gk_prog = cudf::strings::regex_program::create(pattern, f);
+      auto const th_prog = create_thompson_program(pattern, f);
+      // the working-memory estimate is 0 only for a program that uses the Glushkov engine
+      EXPECT_EQ(gk_prog->compute_working_memory_size(1), 0);
+      EXPECT_GT(th_prog->compute_working_memory_size(1), 0);
+
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::contains_re(sv, *gk_prog),
+                                     *cudf::strings::contains_re(sv, *th_prog));
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::matches_re(sv, *gk_prog),
+                                     *cudf::strings::matches_re(sv, *th_prog));
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::count_re(sv, *gk_prog),
+                                     *cudf::strings::count_re(sv, *th_prog));
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::find_re(sv, *gk_prog),
+                                     *cudf::strings::find_re(sv, *th_prog));
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::replace_re(sv, *gk_prog, repl),
+                                     *cudf::strings::replace_re(sv, *th_prog, repl));
+    }
   }
 }

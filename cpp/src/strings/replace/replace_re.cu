@@ -116,9 +116,11 @@ std::unique_ptr<column> replace_re(strings_column_view const& input,
 
   auto [offsets_column, chars] = [&] {
     if (regex_device_builder::glushkov_fast_path_supported(prog)) {
-      auto d_prog = regex_device_builder::create_gkprog_device(prog, stream, mr.as_temporary());
-      return make_strings_children(
-        replace_regex_fn{*d_strings, d_repl, maxrepl}, *d_prog, input.size(), stream, mr);
+      return regex_device_builder::visit_gkprog_device(
+        prog, stream, mr.as_temporary(), [&](auto& d_prog) {
+          return make_strings_children(
+            replace_regex_fn{*d_strings, d_repl, maxrepl}, d_prog, input.size(), stream, mr);
+        });
     } else {
       auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
       return make_strings_children(

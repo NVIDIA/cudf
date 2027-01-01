@@ -56,9 +56,8 @@ def test_read_shredded_variant_parquet_shape(datadir):
 
     variant_dtype = df["v"].dtype
     _expect_variant_metadata_value_pair(variant_dtype)
-    assert "typed_value" in variant_dtype.fields, (
-        "shredded VARIANT must surface typed children alongside metadata/value"
-    )
+    for field in variant_dtype.fields["typed_value"].fields.values():
+        assert field.fields["value"] == cudf.ListDtype(np.dtype("uint8"))
 
 
 _NESTED_FIXTURES = {

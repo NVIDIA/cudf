@@ -740,7 +740,8 @@ class aggregate_reader_metadata {
 
   /**
    * @brief Checks if a schema element is a binary BYTE_ARRAY leaf of a logical group, i.e. the
-   * `inline` child of a valid FILE group or the `metadata` / `value` child of a VARIANT group
+   * `inline` child of a valid FILE group or a VARIANT `metadata` or `value` leaf, including
+   * the `value` leaves of shredded object fields and array elements
    *
    * Such leaves are always read as `list<uint8>` and are never converted to categories.
    *

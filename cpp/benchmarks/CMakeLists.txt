@@ -89,6 +89,7 @@ add_custom_command(
 
 rtcx_add_embed(cudf_benchmark_fragments)
 add_fragment(cudf_benchmark_fragments FRAGMENT benchmark_udfs SOURCE fragments/udfs.cu)
+add_fragment(cudf_benchmark_fragments FRAGMENT hash_join SOURCE fragments/hash_join.cu)
 rtcx_embed(
   cudf_benchmark_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/embed"
 )
@@ -177,6 +178,7 @@ ConfigureNVBench(
   join/distinct_join.cpp
   join/filter_join_indices.cpp
   join/filter_join_indices_jit.cpp
+  join/hash_join_jit.cu
   join/generate_input_tables.cu
   join/join.cpp
   join/join_dictionary.cpp

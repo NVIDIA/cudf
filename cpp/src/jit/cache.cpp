@@ -330,14 +330,15 @@ void append_cccl_options(std::vector<std::string>& options)
 
 std::vector<std::string> make_lto_compile_options(char const* name,
                                                   std::span<char const* const> include_paths,
-                                                  bool use_pch)
+                                                  bool use_pch,
+                                                  bool prefer_minimal = true)
 {
   auto& ctx = cudf::get_context();
   auto& cfg = ctx.config();
 
   auto nvrtc_version = ctx.nvrtc_version().value();
 
-  auto use_minimal = nvrtc_version >= MIN_NVRTC_VERSION_MINIMAL;
+  auto use_minimal = prefer_minimal && nvrtc_version >= MIN_NVRTC_VERSION_MINIMAL;
 
   std::vector<std::string> options;
   // Let callers override bundled headers through their include directories.
@@ -409,11 +410,12 @@ rtcx::blob compile_fragment(char const* name,
 rtcx::blob compile_kernel_fragment(char const* name,
                                    char const* cuda_code,
                                    std::span<char const* const> header_include_names,
-                                   std::span<char const* const> headers)
+                                   std::span<char const* const> headers,
+                                   bool use_minimal)
 {
   CUDF_FUNC_RANGE();
 
-  auto options = make_lto_compile_options(name, {}, true);
+  auto options = make_lto_compile_options(name, {}, true, use_minimal);
 
   return compile_fragment(name, cuda_code, header_include_names, headers, options);
 }
@@ -566,7 +568,8 @@ rtcx::blob get_kernel_fragment(std::string const& name,
                                std::string const& source_file_id,
                                std::span<char const* const> header_include_names,
                                std::span<char const* const> headers,
-                               std::string const& kernel_instance)
+                               std::string const& kernel_instance,
+                               bool use_minimal)
 {
   CUDF_FUNC_RANGE();
 
@@ -589,6 +592,7 @@ arch={}
 bundle={}
 source_file={}
 kernel_instance={}
+use_minimal={}
 )***",
                           name,
                           runtime,
@@ -596,7 +600,8 @@ kernel_instance={}
                           LTO_ARCHITECTURE,
                           bundle_hash,
                           source_file,
-                          kernel_instance);
+                          kernel_instance,
+                          use_minimal);
 
   xxhash_builder builder;
   builder.add(spec);
@@ -610,7 +615,8 @@ kernel_instance={}
   auto compile = [&] {
     auto bundle_dir = cudf::get_context().jit_bundle().get_directory();
     auto source     = read_file_string(source_file.c_str());
-    return compile_kernel_fragment(name.c_str(), source.c_str(), header_include_names, headers);
+    return compile_kernel_fragment(
+      name.c_str(), source.c_str(), header_include_names, headers, use_minimal);
   };
 
   auto fut = cache.get_or_add_blob(key, rtcx::blob_compile_func::from_functor(compile));

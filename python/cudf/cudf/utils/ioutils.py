@@ -1861,7 +1861,7 @@ def _maybe_expand_directories(paths, glob_pattern, fs):
     return expanded_paths
 
 
-def _use_kvikio_remote_io(fs) -> bool:
+def _use_kvikio_remote_io_for_s3(fs) -> bool:
     """Whether `kvikio_remote_io` is enabled and `fs` refers to a S3 file"""
 
     try:
@@ -1869,6 +1869,20 @@ def _use_kvikio_remote_io(fs) -> bool:
     except ImportError:
         return False
     return cudf.get_option("kvikio_remote_io") and isinstance(fs, S3FileSystem)
+
+
+def _use_kvikio_remote_io_for_azure(fs) -> bool:
+    """Whether `kvikio_remote_io` is enabled and `fs` refers to an Azure Blob
+    Storage file
+    """
+
+    try:
+        from adlfs import AzureBlobFileSystem
+    except ImportError:
+        return False
+    return cudf.get_option("kvikio_remote_io") and isinstance(
+        fs, AzureBlobFileSystem
+    )
 
 
 @doc_get_reader_filepath_or_buffer()
@@ -1936,10 +1950,21 @@ def get_reader_filepath_or_buffer(
                     f"{input_sources} could not be resolved to any files"
                 )
 
-            # If `kvikio_remote_io` is enabled and `fs` refers to a S3 file,
-            # we create S3 URLs and let them pass-through to libcudf.
-            if _use_kvikio_remote_io(fs):
+            # If `kvikio_remote_io` is enabled and `fs` refers to a S3 file or
+            # an Azure Blob Storage file, we create URLs and let them pass
+            # through to libcudf.
+            if _use_kvikio_remote_io_for_s3(fs):
                 filepaths_or_buffers = [f"s3://{fpath}" for fpath in paths]
+            elif _use_kvikio_remote_io_for_azure(fs):
+                # An implementation detail of `fsspec` and `adlfs`:
+                # `fsspec.core.get_fs_token_paths()` called above passes each
+                # path to `AzureBlobFileSystem._strip_protocol()` in `adlfs,
+                # which removes the scheme and the storage account (if any).
+                # Therefore `fpath` is always "<container>/<blob>".
+                filepaths_or_buffers = [
+                    f"https://{fs.account_name}.blob.core.windows.net/{fpath}"
+                    for fpath in paths
+                ]
             else:
                 filepaths_or_buffers = _prefetch_remote_buffers(
                     paths,

@@ -14,6 +14,10 @@ add_library(
 set_target_properties(cudf_benchmark_helpers PROPERTIES INSTALL_RPATH "\$ORIGIN")
 target_link_libraries(cudf_benchmark_helpers PUBLIC cudf::cudftestutil)
 cudf_link_test_frameworks(cudf_benchmark_helpers ${BUILD_SHARED_LIBS} nvbench::nvbench)
+# Expose the NVML stub to benchmark executables linking the shared helper library.
+if(BUILD_SHARED_LIBS AND TARGET CUDA::nvml)
+  target_link_libraries(cudf_benchmark_helpers INTERFACE CUDA::nvml)
+endif()
 
 target_compile_features(cudf_benchmark_helpers PUBLIC cxx_std_20 cuda_std_20)
 target_compile_options(

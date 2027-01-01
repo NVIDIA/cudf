@@ -507,6 +507,24 @@ template CUDF_EXPORT std::unique_ptr<groupby_aggregation>
 make_correlation_aggregation<groupby_aggregation>(correlation_type type, size_type min_periods);
 
 template <typename Base>
+std::unique_ptr<Base> make_comoment_aggregation()
+{
+  return std::make_unique<detail::comoment_aggregation>(aggregation::COMOMENT);
+}
+template CUDF_EXPORT std::unique_ptr<aggregation> make_comoment_aggregation<aggregation>();
+template CUDF_EXPORT std::unique_ptr<groupby_aggregation>
+make_comoment_aggregation<groupby_aggregation>();
+
+template <typename Base>
+std::unique_ptr<Base> make_merge_comoment_aggregation()
+{
+  return std::make_unique<detail::comoment_aggregation>(aggregation::MERGE_COMOMENT);
+}
+template CUDF_EXPORT std::unique_ptr<aggregation> make_merge_comoment_aggregation<aggregation>();
+template CUDF_EXPORT std::unique_ptr<groupby_aggregation>
+make_merge_comoment_aggregation<groupby_aggregation>();
+
+template <typename Base>
 std::unique_ptr<Base> make_tdigest_aggregation(int max_centroids)
 {
   return std::make_unique<detail::tdigest_aggregation>(max_centroids);

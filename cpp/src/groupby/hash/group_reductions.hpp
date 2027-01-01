@@ -327,6 +327,20 @@ std::unique_ptr<column> group_correlation(column_view const& covariance,
                                           cuda::stream_ref stream,
                                           cudf::memory_resources mr);
 
+/// Validate the pair or partial-state schema and allocate the six output columns.
+std::unique_ptr<column> make_comoment_column(column_view const& values,
+                                             aggregation::Kind kind,
+                                             size_type num_groups,
+                                             cuda::stream_ref stream,
+                                             cudf::memory_resources mr);
+
+/// Reduce paired values or partial co-moments using the same grouped reduction.
+std::unique_ptr<column> group_comoment(column_view const& values,
+                                       aggregation::Kind kind,
+                                       hash::grouped_rows const& grouped,
+                                       cuda::stream_ref stream,
+                                       cudf::memory_resources mr);
+
 /**
  * @brief Internal API to calculate bitwise operation on grouped values ignoring nulls.
  *

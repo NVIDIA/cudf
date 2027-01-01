@@ -4313,6 +4313,9 @@ TEST_F(ReductionIsValidTest, IsValidAggregation)
   EXPECT_FALSE(cudf::reduction::is_valid_aggregation(int64_type, cudf::aggregation::LAG));
   EXPECT_FALSE(cudf::reduction::is_valid_aggregation(int64_type, cudf::aggregation::LEAD));
   EXPECT_FALSE(cudf::reduction::is_valid_aggregation(int64_type, cudf::aggregation::M2));
+  EXPECT_FALSE(cudf::reduction::is_valid_aggregation(struct_type, cudf::aggregation::COMOMENT));
+  EXPECT_FALSE(
+    cudf::reduction::is_valid_aggregation(struct_type, cudf::aggregation::MERGE_COMOMENT));
   EXPECT_FALSE(cudf::reduction::is_valid_aggregation(int64_type, cudf::aggregation::MERGE_M2));
 }
 

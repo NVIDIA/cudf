@@ -75,7 +75,9 @@ bool needs_stable_groups(aggregation::Kind kind)
     case aggregation::TDIGEST:
     case aggregation::MERGE_M2:
     case aggregation::COVARIANCE:
-    case aggregation::CORRELATION: return false;
+    case aggregation::CORRELATION:
+    case aggregation::COMOMENT:
+    case aggregation::MERGE_COMOMENT: return false;
     default: return true;
   }
 }
@@ -163,7 +165,12 @@ struct aggregate_result_functor final : store_result_functor {
   void operator()(aggregation const& agg)
   {
     if (cache.has_result(values, agg)) { return; }
-    if constexpr (is_hash_aggregation(k)) {
+    if constexpr (k == aggregation::COMOMENT || k == aggregation::MERGE_COMOMENT) {
+      cache.add_result(
+        values,
+        agg,
+        detail::group_comoment(values, k, helper.reduction_groups(stream, mr), stream, mr));
+    } else if constexpr (is_hash_aggregation(k)) {
       auto const values_type = cudf::is_dictionary(values.type())
                                  ? dictionary_column_view(values).keys().type()
                                  : values.type();

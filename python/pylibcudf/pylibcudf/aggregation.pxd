@@ -94,6 +94,10 @@ cpdef Aggregation collect_list(null_policy null_handling = *)
 cpdef Aggregation collect_set(null_handling = *, nulls_equal = *, nans_equal = *)
 
 
+cpdef Aggregation comoment()
+
+cpdef Aggregation merge_comoment()
+
 cpdef Aggregation correlation(correlation_type type, size_type min_periods)
 
 cpdef Aggregation covariance(size_type min_periods, size_type ddof)

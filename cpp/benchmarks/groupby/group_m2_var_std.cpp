@@ -6,6 +6,7 @@
 #include <benchmarks/common/generate_input.hpp>
 #include <benchmarks/common/memory_stats.hpp>
 
+#include <cudf/aggregation.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/groupby.hpp>
@@ -277,4 +278,43 @@ NVBENCH_BENCH_TYPES(bench_groupby_merge_m2, NVBENCH_TYPE_AXES(MergeM2CountTypes)
   .set_name("groupby_merge_m2_skew")
   .set_type_axes_names({"CountT"})
   .add_string_axis("distribution", {"hot_90_percent"})
+  .add_int64_axis("num_rows", {100'000, 10'000'000});
+
+void bench_groupby_comoment(nvbench::state& state)
+{
+  auto const rows         = static_cast<cudf::size_type>(state.get_int64("num_rows"));
+  auto const distribution = state.get_string("distribution");
+  auto const keys         = make_controlled_keys(
+    rows, distribution == "one_group" ? 1 : 1024, distribution == "hot_90_percent");
+  data_profile const profile = data_profile_builder().no_validity().cardinality(0).distribution(
+    cudf::type_id::FLOAT64, distribution_id::UNIFORM, -1e3, 1e3);
+  auto columns =
+    create_random_table({cudf::type_id::FLOAT64, cudf::type_id::FLOAT64}, row_count{rows}, profile);
+  auto values = cudf::make_structs_column(
+    rows, columns->release(), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  std::vector<cudf::groupby::aggregation_request> requests(1);
+  requests[0].values = values->view();
+  requests[0].aggregations.push_back(cudf::make_comoment_aggregation<cudf::groupby_aggregation>());
+  if (state.get_string("aggregation") == "merge_comoment") {
+    // Prepare one valid partial per row outside the timed region.
+    auto const ids     = create_sequence_table({cudf::type_id::INT32}, row_count{rows});
+    auto partials      = cudf::groupby::groupby{ids->view()}.aggregate(requests);
+    values             = std::move(partials.second[0].results[0]);
+    requests[0].values = values->view();
+    requests[0].aggregations[0] =
+      cudf::make_merge_comoment_aggregation<cudf::groupby_aggregation>();
+  }
+
+  state.set_cuda_stream(nvbench::make_cuda_stream_view(cudf::get_default_stream().get()));
+  state.add_element_count(rows);
+  state.exec(nvbench::exec_tag::sync, [&](nvbench::launch&) {
+    cudf::groupby::groupby gb{cudf::table_view{{keys->view()}}};
+    auto result = gb.aggregate(requests);
+  });
+}
+
+NVBENCH_BENCH(bench_groupby_comoment)
+  .set_name("groupby_comoment")
+  .add_string_axis("aggregation", {"comoment", "merge_comoment"})
+  .add_string_axis("distribution", {"one_group", "balanced", "hot_90_percent"})
   .add_int64_axis("num_rows", {100'000, 10'000'000});

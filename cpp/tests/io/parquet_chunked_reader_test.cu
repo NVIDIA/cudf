@@ -1607,6 +1607,49 @@ TEST_F(ParquetChunkedReaderInputLimitTest, ProjectedColumnsReducePasses)
   EXPECT_LT(one_col_chunks, all_cols_chunks);
 }
 
+TEST_F(ParquetChunkedReaderInputLimitTest, EmptyRowGroups)
+{
+  constexpr cudf::size_type num_rows           = 3'000;
+  constexpr cudf::size_type rows_per_row_group = 1'000;
+
+  auto const values = cudf::test::fixed_width_column_wrapper<int32_t>(
+    cuda::counting_iterator{0}, cuda::counting_iterator{num_rows});
+  auto const expected = cudf::table_view{{values}};
+
+  auto buffer = std::vector<char>{};
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+      .compression(cudf::io::compression_type::NONE)
+      .max_page_fragment_size(rows_per_row_group)
+      .row_group_size_rows(rows_per_row_group)
+      .build());
+
+  // Add empty row groups at the front, middle and back of the file
+  edit_footer(buffer, [](cudf::io::parquet::FileMetaData& fmd) {
+    auto& groups = fmd.row_groups;
+    ASSERT_EQ(groups.size(), 3);
+    auto empty            = groups.front();
+    empty.num_rows        = 0;
+    empty.total_byte_size = 0;
+    for (auto& chunk : empty.columns) {
+      chunk.meta_data.num_values              = 0;
+      chunk.meta_data.total_compressed_size   = 0;
+      chunk.meta_data.total_uncompressed_size = 0;
+    }
+    groups = {empty, groups[0], empty, groups[1], groups[2], empty};
+  });
+
+  // Each row group with rows is ~4 KB, so a 2 KB pass limit reads one of them per pass. Empty row
+  // groups must join a neighboring pass instead of forming a pass with zero rows
+  auto const read_opts =
+    cudf::io::parquet_reader_options::builder(
+      cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
+      .build();
+  auto const [result, num_chunks] = chunked_read(read_opts, 0, 2'048);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result->view());
+  EXPECT_EQ(num_chunks, 3);
+}
+
 TEST_F(ParquetChunkedReaderInputLimitTest, ListSpanningPagesAtPassEnd)
 {
   // Chunked read of a list and a map column whose rows vary wildly in length. Under an input limit,

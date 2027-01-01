@@ -53,6 +53,7 @@ This page provides API documentation for pylibcudf.
     :maxdepth: 2
     :caption: Subpackages
 
+    dictionary/index.rst
     experimental/index.rst
     fixed_point/index.rst
     io/index.rst

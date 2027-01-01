@@ -3,15 +3,44 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cudf/detail/utilities/prefetch_cache.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/prefetch.hpp>
 
 #include <rmm/cuda_device.hpp>
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <iostream>
 
 namespace cudf::prefetch {
+
+namespace {
+
+std::atomic<std::uint64_t>& cache_generation() noexcept
+{
+  static std::atomic<std::uint64_t> generation{0};
+  return generation;
+}
+
+struct thread_prefetch_cache {
+  detail::prefetch_cache cache{};
+  std::uint64_t generation{0};
+
+  void sync_generation() noexcept
+  {
+    auto const current = cache_generation().load(std::memory_order_acquire);
+    if (generation != current) {
+      cache.clear();
+      generation = current;
+    }
+  }
+};
+
+thread_local thread_prefetch_cache tls_cache{};
+
+}  // namespace
 
 namespace detail {
 
@@ -44,6 +73,23 @@ cudaError_t prefetch_noexcept(void const* ptr,
     if (detail::debug()) { std::cerr << "Skipping prefetch of size 0" << std::endl; }
     return cudaSuccess;
   }
+
+  tls_cache.sync_generation();
+  auto const key                = prefetch_key{ptr, size, stream.get(), device_id.value()};
+  auto const is_device_prefetch = (device_id.value() >= 0);
+  if (is_device_prefetch) {
+    if (tls_cache.cache.contains(key, std::chrono::steady_clock::now())) {
+      if (detail::debug()) {
+        std::cerr << "Skipping recently prefetched " << size << " bytes at location " << ptr
+                  << std::endl;
+      }
+      return cudaSuccess;
+    }
+  } else {
+    // Host-side prefetch (e.g. cudaCpuDeviceId) invalidates cached device residency.
+    tls_cache.cache.clear();
+  }
+
   if (detail::debug()) {
     std::cerr << "Prefetching " << size << " bytes at location " << ptr << std::endl;
   }
@@ -57,8 +103,14 @@ cudaError_t prefetch_noexcept(void const* ptr,
 #else
   auto result = cudaMemPrefetchAsync(ptr, size, device_id.value(), stream.get());
 #endif
-  // Need to flush the CUDA error so that the context is not corrupted.
-  if (result == cudaErrorInvalidValue) { cudaGetLastError(); }
+  if (result == cudaSuccess) {
+    if (is_device_prefetch) { tls_cache.cache.insert(key, std::chrono::steady_clock::now()); }
+  } else if (result == cudaErrorInvalidValue) {
+    // Need to flush the CUDA error so that the context is not corrupted.
+    cudaGetLastError();
+  } else {
+    tls_cache.cache.clear();
+  }
   return result;
 }
 
@@ -78,9 +130,17 @@ void prefetch(void const* ptr,
 
 }  // namespace detail
 
-void enable() noexcept { detail::enabled() = true; }
+void enable() noexcept
+{
+  cache_generation().fetch_add(1, std::memory_order_release);
+  detail::enabled() = true;
+}
 
-void disable() noexcept { detail::enabled() = false; }
+void disable() noexcept
+{
+  detail::enabled() = false;
+  cache_generation().fetch_add(1, std::memory_order_release);
+}
 
 void enable_debugging() noexcept { detail::debug() = true; }
 

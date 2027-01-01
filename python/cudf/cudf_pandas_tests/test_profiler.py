@@ -63,6 +63,16 @@ def test_profiler():
         assert line_stats[3] == 0 if "Time" not in call else line_stats[2] == 0
 
 
+def test_profiler_scalar_isna_runs_on_cpu():
+    with Profiler() as profiler:
+        result = pd.isna(None)
+
+    assert result
+    stats = profiler.per_function_stats["isna"]
+    assert len(stats["cpu"]) == 1
+    assert not stats["gpu"]
+
+
 def test_profiler_hasattr_exception():
     with Profiler():
         df = pd.DataFrame({"data": [1, 2, 3]})

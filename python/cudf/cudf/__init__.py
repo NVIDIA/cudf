@@ -45,7 +45,7 @@ from cudf.core.index import (
     TimedeltaIndex,
     interval_range,
 )
-from cudf.core.missing import NA, NaT
+from cudf.core.missing import NA, NaT, isna
 from cudf.core.multiindex import MultiIndex
 from cudf.core.reshape import (
     concat,
@@ -121,6 +121,7 @@ __all__ = [
     "get_option",
     "interval_range",
     "io",
+    "isna",
     "melt",
     "merge",
     "option_context",

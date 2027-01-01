@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def test_array_to_list_empty(engine: pl.GPUEngine) -> None:
     assert_gpu_result_equal(q, engine=engine)
 
 
-@pytest.fixture(params=["sum", "min", "max"])
+@pytest.fixture(params=["sum", "min", "max", "mean"])
 def op(request: pytest.FixtureRequest) -> str:
     """Name of an ``arr`` namespace reduction."""
     return request.param

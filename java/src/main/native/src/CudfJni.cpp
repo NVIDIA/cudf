@@ -1,9 +1,10 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "cudf_jni_apis.hpp"
+#include "jni_memory_resources.hpp"
 
 #include <cudf/copying.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -170,6 +171,14 @@ JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void*)
     return JNI_ERR;
   }
 
+  if (!cudf::jni::cache_memory_resources_jni(env)) {
+    if (!env->ExceptionCheck()) {
+      env->ThrowNew(env->FindClass(cudf::jni::RUNTIME_EXCEPTION_CLASS),
+                    "Unable to locate memory resources fields/methods needed by JNI");
+    }
+    return JNI_ERR;
+  }
+
   return cudf::jni::MINIMUM_JNI_VERSION;
 }
 
@@ -184,6 +193,7 @@ JNIEXPORT void JNI_OnUnload(JavaVM* vm, void*)
   cudf::jni::release_contiguous_table_jni(env);
   cudf::jni::release_contig_split_group_by_result_jni(env);
   cudf::jni::release_host_memory_buffer_jni(env);
+  cudf::jni::release_memory_resources_jni(env);
 }
 
 JNIEXPORT jboolean JNICALL Java_ai_rapids_cudf_Cuda_isPtdsEnabled(JNIEnv* env, jclass)

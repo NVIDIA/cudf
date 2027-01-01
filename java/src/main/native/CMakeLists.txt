@@ -160,6 +160,7 @@ add_library(
   src/KeyRemappingJni.cpp
   src/LtoFragmentJni.cpp
   src/HostUDFWrapperJni.cpp
+  src/MemoryResourcesJni.cpp
   src/NvcompJni.cpp
   src/NvtxRangeJni.cpp
   src/NvtxUniqueRangeJni.cpp

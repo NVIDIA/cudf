@@ -32,48 +32,40 @@ if TYPE_CHECKING:
     from cudf_polars.engine.core import StreamingEngine
     from cudf_polars.quent import QuentConfig
 
+    QuentEngineFactory = Callable[
+        [StreamingOptions], contextlib.AbstractContextManager[StreamingEngine]
+    ]
+
 
 @pytest.fixture
 def engine_with_quent_context(
-    _unconfigured_engine: tuple[StreamingEngine, StreamingOptions],
     quent_context: QuentConfig,
     streaming_engine_factory: Callable[[StreamingOptions], StreamingEngine],
-) -> Iterator[tuple[StreamingEngine, StreamingOptions]]:
-    """
-    Yield a streaming engine configured with Quent tracing.
-    """
-    # Uses ``_unconfigured_engine`` directly (rather than a public engine
-    # fixture) so that quent setup and teardown can be expressed as a single
-    # ``_reset`` call each way.
-    engine, base_options = _unconfigured_engine
-    engine._reset(
-        rapidsmpf_options=base_options.to_rapidsmpf_options(),
-        executor_options={
-            **base_options.to_executor_options(),
-            "quent_context": quent_context,
-            "fallback_mode": "silent",
-        },
-        engine_options=base_options.to_engine_options(),
-    )
-    try:
-        yield engine, base_options
-    finally:
-        engine._reset(
-            rapidsmpf_options=base_options.to_rapidsmpf_options(),
-            executor_options={
-                **base_options.to_executor_options(),
-                "quent_context": None,
-                "fallback_mode": "silent",
-            },
-            engine_options=base_options.to_engine_options(),
+) -> QuentEngineFactory:
+    """Configure Quent with test-specific options and flush events on exit."""
+
+    @contextlib.contextmanager
+    def configure(options: StreamingOptions) -> Iterator[StreamingEngine]:
+        engine = streaming_engine_factory(
+            dataclasses.replace(
+                options,
+                quent_context=quent_context,
+                fallback_mode="silent",
+            )
         )
+        try:
+            yield engine
+        finally:
+            streaming_engine_factory(StreamingOptions(quent_context=None))
+
+    return configure
 
 
 def _stored_events(root: Path) -> list[dict[str, Any]]:
     events = []
     for path in root.glob("*/*/*.ndjson"):
         entity_name = path.parent.name
-        for seq, line in enumerate(path.read_text().splitlines()):
+        for seq, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
             event = json.loads(line)
             event["data"] = {entity_name: event["data"]}
             event["sequence"] = seq
@@ -218,74 +210,156 @@ def test_reservation_recording_and_balances_are_query_scoped(
     ]
     assert exit_event["dropped_reservation_event_count"] == 2
 
+    drops = [
+        e["data"]["MemoryEventDrops"]["Recorded"]
+        for e in _of_type(events, "MemoryEventDrops")
+    ]
+    assert len(drops) == 2
+    assert {event["query"]["target"] for event in drops} == {
+        event["id"] for event in completed
+    }
+    assert all(event["dropped_reservation_event_count"] == 1 for event in drops)
+
+
+def test_quent_records_spills_and_unspills(
+    engine_with_quent_context: QuentEngineFactory,
+    quent_context: QuentConfig,
+) -> None:
+    spill_options = StreamingOptions(
+        spill_device_limit="1",
+        periodic_spill_check="1ms",
+        max_rows_per_partition=2_000,
+    )
+    n = 20_000
+    query = (
+        pl.LazyFrame({"key": [i % 97 for i in range(n)], "value": range(n)})
+        .group_by("key")
+        .agg(pl.col("value").sum())
+        .sort("key")
+    )
+    with engine_with_quent_context(spill_options) as engine:
+        result = query.collect(engine=engine)
+        assert result.height == 97
+
+    events = _stored_events(quent_context.run_root)
+    [query_id] = {
+        event["id"]
+        for event in _of_type(events, "Query")
+        if "Initialized" in event["data"]["Query"]
+    }
+    transfer_channels = {
+        event["id"]: channel
+        for event in _of_type(events, "DataChannel")
+        if (channel := event["data"]["DataChannel"]["Declared"])["channel_type"]
+        in ("spill", "unspill")
+    }
+    actor_ids = {event["id"] for event in _of_type(events, "Actor")}
+    spill_states: dict[str, list[str]] = {}
+    transfers = []
+    for event in _of_type(events, "Spill"):
+        state, values = next(iter(event["data"]["Spill"].items()))
+        spill_states.setdefault(event["id"], []).append(state)
+        if state == "Transferring":
+            transfers.append(values)
+    assert transfers
+    assert all(
+        states == ["Transferring", "Completed"] for states in spill_states.values()
+    )
+    assert all(
+        transfer["query"]["target"] == query_id
+        and transfer["channel"]["target"] in transfer_channels
+        and transfer["channel"]["data"]["bytes"] > 0
+        for transfer in transfers
+    )
+    used_channels = {transfer["channel"]["target"] for transfer in transfers}
+    assert transfer_channels.keys() == used_channels
+    assert {
+        transfer_channels[channel_id]["channel_type"] for channel_id in used_channels
+    } == {"spill", "unspill"}
+    assert all(
+        transfer[role] is None or transfer[role]["target"] in actor_ids
+        for transfer in transfers
+        for role in ("trigger", "owner")
+    )
+    assert any(
+        transfer_channels[transfer["channel"]["target"]]["channel_type"] == "spill"
+        and transfer["owner"] is not None
+        and transfer["owner_site"]
+        for transfer in transfers
+    )
+    # A reservation can trigger spilling before the periodic check runs.
+    for transfer in transfers:
+        if transfer["reason"] == "periodic":
+            assert transfer["trigger"] is None
+            assert transfer["trigger_site"] is None
+
+    memory_types = {
+        event["id"]: event["data"]["ReservableMemory"]["Declared"]["memory_type"]
+        for event in _of_type(events, "ReservableMemory")
+        if "Declared" in event["data"]["ReservableMemory"]
+    }
+    for channel_id in used_channels:
+        channel = transfer_channels[channel_id]
+        if channel["channel_type"] == "unspill":
+            source = memory_types[channel["source"]["target"]]
+            assert source != "device"
+            assert memory_types[channel["target"]["target"]] == "device"
+            assert channel["instance_name"].endswith(f" {source} → device unspill")
+
 
 def test_quent_lifecycle(
-    engine_with_quent_context: tuple[StreamingEngine, StreamingOptions],
+    engine_with_quent_context: QuentEngineFactory,
     quent_context: QuentConfig,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     query = pl.LazyFrame({"x": [1, 2, 3]}).filter(pl.col("x") > 1)
-    engine, base_options = engine_with_quent_context
-    assert engine.config["executor_options"]["quent_context"] == quent_context
-    current_context = dataclasses.replace(
-        quent_context,
-        query=dataclasses.replace(
-            quent_context.query,
-            query_group_id=uuid.uuid4(),
-            query_group_name="Updated Query Group",
-            query_name="Iteration 1",
-        ),
-    )
-    engine.config["executor_options"]["quent_context"] = current_context
-    query.collect(engine=engine)
-    current_context = dataclasses.replace(
-        current_context,
-        query=dataclasses.replace(
-            current_context.query,
-            query_name="Iteration 2",
-        ),
-    )
-    engine.config["executor_options"]["quent_context"] = current_context
-    query.collect(engine=engine)
-    current_context = dataclasses.replace(
-        current_context,
-        query=dataclasses.replace(
-            current_context.query,
-            query_name="Failed iteration",
-        ),
-    )
-    engine.config["executor_options"]["quent_context"] = current_context
-    failed_query = (
-        pl.LazyFrame({"orderby": [1, 2, 4, 2], "value": [1, 2, 3, 4]})
-        .rolling("orderby", period="2i")
-        .agg(pl.sum("value"))
-    )
-    with (
-        suppress_worker_exceptions(engine, monkeypatch),
-        pytest.raises(Exception),  # noqa: B017 - backend-specific wrapper
-    ):
-        failed_query.collect(engine=engine)
-    # StreamingExecutor
-    config_options = ConfigOptions.from_polars_engine(engine)
-    hash_a = hash(config_options)
-    hash_b = hash(config_options)
-    assert hash_a == hash_b
+    with engine_with_quent_context(StreamingOptions()) as engine:
+        assert engine.config["executor_options"]["quent_context"] == quent_context
+        current_context = dataclasses.replace(
+            quent_context,
+            query=dataclasses.replace(
+                quent_context.query,
+                query_group_id=uuid.uuid4(),
+                query_group_name="Updated Query Group",
+                query_name="Iteration 1",
+            ),
+        )
+        engine.config["executor_options"]["quent_context"] = current_context
+        query.collect(engine=engine)
+        current_context = dataclasses.replace(
+            current_context,
+            query=dataclasses.replace(
+                current_context.query,
+                query_name="Iteration 2",
+            ),
+        )
+        engine.config["executor_options"]["quent_context"] = current_context
+        query.collect(engine=engine)
+        current_context = dataclasses.replace(
+            current_context,
+            query=dataclasses.replace(
+                current_context.query,
+                query_name="Failed iteration",
+            ),
+        )
+        engine.config["executor_options"]["quent_context"] = current_context
+        failed_query = (
+            pl.LazyFrame({"orderby": [1, 2, 4, 2], "value": [1, 2, 3, 4]})
+            .rolling("orderby", period="2i")
+            .agg(pl.sum("value"))
+        )
+        with (
+            suppress_worker_exceptions(engine, monkeypatch),
+            pytest.raises(Exception),  # noqa: B017 - backend-specific wrapper
+        ):
+            failed_query.collect(engine=engine)
+        # StreamingExecutor
+        config_options = ConfigOptions.from_polars_engine(engine)
+        hash_a = hash(config_options)
+        hash_b = hash(config_options)
+        assert hash_a == hash_b
 
-    # Capture the output root, then close Quent to flush events to disk.
-    # The fixture teardown calls _reset(..., quent_context=None) again, which is a no-op.
-    quent_output_root = engine._quent_output_root
-    assert quent_output_root is not None
-    engine._reset(
-        rapidsmpf_options=base_options.to_rapidsmpf_options(),
-        executor_options={
-            **base_options.to_executor_options(),
-            "quent_context": None,
-            "fallback_mode": "silent",
-        },
-        engine_options=base_options.to_engine_options(),
-    )
-
-    events = _stored_events(quent_output_root)
+    events = _stored_events(quent_context.run_root)
     engine_events = _of_type(events, "Engine")
     assert len(engine_events) == 2
     assert engine_events[0]["id"] == str(quent_context.engine_id)
@@ -300,6 +374,7 @@ def test_quent_lifecycle(
     assert {event["id"] for event in initialized} == {event["id"] for event in exited}
     assert all(
         event["data"]["Worker"]["Exit"]["dropped_reservation_event_count"] == 0
+        and event["data"]["Worker"]["Exit"]["dropped_spill_event_count"] == 0
         for event in exited
     )
 

@@ -10,10 +10,13 @@ from enum import StrEnum
 
 class ReservationSite(StrEnum):
     """
-    An identifier for a reservation.
+    An identifier for a reservation or spillable buffer.
 
-    These are used to disambiguate memory reservations sites *within*
-    an Actor, which might make multiple reservations.
+    Sites distinguish operations *within* an Actor. For queued messages and
+    chunk stores, the token identifies the Actor holding the spilled data and
+    the site describes why it was buffered. For a ``ChunkStore``, reuse the
+    enclosing operation's site when it describes the buffer (e.g. sampling or
+    a partition exchange); otherwise use ``CHUNK_STORE_INSERT``.
     """
 
     ALLGATHER_AGGREGATE = "allgather.aggregate"
@@ -32,6 +35,7 @@ class ReservationSite(StrEnum):
     CALLBACK_EXCHANGE = "callback.exchange"
     CHANNEL_BUFFER = "channel.buffer"
     CHUNK_COLLECTION = "chunk.collection"
+    CHUNK_STORE_INSERT = "chunk.store.insert"
     CONCATENATE_BATCH = "concatenate.batch"
     CONCATENATE_INPUTS = "concatenate.inputs"
     DATA_ALLGATHER = "data.allgather"

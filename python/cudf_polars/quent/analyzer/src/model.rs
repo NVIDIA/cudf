@@ -23,9 +23,32 @@ use quent_time::{TimeUnixNanoSec, Timestamp, span::SpanUnixNanoSec, try_to_secs_
 use uuid::Uuid;
 
 use crate::generated::{
-    EngineEvent, OperatorEvent, OperatorStatistics, PlanEvent, PortEvent, QueryEvent,
-    QueryGroupEvent, RuntimePrefilterStatistics, WorkerEvent,
+    EngineEvent, MemoryEventDropsEvent, OperatorEvent, OperatorStatistics, PlanEvent, PortEvent,
+    QueryEvent, QueryGroupEvent, RuntimePrefilterStatistics, WorkerEvent,
 };
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DroppedEventCounts {
+    pub(crate) reservation: u64,
+    pub(crate) spill: u64,
+}
+
+impl DroppedEventCounts {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.reservation = self.reservation.saturating_add(other.reservation);
+        self.spill = self.spill.saturating_add(other.spill);
+    }
+
+    pub(crate) fn attributes(self) -> impl Iterator<Item = DynamicAttribute> {
+        [
+            ("dropped_reservation_event_count", self.reservation),
+            ("dropped_spill_event_count", self.spill),
+        ]
+        .into_iter()
+        .filter(|&(_, count)| count != 0)
+        .map(|(key, count)| DynamicAttribute::u64(key, count))
+    }
+}
 
 macro_rules! entity_impl {
     ($name:ident) => {
@@ -104,6 +127,7 @@ struct WorkerData {
     engine_id: Option<Uuid>,
     instance_name: Option<String>,
     dropped_reservation_event_count: u64,
+    dropped_spill_event_count: u64,
     exited: bool,
 }
 
@@ -122,9 +146,11 @@ impl EntityEventAccumulator for WorkerData {
             }
             WorkerEvent::Exit {
                 dropped_reservation_event_count,
+                dropped_spill_event_count,
                 ..
             } => {
                 self.dropped_reservation_event_count = dropped_reservation_event_count;
+                self.dropped_spill_event_count = dropped_spill_event_count;
                 self.exited = true;
             }
         }
@@ -138,6 +164,10 @@ entity_impl!(Worker);
 impl Worker {
     pub(super) fn dropped_reservation_event_count(&self) -> u64 {
         self.0.accumulator().dropped_reservation_event_count
+    }
+
+    pub(super) fn dropped_spill_event_count(&self) -> u64 {
+        self.0.accumulator().dropped_spill_event_count
     }
 }
 
@@ -189,6 +219,8 @@ type QueryBuilder = AnalyzedFsmBuilder<QueryEvent>;
 pub struct Query {
     fsm: AnalyzedFsm<QueryEvent>,
     query_group_name: Option<String>,
+    periodic_spill_bytes: u64,
+    dropped_event_counts: DroppedEventCounts,
 }
 
 impl Query {
@@ -275,6 +307,11 @@ impl QueryEntity for Query {
                 .as_ref()
                 .map(|name| DynamicAttribute::string("query_group", name))
                 .into_iter()
+                .chain([DynamicAttribute::u64(
+                    "bytes_spilled_by_periodic_checks",
+                    self.periodic_spill_bytes,
+                )])
+                .chain(self.dropped_event_counts.attributes())
                 .collect(),
             start_unix_ns: epoch,
             planning_s,
@@ -484,6 +521,12 @@ pub struct Operator {
     active_span: Option<SpanUnixNanoSec>,
 }
 
+impl Operator {
+    pub(crate) fn instance_name(&self) -> Option<&str> {
+        self.entity.accumulator().instance_name.as_deref()
+    }
+}
+
 impl Entity for Operator {
     fn id(&self) -> Uuid {
         self.entity.id()
@@ -683,6 +726,12 @@ pub struct QueryView<'a> {
 }
 
 impl CudfPolarsModel {
+    pub(crate) fn add_periodic_spill_bytes(&mut self, query_id: Uuid, bytes: u64) {
+        if let Some(query) = self.queries.get_mut(&query_id) {
+            query.periodic_spill_bytes = query.periodic_spill_bytes.saturating_add(bytes);
+        }
+    }
+
     pub fn query_view(&self, query_id: Uuid) -> AnalyzerResult<QueryView<'_>> {
         let query = self.query(query_id)?;
         let plans: HashMap<_, _> = self
@@ -800,6 +849,7 @@ pub struct CudfPolarsModelBuilder {
     workers: HashMap<Uuid, Worker>,
     groups: HashMap<Uuid, QueryGroup>,
     queries: HashMap<Uuid, QueryBuilder>,
+    query_dropped_event_counts: HashMap<Uuid, DroppedEventCounts>,
     plans: HashMap<Uuid, Plan>,
     operators: HashMap<Uuid, Operator>,
     ports: HashMap<Uuid, Port>,
@@ -818,6 +868,7 @@ impl CudfPolarsModelBuilder {
             workers: HashMap::new(),
             groups: HashMap::new(),
             queries: HashMap::new(),
+            query_dropped_event_counts: HashMap::new(),
             plans: HashMap::new(),
             operators: HashMap::new(),
             ports: HashMap::new(),
@@ -899,6 +950,23 @@ impl CudfPolarsModelBuilder {
                 builder.push_transition(Event::new(id, timestamp, data));
                 Ok(())
             }
+            crate::generated::CudfPolarsEvent::MemoryEventDrops(
+                MemoryEventDropsEvent::Recorded {
+                    query,
+                    dropped_reservation_event_count,
+                    dropped_spill_event_count,
+                    ..
+                },
+            ) => {
+                self.query_dropped_event_counts
+                    .entry(query.target)
+                    .or_default()
+                    .add(DroppedEventCounts {
+                        reservation: dropped_reservation_event_count,
+                        spill: dropped_spill_event_count,
+                    });
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -918,6 +986,12 @@ impl CudfPolarsModelBuilder {
                         let query = Query {
                             fsm,
                             query_group_name: None,
+                            periodic_spill_bytes: 0,
+                            dropped_event_counts: self
+                                .query_dropped_event_counts
+                                .get(&id)
+                                .copied()
+                                .unwrap_or_default(),
                         };
                         let query_group_name = query
                             .query_group_id_inner()

@@ -117,7 +117,12 @@ async def concatenate_actor(
                         sequence_number += 1
                 chunks = await allgather.extract_chunks()
         else:
-            with ChunkStore(context) as buffered:
+            with ChunkStore(
+                context,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.CHUNK_STORE_INSERT
+                ),
+            ) as buffered:
                 while (msg := await ch_in.recv(context)) is not None:
                     buffered.insert(msg)
                 chunks = [

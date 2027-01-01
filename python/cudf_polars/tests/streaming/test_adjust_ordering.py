@@ -749,7 +749,10 @@ def test_send_remote_partition_spilled_single_piece(
     assert not TableChunk.is_available(spilled)
     exchange = AsyncMock(spec=SparseExchange)
 
-    with ChunkStore(context) as store, ThreadPoolExecutor(max_workers=1) as executor:
+    with (
+        ChunkStore(context, reservation_context=None) as store,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
         store.insert(Message(0, spilled))
         ir_context = IRExecutionContext(
             executor, get_cuda_stream=context.br().stream_pool.get_stream

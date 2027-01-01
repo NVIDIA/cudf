@@ -46,7 +46,7 @@ def test_chunk_store_clears_unconsumed_messages_on_exception(
     spmd_engine, make_table_chunk
 ):
     context = spmd_engine.context
-    store = ChunkStore(context)
+    store = ChunkStore(context, reservation_context=None)
     spillable = context.spillable_messages()
 
     with suppress(asyncio.CancelledError), store:

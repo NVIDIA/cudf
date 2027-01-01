@@ -389,7 +389,12 @@ async def _allgather_and_broadcast(
     reduction_ir = plan.reduction_ir
     agg_select_ir = plan.agg_select_ir
 
-    with ChunkStore(context) as buffer:
+    with ChunkStore(
+        context,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.CHUNK_STORE_INSERT
+        ),
+    ) as buffer:
         partial_aggs: list[TableChunk] = []
 
         while (msg := await ch_in.recv(context)) is not None:

@@ -95,9 +95,12 @@ _logger = logging.getLogger(__name__)
 class ChunkStore:
     """Ordered spillable buffer for Messages."""
 
-    def __init__(self, ctx: Context) -> None:
+    def __init__(
+        self, ctx: Context, *, reservation_context: ReservationContext | None
+    ) -> None:
         self._mids: deque[int] = deque()
         self._store = ctx.spillable_messages()
+        self._reservation_context = reservation_context
 
     def __enter__(self) -> ChunkStore:
         """Return this store for scoped use."""
@@ -119,7 +122,9 @@ class ChunkStore:
 
     def insert(self, msg: Message) -> None:
         """Insert a message into the store."""
-        self._mids.append(self._store.insert(msg))
+        self._mids.append(
+            self._store.insert(msg, reservation_context=self._reservation_context)
+        )
 
     def __iter__(self) -> Generator[Message, None, None]:
         """Yield messages in insertion order, draining the store."""
@@ -1302,7 +1307,9 @@ class ChunkSampler:
     ) -> TableSizeStats:
         """Sample the configured channel and return extrapolated statistics."""
         with contextlib.ExitStack() as owner:
-            chunks = owner.enter_context(ChunkStore(self.context))
+            chunks = owner.enter_context(
+                ChunkStore(self.context, reservation_context=reservation_context)
+            )
             ch_sampled: Channel[TableChunk] = self.context.create_channel()
             temporary_channels: list[Channel[Any]] = [ch_sampled]
             tasks: list[Coroutine[Any, Any, Any]]

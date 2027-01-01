@@ -11,13 +11,15 @@ import ipaddress
 import logging
 import socket
 import threading
+import uuid
+from functools import partial
 from typing import TYPE_CHECKING
 
 from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
+from cudf_polars.quent._spill_events import SpillEventIngestor
 from cudf_polars.utils.cleanup import run_cleanup_steps
 
 if TYPE_CHECKING:
-    import uuid
     from collections.abc import Callable, Iterator, Sequence
     from os import PathLike
 
@@ -233,6 +235,7 @@ class QuentWorkerRuntime:
     worker_resources: WorkerResources
     worker_handle: quent_bindings.WorkerInitHandle | None
     _dropped_reservation_event_count: int = dataclasses.field(default=0, init=False)
+    _dropped_spill_event_count: int = dataclasses.field(default=0, init=False)
 
     @classmethod
     def create(
@@ -269,7 +272,9 @@ class QuentWorkerRuntime:
         except BaseException:  # pragma: no cover
             if worker_handle is not None:
                 with contextlib.suppress(Exception):
-                    worker_handle.exit(dropped_reservation_event_count=0)
+                    worker_handle.exit(
+                        dropped_reservation_event_count=0, dropped_spill_event_count=0
+                    )
             with contextlib.suppress(Exception):
                 session.close()
             raise
@@ -304,32 +309,62 @@ class QuentWorkerRuntime:
         """Scope one query executing on this worker."""
         from cudf_polars.quent._context import QuentQueryWorkerState
 
-        ingestor = ReservationDeltaIngestor(
+        reservation_ingestor = ReservationDeltaIngestor(
             self.session.binding_context,
             self.worker_resources.worker_id,
             self.worker_resources.reservable_memory_ids,
         )
+        spill_ingestor = SpillEventIngestor(
+            self.session.binding_context,
+            self.worker_resources.worker_id,
+            query_id,
+            partial(self.worker_resources.get_or_declare_spill_channel, self.session),
+        )
         state = QuentQueryWorkerState(
-            runtime=self, query_id=query_id, reservation_ingestor=ingestor
+            runtime=self,
+            query_id=query_id,
+            reservation_ingestor=reservation_ingestor,
+            spill_ingestor=spill_ingestor,
         )
         try:
             buffer_resource.start_memory_event_recording()
         except Exception:  # pragma: no cover
             _logger.warning("Failed to start memory event recording", exc_info=True)
-            yield dataclasses.replace(state, reservation_ingestor=None)
+            yield dataclasses.replace(
+                state, reservation_ingestor=None, spill_ingestor=None
+            )
             return
         try:
             yield state
         finally:
             try:
                 state.ingest_memory_events(buffer_resource.stop_memory_event_recording)
-                ingestor.close()
+                reservation_ingestor.close()
             except Exception:  # pragma: no cover
                 _logger.warning(
                     "Quent query reservation finalization failed", exc_info=True
                 )
             finally:
-                self._dropped_reservation_event_count += ingestor.dropped_event_count
+                reservations = reservation_ingestor.dropped_event_count
+                spills = spill_ingestor.dropped_event_count
+                self._dropped_reservation_event_count += reservations
+                self._dropped_spill_event_count += spills
+                if reservations or spills:
+                    try:
+                        (
+                            self.session.binding_context.memory_event_drops_observer()
+                            .handle(uuid.uuid4())
+                            .recorded(
+                                query=query_id,
+                                worker=self.worker_resources.worker_id,
+                                dropped_reservation_event_count=reservations,
+                                dropped_spill_event_count=spills,
+                            )
+                        )
+                    except Exception:  # pragma: no cover
+                        _logger.warning(
+                            "Failed to record query memory event drops", exc_info=True
+                        )
 
     def emit_physical_plan(
         self,
@@ -441,6 +476,7 @@ class QuentWorkerRuntime:
             steps.append(
                 lambda: worker_handle.exit(
                     dropped_reservation_event_count=self._dropped_reservation_event_count,
+                    dropped_spill_event_count=self._dropped_spill_event_count,
                 )
             )
         steps.append(self.session.close)

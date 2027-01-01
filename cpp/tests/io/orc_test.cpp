@@ -3906,4 +3906,83 @@ TEST_F(OrcWriterTest, DISABLED_SizeTypeOverflow)
   CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::table_view({col->view()}), result.tbl->view());
 }
 
+TEST_F(OrcReaderTest, InvalidSchemaSubtypesArity)
+{
+  using namespace cudf::io::orc::detail;
+  using cudf::io::orc::INT;
+  using cudf::io::orc::LIST;
+  using cudf::io::orc::MAP;
+  using cudf::io::orc::STRUCT;
+
+  auto const put_varint = [](std::vector<uint8_t>& out, uint64_t v) {
+    for (; v > 0x7f; v >>= 7) {
+      out.push_back(static_cast<uint8_t>((v & 0x7f) | 0x80));
+    }
+    out.push_back(static_cast<uint8_t>(v));
+  };
+  auto const put_field = [&](std::vector<uint8_t>& out, uint32_t field, auto const& val) {
+    if constexpr (std::is_same_v<std::decay_t<decltype(val)>, std::vector<uint8_t>>) {
+      put_varint(out, (field << 3) | 2);
+      put_varint(out, val.size());
+      out.insert(out.end(), val.begin(), val.end());
+    } else {
+      put_varint(out, (field << 3) | 0);
+      put_varint(out, static_cast<uint64_t>(val));
+    }
+  };
+
+  auto const read = [&](std::vector<SchemaType> const& types) {
+    std::vector<uint8_t> footer;
+    for (auto const& t : types) {
+      std::vector<uint8_t> type_msg;
+      put_field(type_msg, 1, static_cast<uint64_t>(t.kind));
+      if (not t.subtypes.empty()) {
+        std::vector<uint8_t> packed;
+        for (auto const sub : t.subtypes) {
+          put_varint(packed, sub);
+        }
+        put_field(type_msg, 2, packed);
+      }
+      put_field(footer, 4, type_msg);
+    }
+
+    std::vector<uint8_t> ps;
+    put_field(ps, 1, footer.size());  // footerLength (compression defaults to NONE)
+
+    std::vector<uint8_t> buf = std::move(footer);
+    buf.insert(buf.end(), ps.begin(), ps.end());
+    buf.push_back(static_cast<uint8_t>(ps.size()));
+    return cudf::io::read_orc(cudf::io::orc_reader_options::builder(
+                                cudf::io::source_info{cudf::host_span<std::byte const>{
+                                  reinterpret_cast<std::byte const*>(buf.data()), buf.size()}})
+                                .build());
+  };
+
+  auto const root = SchemaType{.kind = STRUCT, .subtypes = {1}};
+
+  // Positive control: valid LIST schema reads cleanly
+  EXPECT_NO_THROW(read({root, SchemaType{.kind = LIST, .subtypes = {2}}, SchemaType{.kind = INT}}));
+
+  std::vector<std::vector<SchemaType>> const invalid_schemas{
+    // LIST must have exactly 1 child
+    {root, SchemaType{.kind = LIST}},
+    {root,
+     SchemaType{.kind = LIST, .subtypes = {2, 3}},
+     SchemaType{.kind = INT},
+     SchemaType{.kind = INT}},
+    // MAP must have exactly 2 children
+    {root, SchemaType{.kind = MAP}},
+    {root,
+     SchemaType{.kind = MAP, .subtypes = {2, 3, 4}},
+     SchemaType{.kind = INT},
+     SchemaType{.kind = INT},
+     SchemaType{.kind = INT}},
+    // Non-compound types must have no children
+    {root, SchemaType{.kind = INT, .subtypes = {2}}, SchemaType{.kind = INT}},
+  };
+  for (auto const& schema : invalid_schemas) {
+    EXPECT_THROW(read(schema), cudf::logic_error);
+  }
+}
+
 CUDF_TEST_PROGRAM_MAIN()

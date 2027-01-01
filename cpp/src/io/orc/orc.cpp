@@ -555,8 +555,22 @@ void metadata::init_parent_descriptors()
   parents.resize(num_columns);
 
   for (size_type col_id = 0; col_id < num_columns; ++col_id) {
-    auto const& subtypes    = ff.types[col_id].subtypes;
+    auto const& type        = ff.types[col_id];
+    auto const& subtypes    = type.subtypes;
     auto const num_children = static_cast<size_type>(subtypes.size());
+    switch (type.kind) {
+      case LIST:
+        CUDF_EXPECTS(num_children == 1, "ORC LIST type must have exactly 1 child column");
+        break;
+      case MAP:
+        CUDF_EXPECTS(num_children == 2, "ORC MAP type must have exactly 2 child columns");
+        break;
+      case STRUCT:
+      case UNION: break;
+      default:
+        CUDF_EXPECTS(num_children == 0, "ORC non-compound type must not have child columns");
+        break;
+    }
     for (size_type field_idx = 0; field_idx < num_children; ++field_idx) {
       auto const child_id = static_cast<size_type>(subtypes[field_idx]);
       CUDF_EXPECTS(child_id > col_id && child_id < num_columns, "Invalid column id");

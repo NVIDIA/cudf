@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -197,9 +197,7 @@ void reduce_group_columns(grouped_rows const& grouped,
 {
   auto const num_groups        = static_cast<size_type>(grouped.offsets.size() - 1);
   auto const num_warp_groups   = static_cast<size_type>(grouped.warp_groups.size());
-  auto const num_long_groups   = grouped.group_chunks.empty()
-                                   ? size_type{0}
-                                   : static_cast<size_type>(grouped.group_chunks.size() - 1);
+  auto const num_long_groups   = grouped.num_long_groups();
   auto const num_direct_groups = num_warp_groups - num_long_groups;
   auto const num_chunks        = static_cast<size_type>(grouped.chunk_ranges.size());
   using Column                 = decltype(columns[size_type{0}]);
@@ -255,10 +253,10 @@ void reduce_group_columns(grouped_rows const& grouped,
                                   cuda::no_init);
   auto const begins = cuda::transform_iterator{
     grouped.chunk_ranges.data(),
-    [] __device__(cuda::std::array<size_type, 2> const& range) -> size_type { return range[0]; }};
+    [] __device__(cuda::std::array<size_type, 2> const& chunk) -> size_type { return chunk[0]; }};
   auto const ends = cuda::transform_iterator{
     grouped.chunk_ranges.data(),
-    [] __device__(cuda::std::array<size_type, 2> const& range) -> size_type { return range[1]; }};
+    [] __device__(cuda::std::array<size_type, 2> const& chunk) -> size_type { return chunk[1]; }};
   auto const reduce_partials = [&](auto first_columns, auto final_columns) {
     reduce_segments<reduction_block_size>(
       num_chunks,

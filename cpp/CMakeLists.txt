@@ -1,6 +1,6 @@
 # =============================================================================
 # cmake-format: off
-# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # cmake-format: on
 # =============================================================================
@@ -475,6 +475,17 @@ foreach(INC_DIR IN LISTS LIBCUDACXX_RAW_INCLUDE_DIRS)
     cudf_cuda_embed SOURCE_DIRECTORY ${INC_DIR} DEST_DIRECTORY CCCL/libcudacxx/${INC_DIR_NAME}
     INCLUDE_DIRECTORIES CCCL/libcudacxx/${INC_DIR_NAME}
   )
+endforeach()
+
+foreach(PACKAGE IN ITEMS CUB Thrust)
+  string(TOLOWER "${PACKAGE}" HEADER_DIRECTORY)
+  get_target_property(PACKAGE_INCLUDE_DIRS ${PACKAGE}::${PACKAGE} INTERFACE_INCLUDE_DIRECTORIES)
+  foreach(INC_DIR IN LISTS PACKAGE_INCLUDE_DIRS)
+    rtcx_embed_includes(
+      cudf_cuda_embed SOURCE_DIRECTORY ${INC_DIR}/${HEADER_DIRECTORY} DEST_DIRECTORY
+      CCCL/${HEADER_DIRECTORY} INCLUDE_DIRECTORIES CCCL
+    )
+  endforeach()
 endforeach()
 
 if(BUILD_TESTS AND BUILD_DOCS_TESTS)

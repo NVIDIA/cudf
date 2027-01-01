@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -68,8 +69,14 @@ struct grouped_rows {
   cuda::device_buffer<size_type>
     group_chunks;  ///< Offsets of long groups in chunk_ranges, including the final offset
   cuda::device_buffer<cuda::std::array<size_type, 2>>
-    chunk_ranges;                              ///< CSR begin/end positions of each long-group chunk
+    chunk_ranges;  ///< Inclusive begin and exclusive end for each long-group chunk
   cuda::device_buffer<size_type> chunk_order;  ///< Long chunk IDs ordered by first stored input row
+
+  /// Number of groups split into chunks.
+  [[nodiscard]] size_type num_long_groups() const
+  {
+    return group_chunks.empty() ? size_type{0} : static_cast<size_type>(group_chunks.size() - 1);
+  }
 };
 
 /**
@@ -79,12 +86,14 @@ struct grouped_rows {
  * @param offsets `num_groups + 1` offsets delimiting the groups
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resources used to allocate the returned arrays and temporary storage
+ * @param max_segment_size Upper bound on every segment length, or std::nullopt when unknown
  * @return Grouped rows with the arrays required by the chosen reduction strategy
  */
 grouped_rows make_grouped_rows(device_span<size_type const> rows,
                                device_span<size_type const> offsets,
                                cuda::stream_ref stream,
-                               cudf::memory_resources mr);
+                               cudf::memory_resources mr,
+                               std::optional<size_type> max_segment_size = std::nullopt);
 
 /**
  * @brief Computes one single-pass aggregation per values column as a reduction over the grouped

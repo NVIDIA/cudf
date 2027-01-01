@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -48,6 +48,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace cudf::groupby::detail::hash {
@@ -104,11 +105,11 @@ std::unique_ptr<column> count_groups(reduction_context const& ctx,
 grouped_rows make_grouped_rows(device_span<size_type const> rows,
                                device_span<size_type const> offsets,
                                cuda::stream_ref stream,
-                               cudf::memory_resources mr)
+                               cudf::memory_resources mr,
+                               std::optional<size_type> max_segment_size)
 {
   auto const temp_mr    = mr.get_temporary_mr();
-  auto const num_rows   = static_cast<size_type>(rows.size());
-  auto const num_groups = static_cast<size_type>(offsets.size() - 1);
+  auto const num_groups = offsets.size() - 1;
   grouped_rows grouped{
     rows,
     offsets,
@@ -116,8 +117,18 @@ grouped_rows make_grouped_rows(device_span<size_type const> rows,
     cuda::device_buffer<size_type>{stream, mr.get_output_mr()},
     cuda::device_buffer<cuda::std::array<size_type, 2>>{stream, mr.get_output_mr()},
     cuda::device_buffer<size_type>{stream, mr.get_output_mr()}};
-  // Included groups are nonempty, so equality proves every included group is a singleton.
-  if (num_groups == 0 || num_groups == num_rows) { return grouped; }
+  if (num_groups == 0) { return grouped; }
+
+  // Set aside one row for each group. Only the remaining rows can make any group larger.
+  auto const extra_rows = rows.size() - num_groups;
+  if (extra_rows < rows_per_chunk) {
+    auto const bound = static_cast<size_type>(extra_rows + 1);
+    max_segment_size = cuda::std::min(max_segment_size.value_or(bound), bound);
+  }
+
+  if (max_segment_size.has_value() && max_segment_size.value() <= cudf::detail::warp_size) {
+    return grouped;
+  }
 
   auto const policy     = rmm::exec_policy_nosync(stream, temp_mr);
   auto const group_ids  = cuda::counting_iterator<size_type>{0};
@@ -132,6 +143,11 @@ grouped_rows make_grouped_rows(device_span<size_type const> rows,
     stream, mr.get_output_mr(), static_cast<std::size_t>(num_warp_groups), cuda::no_init};
   thrust::copy_if(
     policy, group_ids, group_ids + num_groups, grouped.warp_groups.data(), needs_warp);
+
+  if (max_segment_size.has_value() && max_segment_size.value() <= rows_per_chunk) {
+    return grouped;
+  }
+
   auto const long_groups =
     thrust::partition(policy,
                       grouped.warp_groups.data(),
@@ -188,7 +204,7 @@ grouped_rows make_grouped_rows(device_span<size_type const> rows,
   cuda::device_buffer<size_type> first_rows(stream, temp_mr, num_chunks, cuda::no_init);
   auto const chunk_begins = cuda::transform_iterator{
     grouped.chunk_ranges.data(),
-    [] __device__(cuda::std::array<size_type, 2> const& range) -> size_type { return range[0]; }};
+    [] __device__(cuda::std::array<size_type, 2> const& chunk) -> size_type { return chunk[0]; }};
   thrust::gather(policy, chunk_begins, chunk_begins + num_chunks, rows.begin(), first_rows.data());
   grouped.chunk_order = cuda::device_buffer<size_type>{
     stream, mr.get_output_mr(), static_cast<std::size_t>(num_chunks), cuda::no_init};

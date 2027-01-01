@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,6 +9,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 #include <cudf/udf.hpp>
 #include <cudf/udf_input.hpp>
@@ -16,11 +17,12 @@
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
-#include <vector>
+#include <utility>
 
 /**
  * @file
@@ -335,7 +337,7 @@ struct reduce_udf {
 };
 
 /**
- * @brief Reduces the input rows to one single-row column per output type.
+ * @brief Reduces the input rows to a single-row table with one column per output type.
  *
  * @throws std::invalid_argument if input lengths differ, a type is unsupported, or filter inputs
  * are given without a filter
@@ -347,11 +349,99 @@ struct reduce_udf {
  * @param filter_inputs Inputs passed to `filter`
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resources used to allocate the returned columns and temporary memory
- * @return One single-row column per output type
+ * @return A single-row table with columns in output type order
  */
-std::vector<std::unique_ptr<column>> reduce(
+std::unique_ptr<table> reduce(reduce_udf const& udf,
+                              std::span<reduce_input const> inputs,
+                              std::span<data_type const> state_types,
+                              std::span<data_type const> outputs,
+                              std::span<reduce_input const> filter_inputs = {},
+                              cuda::stream_ref stream   = cudf::get_default_stream(),
+                              cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Reduces each segment to a row in a table with one column per output type.
+ *
+ * Segment `i` reduces the rows listed at positions `[offsets[i], offsets[i + 1])` in
+ * `row_indices`. Row numbers may be out of order or repeated.
+ *
+ * The result is a zero-row table of the requested types if either array is empty or
+ * `offsets` has one entry. Otherwise, it has `offsets.size() - 1` rows in segment order,
+ * even with zero output columns. Fully filtered segments pass the initial state to `finalize`.
+ *
+ * A `row_index` in `inputs` or `filter_inputs` passes the original row number as a non-nullable
+ * `cudf::size_type`. Filter and update errors report that same number. See @ref reduce for
+ * the callback contract.
+ *
+ * @pre If both arrays are nonempty, offsets are strictly increasing and in
+ * `[0, row_indices.size()]`. Referenced row numbers are nonnegative and within the bounds of any
+ * input columns.
+ * @throws std::invalid_argument if the segment count exceeds the maximum value of
+ * `cudf::size_type`, input lengths differ, a state or output type is unsupported, or
+ * `max_segment_size` is negative
+ * @throws cudf::evaluation_error for callback failures
+ * @param udf Compiled fragments and callback symbols
+ * @param inputs Inputs in callback order
+ * @param offsets Segment start positions and the exclusive end of the last segment
+ * @param row_indices Device array of original input row numbers in segment order
+ * @param state_types State fields in callback order
+ * @param outputs Returned types in finalization order
+ * @param filter_inputs Inputs for the filter callback
+ * @param max_segment_size Upper bound on every segment length, or std::nullopt when unknown
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resources used to allocate the returned columns and temporary memory
+ * @return A table with columns in output type order and rows in segment order
+ */
+std::unique_ptr<table> segmented_reduce(
   reduce_udf const& udf,
   std::span<reduce_input const> inputs,
+  device_span<size_type const> offsets,
+  device_span<size_type const> row_indices,
+  std::span<data_type const> state_types,
+  std::span<data_type const> outputs,
+  std::span<reduce_input const> filter_inputs = {},
+  std::optional<size_type> max_segment_size   = std::nullopt,
+  cuda::stream_ref stream                     = cudf::get_default_stream(),
+  cudf::memory_resources mr                   = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Reduces rows with equal tuples of integer or boolean keys.
+ *
+ * Returns a pair `(group_keys, reductions)`. `group_keys` lists the distinct input key tuples
+ * in unspecified order. `reductions` contains one finalized result row per tuple in the same order.
+ *
+ * If the filter excludes every row for a key, `finalize` receives the initial state.
+ *
+ * The key ranges are inclusive. Values and key combinations within the ranges may be absent.
+ * Boolean key bounds use `0` for `false` and `1` for `true`.
+ *
+ * If `keys` has zero rows or zero columns, both returned tables have zero rows and preserve
+ * their respective column types.
+ *
+ * A `row_index` pseudo-input supplies the original input row. See @ref reduce for the callback
+ * contracts.
+ *
+ * @pre For nonempty input, each pair in `key_bounds` must match the exact minimum and maximum
+ * of its key column. A mismatch results in undefined behavior.
+ * @throws std::invalid_argument if the inputs or bounds are invalid
+ * @throws cudf::evaluation_error for callback failures
+ * @param udf Compiled fragments and callback symbols
+ * @param inputs Inputs in callback order
+ * @param keys Table of non-nullable integer or boolean key columns
+ * @param key_bounds Bounds in key column order as `[min0, max0, min1, max1, ...]`, with two
+ * entries per key column for nonempty input
+ * @param state_types State fields in callback order
+ * @param outputs Returned types in finalization order
+ * @param filter_inputs Inputs for the filter callback
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resources used to allocate the returned columns and temporary memory
+ * @return The pair `(group_keys, reductions)`
+ */
+std::pair<std::unique_ptr<table>, std::unique_ptr<table>> reduce_groups(
+  reduce_udf const& udf,
+  std::span<reduce_input const> inputs,
+  table_view const& keys,
+  std::span<__int128_t const> key_bounds,
   std::span<data_type const> state_types,
   std::span<data_type const> outputs,
   std::span<reduce_input const> filter_inputs = {},

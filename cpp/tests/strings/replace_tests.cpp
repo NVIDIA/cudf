@@ -9,6 +9,8 @@
 #include <cudf_test/iterator_utilities.hpp>
 
 #include <cudf/column/column.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/strings/combine.hpp>
 #include <cudf/strings/replace.hpp>
 #include <cudf/strings/strings_column_view.hpp>
@@ -16,6 +18,7 @@
 #include <cuda/iterator>
 
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 struct StringsReplaceTest : public cudf::test::BaseFixture {
@@ -520,6 +523,49 @@ TEST_F(StringsReplaceTest, ReplaceMultiLong)
        ""},
       {true, true, true, true, false, true});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
+}
+
+TEST_F(StringsReplaceTest, ReplaceMultiLongSliced)
+{
+  // The long row keeps the average row size above AVG_CHAR_BYTES_THRESHOLD in multi.cu
+  // so the character-parallel path is used. Each slice starts at a non-zero byte offset.
+  auto const long_row = std::string(2000, 'x') + " the end";
+  auto input          = cudf::test::strings_column_wrapper(
+    {"hello", "the cat sat on the mat", long_row, "", "the dog", "tail the"},
+    cudf::test::iterators::null_at(3));
+  auto const targets = cudf::test::strings_column_wrapper({"the ", "cat"});
+  auto const repls   = cudf::test::strings_column_wrapper({"a ", "dog"});
+  auto const tv      = cudf::strings_column_view(targets);
+  auto const rv      = cudf::strings_column_view(repls);
+
+  {
+    auto const sliced  = cudf::slice(input, {1, 5}).front();
+    auto const results = cudf::strings::replace_multiple(cudf::strings_column_view(sliced), tv, rv);
+    auto const expected = cudf::test::strings_column_wrapper(
+      {"a dog sat on a mat", std::string(2000, 'x') + " a end", "", "a dog"},
+      cudf::test::iterators::null_at(2));
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  }
+  {
+    // short rows only, but the parent's long row still selects the character-parallel path
+    auto const sliced  = cudf::slice(input, {4, 6}).front();
+    auto const results = cudf::strings::replace_multiple(cudf::strings_column_view(sliced), tv, rv);
+    auto const expected = cudf::test::strings_column_wrapper({"a dog", "tail the"});
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  }
+  {
+    // null row that still spans bytes containing targets
+    auto col = cudf::test::strings_column_wrapper({"hello", "the cat", "the hidden cat", long_row})
+                 .release();
+    auto mask = cudf::create_null_mask(col->size(), cudf::mask_state::ALL_VALID);
+    cudf::set_null_mask(mask.data(), 2, 3, false);
+    col->set_null_mask(std::move(mask), 1);
+    auto const sliced  = cudf::slice(col->view(), {1, 4}).front();
+    auto const results = cudf::strings::replace_multiple(cudf::strings_column_view(sliced), tv, rv);
+    auto const expected = cudf::test::strings_column_wrapper(
+      {"a dog", "", std::string(2000, 'x') + " a end"}, cudf::test::iterators::null_at(1));
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
   }
 }
 

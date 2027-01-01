@@ -45,6 +45,12 @@ CodeRabbit also consumes.
 | `python/cudf_polars/**` | `python/cudf_polars/REVIEW_GUIDELINES.md` |
 | `python/dask_cudf/**` | `python/dask_cudf/REVIEW_GUIDELINES.md` |
 
+For changes involving `cudf::memory_resources`, explicitly:
+- verify that returned allocations use `get_output_mr()` and allocations released before return use `get_temporary_mr()`;
+- classify nested outputs from the outer caller's perspective, using the temporary resource for both roles when the nested result is only an intermediate;
+- confirm that public APIs default the final resource parameter while detail/private helpers do not; and
+- require focused tests with distinct output and temporary resources that detect fallback to the current resource.
+
 ## Investigation
 
 - Trace changed behavior through callers, bindings, ownership, streams, and

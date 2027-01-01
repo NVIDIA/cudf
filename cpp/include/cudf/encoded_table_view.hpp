@@ -20,8 +20,14 @@
 
 namespace CUDF_EXPORT cudf {
 
+class table_view;
+
 struct [[nodiscard]] encoded_table_view {
   struct device_buffer;
+
+  encoded_table_view() = default;
+
+  explicit encoded_table_view(table_view const& table);
 
   explicit encoded_table_view(std::vector<encoded_column_view> columns);
 
@@ -50,7 +56,7 @@ struct [[nodiscard]] encoded_table_view {
   void validate() const;
 
   std::vector<encoded_column_view> _columns;
-  int64_t _num_rows;
+  int64_t _num_rows = 0;
 };
 
 struct [[nodiscard]] encoded_table_view::device_buffer {

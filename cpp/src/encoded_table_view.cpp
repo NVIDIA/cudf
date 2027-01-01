@@ -9,6 +9,7 @@
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/visitor_overload.hpp>
 #include <cudf/encoded_table_view.hpp>
+#include <cudf/table/table_view.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
 
@@ -184,6 +185,13 @@ encoded_column_device_view stage_header(encoded_column_view const& input,
 }
 
 }  // namespace
+
+encoded_table_view::encoded_table_view(table_view const& table) : _num_rows{table.num_rows()}
+{
+  for (auto const& column : table) {
+    _columns.push_back(encoded_column_view::from_column_view(column, _num_rows, true));
+  }
+}
 
 encoded_table_view::encoded_table_view(std::vector<encoded_column_view> columns)
   : _columns{std::move(columns)}, _num_rows{_columns.empty() ? 0 : _columns.front().size()}

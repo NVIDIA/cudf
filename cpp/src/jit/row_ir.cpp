@@ -7,7 +7,7 @@
 
 #include "runtime/context.hpp"
 
-#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/detail/utilities/strings.hpp>
 #include <cudf/hashing/detail/hashing.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -120,14 +120,10 @@ enum class [[nodiscard]] types : uint64_t {
 enum class arg_ref : uint8_t { ARG0 = 0, ARG1 = 1, ARG2 = 2, ARG3 = 3 };
 
 constexpr types operator|(types lhs, types rhs)
-{
-  return static_cast<types>(static_cast<uint64_t>(lhs) | static_cast<uint64_t>(rhs));
-}
+{ return static_cast<types>(static_cast<uint64_t>(lhs) | static_cast<uint64_t>(rhs)); }
 
 constexpr types operator&(types lhs, types rhs)
-{
-  return static_cast<types>(static_cast<uint64_t>(lhs) & static_cast<uint64_t>(rhs));
-}
+{ return static_cast<types>(static_cast<uint64_t>(lhs) & static_cast<uint64_t>(rhs)); }
 
 constexpr types operator~(types t) { return static_cast<types>(~static_cast<uint64_t>(t)); }
 
@@ -232,7 +228,7 @@ struct [[nodiscard]] opcode_info {
       // Placeholder that keeps the table aligned with the opcodes: a UDF_CALL node takes its
       // arity, null behaviour and types from its function declaration, never from this row.
       {"UDF_CALL", PROPAGATE, false, false, {}, NONE},
-    };
+  };
 
   auto index = static_cast<size_t>(op);
   CUDF_EXPECTS(index < std::size(map),
@@ -548,37 +544,18 @@ int32_t instance_context::add_output()
 
 int32_t instance_context::add_input(input in)
 {
-  if (auto* column = std::get_if<column_input>(&in);
-      column != nullptr && column->table_source.has_value() && column->column_index.has_value()) {
+  if (in.table_source.has_value() && in.column_index.has_value()) {
     auto existing = std::ranges::find_if(inputs_, [&](auto const& input) {
-      auto* in = std::get_if<column_input>(&input);
-      return in != nullptr && in->table_source == column->table_source &&
-             in->column_index == column->column_index;
+      return input.table_source == in.table_source && input.column_index == in.column_index;
     });
     if (existing != inputs_.end()) {
       return static_cast<int32_t>(std::distance(inputs_.begin(), existing));
     }
   }
 
-  // TODO: deduplication for scalar inputs once they use scalar_column_view instead of a column type
-  // Alternatively, use an inlined literal value type that is host-device accessible and hashable
-  //
-
   auto id     = static_cast<int32_t>(inputs_.size());
   auto id_str = std::format("in_{}", id);
-
-  data_type const type = [&in] {
-    if (auto* col = std::get_if<column_input>(&in)) {
-      return col->column.type();
-    } else {
-      auto& scalar = std::get<scalar_input>(in);
-      if (auto* s = std::get_if<std::unique_ptr<column>>(&scalar)) {
-        return (*s)->type();
-      } else {
-        return std::get<scalar_column_view>(scalar).type();
-      }
-    }
-  }();
+  auto type   = in.column.decoded_type();
   inputs_.emplace_back(std::move(in));
   input_vars_.emplace_back(std::move(id_str), type);
   return id;
@@ -593,14 +570,10 @@ node const* instance_context::find_equivalent(node const& candidate) const
 }
 
 void instance_context::add_cse_node(node const& candidate)
-{
-  cse_nodes_.emplace(candidate.hash(), &candidate);
-}
+{ cse_nodes_.emplace(candidate.hash(), &candidate); }
 
 std::string instance_context::make_tmp_id()
-{
-  return std::format("{}{}", tmp_prefix_, num_tmp_vars_++);
-}
+{ return std::format("{}{}", tmp_prefix_, num_tmp_vars_++); }
 
 bool instance_context::has_nulls() const { return has_nulls_; }
 
@@ -688,9 +661,7 @@ node::node(opcode op,
 
 node::node(input_reference input)
   : reference_{input}, op_{opcode::GET_INPUT}  // NOLINT(modernize-use-default-member-init)
-{
-  hash_ = compute_hash();
-}
+{ hash_ = compute_hash(); }
 
 node::node(ast::jit::udf udf,
            error_policy error_policy,
@@ -701,9 +672,7 @@ node::node(ast::jit::udf udf,
     args_{std::move(args)},
     expression_id_{expression_id},
     udf_{std::move(udf)}
-{
-  hash_ = compute_hash();
-}
+{ hash_ = compute_hash(); }
 
 node::node(repeated_reference reference)
   : op_{reference.first->op_},
@@ -724,9 +693,7 @@ node::node(output_reference reference, std::unique_ptr<node> arg)
 
 node::node(output_reference reference, node arg)
   : node{reference, std::make_unique<node>(std::move(arg))}
-{
-  hash_ = compute_hash();
-}
+{ hash_ = compute_hash(); }
 
 size_t node::hash() const { return hash_; }
 
@@ -870,8 +837,8 @@ void node::instantiate(instance_context& ctx)
       }
 
       if (op_ == opcode::RESCALE) {
-        scale_reference_ = input_reference{ctx.add_input(cudf::numeric_scalar<int32_t>{
-          target_scale_.value_or(0), true, ctx.get_stream(), ctx.get_mr()})};
+        scale_reference_ = input_reference{
+          ctx.add_input(encoded_column_view::constant(target_scale_.value_or(0), ctx.rows_))};
         arg_types.emplace_back(cudf::type_id::INT32);
       }
 
@@ -984,8 +951,10 @@ void node::emit_code(instance_context& instance, target_info const& info, code_s
 
 std::unique_ptr<row_ir::node> ast_converter::add_ir_node(ast::literal const& expr)
 {
-  auto id = expr.is_scalar_column_view() ? instance_.add_input(expr.get_scalar_column_view())
-                                         : instance_.add_input(expr.get_scalar());
+  auto id = expr.is_scalar_column_view()
+              ? instance_.add_input(*get_element(
+                  expr.get_scalar_column_view().as_column_view(), 0, stream_, mr_.as_temporary()))
+              : instance_.add_input(expr.get_scalar());
   return std::make_unique<row_ir::node>(input_reference{id});
 }
 
@@ -993,18 +962,18 @@ std::unique_ptr<row_ir::node> ast_converter::add_ir_node(ast::column_reference c
 {
   // resolve the table for a column input spec, preferring left_table/right_table for join cases,
   // falling back to args.table for the single-table case.
-  auto resolve = [&](ast::table_reference ref) {
+  auto resolve = [&](ast::table_reference ref) -> encoded_table_view const& {
     CUDF_EXPECTS(ref == ast::table_reference::LEFT || ref == ast::table_reference::RIGHT,
                  "Invalid table reference in column expression",
                  std::invalid_argument);
     return ref == ast::table_reference::LEFT ? left_table_ : right_table_;
   };
 
-  auto table = resolve(expr.get_table_source());
-  auto id    = instance_.add_input(
-    column_input{.column       = table.column(expr.get_column_index()),
-                    .table_source = (expr.get_table_source() == ast::table_reference::LEFT ? 0 : 1),
-                    .column_index = static_cast<int32_t>(expr.get_column_index())});
+  auto const& table = resolve(expr.get_table_source());
+  auto id           = instance_.add_input(
+    input{.column       = table.column(expr.get_column_index()),
+          .table_source = (expr.get_table_source() == ast::table_reference::LEFT ? 0 : 1),
+          .column_index = static_cast<int32_t>(expr.get_column_index())});
   return std::make_unique<row_ir::node>(input_reference{id});
 }
 
@@ -1061,17 +1030,6 @@ std::unique_ptr<row_ir::node> ast_converter::add_ir_node(ast::jit::detail::udf_c
 }
 
 namespace {
-
-bool is_nullable(scalar_input const& in)
-{
-  if (auto* s = std::get_if<std::unique_ptr<column>>(&in)) {
-    return (*s)->nullable();
-  } else {
-    return std::get<scalar_column_view>(in).nullable();
-  }
-}
-
-bool is_nullable(column_input const& in) { return in.column.nullable(); }
 
 void declare_udfs(std::string_view function_name,
                   std::span<std::unique_ptr<node> const> output_irs,
@@ -1131,8 +1089,8 @@ std::tuple<std::string, null_aware, std::vector<output_nullability>> ast_convert
       std::make_unique<row_ir::node>(output_reference{output_id}, expression.get().accept(*this)));
   }
 
-  bool has_nullable_inputs = std::ranges::any_of(instance_.inputs_, [&](auto& in) {
-    return std::visit([](auto& c) { return is_nullable(c); }, in);
+  bool has_nullable_inputs = std::ranges::any_of(instance_.inputs_, [](auto const& in) {
+    return in.column.is_varying() ? in.column.has_nulls() : in.column.broadcast(1).has_nulls();
   });
 
   bool is_null_aware = std::ranges::any_of(output_irs_, &node::is_null_aware);
@@ -1169,8 +1127,12 @@ std::tuple<std::string, null_aware, std::vector<output_nullability>> ast_convert
   };
 
   auto input_decl = [&](auto i) {
-    auto& var = instance_.input_vars_[i];
-    return std::format("{} {}", to_cuda_type(var.type, instance_.has_nulls()), var.id);
+    auto& var     = instance_.input_vars_[i];
+    auto accessor = instance_.inputs_[i].column.accessor();
+    auto nullable = instance_.has_nulls() &&
+                    accessor != encoded_column_view::accessor_type::INDEXED &&
+                    accessor != encoded_column_view::accessor_type::USER_DATA;
+    return std::format("{} {}", to_cuda_type(var.type, nullable), var.id);
   };
 
   std::vector<std::string> arg_decls;
@@ -1212,58 +1174,29 @@ std::tuple<std::string, null_aware, std::vector<output_nullability>> ast_convert
     sink.get_code(), generate_null_aware_udf ? null_aware::YES : null_aware::NO, null_policies};
 }
 
-transform_input get_column_view(scalar_input const& in)
-{
-  if (auto* s = std::get_if<std::unique_ptr<column>>(&in)) {
-    return scalar_column_view{**s};
-  } else {
-    return std::get<scalar_column_view>(in);
-  }
-}
-
-transform_input get_column_view(column_input const& in) { return column_view{in.column}; }
-
 // Due to the AST expression tree structure, we can't generate the IR without the target
 // tables
 transform_args ast_converter::compute_table(
   target target_id,
   std::span<std::reference_wrapper<ast::expression const> const> expressions,
   cudf::lto_fragments fragments,
-  table_view const& left_table,
-  table_view const& right_table,
+  encoded_table_view const& left_table,
+  encoded_table_view const& right_table,
   std::string_view function_name,
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
   ast_converter converter{stream, mr, left_table, right_table};
 
-  // TODO(lamarrr): consider deduplicating ast expression's input column references. See
-  // TransformTest/1.DeeplyNestedArithmeticLogicalExpression for reference
-
   auto [code, is_null_aware, output_nullabilities] =
     converter.generate_code(target_id, expressions, function_name);
-  std::vector<transform_input> inputs;
-  std::vector<std::unique_ptr<column>> scalar_columns;
+  std::vector<encoded_column_view> inputs;
   std::vector<std::optional<int32_t>> table_sources;
   std::vector<std::optional<int32_t>> column_indices;
-
   for (auto& input : converter.instance_.inputs_) {
-    if (auto* col = std::get_if<column_input>(&input)) {
-      table_sources.emplace_back(col->table_source);
-      column_indices.emplace_back(col->column_index);
-    } else {
-      table_sources.emplace_back(std::nullopt);
-      column_indices.emplace_back(std::nullopt);
-    }
-
-    auto view = std::visit([](auto& in) { return get_column_view(in); }, input);
-    inputs.emplace_back(view);
-
-    if (auto* scalar = std::get_if<scalar_input>(&input)) {
-      if (auto* c = std::get_if<std::unique_ptr<column>>(scalar)) {
-        scalar_columns.emplace_back(std::move(*c));
-      }
-    }
+    table_sources.push_back(input.table_source);
+    column_indices.push_back(input.column_index);
+    inputs.push_back(std::move(input.column));
   }
 
   std::vector<transform_output> outputs;
@@ -1273,12 +1206,11 @@ transform_args ast_converter::compute_table(
   }
   auto row_size = std::max({left_table.num_rows(), right_table.num_rows()});
   auto result =
-    transform_args{.scalar_columns       = std::move(scalar_columns),
-                   .input_table_sources  = std::move(table_sources),
+    transform_args{.input_table_sources  = std::move(table_sources),
                    .input_column_indices = std::move(column_indices),
                    .udf                  = std::move(code),
                    .is_null_aware        = is_null_aware,
-                   .inputs               = inputs,
+                   .inputs               = std::move(inputs),
                    .outputs              = std::move(outputs),
                    .string_offsets{},
                    .row_size           = row_size,
@@ -1295,8 +1227,8 @@ transform_args ast_converter::compute_table(
 transform_args ast_converter::filter(target target_id,
                                      ast::expression const& expr,
                                      cudf::lto_fragments fragments,
-                                     table_view const& left_table,
-                                     table_view const& right_table,
+                                     encoded_table_view const& left_table,
+                                     encoded_table_view const& right_table,
                                      std::string_view function_name,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)

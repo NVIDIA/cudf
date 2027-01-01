@@ -8,6 +8,7 @@
 #include <cudf/encoded_type_dispatch.hpp>
 #include <cudf/lists/values_view.hpp>
 #include <cudf/utilities/concepts.hpp>
+#include <cudf/utilities/default_stream.hpp>
 
 #include <cuda/std/cstdint>
 #include <cuda/std/optional>
@@ -24,6 +25,7 @@
 namespace CUDF_EXPORT cudf {
 
 class column_view;
+class scalar;
 
 struct [[nodiscard]] encoded_column_view {
  private:
@@ -162,6 +164,12 @@ struct [[nodiscard]] encoded_column_view {
   [[nodiscard]] static encoded_column_view from_column_view(column_view const& column,
                                                             int64_t size,
                                                             bool varying);
+
+  [[nodiscard]] static encoded_column_view constant(scalar const& value,
+                                                    int64_t size,
+                                                    cuda::stream_ref stream = get_default_stream());
+
+  [[nodiscard]] encoded_column_view broadcast(int64_t size) const;
 
   template <concepts::encoded_value T>
   [[nodiscard]] static encoded_column_view constant(T const& value, int64_t size)

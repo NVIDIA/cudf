@@ -516,8 +516,8 @@ filter_join_indices_jit(cudf::table_view const& left,
   auto filter_result = row_ir::ast_converter::filter(row_ir::target::CUDA,
                                                      predicate,
                                                      fragments,
-                                                     left,
-                                                     right,
+                                                     encoded_table_view{left},
+                                                     encoded_table_view{right},
                                                      jit::transform_entry_point,
                                                      stream,
                                                      mr.get_temporary_mr());
@@ -530,8 +530,7 @@ filter_join_indices_jit(cudf::table_view const& left,
   for (auto source : filter_result.input_table_sources) {
     sources.push_back(source.value_or(2));
   }
-  auto inputs = make_encoded_inputs(
-    filter_result.inputs, sources, left.num_rows(), right.num_rows(), left_indices.size());
+  auto const& inputs = filter_result.inputs;
   auto kernel = build_join_filter_kernel(udf, inputs, sources);
   return evaluate_join_filter(kernel,
                               left.num_rows(),

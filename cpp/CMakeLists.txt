@@ -529,11 +529,11 @@ rtcx_add_embed(cudf_fragments)
 # types. This helps amortize the cost of JIT compilation for kernels that have matching signatures
 # and reduces the amount of time spent on source-based runtime JIT compilation for LTO-based JIT.
 function(precompile_fixed_width_kernel_fragments)
-  list(APPEND CUDF_PRECOMPILE_PHYSICAL_TYPES uint8_t uint16_t uint32_t uint64_t numeric::decimal32
-       numeric::decimal64 numeric::decimal128
+  list(APPEND CUDF_PRECOMPILE_TRANSFORM_TYPES bool int8_t uint8_t int16_t uint16_t int32_t uint32_t
+       int64_t uint64_t float double numeric::decimal32 numeric::decimal64 numeric::decimal128
   )
   # Pre-compile unary-op kernel fragments for fixed-width types.
-  foreach(TYPE IN ITEMS ${CUDF_PRECOMPILE_PHYSICAL_TYPES})
+  foreach(TYPE IN ITEMS ${CUDF_PRECOMPILE_TRANSFORM_TYPES})
     set(FRAGMENT_NAME transform_kernel)
     get_property(
       FILE_INDEX
@@ -542,14 +542,14 @@ function(precompile_fixed_width_kernel_fragments)
     )
     set(VARIANT_NAME transform_kernel_${FILE_INDEX})
     set(INSTANCE
-        "cudf::detail::transform_kernel<false, cudf::jit::type_list<cudf::jit::column_accessor<0, ${TYPE}, false, 0>>, cudf::jit::type_list<cudf::jit::column_accessor<0, ${TYPE}, false, 0>>>"
+        "cudf::detail::transform_kernel<false, cudf::jit::type_list<cudf::detail::indexed<0, cudf::detail::fixed_width_accessor<${TYPE}>>>, cudf::jit::type_list<cudf::jit::column_accessor<0, ${TYPE}, false, 0>>>"
     )
     add_fragment(
       cudf_fragments
       FRAGMENT
       ${VARIANT_NAME}
       SOURCE
-      src/transform/jit/transform_kernel_instance.cu
+      src/transform/jit/kernel.cu
       KERNEL_INSTANCE
       ${INSTANCE}
       UDF_TYPE
@@ -565,36 +565,34 @@ function(precompile_fixed_width_kernel_fragments)
   endforeach()
 
   # Precompile binary-op kernel fragments for fixed-width types.
-  foreach(TYPE IN ITEMS ${CUDF_PRECOMPILE_PHYSICAL_TYPES})
-    foreach(RHS_IS_SCALAR IN ITEMS "false" "true")
-      set(FRAGMENT_NAME transform_kernel)
-      get_property(
-        FILE_INDEX
-        TARGET cudf_fragments__embed_props
-        PROPERTY EMBED_FILE_INDEX
-      )
-      set(VARIANT_NAME transform_kernel_${FILE_INDEX})
-      set(INSTANCE
-          "cudf::detail::transform_kernel<false, cudf::jit::type_list<cudf::jit::column_accessor<0, ${TYPE}, false, 0>, cudf::jit::column_accessor<1, ${TYPE}, ${RHS_IS_SCALAR}, 0>>, cudf::jit::type_list<cudf::jit::column_accessor<0, ${TYPE}, false, 0>>>"
-      )
-      add_fragment(
-        cudf_fragments
-        FRAGMENT
-        ${VARIANT_NAME}
-        SOURCE
-        src/transform/jit/transform_kernel_instance.cu
-        KERNEL_INSTANCE
-        ${INSTANCE}
-        UDF_TYPE
-        "cudf::errc(${TYPE} *, ${TYPE}, ${TYPE})"
-        ARRAY_IDS
-        ${FRAGMENT_NAME}_FILE_INDEX
-        ${FRAGMENT_NAME}_INSTANCE
-        ARRAY_VALUES
-        ${FILE_INDEX}
-        "${INSTANCE}"
-      )
-    endforeach()
+  foreach(TYPE IN ITEMS ${CUDF_PRECOMPILE_TRANSFORM_TYPES})
+    set(FRAGMENT_NAME transform_kernel)
+    get_property(
+      FILE_INDEX
+      TARGET cudf_fragments__embed_props
+      PROPERTY EMBED_FILE_INDEX
+    )
+    set(VARIANT_NAME transform_kernel_${FILE_INDEX})
+    set(INSTANCE
+        "cudf::detail::transform_kernel<false, cudf::jit::type_list<cudf::detail::indexed<0, cudf::detail::fixed_width_accessor<${TYPE}>>, cudf::detail::indexed<1, cudf::detail::fixed_width_accessor<${TYPE}>>>, cudf::jit::type_list<cudf::jit::column_accessor<0, ${TYPE}, false, 0>>>"
+    )
+    add_fragment(
+      cudf_fragments
+      FRAGMENT
+      ${VARIANT_NAME}
+      SOURCE
+      src/transform/jit/kernel.cu
+      KERNEL_INSTANCE
+      ${INSTANCE}
+      UDF_TYPE
+      "cudf::errc(${TYPE} *, ${TYPE}, ${TYPE})"
+      ARRAY_IDS
+      ${FRAGMENT_NAME}_FILE_INDEX
+      ${FRAGMENT_NAME}_INSTANCE
+      ARRAY_VALUES
+      ${FILE_INDEX}
+      "${INSTANCE}"
+    )
   endforeach()
 endfunction()
 
@@ -628,14 +626,14 @@ function(precompile_string_kernel_fragments)
       list(JOIN OUTPUT_ACCESSORS " ," OUTPUT_ACCESSORS_STR)
       list(JOIN OUTPUT_POINTERS " ," OUTPUT_POINTERS_STR)
       set(INSTANCE
-          "cudf::detail::transform_kernel<false, cudf::jit::type_list<cudf::jit::column_accessor<0, cudf::string_view, false, 0>>, cudf::jit::type_list<${OUTPUT_ACCESSORS_STR}>>"
+          "cudf::detail::transform_kernel<false, cudf::jit::type_list<cudf::detail::indexed<0, cudf::detail::string_accessor<int32_t>>>, cudf::jit::type_list<${OUTPUT_ACCESSORS_STR}>>"
       )
       add_fragment(
         cudf_fragments
         FRAGMENT
         ${VARIANT_NAME}
         SOURCE
-        src/transform/jit/transform_kernel_instance.cu
+        src/transform/jit/kernel.cu
         KERNEL_INSTANCE
         ${INSTANCE}
         UDF_TYPE

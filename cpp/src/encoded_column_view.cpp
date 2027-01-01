@@ -9,6 +9,7 @@
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/encoded_column_view.hpp>
 #include <cudf/encoded_type_dispatch.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -248,6 +249,55 @@ encoded_column_view encoded_column_view::from_column_view(column_view const& col
                              column.offset(),
                              size,
                              nulls};
+}
+
+// TODO: drop this conversion so that we don't need to copy or allocate?
+encoded_column_view encoded_column_view::constant(scalar const& value,
+                                                  int64_t size,
+                                                  cuda::stream_ref stream)
+{
+  auto valid = value.is_valid(stream);
+  return type_dispatcher(value.type(), [&]<typename T>() -> encoded_column_view {
+    if constexpr (concepts::fixed_width<T>) {
+      auto const& typed = static_cast<scalar_type_t<T> const&>(value);
+      auto host_value   = [&] {
+        if constexpr (concepts::fixed_point<T>) {
+          return valid ? typed.fixed_point_value(stream)
+                         : T{numeric::scaled_integer<typename T::rep>{
+                           0, numeric::scale_type{value.type().scale()}}};
+        } else {
+          return valid ? typed.value(stream) : T{};
+        }
+      }();
+      return make_constant(constant_value{std::in_place_type<T>, host_value}, size, valid);
+    } else if constexpr (concepts::string_view<T>) {
+      auto text =
+        valid ? static_cast<string_scalar const&>(value).to_string(stream) : std::string{};
+      return make_constant(
+        constant_value{std::in_place_type<string_view>,
+                       string_view{text.data(), static_cast<int64_t>(text.size())}},
+        size,
+        valid);
+    } else {
+      CUDF_FAIL("Encoded constants require fixed-width or string scalars", std::invalid_argument);
+    }
+  });
+}
+
+encoded_column_view encoded_column_view::broadcast(int64_t size) const
+{
+  CUDF_EXPECTS(!is_varying(), "Only broadcast inputs can be resized", std::invalid_argument);
+  // An inline null mask retains a null literal even when its logical size is zero.
+  auto null = has_nulls() || std::visit(
+                               [](auto const& h) {
+                                 if constexpr (requires { h.nullmask; }) {
+                                   return std::holds_alternative<inline_component>(h.nullmask);
+                                 }
+                                 return false;
+                               },
+                               _header);
+  return encoded_column_view{
+    _type, _value_decoder, _validity_decoder, _header, false, _offset, size, null ? size : 0};
 }
 
 encoded_column_view encoded_column_view::make_constant(constant_value const& value,

@@ -566,12 +566,12 @@ auto finalize_outputs(size_type row_size,
 }
 
 size_type check_encoded_inputs(std::span<encoded_column_view const> inputs,
-                               std::optional<size_type> requested_rows)
+                               std::optional<int64_t> requested_rows)
 {
   CUDF_EXPECTS(requested_rows.has_value() || !inputs.empty(),
                "Transform needs an input or explicit row size",
                std::invalid_argument);
-  auto rows = requested_rows.has_value() ? int64_t{*requested_rows} : inputs.front().size();
+  auto rows = requested_rows.has_value() ? *requested_rows : inputs.front().size();
   CUDF_EXPECTS(rows >= 0, "Transform row size must be nonnegative", std::invalid_argument);
   CUDF_EXPECTS(rows <= std::numeric_limits<size_type>::max(),
                "Transform input exceeds the cuDF row limit",
@@ -656,7 +656,7 @@ std::unique_ptr<table> execute_transform(transform_udf const& udf,
                                          std::span<encoded_column_view const> inputs,
                                          std::span<transform_output const> outputs,
                                          std::vector<std::unique_ptr<column>>&& string_offsets,
-                                         std::optional<size_type> row_size,
+                                         std::optional<int64_t> row_size,
                                          bool any_input_nullable,
                                          std::span<detail::error_operator const> error_operator_map,
                                          cuda::stream_ref stream,
@@ -771,7 +771,7 @@ std::unique_ptr<table> compute_table_jit(
   auto args     = detail::row_ir::ast_converter::compute_table(detail::row_ir::target::CUDA,
                                                            expressions,
                                                            fragments,
-                                                           table,
+                                                           encoded_table_view{table},
                                                                {},
                                                            jit::transform_entry_point,
                                                            stream,
@@ -785,6 +785,7 @@ std::unique_ptr<table> compute_table_jit(
                            args.outputs,
                            std::move(args.string_offsets),
                            args.row_size,
+                           nullable_inputs(args.inputs),
                            args.error_operator_map,
                            stream,
                            mr);
@@ -842,10 +843,8 @@ struct transform_program::impl {
   null_aware is_null_aware_;
   kernel kernel_;
   std::optional<kernel> stencil_kernel_;
-  std::vector<std::unique_ptr<column>> ast_scalar_columns_;
+  std::vector<encoded_column_view> ast_inputs_;
   std::optional<std::vector<std::optional<int32_t>>> ast_input_column_indices_;
-  std::vector<data_type> ast_input_types_;
-  std::vector<bool> ast_input_nullable_;
   std::vector<transform_output> ast_outputs_;
   std::vector<detail::error_operator> ast_error_operator_map_;
 };
@@ -905,7 +904,7 @@ transform_program::transform_program(
   auto args     = detail::row_ir::ast_converter::compute_table(detail::row_ir::target::CUDA,
                                                            expressions,
                                                            fragments,
-                                                           table,
+                                                           encoded_table_view{table},
                                                                {},
                                                            jit::transform_entry_point,
                                                            stream,
@@ -913,32 +912,17 @@ transform_program::transform_program(
   auto compiled = get_user_fragment("cudf_row_ir.cu", args.udf.c_str(), {}, {}, {}, true);
   std::vector<lto_fragment> modules(args.lto_fragments.begin(), args.lto_fragments.end());
   modules.push_back({lto_binary_type::LTO_IR, compiled->view()});
-  auto encoded = make_encoded_inputs(args.inputs, std::nullopt);
-  auto specs   = jit_transform::reflect(
+  auto specs = jit_transform::reflect(
     args.is_null_aware,
-    encoded,
+    args.inputs,
     kernel_reflection::make(
       args.is_null_aware, std::span<transform_input const>{}, args.outputs, args.string_offsets));
   impl_ = std::make_unique<impl>(
-    transform_udf{args.udf_expression, modules, args.is_null_aware}, specs, encoded);
+    transform_udf{args.udf_expression, modules, args.is_null_aware}, specs, args.inputs);
   impl_->ast_error_operator_map_ = std::move(args.error_operator_map);
   CUDF_EXPECTS(args.inputs.size() == args.input_column_indices.size(),
                "AST transform input metadata size mismatch");
-  for (auto i = std::size_t{0}; i < args.inputs.size(); ++i) {
-    auto& input = args.inputs[i];
-    CUDF_EXPECTS(
-      args.input_column_indices[i].has_value() == std::holds_alternative<column_view>(input),
-      "AST transform inputs must be table columns or scalar literals");
-    auto view = jit::as_column_view(input);
-    impl_->ast_input_types_.push_back(view.type());
-    impl_->ast_input_nullable_.push_back(view.nullable());
-    if (auto const* scalar = std::get_if<scalar_column_view>(&input)) {
-      // The program must outlive non-owning scalar-column literals in the source AST.
-      // TODO: Reuse converter-owned scalar columns to avoid copies while preserving input order.
-      impl_->ast_scalar_columns_.push_back(
-        std::make_unique<column>(scalar->as_column_view(), stream, mr));
-    }
-  }
+  impl_->ast_inputs_               = std::move(args.inputs);
   impl_->ast_input_column_indices_ = std::move(args.input_column_indices);
   impl_->ast_outputs_              = std::move(args.outputs);
 }
@@ -983,25 +967,22 @@ std::unique_ptr<table> transform_program::run(table_view const& table,
                "Transform program was not constructed from an AST expression",
                std::invalid_argument);
 
-  std::vector<transform_input> inputs;
-  auto scalar_index = std::size_t{0};
+  std::vector<encoded_column_view> inputs;
   for (auto i = std::size_t{0}; i < impl_->ast_input_column_indices_->size(); ++i) {
     auto& column_index = (*impl_->ast_input_column_indices_)[i];
     if (column_index.has_value()) {
-      auto input = table.column(*column_index);
-      CUDF_EXPECTS(input.type() == impl_->ast_input_types_[i] &&
-                     input.nullable() == impl_->ast_input_nullable_[i],
+      auto input =
+        encoded_column_view::from_column_view(table.column(*column_index), table.num_rows(), true);
+      auto const& expected = impl_->ast_inputs_[i];
+      CUDF_EXPECTS(input.decoded_type() == expected.decoded_type() &&
+                     input.has_nulls() == expected.has_nulls(),
                    "AST transform program input schema does not match the provided table",
                    std::invalid_argument);
       inputs.emplace_back(input);
     } else {
-      CUDF_EXPECTS(scalar_index < impl_->ast_scalar_columns_.size(),
-                   "AST transform scalar input metadata mismatch");
-      inputs.emplace_back(scalar_column_view{impl_->ast_scalar_columns_[scalar_index++]->view()});
+      inputs.push_back(impl_->ast_inputs_[i].broadcast(table.num_rows()));
     }
   }
-  CUDF_EXPECTS(scalar_index == impl_->ast_scalar_columns_.size(),
-               "AST transform scalar input metadata mismatch");
   return run(inputs, impl_->ast_outputs_, {}, table.num_rows(), stream, mr);
 }
 

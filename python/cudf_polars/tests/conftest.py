@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import logging
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -118,6 +119,17 @@ def _engine_param(request: pytest.FixtureRequest) -> EngineFixtureParam:
     return EngineFixtureParam(full_name=request.param)
 
 
+def _filter_dask_failed_logs() -> None:
+    # Dask distributed logs a "Run Failed" traceback on the worker, seen in CI when
+    # enabling --capture=sys, before returning the same exception to ``Client.run``
+    # https://github.com/dask/distributed/blob/2026.11.0/distributed/worker.py#L3023-L3029
+    logging.getLogger("distributed.worker").addFilter(
+        lambda record: (
+            not (isinstance(record.msg, str) and record.msg.startswith("Run Failed"))
+        )
+    )
+
+
 @pytest.fixture(scope="session")
 def _shared_dask_engine() -> Generator[DaskEngine, None, None]:
     from cudf_polars.engine.dask import DaskEngine
@@ -132,6 +144,7 @@ def _shared_dask_engine() -> Generator[DaskEngine, None, None]:
             "memory_resource_config": _TEST_MEMORY_RESOURCE_CONFIG,
         },
     ) as engine:
+        engine._dask_ctx.client.run(_filter_dask_failed_logs)
         yield engine
 
 

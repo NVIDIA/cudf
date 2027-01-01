@@ -142,7 +142,12 @@ std::unique_ptr<cudf::column> minhash64(
  * Any null row entries result in corresponding null output rows.
  * Null entries within a row (nulls in the child strings column) are not
  * supported and result in undefined behavior.
+ * The total byte size of each ngram (the `ngrams` adjacent strings combined)
+ * must not exceed the maximum `size_type` value; larger ngrams result in
+ * undefined behavior.
  *
+ * @throw std::invalid_argument if the input is not empty and its child column is not a strings
+ * column
  * @throw std::invalid_argument if the ngrams < 2
  * @throw std::invalid_argument if parameter_a is empty
  * @throw std::invalid_argument if `parameter_b.size() != parameter_a.size()`
@@ -193,7 +198,12 @@ std::unique_ptr<cudf::column> minhash_ngrams(
  * Any null row entries result in corresponding null output rows.
  * Null entries within a row (nulls in the child strings column) are not
  * supported and result in undefined behavior.
+ * The total byte size of each ngram (the `ngrams` adjacent strings combined)
+ * must not exceed the maximum `size_type` value; larger ngrams result in
+ * undefined behavior.
  *
+ * @throw std::invalid_argument if the input is not empty and its child column is not a strings
+ * column
  * @throw std::invalid_argument if the ngrams < 2
  * @throw std::invalid_argument if parameter_a is empty
  * @throw std::invalid_argument if `parameter_b.size() != parameter_a.size()`

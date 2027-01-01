@@ -52,6 +52,7 @@ struct backrefs_fn {
     auto out_ptr      = d_chars ? (d_chars + d_offsets[idx]) : nullptr;
     auto itr          = d_str.begin();
     auto last_pos     = itr;
+    auto last_byte    = size_type{0};  // byte offset of last_pos (tracked for invalid UTF-8)
 
     // copy input to output replacing strings as we go
     while (itr.position() <= nchars)  // inits the begin/end vars
@@ -59,13 +60,13 @@ struct backrefs_fn {
       auto const match = prog.find(prog_idx, d_str, itr);
       if (!match) { break; }
 
-      auto const [start_pos, end_pos] = match_positions_to_bytes(*match, d_str, itr);
+      auto const [start_pos, end_pos] =
+        clamped_match_positions_to_bytes(*match, d_str, itr, last_byte);
       nbytes += d_repl.size_bytes() - (end_pos - start_pos);  // compute the output size
 
       // copy the string data before the matched section
       if (out_ptr) {
-        out_ptr = copy_and_increment(
-          out_ptr, in_ptr + last_pos.byte_offset(), start_pos - last_pos.byte_offset());
+        out_ptr = copy_and_increment(out_ptr, in_ptr + last_byte, start_pos - last_byte);
       }
       size_type lpos_template = 0;              // last end pos of replace template
       auto const repl_ptr     = d_repl.data();  // replace template pattern
@@ -83,7 +84,9 @@ struct backrefs_fn {
           if (!extracted || (extracted->second < extracted->first)) {
             return;  // no value for this backref number; that is ok
           }
-          auto const d_str_ex = string_from_match(*extracted, d_str, itr);
+          // clamped so the output size is consistent even for invalid UTF-8 data
+          auto const [ex_begin, ex_end] = clamped_match_positions_to_bytes(*extracted, d_str, itr);
+          auto const d_str_ex           = string_view(d_str.data() + ex_begin, ex_end - ex_begin);
           nbytes += d_str_ex.size_bytes();
           if (out_ptr) { out_ptr = copy_string(out_ptr, d_str_ex); }
         });
@@ -96,15 +99,13 @@ struct backrefs_fn {
 
       // setup to match the next section
       last_pos += (match->second - last_pos.position());
-      itr = last_pos + (match->first == match->second);
+      last_byte = end_pos;
+      itr       = last_pos + (match->first == match->second);
     }
 
     // finally, copy remainder of input string
     if (out_ptr) {
-      thrust::copy_n(thrust::seq,
-                     in_ptr + last_pos.byte_offset(),
-                     d_str.size_bytes() - last_pos.byte_offset(),
-                     out_ptr);
+      thrust::copy_n(thrust::seq, in_ptr + last_byte, d_str.size_bytes() - last_byte, out_ptr);
     } else {
       d_sizes[idx] = nbytes;
     }

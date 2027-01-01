@@ -73,15 +73,16 @@ struct token_reader_fn {
     int64_t token_idx = 0;
     auto itr          = d_str.begin();
     auto last_pos     = itr;
+    auto last_byte    = size_type{0};  // byte offset of last_pos (tracked for invalid UTF-8)
     while (itr.position() <= nchars) {
       auto const match = prog.template find(prog_idx, d_str, itr);
       if (!match) { break; }
 
-      auto const start_pos = cuda::std::get<0>(match_positions_to_bytes(*match, d_str, last_pos));
+      auto const [start_pos, end_pos] =
+        clamped_match_positions_to_bytes(*match, d_str, last_pos, last_byte);
 
       // get the token (characters just before this match)
-      auto const token = string_index_pair{d_str.data() + last_pos.byte_offset(),
-                                           start_pos - last_pos.byte_offset()};
+      auto const token = string_index_pair{d_str.data() + last_byte, start_pos - last_byte};
       // store it if we have space
       if (token_idx < token_count - 1) {
         d_result[token_idx++] = token;
@@ -94,12 +95,13 @@ struct token_reader_fn {
       }
       // setup for next match
       last_pos += (match->second - last_pos.position());
-      itr = last_pos + (match->first == match->second);
+      last_byte = end_pos;
+      itr       = last_pos + (match->first == match->second);
     }
 
     // set the last token to the remainder of the string
-    d_result[token_idx] = string_index_pair{d_str.data() + last_pos.byte_offset(),
-                                            d_str.size_bytes() - last_pos.byte_offset()};
+    d_result[token_idx] =
+      string_index_pair{d_str.data() + last_byte, d_str.size_bytes() - last_byte};
 
     if (direction == split_direction::BACKWARD) {
       // update first entry -- this happens when max_tokens is hit before the end of the string

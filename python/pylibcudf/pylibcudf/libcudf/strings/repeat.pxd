@@ -7,7 +7,7 @@ from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.types cimport size_type
 
 from cuda.bindings.cyruntime cimport cudaStream_t
-from rmm.librmm.memory_resource cimport device_resource_ref
+from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
 
 
 cdef extern from "cudf/strings/repeat_strings.hpp" namespace "cudf::strings" \
@@ -17,12 +17,12 @@ cdef extern from "cudf/strings/repeat_strings.hpp" namespace "cudf::strings" \
         column_view input,
         size_type repeat_times,
         cudaStream_t stream,
-        device_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] repeat_strings(
         column_view input,
         column_view repeat_times,
         cudaStream_t stream,
-        device_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler

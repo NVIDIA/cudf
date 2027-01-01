@@ -6,7 +6,7 @@ from pylibcudf.libcudf.table.table cimport table
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport size_type
 from cuda.bindings.cyruntime cimport cudaStream_t
-from rmm.librmm.memory_resource cimport device_resource_ref
+from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
 
 
 cdef extern from "cudf/lists/explode.hpp" namespace "cudf" nogil:
@@ -14,5 +14,5 @@ cdef extern from "cudf/lists/explode.hpp" namespace "cudf" nogil:
         const table_view,
         size_type explode_column_idx,
         cudaStream_t stream,
-        device_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler

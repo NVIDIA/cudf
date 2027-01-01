@@ -24,4 +24,5 @@ cdef class HybridScanMultiFile:
     cdef unique_ptr[cpp_hybrid_scan_multifile] c_obj
     cdef Stream _stream
     cdef DeviceMemoryResource mr
+    cdef list _setup_mrs
     cdef object _payload_page_data

@@ -9,7 +9,7 @@ from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.scalar.scalar cimport scalar, string_scalar
 
 from cuda.bindings.cyruntime cimport cudaStream_t
-from rmm.librmm.memory_resource cimport device_resource_ref
+from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
 
 
 cdef extern from "cudf/json/json.hpp" namespace "cudf" nogil:
@@ -31,5 +31,5 @@ cdef extern from "cudf/json/json.hpp" namespace "cudf" nogil:
         string_scalar json_path,
         get_json_object_options options,
         cudaStream_t stream,
-        device_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler

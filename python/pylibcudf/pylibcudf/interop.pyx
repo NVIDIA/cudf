@@ -7,6 +7,7 @@ from cpython.pycapsule cimport (
     PyCapsule_New,
     PyCapsule_SetName,
 )
+from cpython.object cimport PyObject
 from libcpp.memory cimport unique_ptr
 from libcpp.utility cimport move
 
@@ -15,6 +16,7 @@ from pylibcudf.libcudf.interop cimport (
     from_dlpack as cpp_from_dlpack,
     to_dlpack as cpp_to_dlpack,
 )
+from pylibcudf.exception_handler cimport libcudf_exception_handler
 from pylibcudf.libcudf.table.table cimport table
 from pylibcudf.libcudf.table.table_view cimport table_view
 
@@ -22,13 +24,58 @@ from rmm.pylibrmm.stream cimport Stream
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
 from .table cimport Table
-from .utils cimport _get_stream, _get_memory_resource
+from .utils cimport _get_stream, _get_memory_resource, _get_memory_resources
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pylibcudf.typing import CudaStreamLike
 from ._interop_helpers import ColumnMetadata
 from cuda.bindings.cyruntime cimport cudaStream_t
+
+
+# Holds a reference to the memory resource until the tensor's deleter runs, which can
+# happen after the capsule is gone once a consumer takes ownership of the tensor.
+cdef extern from * nogil:
+    """
+    #include <dlpack/dlpack.h>
+
+    struct pylibcudf_dlpack_owner_context {
+      void* manager_ctx;
+      void (*deleter)(DLManagedTensor*);
+      PyObject* owner;
+    };
+
+    void pylibcudf_dlpack_owner_deleter(DLManagedTensor* tensor)
+    {
+      auto context        = static_cast<pylibcudf_dlpack_owner_context*>(tensor->manager_ctx);
+      PyObject* owner     = context->owner;
+      // libcudf's deleter casts manager_ctx to the context that owns the device buffer.
+      tensor->manager_ctx = context->manager_ctx;
+      context->deleter(tensor);
+      delete context;
+      if (!Py_IsInitialized()) { return; }
+      PyGILState_STATE state = PyGILState_Ensure();
+      Py_DECREF(owner);
+      PyGILState_Release(state);
+    }
+
+    void pylibcudf_dlpack_keep_alive(DLManagedTensor* tensor, PyObject* owner)
+    {
+      pylibcudf_dlpack_owner_context* context = nullptr;
+      try {
+        context = new pylibcudf_dlpack_owner_context{tensor->manager_ctx, tensor->deleter, owner};
+      } catch (...) {
+        tensor->deleter(tensor);
+        throw;
+      }
+      Py_INCREF(owner);
+      tensor->manager_ctx = context;
+      tensor->deleter     = &pylibcudf_dlpack_owner_deleter;
+    }
+    """
+    void pylibcudf_dlpack_keep_alive(
+        DLManagedTensor* tensor, PyObject* owner
+    ) except +libcudf_exception_handler
 
 
 __all__ = [
@@ -79,7 +126,7 @@ cpdef Table from_dlpack(
     # TODO: https://github.com/NVIDIA/cudf/issues/10874
     # TODO: https://github.com/NVIDIA/cudf/issues/10849
     with nogil:
-        c_result = cpp_from_dlpack(dlpack_tensor, _cs, mr.get_mr())
+        c_result = cpp_from_dlpack(dlpack_tensor, _cs, _get_memory_resources(mr))
 
     cdef Table result = Table.from_libcudf(move(c_result), _stream, mr)
     dlpack_tensor.deleter(dlpack_tensor)
@@ -123,13 +170,20 @@ cpdef object to_dlpack(Table input, object stream: CudaStreamLike | None = None,
 
     c_input = input.view()
     with nogil:
-        dlpack_tensor = cpp_to_dlpack(c_input, _cs, mr.get_mr())
+        dlpack_tensor = cpp_to_dlpack(c_input, _cs, _get_memory_resources(mr))
+    if dlpack_tensor is not NULL:
+        pylibcudf_dlpack_keep_alive(dlpack_tensor, <PyObject*>mr)
 
-    return PyCapsule_New(
-        dlpack_tensor,
-        "dltensor",
-        dlmanaged_tensor_pycapsule_deleter
-    )
+    try:
+        return PyCapsule_New(
+            dlpack_tensor,
+            "dltensor",
+            dlmanaged_tensor_pycapsule_deleter
+        )
+    except BaseException:
+        if dlpack_tensor is not NULL:
+            dlpack_tensor.deleter(dlpack_tensor)
+        raise
 
 
 cdef void dlmanaged_tensor_pycapsule_deleter(object pycap_obj) noexcept:

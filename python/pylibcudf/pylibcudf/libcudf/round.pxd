@@ -7,7 +7,7 @@ from pylibcudf.libcudf.column.column cimport column
 from pylibcudf.libcudf.column.column_view cimport column_view
 
 from cuda.bindings.cyruntime cimport cudaStream_t
-from rmm.librmm.memory_resource cimport device_resource_ref
+from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
 
 
 cdef extern from "cudf/round.hpp" namespace "cudf" nogil:
@@ -21,7 +21,7 @@ cdef extern from "cudf/round.hpp" namespace "cudf" nogil:
         int32_t decimal_places,
         rounding_method method,
         cudaStream_t stream,
-        device_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] round_decimal (
@@ -29,5 +29,5 @@ cdef extern from "cudf/round.hpp" namespace "cudf" nogil:
         int32_t decimal_places,
         rounding_method method,
         cudaStream_t stream,
-        device_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler

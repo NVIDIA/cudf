@@ -12,8 +12,15 @@ import pytest
 from pyarrow.orc import write_table as orc_write_table
 from pyarrow.parquet import write_table as pq_write_table
 
+import rmm
+
 import pylibcudf as plc
 from pylibcudf.io.types import CompressionType
+
+
+# A Python subclass supports weak references; rmm's resource types do not.
+class _WeakReferenceableResource(rmm.mr.CudaMemoryResource):
+    pass
 
 
 def write_hybrid_scan_parquet_bytes(

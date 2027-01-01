@@ -410,6 +410,41 @@ TEST_F(StringsContainsTests, Errors)
   EXPECT_THROW(cudf::strings::regex_program::create("[\\x4"), cudf::logic_error);
 }
 
+TEST_F(StringsContainsTests, EscapedCharacters)
+{
+  auto check = [](std::string const& pattern,
+                  cudf::test::strings_column_wrapper const& input,
+                  std::initializer_list<bool> expected) {
+    auto const prog    = cudf::strings::regex_program::create(pattern);
+    auto const results = cudf::strings::contains_re(cudf::strings_column_view(input), *prog);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results,
+                                   cudf::test::fixed_width_column_wrapper<bool>(expected));
+  };
+
+  // escaped range ends inside a class
+  check("[\\x41-\\x43]", {"A", "B", "D", "x"}, {1, 1, 0, 0});
+  check("[\\101-\\x43]", {"A", "C", "D", "1"}, {1, 1, 0, 0});
+  check("[\\x01-\\x1f]", {"\t", "\x1f", " ", "x"}, {1, 1, 0, 0});
+  // a range may end with the null character
+  check("[\\x00-\\x00-b]", {"A", "-", "b", "a"}, {0, 1, 1, 0});
+  EXPECT_THROW(cudf::strings::regex_program::create("[a-\\x00]"), cudf::logic_error);
+  // an escaped range end is decoded and validated like any other class escape
+  EXPECT_THROW(cudf::strings::regex_program::create("[a-\\x]"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("[a-\\x41]"), cudf::logic_error);
+
+  // case-insensitive escaped characters
+  check("(?i)\\x41", {"a", "A", "b"}, {1, 1, 0});
+  check("(?i)\\x61", {"a", "A", "b"}, {1, 1, 0});
+  check("(?i)\\101", {"a", "A", "b"}, {1, 1, 0});
+
+  // non-ASCII hex and octal escapes are code points
+  check("\\xe9", {"é", "e", "a"}, {1, 0, 0});
+  check("[\\xe9]", {"é", "e", "a"}, {1, 0, 0});
+  check("\\351", {"é", "e", "a"}, {1, 0, 0});
+  check("[\\200-\\377]", {"é", "ÿ", "a", "Ā"}, {1, 1, 0, 0});
+  check("[\\xe0-\\xef]", {"é", "e", "ð"}, {1, 0, 0});
+}
+
 TEST_F(StringsContainsTests, BraceLiterals)
 {
   // a '{' not followed by a valid count is a literal character

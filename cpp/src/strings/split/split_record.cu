@@ -14,6 +14,7 @@
 #include <cudf/lists/detail/lists_column_factories.hpp>
 #include <cudf/strings/detail/split_utils.cuh>
 #include <cudf/strings/detail/strings_column_factories.cuh>
+#include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/split/split.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/utilities/default_stream.hpp>
@@ -487,12 +488,9 @@ std::unique_ptr<column> split_record_impl(strings_column_view const& input,
   // makes consistent with Pandas
   size_type const max_tokens = maxsplit > 0 ? maxsplit + 1 : std::numeric_limits<size_type>::max();
 
-  auto const non_null_count = input.size() - input.null_count();
+  auto const use_per_row = avg_bytes_below_threshold(input, AVG_CHAR_BYTES_THRESHOLD, stream);
   if (delimiter.size() == 0) {
-    if (non_null_count == 0 ||
-        (input.chars_size(stream) / non_null_count) < AVG_CHAR_BYTES_THRESHOLD) {
-      return split_record_ws_per_row_fn<Forward>(input, max_tokens, stream, mr);
-    }
+    if (use_per_row) { return split_record_ws_per_row_fn<Forward>(input, max_tokens, stream, mr); }
     auto d_strings    = column_device_view::create(input.parent(), stream, mr.as_temporary());
     using ws_tok_t    = std::conditional_t<Forward, split_ws_tokenizer_fn, rsplit_ws_tokenizer_fn>;
     auto tokenizer    = ws_tok_t{*d_strings, max_tokens};
@@ -500,8 +498,7 @@ std::unique_ptr<column> split_record_impl(strings_column_view const& input,
     return split_record_fn(input, tokenizer, delimiter_fn, stream, mr);
   }
 
-  if (non_null_count == 0 ||
-      (input.chars_size(stream) / non_null_count) < AVG_CHAR_BYTES_THRESHOLD) {
+  if (use_per_row) {
     return split_record_per_row_fn<Forward>(input, delimiter.value(stream), max_tokens, stream, mr);
   }
 

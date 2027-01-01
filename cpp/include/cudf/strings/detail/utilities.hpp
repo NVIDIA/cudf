@@ -95,5 +95,20 @@ int64_t get_offset_value(cudf::column_view const& offsets,
 std::pair<int64_t, int64_t> get_first_and_last_offset(cudf::strings_column_view const& input,
                                                       cuda::stream_ref stream);
 
+/**
+ * @brief Check if the average byte length of non-null strings is below a threshold
+ *
+ * This accounts for sliced input columns as well.
+ *
+ * @param input Strings column
+ * @param threshold Threshold in bytes
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @return true if the average non-null string length in bytes is less than @p threshold,
+ *         or if @p input has no non-null rows
+ */
+[[nodiscard]] bool avg_bytes_below_threshold(cudf::strings_column_view const& input,
+                                             size_type threshold,
+                                             cuda::stream_ref stream);
+
 }  // namespace strings::detail
 }  // namespace CUDF_EXPORT cudf

@@ -10,13 +10,16 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintStream;
 import java.net.URISyntaxException;
 import java.net.URL;
+import java.net.URLClassLoader;
 import java.net.URLConnection;
 import java.net.URLStreamHandler;
 import java.nio.charset.StandardCharsets;
@@ -31,6 +34,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -41,6 +45,7 @@ import java.util.zip.CRC32;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NativeDepsLoaderExtractionTest {
   private static final String TEST_ARCH = "native-deps-loader-tests";
@@ -273,12 +278,104 @@ class NativeDepsLoaderExtractionTest {
 
     File extracted = File.createTempFile("concurrent-chunks", ".so");
     try {
-      NativeDepsLoader.extractChunkedResource(manifestUrl, mappedName, extracted, 2);
+      NativeDepsLoader.extractChunkedResource(manifestUrl, mappedName, extracted, 2, 10_000);
       assertArrayEquals(expected, Files.readAllBytes(extracted.toPath()));
       assertEquals(0, concurrentReaders.getCount());
       assertEquals(2, maxReaders.get());
     } finally {
       Files.deleteIfExists(extracted.toPath());
+    }
+  }
+
+  @Test
+  void chunkCleanupTimeoutWithoutSlf4jKeepsFailureAndInterrupt() throws Exception {
+    URL[] classPath = {
+        NativeDepsLoader.class.getProtectionDomain().getCodeSource().getLocation(),
+        NativeDepsLoaderExtractionTest.class.getProtectionDomain().getCodeSource().getLocation()};
+    // Only JDK classes are visible through the bootstrap parent, as for NativeDepUtil run with
+    // just the cuDF JAR on the class path.
+    try (URLClassLoader withoutSlf4j = new URLClassLoader(classPath, null)) {
+      assertThrows(ClassNotFoundException.class,
+          () -> Class.forName("org.slf4j.LoggerFactory", false, withoutSlf4j));
+      Callable<?> probe = (Callable<?>) withoutSlf4j.loadClass(StuckChunkCleanup.class.getName())
+          .getDeclaredConstructor().newInstance();
+
+      Map<?, ?> result = (Map<?, ?>) probe.call();
+
+      Throwable thrown = (Throwable) result.get("thrown");
+      assertTrue(thrown instanceof IOException, "original failure was replaced: " + thrown);
+      assertTrue(thrown.getCause() instanceof InterruptedException, "unexpected cause: " + thrown);
+      assertEquals(Boolean.TRUE, result.get("interrupted"),
+          "interrupted status should be restored");
+      assertTrue(String.valueOf(result.get("stderr")).contains(
+              "Timed out after 200 ms waiting for native dependency tasks to stop"),
+          "timeout should be reported on stderr: " + result.get("stderr"));
+    }
+  }
+
+  /**
+   * Runs in a class loader without SLF4J, so it must use only JDK classes and NativeDepsLoader.
+   * Reading the only chunk interrupts the extracting thread and then ignores interrupts until the
+   * probe releases it, leaving cleanup to time out.
+   */
+  public static final class StuckChunkCleanup implements Callable<Map<String, Object>> {
+    @Override
+    public Map<String, Object> call() throws IOException {
+      Thread caller = Thread.currentThread();
+      CountDownLatch release = new CountDownLatch(1);
+      byte[] manifest = String.format(Locale.ROOT,
+          "format.version=1%nlibrary.size=1%nchunk.size=1%nchunk.count=1%n"
+              + "chunk.00000.crc32=00000000%n").getBytes(StandardCharsets.ISO_8859_1);
+      URL manifestUrl = new URL(null, "memory:/native/libstuck.so.chunks.properties",
+          new URLStreamHandler() {
+            @Override
+            protected URLConnection openConnection(URL url) {
+              return new URLConnection(url) {
+                @Override
+                public void connect() {
+                }
+
+                @Override
+                public InputStream getInputStream() {
+                  if (!url.getPath().contains(".chunks/")) {
+                    return new ByteArrayInputStream(manifest);
+                  }
+                  return new InputStream() {
+                    @Override
+                    public int read() {
+                      caller.interrupt();
+                      while (release.getCount() > 0) {
+                        try {
+                          release.await();
+                        } catch (InterruptedException ignored) {
+                          // Simulate chunk I/O that does not respond to shutdownNow().
+                        }
+                      }
+                      return -1;
+                    }
+                  };
+                }
+              };
+            }
+          });
+
+      Map<String, Object> result = new HashMap<>();
+      File destination = File.createTempFile("stuck-chunk", ".so");
+      ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+      PrintStream originalStderr = System.err;
+      System.setErr(new PrintStream(stderr, true, "UTF-8"));
+      try {
+        NativeDepsLoader.extractChunkedResource(manifestUrl, "libstuck.so", destination, 1, 200);
+      } catch (Throwable t) {
+        result.put("thrown", t);
+      } finally {
+        result.put("interrupted", Thread.interrupted());
+        System.setErr(originalStderr);
+        release.countDown();
+        Files.deleteIfExists(destination.toPath());
+      }
+      result.put("stderr", stderr.toString("UTF-8"));
+      return result;
     }
   }
 

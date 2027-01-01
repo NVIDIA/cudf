@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
     from cudf_polars.containers import DataFrame, DataType
 
-__all__ = ["BinOp"]
+__all__ = ["BinOp", "SQLIntDiv"]
 
 _DECIMAL128_MAX_PRECISION = 38
 
@@ -223,6 +223,8 @@ class BinOp(Expr):
             elif right.is_scalar:
                 rop = right.obj_scalar(stream=df.stream)
         if plc.traits.is_integral_not_bool(self.dtype.plc_type) and self.op in {
+            plc.binaryop.BinaryOperator.DIV,
+            plc.binaryop.BinaryOperator.MOD,
             plc.binaryop.BinaryOperator.FLOOR_DIV,
             plc.binaryop.BinaryOperator.PYMOD,
         }:
@@ -256,6 +258,12 @@ class BinOp(Expr):
                     ),
                     stream=df.stream,
                 )
+            if (
+                self.op == plc.binaryop.BinaryOperator.DIV
+                and self.dtype.polars_type == pl.Int64
+            ):
+                self._check_division_overflow(left, right, df.stream)
+
         result = plc.binaryop.binary_operation(
             lop, rop, self.op, self.dtype.plc_type, stream=df.stream
         )
@@ -325,6 +333,39 @@ class BinOp(Expr):
         return combine(binop.GREATER, result, both_nan)
 
     @staticmethod
+    def _check_division_overflow(left: Column, right: Column, stream: Stream) -> None:
+        # Polars raises for INT64_MIN / -1. Check matching rows before division.
+        boolean = plc.DataType(plc.TypeId.BOOL8)
+        op = plc.binaryop.BinaryOperator
+
+        def equals(column: Column, value: int) -> plc.Column:
+            return plc.binaryop.binary_operation(
+                column.obj,
+                plc.Scalar.from_py(value, column.obj.type(), stream=stream),
+                op.EQUAL,
+                boolean,
+                stream=stream,
+            )
+
+        minimum = equals(left, -(2**63))
+        negative_one = equals(right, -1)
+        overflow = plc.binaryop.binary_operation(
+            minimum.to_scalar(stream=stream)
+            if left.is_scalar and not right.is_scalar
+            else minimum,
+            negative_one.to_scalar(stream=stream)
+            if right.is_scalar and not left.is_scalar
+            else negative_one,
+            op.LOGICAL_AND,
+            boolean,
+            stream=stream,
+        )
+        if plc.reduce.reduce(
+            overflow, plc.aggregation.any(), boolean, stream=stream
+        ).to_py(stream=stream):
+            raise ComputeError("overflow in integer division")
+
+    @staticmethod
     def _raise_on_decimal_division_by_zero(
         right: Column, result: plc.Column, stream: Stream
     ) -> None:
@@ -360,3 +401,55 @@ class BinOp(Expr):
             )
         if any_true(divides_by_zero):
             raise ComputeError("division by zero Decimal")
+
+
+class SQLIntDiv(BinOp):
+    """Validate the quotient before Polars' strict SQL cast to Int64."""
+
+    __slots__ = ()
+
+    def do_evaluate(
+        self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME
+    ) -> Column:
+        """Check that each non-null quotient fits in Int64."""
+        column = super().do_evaluate(df, context=context)
+        dtype = self.dtype.polars_type
+        if dtype != pl.UInt64 and not dtype.is_float():
+            return column
+
+        stream = df.stream
+        boolean = plc.DataType(plc.TypeId.BOOL8)
+        op = plc.binaryop.BinaryOperator
+
+        def compare(
+            bound: int | float, operator: plc.binaryop.BinaryOperator
+        ) -> plc.Column:
+            return plc.binaryop.binary_operation(
+                column.obj,
+                plc.Scalar.from_py(bound, column.obj.type(), stream=stream),
+                operator,
+                boolean,
+                stream=stream,
+            )
+
+        # Use an exclusive upper bound since floats round INT64_MAX up.
+        if dtype.is_float():
+            valid = plc.binaryop.binary_operation(
+                compare(float(-(2**63)), op.GREATER_EQUAL),
+                compare(float(2**63), op.LESS),
+                op.LOGICAL_AND,
+                boolean,
+                stream=stream,
+            )
+        else:
+            valid = compare(2**63, op.LESS)
+        if (
+            plc.reduce.reduce(
+                valid, plc.aggregation.all(), boolean, stream=stream
+            ).to_py(stream=stream)
+            is False
+        ):
+            raise pl.exceptions.InvalidOperationError(
+                "SQL division result cannot be cast to Int64"
+            )
+        return column

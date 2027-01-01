@@ -125,7 +125,8 @@ rapidsmpf::streaming::Actor cardinality_estimator::estimate(
     reservation.clear();
     if (ch_sampled != nullptr) {
       co_await ch_sampled->send(
-        to_message(sequence_number, std::make_unique<table_chunk>(std::move(chunk))));
+        to_message(sequence_number, std::make_unique<table_chunk>(std::move(chunk))),
+        reservation_context);
     }
   }
 

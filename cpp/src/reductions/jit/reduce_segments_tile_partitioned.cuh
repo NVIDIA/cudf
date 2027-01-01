@@ -1,12 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
 #include "reductions/jit/reduce_kernel.cuh"
-#include "reductions/sort_tile_by_segment.cuh"
+#include "reductions/jit/sort_tile_by_segment.cuh"
 
 #include <cudf/column/column_device_view_base.cuh>
 #include <cudf/detail/evaluation_status.hpp>

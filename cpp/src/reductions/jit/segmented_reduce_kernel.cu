@@ -1,16 +1,16 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "jit/column_accessor.cuh"
 #include "jit/type_list.cuh"
 #include "reductions/jit/segmented_reduce_kernel.cuh"
-#include "reductions/segment_chunk.hpp"
 
 #include <cudf/column/column_device_view_base.cuh>
 #include <cudf/types.hpp>
 
+#include <cuda/std/array>
 #include <cuda/std/cstdint>
 
 #pragma nv_hdrstop  // Generated kernel configuration and UDF declarations vary per compilation.
@@ -24,7 +24,7 @@ extern "C" __global__ void __cudf_kernel(
   int64_t num_items,
   size_type const* __restrict__ offsets,
   size_type const* __restrict__ scheduled_item_ids,
-  segment_chunk const* __restrict__ chunk_ranges,
+  cuda::std::array<size_type, 2> const* __restrict__ chunk_ranges,
   size_type const* __restrict__ row_indices,
   column_device_view_core const* __restrict__ inputs,
   column_device_view_core const* __restrict__ filter_inputs,

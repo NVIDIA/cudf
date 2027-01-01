@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -13,7 +13,6 @@
 #include "reductions/jit/reduce_by_key_kernel.cuh"
 #include "reductions/jit/reduce_kernel.cuh"
 #include "reductions/jit/segmented_reduce_kernel.cuh"
-#include "reductions/segment_chunk.hpp"
 #include "runtime/context.hpp"
 
 #include <cudf/column/column_device_view.cuh>
@@ -43,6 +42,7 @@
 
 #include <cuda/buffer>
 #include <cuda/cmath>
+#include <cuda/std/array>
 #include <cuda/std/cstddef>
 #include <cuda/std/optional>
 #include <cuda/std/tuple>
@@ -74,21 +74,29 @@
 namespace cudf {
 namespace {
 
-constexpr int32_t default_block_size    = 8 * detail::warp_size;
-constexpr int32_t reduction_table_index = 0;
+// Full block size for scalar and segmented reductions with small states.
+constexpr int32_t default_block_size = 8 * detail::warp_size;
 
-constexpr size_t small_state_bytes       = 64;
-constexpr size_t medium_state_bytes      = 256;
+// Largest state that uses the full block size and qualifies for tiled keyed reduction.
+constexpr size_t small_state_bytes = 64;
+
+// Largest state that uses half the default block size.
+constexpr size_t medium_state_bytes = 256;
+
+// Largest state combined with warp shuffles. Wider states use device scratch storage.
 constexpr size_t max_shuffle_state_bytes = 512;
 
+// Row limit per thread when choosing a single block for scalar reduction.
 constexpr int32_t single_block_rows_per_thread = 16;
 
-// Largest block size used for tiled keyed reductions.
+// Largest block size and maximum number of key slots for tiled keyed reductions.
 constexpr int32_t max_tile_block_size = 256;
 
-// Each thread holds one state per group, so both limits bound register pressure.
-constexpr int32_t max_groups_per_thread  = 4;
-constexpr size_t max_private_state_bytes = 48;
+// Maximum number of group states held by one thread in the keyed fast path.
+constexpr int32_t max_groups_per_thread = 4;
+
+// Maximum bytes per group state in the thread-local keyed path to bound register pressure.
+constexpr size_t max_thread_local_group_state_bytes = 48;
 
 struct reduction_launch_config {
   int32_t block_size = default_block_size;
@@ -234,7 +242,7 @@ struct reflection {
         outputs[i].id() == type_id::STRING ? rtcx::reflect_template("cudf::repr_element", type)
                                            : type,
         rtcx::reflect(false),
-        rtcx::reflect(reduction_table_index)));
+        rtcx::reflect(0)));
     }
     return {value_parameters(output_types, optional),
             rtcx::reflect_template("cudf::jit::type_list", accessors)};
@@ -393,7 +401,7 @@ struct reflection {
                                                      rtcx::reflect(i),
                                                      type_to_name(keys[i].type()),
                                                      rtcx::reflect(false),
-                                                     rtcx::reflect(reduction_table_index)));
+                                                     rtcx::reflect(0)));
     }
 
     spec.instance =
@@ -722,7 +730,7 @@ void launch_segmented_reduce(kernel_ref kernel,
                     int64_t num_items,
                     size_type const* work_offsets,
                     size_type const* scheduled_item_ids,
-                    detail::segment_chunk const* chunk_ranges,
+                    cuda::std::array<size_type, 2> const* chunk_ranges,
                     int32_t items_per_block) {
     // Let CUDA schedule each long-segment chunk independently when no per-block scratch is needed.
     auto one_block_per_chunk =
@@ -925,7 +933,7 @@ std::unique_ptr<table> tiled_reduce_by_key(reduce_udf const& udf,
     keyed_reduce_tile_shape(num_rows, num_groups);
 
   auto groups_per_thread =
-    num_groups <= max_groups_per_thread && state_bytes <= max_private_state_bytes
+    num_groups <= max_groups_per_thread && state_bytes <= max_thread_local_group_state_bytes
       ? static_cast<int32_t>(std::bit_ceil(static_cast<uint32_t>(num_groups)))
       : 0;
 

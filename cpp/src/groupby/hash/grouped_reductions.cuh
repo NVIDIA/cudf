@@ -1,12 +1,11 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
 #include "compute_single_pass_aggs.hpp"
-#include "reductions/segment_chunk.hpp"
 
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
@@ -21,6 +20,7 @@
 #include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/algorithm.min.h>
+#include <cuda/std/array>
 #include <cuda/std/cstdint>
 #include <cuda/std/type_traits>
 #include <cuda/stream>
@@ -253,10 +253,10 @@ void reduce_group_columns(grouped_rows const& grouped,
                                   cuda::no_init);
   auto const begins = cuda::transform_iterator{
     grouped.chunk_ranges.data(),
-    [] __device__(cudf::detail::segment_chunk const& range) -> size_type { return range.begin; }};
+    [] __device__(cuda::std::array<size_type, 2> const& chunk) -> size_type { return chunk[0]; }};
   auto const ends = cuda::transform_iterator{
     grouped.chunk_ranges.data(),
-    [] __device__(cudf::detail::segment_chunk const& range) -> size_type { return range.end; }};
+    [] __device__(cuda::std::array<size_type, 2> const& chunk) -> size_type { return chunk[1]; }};
   auto const reduce_partials = [&](auto first_columns, auto final_columns) {
     reduce_segments<reduction_block_size>(
       num_chunks,

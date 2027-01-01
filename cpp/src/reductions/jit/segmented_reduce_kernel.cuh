@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,7 +7,6 @@
 
 #include "cudf/detail/evaluation_status.hpp"
 #include "reductions/jit/reduce_kernel.cuh"
-#include "reductions/segment_chunk.hpp"
 
 #include <cudf/detail/utilities/cuda.cuh>
 
@@ -38,24 +37,25 @@ template <bool NullAware,
           typename Update,
           typename Merge,
           typename Finalize>
-__device__ void segmented_reduce_kernel(segmented_reduce_phase phase,
-                                        int64_t num_items,
-                                        size_type const* __restrict__ offsets,
-                                        size_type const* __restrict__ scheduled_item_ids,
-                                        segment_chunk const* __restrict__ chunk_ranges,
-                                        size_type const* __restrict__ row_indices,
-                                        column_device_view_core const* __restrict__ inputs,
-                                        column_device_view_core const* __restrict__ filter_inputs,
-                                        mutable_column_device_view_core const* __restrict__ outputs,
-                                        size_type* __restrict__ null_counts,
-                                        State* __restrict__ partials,
-                                        State* __restrict__ scratch,
-                                        packed_evaluation_status* __restrict__ status,
-                                        Init&& init,
-                                        Filter&& filter,
-                                        Update&& update,
-                                        Merge&& merge_fn,
-                                        Finalize&& finalize_fn)
+__device__ void segmented_reduce_kernel(
+  segmented_reduce_phase phase,
+  int64_t num_items,
+  size_type const* __restrict__ offsets,
+  size_type const* __restrict__ scheduled_item_ids,
+  cuda::std::array<size_type, 2> const* __restrict__ chunk_ranges,
+  size_type const* __restrict__ row_indices,
+  column_device_view_core const* __restrict__ inputs,
+  column_device_view_core const* __restrict__ filter_inputs,
+  mutable_column_device_view_core const* __restrict__ outputs,
+  size_type* __restrict__ null_counts,
+  State* __restrict__ partials,
+  State* __restrict__ scratch,
+  packed_evaluation_status* __restrict__ status,
+  Init&& init,
+  Filter&& filter,
+  Update&& update,
+  Merge&& merge_fn,
+  Finalize&& finalize_fn)
 {
   auto thread_status = evaluation_status::success;
 
@@ -145,8 +145,8 @@ __device__ void segmented_reduce_kernel(segmented_reduce_phase phase,
     case segmented_reduce_phase::REDUCE_SEGMENT_CHUNKS: {
       reduce_segment_blocks(
         [&](int64_t, size_type chunk) {
-          auto range = chunk_ranges[chunk];
-          return reduce_rows(range.begin, range.end, threadIdx.x, BlockSize);
+          auto const& [begin, end] = chunk_ranges[chunk];
+          return reduce_rows(begin, end, threadIdx.x, BlockSize);
         },
         [&](State const& state, size_type chunk) { partials[chunk] = state; });
     } break;

@@ -1,6 +1,6 @@
 # =============================================================================
 # cmake-format: off
-# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # cmake-format: on
 # =============================================================================
@@ -462,8 +462,8 @@ rtcx_embed_includes(
 )
 
 rtcx_embed_includes(
-  cudf_cuda_embed SOURCE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/reductions DEST_DIRECTORY
-  cudf/cpp/src/reductions INCLUDE_DIRECTORIES cudf/cpp/src
+  cudf_cuda_embed SOURCE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/reductions/jit DEST_DIRECTORY
+  cudf/cpp/src/reductions/jit INCLUDE_DIRECTORIES cudf/cpp/src
 )
 
 get_target_property(LIBCUDACXX_RAW_INCLUDE_DIRS CCCL::libcudacxx INTERFACE_INCLUDE_DIRECTORIES)
@@ -477,7 +477,6 @@ foreach(INC_DIR IN LISTS LIBCUDACXX_RAW_INCLUDE_DIRS)
   )
 endforeach()
 
-# The JIT keyed reduction uses CUB's block radix sort, which also includes Thrust headers.
 foreach(PACKAGE IN ITEMS CUB Thrust)
   string(TOLOWER "${PACKAGE}" HEADER_DIRECTORY)
   get_target_property(PACKAGE_INCLUDE_DIRS ${PACKAGE}::${PACKAGE} INTERFACE_INCLUDE_DIRECTORIES)

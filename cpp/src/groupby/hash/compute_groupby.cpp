@@ -8,13 +8,13 @@
 #include "compute_single_pass_aggs.hpp"
 #include "extract_single_pass_aggs.hpp"
 #include "hash_compound_agg_finalizer.hpp"
-#include "reductions/segment_chunk.hpp"
 
 #include <cudf/detail/aggregation/aggregation.hpp>
 #include <cudf/detail/groupby/groupby_helper.hpp>
 #include <cudf/utilities/span.hpp>
 
 #include <cuda/buffer>
+#include <cuda/std/array>
 
 #include <algorithm>
 #include <cstddef>
@@ -125,7 +125,7 @@ void compute_groupby(std::span<aggregation_request const> requests,
                    helper.group_offsets(stream, mr),
                    cuda::device_buffer<size_type>{stream, temp_mr},
                    cuda::device_buffer<size_type>{stream, temp_mr},
-                   cuda::device_buffer<cudf::detail::segment_chunk>{stream, temp_mr},
+                   cuda::device_buffer<cuda::std::array<size_type, 2>>{stream, temp_mr},
                    cuda::device_buffer<size_type>{stream, temp_mr}};
     results = compute_single_pass_aggs(values, agg_kinds, is_agg_intermediate, grouped, stream, mr);
   }

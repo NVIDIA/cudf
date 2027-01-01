@@ -1,10 +1,8 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
-
-#include "reductions/segment_chunk.hpp"
 
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column.hpp>
@@ -16,6 +14,7 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <cuda/buffer>
+#include <cuda/std/array>
 #include <cuda/stream>
 
 #include <cstdint>
@@ -69,8 +68,8 @@ struct grouped_rows {
     warp_groups;  ///< Group IDs wider than a warp: direct groups, then long groups
   cuda::device_buffer<size_type>
     group_chunks;  ///< Offsets of long groups in chunk_ranges, including the final offset
-  cuda::device_buffer<cudf::detail::segment_chunk>
-    chunk_ranges;                              ///< CSR begin/end positions of each long-group chunk
+  cuda::device_buffer<cuda::std::array<size_type, 2>>
+    chunk_ranges;  ///< Inclusive begin and exclusive end for each long-group chunk
   cuda::device_buffer<size_type> chunk_order;  ///< Long chunk IDs ordered by first stored input row
 
   /// Number of groups split into chunks.

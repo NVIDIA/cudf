@@ -44,7 +44,7 @@ from cudf_polars.containers import DataType
 from cudf_polars.dsl.expressions.aggregation import Agg
 from cudf_polars.dsl.expressions.base import Col, ExecutionContext, NamedExpr
 from cudf_polars.dsl.expressions.binaryop import BinOp
-from cudf_polars.dsl.expressions.literal import Literal
+from cudf_polars.dsl.expressions.literal import Literal, LiteralColumn
 from cudf_polars.dsl.expressions.rolling import FixedSizeRollingWindow, GroupedWindow
 from cudf_polars.dsl.expressions.ternary import Ternary
 from cudf_polars.dsl.expressions.unary import Cast, Len, UnaryFunction
@@ -487,7 +487,9 @@ def _decompose_expr_node(
     hconcat_shape
         How the decomposed expression lines up with sibling expressions.
     """
-    if isinstance(expr, Literal):
+    if isinstance(expr, Literal) or (
+        isinstance(expr, LiteralColumn) and expr.row_scope == "independent"
+    ):
         # For Literal nodes, we don't actually want an
         # input IR with real columns, because it will
         # mess up the result of ``HConcat``.

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 from cudf_polars import Translator
 from cudf_polars.containers import DataType
@@ -81,6 +82,24 @@ def test_hstack_non_scalar_cse_fallback(df, engine):
         engine, UserWarning, match="not supported for multiple partitions"
     ):
         assert_gpu_result_equal(q, engine=engine)
+
+
+def test_hstack_series_literal_longer_than_frame_raises(spmd_engine):
+    q = pl.LazyFrame({"a": [1]}).with_columns(b=pl.Series([1, 2]))
+    with pytest.RaisesGroup(
+        pytest.RaisesExc(RuntimeError, match="Cannot broadcast columns"),
+        allow_unwrapped=True,
+        flatten_subgroups=True,
+    ):
+        q.collect(engine=spmd_engine)
+
+
+@pytest.mark.spmd
+def test_hstack_rank_local_series_literal(spmd_engine):
+    # Each rank passes a different number of rows and a Series that matches them.
+    n = spmd_engine.rank + 2
+    q = pl.LazyFrame({"a": range(n)}).with_columns(b=pl.Series(range(n)))
+    assert_frame_equal(q.collect(engine=spmd_engine), q.collect())
 
 
 def test_hstack_non_pointwise_redirect_covers_parallel_hstack_handler(

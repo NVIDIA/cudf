@@ -16,6 +16,7 @@ from cudf_polars.containers import Column
 from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
 
 if TYPE_CHECKING:
+    import typing
     from collections.abc import Hashable
 
     from cudf_polars.containers import DataFrame, DataType
@@ -86,22 +87,35 @@ class Literal(Expr):
 
 
 class LiteralColumn(Expr):
-    __slots__ = ("value",)
-    _non_child = ("dtype", "value")
+    __slots__ = ("row_scope", "value")
+    _non_child = ("dtype", "value", "row_scope")
     value: pl.Series
 
-    def __init__(self, dtype: DataType, value: pl.Series) -> None:
+    def __init__(
+        self,
+        dtype: DataType,
+        value: pl.Series,
+        row_scope: typing.Literal[
+            "independent", "full_frame", "rank_local"
+        ] = "independent",
+    ) -> None:
         self.dtype = dtype
         self.value = value
+        self.row_scope = row_scope
         self.children = ()
-        self.is_pointwise = True
+        # - "independent": a lookup list or a single value. It works in any chunk.
+        # - "full_frame": one value for each row of the whole frame, so the chunks
+        #   must be joined before it can be used.
+        # - "rank_local": one value for each row on this SPMD rank. This assumes
+        #   that the rank has only one chunk.
+        self.is_pointwise = row_scope != "full_frame"
 
     def get_hashable(self) -> Hashable:
         """Compute a hash of the column."""
         # This is stricter than necessary, but we only need this hash
         # for identity in groupby replacements so it's OK. And this
         # way we avoid doing potentially expensive compute.
-        return (type(self), self.dtype.plc_type, id(self.value))
+        return (type(self), self.dtype.plc_type, id(self.value), self.row_scope)
 
     def do_evaluate(
         self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME

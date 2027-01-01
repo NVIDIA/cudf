@@ -74,9 +74,7 @@ def _lower_ir_fallback(
     *,
     msg: str | None = None,
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    # Catch-all single-partition lowering logic.
-    # If any children contain multiple partitions,
-    # those children will be collapsed with `Repartition`.
+    # Catch-all lowering for operations that require compact inputs.
     from cudf_polars.streaming.repartition import Repartition
     from cudf_polars.streaming.select import _inline_hstack_false
 
@@ -95,20 +93,51 @@ def _lower_ir_fallback(
     children = []
     inform = False
     for c in lowered_children:
-        if partition_info[c].count > 1:
+        if not partition_info[c].compact:
             inform = True
         child = Repartition(c.schema, c)
         partition_info[child] = PartitionInfo(count=1, compact=True)
         children.append(child)
 
     if inform and msg:
-        # Warn/raise the user if any children were collapsed
-        # and the "fallback_mode" configuration is not "silent"
         _fallback_inform(msg, rec.state["config_options"])
 
     # Reconstruct and return
     new_node = ir.reconstruct(children)
-    partition_info[new_node] = PartitionInfo(count=1)
+    partition_info[new_node] = PartitionInfo(count=1, compact=True)
+    return new_node, partition_info
+
+
+def _lower_ir_pwise(
+    ir: IR, rec: LowerIRTransformer, *, preserve_partitioning: bool = False
+) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
+    # Lower a partition-wise (i.e. embarrassingly-parallel) IR node
+
+    # Lower children
+    children, _partition_info = zip(*(rec(c) for c in ir.children), strict=True)
+    partition_info = reduce(operator.or_, _partition_info)
+    counts = {partition_info[c].count for c in children}
+
+    # Check that child partitioning is supported
+    if len(counts) > 1:  # pragma: no cover
+        return _lower_ir_fallback(
+            ir,
+            rec,
+            msg=f"Class {type(ir)} does not support children with mismatched partition counts.",
+        )
+
+    # Preserve child partition_info if possible
+    if preserve_partitioning and len(children) == 1:
+        partition = partition_info[children[0]]
+    else:
+        partition = PartitionInfo(
+            count=max(counts),
+            compact=all(partition_info[c].compact for c in children),
+        )
+
+    # Return reconstructed node and partition-info dict
+    new_node = ir.reconstruct(children)
+    partition_info[new_node] = partition
     return new_node, partition_info
 
 

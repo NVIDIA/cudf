@@ -15,6 +15,7 @@ from cudf_polars.streaming.dispatch import lower_ir_node
 from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.streaming.utils import (
     _lower_ir_fallback,
+    _lower_ir_pwise,
 )
 
 if TYPE_CHECKING:
@@ -57,6 +58,8 @@ def _(
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
     # Extract child partitioning
     child, partition_info = rec(ir.children[0])
+    if partition_info[child].compact:
+        return _lower_ir_pwise(ir, rec)
     child_count = partition_info[child].count
     distinct_keys = _distinct_keys(ir)
 

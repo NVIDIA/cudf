@@ -321,6 +321,10 @@ def test_coalesce_join(engine: pl.GPUEngine, left, right, how, nulls_equal, join
     assert_gpu_result_equal(query, engine=engine, check_row_order=False)
 
 
+# Join output is not guaranteed compact for the offset slice.
+@pytest.mark.filterwarnings(
+    r"ignore:^This slice not supported for multiple partitions\.$:UserWarning"
+)
 def test_left_join_with_slice(engine: pl.GPUEngine, left, right, nulls_equal, zlice):
     q = left.join(right, on="a", how="left", nulls_equal=nulls_equal, coalesce=True)
 

@@ -71,13 +71,14 @@ public final class GroupByAggregation {
 
   /**
    * Sum aggregation that also reports per-group overflow. The result column is a
-   * STRUCT with children {sum: input-type, overflow: BOOL8}. Supported input
+   * STRUCT with children {sum: input-type, overflow: INT64}. Supported input
    * types are signed integers (INT8/16/32/64) and fixed-point decimal
    * (DECIMAL32/64/128). The sum-child has the same type AND scale as the input
    * column -- e.g. a DECIMAL64 input at scale -4 produces a DECIMAL64 sum-child
-   * at scale -4; cudf does not widen or rescale. On overflow the sum value is
-   * unspecified; the boolean flag is the source of truth. Both the hash-based
-   * and sort-based groupby paths are supported.
+   * at scale -4; cudf does not widen or rescale. The sum is the true sum modulo
+   * 2^W and overflow is the net number of 2^W wraps, so the exact total is
+   * overflow * 2^W + sum. Both the hash-based and sort-based groupby paths are
+   * supported.
    */
   public static GroupByAggregation sumOverflow() {
     return new GroupByAggregation(Aggregation.sumOverflow());

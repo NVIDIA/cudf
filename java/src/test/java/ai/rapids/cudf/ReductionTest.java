@@ -648,9 +648,9 @@ class ReductionTest extends CudfTestBase {
   private static final class SumOverflowResult {
     final boolean sumValid;
     final long sumValue;
-    final boolean overflow;
+    final long overflow;
 
-    SumOverflowResult(boolean sumValid, long sumValue, boolean overflow) {
+    SumOverflowResult(boolean sumValid, long sumValue, long overflow) {
       this.sumValid = sumValid;
       this.sumValue = sumValue;
       this.overflow = overflow;
@@ -658,7 +658,7 @@ class ReductionTest extends CudfTestBase {
   }
 
   // SUM_OVERFLOW reduction returns a struct scalar with children
-  // {sum: INT64, overflow: BOOL8}. Helper closes the temporary children views.
+  // {sum: INT64, overflow: INT64}. Helper closes the temporary children views.
   private static SumOverflowResult readSumOverflow(Scalar result) {
     assertEquals(DType.STRUCT, result.getType());
     assertTrue(result.isValid());
@@ -666,14 +666,14 @@ class ReductionTest extends CudfTestBase {
     try {
       assertEquals(2, children.length);
       assertEquals(DType.INT64, children[0].getType());
-      assertEquals(DType.BOOL8, children[1].getType());
+      assertEquals(DType.INT64, children[1].getType());
       try (ColumnVector sumCol = children[0].copyToColumnVector();
            ColumnVector ovfCol = children[1].copyToColumnVector();
            HostColumnVector sumHost = sumCol.copyToHost();
            HostColumnVector ovfHost = ovfCol.copyToHost()) {
         boolean sumValid = !sumHost.isNull(0);
         long sumValue = sumValid ? sumHost.getLong(0) : 0L;
-        boolean overflow = ovfHost.getBoolean(0);
+        long overflow = ovfHost.getLong(0);
         return new SumOverflowResult(sumValid, sumValue, overflow);
       }
     } finally {
@@ -688,29 +688,31 @@ class ReductionTest extends CudfTestBase {
       SumOverflowResult r = readSumOverflow(result);
       assertTrue(r.sumValid);
       assertEquals(15L, r.sumValue);  // 1+2+3+4+5
-      assertFalse(r.overflow);
+      assertEquals(0L, r.overflow);
     }
   }
 
   @Test
   void testSumOverflowPositiveOverflow() {
-    // On overflow the sum value is unspecified; the overflow flag is the source of truth.
+    // MAX + 1 wraps up once: the exact total is 1 * 2^64 + MIN.
     try (ColumnVector cv = ColumnVector.fromLongs(Long.MAX_VALUE, 1L);
          Scalar result = cv.reduce(ReductionAggregation.sumOverflow(), DType.STRUCT)) {
       SumOverflowResult r = readSumOverflow(result);
       assertTrue(r.sumValid);
-      assertTrue(r.overflow);
+      assertEquals(Long.MIN_VALUE, r.sumValue);
+      assertEquals(1L, r.overflow);
     }
   }
 
   @Test
   void testSumOverflowNegativeOverflow() {
-    // On overflow the sum value is unspecified; the overflow flag is the source of truth.
+    // MIN - 1 wraps down once: the exact total is -1 * 2^64 + MAX.
     try (ColumnVector cv = ColumnVector.fromLongs(Long.MIN_VALUE, -1L);
          Scalar result = cv.reduce(ReductionAggregation.sumOverflow(), DType.STRUCT)) {
       SumOverflowResult r = readSumOverflow(result);
       assertTrue(r.sumValid);
-      assertTrue(r.overflow);
+      assertEquals(Long.MAX_VALUE, r.sumValue);
+      assertEquals(-1L, r.overflow);
     }
   }
 
@@ -720,7 +722,7 @@ class ReductionTest extends CudfTestBase {
          Scalar result = cv.reduce(ReductionAggregation.sumOverflow(), DType.STRUCT)) {
       SumOverflowResult r = readSumOverflow(result);
       assertFalse(r.sumValid);  // empty input -> null sum
-      assertFalse(r.overflow);
+      assertEquals(0L, r.overflow);
     }
   }
 
@@ -730,7 +732,7 @@ class ReductionTest extends CudfTestBase {
          Scalar result = cv.reduce(ReductionAggregation.sumOverflow(), DType.STRUCT)) {
       SumOverflowResult r = readSumOverflow(result);
       assertFalse(r.sumValid);  // all-null input -> null sum
-      assertFalse(r.overflow);
+      assertEquals(0L, r.overflow);
     }
   }
 

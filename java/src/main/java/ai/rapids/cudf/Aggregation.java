@@ -540,12 +540,13 @@ abstract class Aggregation {
 
     /**
      * Sum aggregation that also reports overflow. The result is a struct with
-     * children {sum: same type as input, overflow: BOOL8}. The input may be any
+     * children {sum: same type as input, overflow: INT64}. The input may be any
      * signed integer type (INT8/16/32/64) or fixed-point decimal
      * (DECIMAL32/64/128), for column reductions and both hash-based and
-     * sort-based groupby. On overflow the sum value is unspecified; the boolean
-     * flag is the source of truth. Scan, segmented reduce, and rolling are not
-     * supported by cudf.
+     * sort-based groupby. The sum is the true sum modulo 2^W, where W is the bit
+     * width of the input's storage type, and overflow is the net number of times
+     * the sum wrapped around 2^W, so the exact total is overflow * 2^W + sum.
+     * Scan, segmented reduce, and rolling are not supported by cudf.
      */
     static SumOverflowAggregation sumOverflow() {
         return new SumOverflowAggregation();

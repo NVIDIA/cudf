@@ -9,22 +9,28 @@
 
 #include <cuda/numeric>
 
+#include <cstdint>
+
 namespace cudf {
 namespace reduction::detail {
 
 /**
  * @brief Running accumulator for a sum that detects signed-integer overflow.
  *
- * `wraps` is the net number of times the running sum has stepped outside [MIN, MAX].
- * A final `wraps == 0` means the true sum fits in `DeviceType`, i.e. no overflow.
+ * `sum` is the running sum modulo 2^W and `wraps` is the net number of times it has stepped
+ * outside [MIN, MAX], where W is the bit width of `DeviceType`. The exact total is
+ * `wraps * 2^W + sum`, and a final `wraps == 0` means the true sum fits in `DeviceType`.
+ *
+ * `wraps` is 64-bit to match the INT64 `overflow` child, which callers merge across calls and
+ * batches without widening.
  */
 template <typename DeviceType>
 struct sum_overflow_result {
   DeviceType sum;
-  cudf::size_type wraps;
+  int64_t wraps;
 
   CUDF_HOST_DEVICE sum_overflow_result() : sum{0}, wraps{0} {}
-  CUDF_HOST_DEVICE sum_overflow_result(DeviceType s, cudf::size_type w) : sum{s}, wraps{w} {}
+  CUDF_HOST_DEVICE sum_overflow_result(DeviceType s, int64_t w) : sum{s}, wraps{w} {}
 };
 
 /// @brief Associative combine: wrap the sums and track the net carry direction.
@@ -34,7 +40,7 @@ struct overflow_sum_op {
     sum_overflow_result<DeviceType> const& lhs, sum_overflow_result<DeviceType> const& rhs) const
   {
     auto const r     = cuda::add_overflow<DeviceType>(lhs.sum, rhs.sum);
-    auto const carry = r.overflow ? (rhs.sum > DeviceType{0} ? 1 : -1) : 0;
+    auto const carry = r.overflow ? (rhs.sum > DeviceType{0} ? int64_t{1} : int64_t{-1}) : 0;
     return sum_overflow_result<DeviceType>{r.value, lhs.wraps + rhs.wraps + carry};
   }
 };

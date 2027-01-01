@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use quent_analyzer::AnalyzerError;
+use quent_build_info::{ArtifactInfo, ModelInfo};
 use quent_dynamic_attributes::{DynamicAttributes, DynamicValue};
 use quent_events::{EntityRef, Event, EventModel};
 use quent_query_engine_analyzer::ui::{QuentViewer, UiAnalyzer};
@@ -705,25 +706,19 @@ fn builds_query_bundle_from_generated_events() {
             .resource_groups
             .contains_key(&thread_pool_id)
     );
-    assert!(
-        bundle
-            .entities
-            .resource_types
-            .contains_key(PROCESSOR_RESOURCE_TYPE)
+    assert_eq!(
+        bundle.entities.resource_types[PROCESSOR_RESOURCE_TYPE].schema_path,
+        "Processor"
     );
-    assert!(
-        bundle
-            .entities
-            .resource_types
-            .contains_key(&reservable_memory_resource_type("device"))
+    assert_eq!(
+        bundle.entities.resource_types[&reservable_memory_resource_type("device")].schema_path,
+        "ReservableMemory"
     );
-    assert!(bundle.entities.fsm_types.contains_key(EVALUATE_ENTITY_TYPE));
-    assert!(
-        bundle
-            .entities
-            .fsm_types
-            .contains_key(OCCUPANCY_ENTITY_TYPE)
+    assert_eq!(
+        bundle.entities.recorded_fsm_paths,
+        [EVALUATE_ENTITY_TYPE, OCCUPANCY_ENTITY_TYPE]
     );
+    assert_eq!(bundle.schema, CudfPolars::schema());
 
     let response = analyzer
         .bulk_resource_timeline(BulkTimelineRequest {
@@ -1001,6 +996,16 @@ fn omits_zero_dropped_reservation_event_count() {
     );
 }
 
+fn write_model_sidecar(context: &std::path::Path) {
+    ArtifactInfo::new(ModelInfo {
+        name: "CudfPolars".to_owned(),
+        schema: Some(CudfPolars::schema().clone()),
+        ..ModelInfo::unknown()
+    })
+    .write_sidecar(context)
+    .unwrap();
+}
+
 #[test]
 fn imports_generated_filesystem_layout() {
     let root = tempfile::tempdir().unwrap();
@@ -1008,9 +1013,7 @@ fn imports_generated_filesystem_layout() {
     let context = root.path().join(context_id.to_string());
     let engine_dir = context.join("Engine");
     std::fs::create_dir_all(&engine_dir).unwrap();
-    quent_events::build_info::ArtifactInfo::new(CudfPolars::model_info())
-        .write_sidecar(&context)
-        .unwrap();
+    write_model_sidecar(&context);
 
     let event = Event::new(
         Uuid::now_v7(),
@@ -1048,9 +1051,7 @@ fn context_inventory_discovers_engine_and_worker_scope() {
     let context_id = Uuid::now_v7();
     let context = root.path().join(context_id.to_string());
     std::fs::create_dir_all(&context).unwrap();
-    quent_events::build_info::ArtifactInfo::new(CudfPolars::model_info())
-        .write_sidecar(&context)
-        .unwrap();
+    write_model_sidecar(&context);
     let engine_dir = context.join("Engine");
     let worker_dir = context.join("Worker");
     std::fs::create_dir_all(&engine_dir).unwrap();

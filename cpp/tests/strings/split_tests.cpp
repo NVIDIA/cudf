@@ -1346,3 +1346,153 @@ TEST_F(StringsSplitTest, SplitRegexSlicedWithNulls)
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }
 }
+
+TEST_F(StringsSplitTest, SlicedWideExplicitDelimiter)
+{
+  // Wide sliced rows exercise global position selection with first_offset > 0.
+  auto const pad_a = std::string(130, 'a') + "é";
+  auto const pad_b = std::string(130, 'b') + "ü";
+  std::vector<std::string> const rows{
+    "prefix::drop:",
+    ":x::" + pad_a + "::" + pad_b + "::c",
+    "",
+    "",
+    pad_a + ":::" + pad_b,
+    pad_b + ":",
+    ":suffix::drop",
+  };
+  auto const input =
+    cudf::test::strings_column_wrapper(rows.begin(), rows.end(), cudf::test::iterators::null_at(2));
+  auto const sliced    = cudf::slice(input, {1, 6}).front();
+  auto const sv        = cudf::strings_column_view(sliced);
+  auto const delimiter = cudf::string_scalar{"::"};
+  auto const row_null  = cudf::test::iterators::null_at(1);
+
+  {
+    auto const col0 = cudf::test::strings_column_wrapper({":x", "", "", pad_a, pad_b + ":"},
+                                                         {true, false, true, true, true});
+    auto const col1 = cudf::test::strings_column_wrapper(
+      {pad_a + "::" + pad_b + "::c", "", "", ":" + pad_b, ""}, {true, false, false, true, false});
+    auto const result = cudf::strings::split(sv, delimiter, 1);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(result->view(), cudf::table_view({col0, col1}));
+  }
+  {
+    auto const col0 = cudf::test::strings_column_wrapper(
+      {":x::" + pad_a + "::" + pad_b, "", "", pad_a + ":", pad_b + ":"},
+      {true, false, true, true, true});
+    auto const col1   = cudf::test::strings_column_wrapper({"c", "", "", pad_b, ""},
+                                                           {true, false, false, true, false});
+    auto const result = cudf::strings::rsplit(sv, delimiter, 1);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(result->view(), cudf::table_view({col0, col1}));
+  }
+
+  using LCW = cudf::test::lists_column_wrapper<cudf::string_view>;
+  {
+    LCW const expected(
+      {{":x", pad_a + "::" + pad_b + "::c"}, {}, {""}, {pad_a, ":" + pad_b}, {pad_b + ":"}},
+      row_null);
+    auto const result = cudf::strings::split_record(sv, delimiter, 1);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->view(), expected);
+  }
+  {
+    LCW const expected(
+      {{":x::" + pad_a + "::" + pad_b, "c"}, {}, {""}, {pad_a + ":", pad_b}, {pad_b + ":"}},
+      row_null);
+    auto const result = cudf::strings::rsplit_record(sv, delimiter, 1);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->view(), expected);
+  }
+  {
+    auto const expected0 = cudf::test::strings_column_wrapper({":x", "", "", pad_a, pad_b + ":"},
+                                                              {true, false, true, true, true});
+    auto const part0     = cudf::strings::split_part(sv, delimiter, 0);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(part0->view(), expected0);
+
+    auto const expected1 = cudf::test::strings_column_wrapper({pad_a, "", "", ":" + pad_b, ""},
+                                                              {true, false, false, true, false});
+    auto const part1     = cudf::strings::split_part(sv, delimiter, 1);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(part1->view(), expected1);
+  }
+}
+
+TEST_F(StringsSplitTest, SlicedWideWhitespace)
+{
+  auto const pad_a = std::string(130, 'a') + "é";
+  auto const pad_b = std::string(130, 'b') + "ü";
+  std::vector<std::string> const rows{
+    "prefix   drop ",
+    "  " + pad_a + "\t " + pad_b + "  c ",
+    "",
+    "   ",
+    " " + pad_a + " ",
+    pad_b,
+    " suffix\tdrop",
+  };
+  auto const input =
+    cudf::test::strings_column_wrapper(rows.begin(), rows.end(), cudf::test::iterators::null_at(2));
+  auto const sliced   = cudf::slice(input, {1, 6}).front();
+  auto const sv       = cudf::strings_column_view(sliced);
+  auto const delim    = cudf::string_scalar{""};
+  auto const row_null = cudf::test::iterators::null_at(1);
+
+  {
+    auto const col0   = cudf::test::strings_column_wrapper({pad_a, "", "", pad_a, pad_b},
+                                                           {true, false, false, true, true});
+    auto const col1   = cudf::test::strings_column_wrapper({pad_b + "  c ", "", "", "", ""},
+                                                           {true, false, false, false, false});
+    auto const result = cudf::strings::split(sv, delim, 1);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(result->view(), cudf::table_view({col0, col1}));
+  }
+  {
+    auto const col0 = cudf::test::strings_column_wrapper(
+      {"  " + pad_a + "\t " + pad_b, "", "", pad_a, pad_b}, {true, false, false, true, true});
+    auto const col1 =
+      cudf::test::strings_column_wrapper({"c", "", "", "", ""}, {true, false, false, false, false});
+    auto const result = cudf::strings::rsplit(sv, delim, 1);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(result->view(), cudf::table_view({col0, col1}));
+  }
+
+  using LCW = cudf::test::lists_column_wrapper<cudf::string_view>;
+  {
+    LCW const expected({{pad_a, pad_b + "  c "}, {}, {}, {pad_a}, {pad_b}}, row_null);
+    auto const result = cudf::strings::split_record(sv, delim, 1);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->view(), expected);
+  }
+  {
+    LCW const expected({{"  " + pad_a + "\t " + pad_b, "c"}, {}, {}, {pad_a}, {pad_b}}, row_null);
+    auto const result = cudf::strings::rsplit_record(sv, delim, 1);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->view(), expected);
+  }
+  {
+    auto const expected0 = cudf::test::strings_column_wrapper({pad_a, "", "", pad_a, pad_b},
+                                                              {true, false, false, true, true});
+    auto const part0     = cudf::strings::split_part(sv, delim, 0);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(part0->view(), expected0);
+
+    auto const expected1 = cudf::test::strings_column_wrapper({pad_b, "", "", "", ""},
+                                                              {true, false, false, false, false});
+    auto const part1     = cudf::strings::split_part(sv, delim, 1);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(part1->view(), expected1);
+  }
+}
+
+TEST_F(StringsSplitTest, SplitPartSlicedEmptyStrings)
+{
+  auto const input  = cudf::test::strings_column_wrapper({"prefix::a b", "", "", "suffix::c d"});
+  auto const sliced = cudf::slice(input, {1, 3}).front();
+  auto const sv     = cudf::strings_column_view(sliced);
+
+  {
+    auto const expected0 = cudf::test::strings_column_wrapper({"", ""});
+    auto const part0     = cudf::strings::split_part(sv, cudf::string_scalar{"::"}, 0);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(part0->view(), expected0);
+
+    auto const expected1 = cudf::test::strings_column_wrapper({"", ""}, {false, false});
+    auto const part1     = cudf::strings::split_part(sv, cudf::string_scalar{"::"}, 1);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(part1->view(), expected1);
+  }
+  {
+    auto const expected0 = cudf::test::strings_column_wrapper({"", ""}, {false, false});
+    auto const part0     = cudf::strings::split_part(sv, cudf::string_scalar{""}, 0);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(part0->view(), expected0);
+  }
+}

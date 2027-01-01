@@ -39,14 +39,21 @@ def _contains_fixed_size_rolling_window(value: expr.Expr) -> bool:
     )
 
 
-def _contains_range_rolling_window(value: expr.Expr) -> bool:
-    return any(isinstance(node, expr.RollingWindow) for node in traversal([value]))
+def _is_window_only_unary(node: expr.Expr) -> bool:
+    return (
+        isinstance(node, expr.UnaryFunction)
+        and node.name in _WINDOW_ONLY_UNARY_FUNCTIONS
+    )
 
 
 def _contains_window_only_unary(value: expr.Expr) -> bool:
+    return any(_is_window_only_unary(node) for node in traversal([value]))
+
+
+def _contains_window_expression(value: expr.Expr) -> bool:
     return any(
-        isinstance(node, expr.UnaryFunction)
-        and node.name in _WINDOW_ONLY_UNARY_FUNCTIONS
+        isinstance(node, (expr.FixedSizeRollingWindow, expr.RollingWindow))
+        or _is_window_only_unary(node)
         for node in traversal([value])
     )
 
@@ -156,11 +163,19 @@ def decompose_single_agg(
             )
             if any(nested_agg for _, nested_agg in child_aggs):
                 raise NotImplementedError("Nested aggs in groupby not supported")
-        if any(isinstance(node, expr.LiteralColumn) for node in traversal([val, by])):
+        by_has_literal_column = by_has_column = False
+        for node in traversal([by]):
+            if isinstance(node, expr.LiteralColumn):
+                by_has_literal_column = True
+            elif isinstance(node, expr.Col):
+                by_has_column = True
+        if by_has_literal_column or any(
+            isinstance(node, expr.LiteralColumn) for node in traversal([val])
+        ):
             raise NotImplementedError(
                 f"{agg.name} in groupby not supported with a literal column"
             )
-        if not any(isinstance(node, expr.Col) for node in traversal([by])):
+        if not by_has_column:
             raise NotImplementedError(
                 f"{agg.name} in groupby requires 'by' to reference a column"
             )
@@ -251,10 +266,7 @@ def decompose_single_agg(
             raise NotImplementedError(
                 "Range rolling is not supported in groupby or rolling context"
             )
-        if _contains_window_only_unary(agg.children[0]) or (
-            _contains_fixed_size_rolling_window(agg.children[0])
-            or _contains_range_rolling_window(agg.children[0])
-        ):
+        if _contains_window_expression(agg.children[0]):
             raise NotImplementedError(
                 "Range rolling over a window does not support nested window expressions"
             )
@@ -677,11 +689,7 @@ def decompose_single_agg(
                 aggs,
                 named_expr.reconstruct(agg.reconstruct([p.value for p in posts])),
             )
-        elif all(
-            isinstance(node, expr.Literal)
-            for node in traversal([agg])
-            if not node.children
-        ) and (is_top or agg.all_pointwise()):
+        elif agg.has_only_literal_leaves() and (is_top or agg.all_pointwise()):
             # Keep scalar expressions available for post-evaluation, including
             # when they are operands of another grouped expression.
             return [], named_expr

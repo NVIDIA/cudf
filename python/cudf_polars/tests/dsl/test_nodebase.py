@@ -139,3 +139,32 @@ def test_all_pointwise_walks_descendants() -> None:
     # Root is pointwise, descendant is not.
     assert pointwise_over_agg.is_pointwise
     assert not pointwise_over_agg.all_pointwise()
+
+
+def test_all_pointwise_second_call_uses_stored_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    i64 = DataType(pl.Int64())
+    node = expr.Cast(DataType(pl.Float64()), True, expr.Col(i64, "a"))  # noqa: FBT003
+    assert node.all_pointwise()
+
+    def raise_if_called(self: expr.Expr) -> bool:
+        raise AssertionError("child was visited again")
+
+    monkeypatch.setattr(expr.Col, "all_pointwise", raise_if_called)
+    assert node.all_pointwise()
+
+
+@pytest.mark.parametrize(
+    "leaf_kind, expected",
+    [("literal", True), ("column", False), ("literal_column", False)],
+)
+def test_has_only_literal_leaves(leaf_kind: str, *, expected: bool) -> None:
+    i64 = DataType(pl.Int64())
+    leaf = {
+        "literal": expr.Literal(i64, 2),
+        "column": expr.Col(i64, "a"),
+        "literal_column": expr.LiteralColumn(i64, pl.Series([2])),
+    }[leaf_kind]
+    node = expr.BinOp(i64, plc.binaryop.BinaryOperator.ADD, expr.Literal(i64, 1), leaf)
+    assert node.has_only_literal_leaves() is expected

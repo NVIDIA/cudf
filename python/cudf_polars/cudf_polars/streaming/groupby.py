@@ -145,10 +145,11 @@ def _has_stable_sorted_agg(exprs: Iterable[NamedExpr]) -> bool:
     )
 
 
-def _has_order_sensitive_agg(exprs: Iterable[NamedExpr]) -> bool:
-    """Return True if reducing an aggregation must preserve input order."""
+def _has_order_dependent_agg(exprs: Iterable[NamedExpr]) -> bool:
+    """Return True if any aggregation is a stable sorted or order-sensitive one."""
     return any(
-        isinstance(expr, Agg) and expr.name in {"first", "last", "first_non_null"}
+        (isinstance(expr, SortedAgg) and expr.options[0])
+        or (isinstance(expr, Agg) and expr.name in {"first", "last", "first_non_null"})
         for ne in exprs
         for expr in traversal([ne.value])
     )
@@ -502,9 +503,7 @@ def _(
 
     # Preshuffle ir.child if needed
     if need_preshuffle:
-        if _has_stable_sorted_agg(ir.agg_requests) or _has_order_sensitive_agg(
-            ir.agg_requests
-        ):
+        if _has_order_dependent_agg(ir.agg_requests):
             return _lower_ir_fallback(
                 ir,
                 rec,

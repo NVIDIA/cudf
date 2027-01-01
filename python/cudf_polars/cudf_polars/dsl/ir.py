@@ -1230,13 +1230,39 @@ class Scan(IR):
         if typ == "csv":
 
             def read_csv_header(
-                path: Path | str, sep: str
+                path: Path | str, sep: str, quote_char: int | None
             ) -> list[str]:  # pragma: no cover
+                quote = None if quote_char is None else chr(quote_char)
                 with Path(path).open(encoding="utf-8") as f:
                     for line in f:
                         stripped = line.strip()
                         if stripped:
-                            return stripped.split(sep)
+                            if quote is None:
+                                return stripped.split(sep)
+                            # Split on separators outside quotes, then drop the
+                            # surrounding quotes. Polars keeps doubled quotes
+                            # inside header names, unlike csv.reader.
+                            names = []
+                            field: list[str] = []
+                            in_quotes = False
+                            for char in stripped:
+                                if char == quote and (in_quotes or not field):
+                                    in_quotes = not in_quotes
+                                    field.append(char)
+                                elif char == sep and not in_quotes:
+                                    names.append("".join(field))
+                                    field = []
+                                else:
+                                    field.append(char)
+                            names.append("".join(field))
+                            return [
+                                name[1:-1]
+                                if len(name) >= 2
+                                and name.startswith(quote)
+                                and name.endswith(quote)
+                                else name
+                                for name in names
+                            ]
                 return []
 
             parse_options = reader_options["parse_options"]
@@ -1322,7 +1348,7 @@ class Scan(IR):
                 else:
                     if header > -1 and skip_rows > header:  # pragma: no cover
                         # We need to read the header otherwise we would skip it
-                        column_names = read_csv_header(path, str(sep))
+                        column_names = read_csv_header(path, str(sep), quote_char)
                         options.set_names(column_names)
                 options.set_header(header)
                 options.set_dtypes(

@@ -409,8 +409,42 @@ __launch_bounds__(block_size) CUDF_KERNEL
  * @brief Type/aggregation dispatched functor for launching the gpu rolling window
  *        kernel.
  */
+// COUNT_VALID, COUNT_ALL, and ROW_NUMBER only inspect validity bitmasks and window bounds, never
+// element values; forward all input types to int8_t to avoid duplicate kernel instantiations.
+template <typename InputType, aggregation::Kind op>
+constexpr bool should_forward_rolling()
+{
+  return (op == aggregation::COUNT_VALID || op == aggregation::COUNT_ALL ||
+          op == aggregation::ROW_NUMBER) &&
+         !std::is_same_v<InputType, int8_t>;
+}
+
 template <typename InputType>
 struct rolling_window_launcher {
+  template <aggregation::Kind op,
+            typename PrecedingWindowIterator,
+            typename FollowingWindowIterator>
+  std::unique_ptr<column> operator()(column_view const& input,
+                                     column_view const& default_outputs,
+                                     PrecedingWindowIterator preceding_window_begin,
+                                     FollowingWindowIterator following_window_begin,
+                                     int min_periods,
+                                     rolling_aggregation const& agg,
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
+    requires(corresponding_rolling_operator<InputType, op>::type::is_supported() and
+             should_forward_rolling<InputType, op>())
+  {
+    return rolling_window_launcher<int8_t>{}.template operator()<op>(input,
+                                                                     default_outputs,
+                                                                     preceding_window_begin,
+                                                                     following_window_begin,
+                                                                     min_periods,
+                                                                     agg,
+                                                                     stream,
+                                                                     mr);
+  }
+
   template <aggregation::Kind op,
             typename PrecedingWindowIterator,
             typename FollowingWindowIterator>
@@ -422,7 +456,8 @@ struct rolling_window_launcher {
                                      [[maybe_unused]] rolling_aggregation const& agg,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
-    requires(corresponding_rolling_operator<InputType, op>::type::is_supported())
+    requires(corresponding_rolling_operator<InputType, op>::type::is_supported() and
+             not should_forward_rolling<InputType, op>())
   {
     auto const do_rolling = [&](auto const& device_op) {
       // indices are used with dictionary aggregations; the element method always returns size_type

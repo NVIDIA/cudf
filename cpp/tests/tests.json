@@ -5,7 +5,8 @@
         "ast/transform_tests.cpp",
         "ast/ast_tree_tests.cpp",
         "ast/jit_expressions_tests.cpp",
-        "ast/operator_tests.cu"
+        "ast/operator_tests.cu",
+        "ast/aggregation_tests.cpp"
       ]
     },
     "BINARYOP_TEST": {

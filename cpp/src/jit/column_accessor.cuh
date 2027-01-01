@@ -9,6 +9,7 @@
 #include <cudf/types.hpp>
 
 #include <cuda/std/optional>
+#include <cuda/std/type_traits>
 
 namespace cudf {
 namespace jit {
@@ -34,9 +35,13 @@ struct column_accessor {
 
   static __device__ auto& column(auto const* __restrict__ columns) { return columns[index]; }
 
-  static __device__ auto element(auto const* __restrict__ columns, size_type row)
+  static __device__ auto element(auto const* __restrict__ columns,
+                                 size_type row,
+                                 size_type segment = 0)
   {
-    if constexpr (is_index_input) {
+    if constexpr (cuda::std::is_same_v<element_type, cudf::segment_index>) {
+      return segment;
+    } else if constexpr (is_index_input) {
       return row;
     } else {
       return columns[index].template element<element_type>(map_index(row));
@@ -57,10 +62,12 @@ struct column_accessor {
     return !is_null(columns, row);
   }
 
-  static __device__ auto nullable_element(auto const* __restrict__ columns, size_type row)
+  static __device__ auto nullable_element(auto const* __restrict__ columns,
+                                          size_type row,
+                                          size_type segment = 0)
   {
     if constexpr (is_index_input) {
-      return row;
+      return element(columns, row, segment);
     } else {
       return columns[index].template nullable_element<element_type>(map_index(row));
     }
@@ -79,12 +86,12 @@ struct column_accessor {
   }
 
   template <bool Nullable>
-  static __device__ auto get(auto const* __restrict__ columns, size_type row)
+  static __device__ auto get(auto const* __restrict__ columns, size_type row, size_type segment = 0)
   {
     if constexpr (Nullable) {
-      return nullable_element(columns, row);
+      return nullable_element(columns, row, segment);
     } else {
-      return element(columns, row);
+      return element(columns, row, segment);
     }
   }
 

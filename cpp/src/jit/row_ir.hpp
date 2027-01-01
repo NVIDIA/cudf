@@ -38,6 +38,9 @@
 #include <vector>
 
 namespace CUDF_EXPORT cudf {
+namespace ast::jit {
+class aggregation_expression;
+}
 namespace detail {
 
 /**
@@ -106,6 +109,9 @@ struct [[nodiscard]] transform_args {
   cudf::lto_fragments lto_fragments = {};
   std::vector<error_operator> error_operator_map{};
 };
+
+/// Execute the ordinary Row IR transform lowering, retaining its operator error context.
+std::unique_ptr<table> transform(transform_args args, cuda::stream_ref stream, memory_resources mr);
 
 struct node;
 
@@ -523,10 +529,51 @@ struct [[nodiscard]] ast_converter {
   instance_context instance_;  ///< The instance context used during the IR generation
   table_view left_table_;      ///< The left input table for the expression
   table_view right_table_;     ///< The right input table for the expression
+  using materializations = std::unordered_map<ast::expression const*, std::shared_ptr<column>>;
+  std::shared_ptr<materializations> materialized_;
+  cudf::lto_fragments fragments_{};
+  std::optional<device_span<size_type const>> offsets_{};
+  bool aggregate_result_ = false;
+  std::vector<std::shared_ptr<column>> broadcast_columns_;
+
+  transform_args make_transform_args(
+    target target,
+    std::span<std::reference_wrapper<ast::expression const> const> expressions,
+    std::string_view function_name);
+  std::unique_ptr<table> materialize(
+    std::span<std::reference_wrapper<ast::expression const> const> expressions,
+    bool aggregate_result);
+  std::unique_ptr<node> materialized_input(ast::expression const& expression,
+                                           std::shared_ptr<column> result,
+                                           bool aggregate);
+
   std::unordered_map<ast::jit::detail::udf_call const*, row_ir::node const*>
     calls_;  ///< The node converted from the first reference to each AST call
 
  public:
+  [[nodiscard]] std::unique_ptr<node> add_ir_node(ast::jit::aggregation_expression const& expr);
+  [[nodiscard]] std::unique_ptr<node> add_ir_node(ast::jit::detail::host_call const& expr);
+
+  /// Evaluate row expressions, materializing host calls and broadcasting aggregate results.
+  /// This is an immediate Row IR lowering, independent of reusable transform programs.
+  static std::unique_ptr<table> evaluate(
+    std::span<std::reference_wrapper<ast::expression const> const> expressions,
+    cudf::lto_fragments fragments,
+    table_view table,
+    std::optional<device_span<size_type const>> offsets,
+    cuda::stream_ref stream,
+    cudf::memory_resources mr);
+
+  /// Lower aggregate expressions through the ordinary Row IR visitor. Offsets select segmented
+  /// execution; callers can supply grouped rows and offsets from groupby::get_groups.
+  static std::unique_ptr<table> aggregate(
+    std::span<std::reference_wrapper<ast::expression const> const> expressions,
+    cudf::lto_fragments fragments,
+    table_view table,
+    std::optional<device_span<size_type const>> offsets,
+    cuda::stream_ref stream,
+    cudf::memory_resources mr);
+
   /**
    * @brief Construct a new AST Converter object
    * @param stream CUDA stream used for device memory operations and kernel launches.

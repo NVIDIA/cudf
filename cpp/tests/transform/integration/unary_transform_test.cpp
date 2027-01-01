@@ -40,6 +40,7 @@
 #include <array>
 #include <format>
 #include <numeric>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -1156,6 +1157,14 @@ TEST_F(TransformUdfTest, RowIndexWithoutColumnData)
   std::iota(values.begin(), values.end(), 0);
   cudf::test::fixed_width_column_wrapper<int32_t> expected(values.begin(), values.end());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->get_column(0), expected);
+
+  cudf::transform_input unsupported[]{
+    cudf::left_row_index{}, cudf::right_row_index{}, cudf::segment_index{}};
+  for (auto const& input : unsupported) {
+    inputs[0] = input;
+    EXPECT_THROW(cudf::transform(cudf::test::get_udf("copy_row_index"), inputs, outputs, {}, 65),
+                 std::invalid_argument);
+  }
 }
 
 TEST_F(TransformUdfTest, NonNullableIndexBetweenNullableInputs)

@@ -7,6 +7,7 @@
 #include "jit/row_ir.hpp"
 
 #include <cudf/ast/expressions.hpp>
+#include <cudf/ast/jit/aggregation.hpp>
 #include <cudf/ast/jit/udf.hpp>
 #include <cudf/detail/row_ir/opcode.hpp>
 #include <cudf/utilities/error.hpp>
@@ -218,3 +219,126 @@ expression const& jit::operation(
 
 }  // namespace ast
 }  // namespace cudf
+
+namespace cudf::ast::jit {
+namespace {
+[[noreturn]] void requires_row_ir()
+{
+  CUDF_FAIL("This expression requires Row IR", std::invalid_argument);
+}
+
+struct device_call final : aggregation_expression {
+  device_call(udaf function,
+              std::vector<std::reference_wrapper<expression const>> args,
+              std::vector<std::reference_wrapper<expression const>> filter_args)
+    : aggregation_expression(aggregation_kind::DEVICE_UDAF, std::move(args))
+  {
+    device_           = std::make_shared<udaf const>(std::move(function));
+    filter_arguments_ = std::move(filter_args);
+  }
+};
+
+struct host_aggregation_call final : aggregation_expression {
+  host_aggregation_call(host_udaf function,
+                        std::vector<std::reference_wrapper<expression const>> args)
+    : aggregation_expression(aggregation_kind::HOST_UDAF, std::move(args))
+  {
+    host_ = std::make_shared<host_udaf const>(std::move(function));
+  }
+};
+}  // namespace
+
+aggregation_expression::aggregation_expression(
+  aggregation_kind kind,
+  std::vector<std::reference_wrapper<expression const>> arguments,
+  aggregation_options options)
+  : kind_(kind), arguments_(std::move(arguments)), options_(std::move(options))
+{
+}
+
+aggregation_filter::aggregation_filter(aggregation_expression const& aggregate,
+                                       expression const& predicate)
+  : aggregation_expression(aggregate)
+{
+  CUDF_EXPECTS(aggregate.predicate() == nullptr,
+               "Combine multiple aggregation predicates into a single expression",
+               std::invalid_argument);
+  predicate_ = &predicate;
+}
+
+size_type aggregation_expression::accept(ast::detail::expression_parser&) const
+{
+  requires_row_ir();
+}
+std::reference_wrapper<expression const> aggregation_expression::accept(
+  ast::detail::expression_transformer&) const
+{
+  requires_row_ir();
+}
+std::unique_ptr<cudf::detail::row_ir::node> aggregation_expression::accept(
+  cudf::detail::row_ir::ast_converter& visitor) const
+{
+  return visitor.add_ir_node(*this);
+}
+bool aggregation_expression::may_evaluate_null(table_view const&,
+                                               table_view const&,
+                                               cuda::stream_ref) const
+{
+  return kind() != aggregation_kind::COUNT && kind() != aggregation_kind::COUNT_DISTINCT &&
+         kind() != aggregation_kind::APPROX_COUNT_DISTINCT;
+}
+
+size_type detail::host_call::accept(ast::detail::expression_parser&) const { requires_row_ir(); }
+std::reference_wrapper<expression const> detail::host_call::accept(
+  ast::detail::expression_transformer&) const
+{
+  requires_row_ir();
+}
+std::unique_ptr<cudf::detail::row_ir::node> detail::host_call::accept(
+  cudf::detail::row_ir::ast_converter& visitor) const
+{
+  return visitor.add_ir_node(*this);
+}
+bool detail::host_call::may_evaluate_null(table_view const&,
+                                          table_view const&,
+                                          cuda::stream_ref) const
+{
+  return true;
+}
+
+expression const& call(ast::tree& tree,
+                       udaf function,
+                       std::vector<std::reference_wrapper<expression const>> args,
+                       std::vector<std::reference_wrapper<expression const>> filter_args)
+{
+  CUDF_EXPECTS(args.size() == function.input_types.size() &&
+                 filter_args.size() == function.filter_input_types.size(),
+               "Device UDAF argument count does not match its declaration",
+               std::invalid_argument);
+  CUDF_EXPECTS(!function.initialize.empty() && !function.update.empty() &&
+                 !function.merge.empty() && !function.finalize.empty(),
+               "Device UDAF requires init, update, merge and finalize symbols",
+               std::invalid_argument);
+  return tree.emplace<device_call>(std::move(function), std::move(args), std::move(filter_args));
+}
+
+expression const& call(ast::tree& tree,
+                       host_udaf function,
+                       std::vector<std::reference_wrapper<expression const>> args)
+{
+  CUDF_EXPECTS(function.function && args.size() == function.input_types.size(),
+               "Host UDAF requires a callback and matching argument declarations",
+               std::invalid_argument);
+  return tree.emplace<host_aggregation_call>(std::move(function), std::move(args));
+}
+
+expression const& call(ast::tree& tree,
+                       host_udf function,
+                       std::vector<std::reference_wrapper<expression const>> args)
+{
+  CUDF_EXPECTS(function.function && args.size() == function.input_types.size(),
+               "Host UDF requires a callback and matching argument declarations",
+               std::invalid_argument);
+  return tree.emplace<detail::host_call>(std::move(function), std::move(args));
+}
+}  // namespace cudf::ast::jit

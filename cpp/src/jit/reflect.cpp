@@ -56,7 +56,9 @@ value_reflection reflect_type(
       using T = std::remove_cvref_t<decltype(*spec)>;
       if constexpr (std::is_same_v<T, transform_input_spec>) {
         if (spec->index.has_value()) {
-          return {"cudf::row_index", type_to_name(data_type{spec->type})};
+          return {std::holds_alternative<segment_index>(spec->index.value()) ? "cudf::segment_index"
+                                                                             : "cudf::row_index",
+                  type_to_name(data_type{spec->type})};
         }
         if (spec->is_user_data) { return {"cudf::user_data", "cudf::voidptr_t"}; }
         if (spec->type == type_id::DICTIONARY32) {
@@ -142,12 +144,13 @@ std::string reflect_columns(std::span<Spec const> specs,
       if (is_index) {
         table = std::visit(detail::visitor_overload{[](left_row_index) { return 0; },
                                                     [](right_row_index) { return 1; },
-                                                    [](row_index) { return 2; }},
+                                                    [](row_index) { return 2; },
+                                                    [](segment_index) { return 2; }},
                            spec.index.value());
       }
     }
 
-    // User data pointers and generated row indices are always non-nullable, even for null-aware
+    // User data pointers and generated indices are always non-nullable, even for null-aware
     // UDFs.
     auto parameter = is_null_aware == null_aware::YES && !is_user_data && !is_index
                        ? std::format("cuda::std::optional<{}>", non_optional_value)

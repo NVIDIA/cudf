@@ -7,10 +7,14 @@
 #include <cudf/ast/expressions.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/export.hpp>
+#include <cudf/utilities/memory_resource.hpp>
+
+#include <cuda/stream>
 
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -85,6 +89,18 @@ struct udf {
   bool operator==(udf const& other) const = default;
 };
 
+/// An intentional materialization boundary. Invoked once per AST node per Row IR evaluation.
+/// The callback must return an owned column of the declared type and argument row count,
+/// using the supplied stream and output memory resource. Distinct calls are never merged.
+struct host_udf {
+  std::string symbol;
+  std::function<std::unique_ptr<column>(
+    std::span<column_view const>, cuda::stream_ref, memory_resources)>
+    function;
+  data_type output_type{};
+  std::vector<data_type> input_types;
+};
+
 /**
  * @brief Add a call of a consumer device function to a JIT expression tree.
  *
@@ -107,6 +123,14 @@ expression const& call(ast::tree& tree,
                        std::vector<std::reference_wrapper<expression const>> args,
                        cudf::error_policy error_policy      = cudf::error_policy::PROPAGATE,
                        std::optional<int32_t> expression_id = std::nullopt);
+/// Adds a host transform callback to the expression tree.
+#if __has_cpp_attribute(gnu::no_dangling)
+[[gnu::no_dangling]]
+#endif
+expression const& call(ast::tree&,
+                       host_udf function,
+                       std::vector<std::reference_wrapper<expression const>> arguments);
+
 }  // namespace jit
 /** @} */
 }  // namespace ast

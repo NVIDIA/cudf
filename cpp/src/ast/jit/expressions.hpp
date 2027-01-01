@@ -199,4 +199,24 @@ struct udf_call : public ast::expression {
   cudf::error_policy error_policy_ = cudf::error_policy::PROPAGATE;
 };
 
+class host_call final : public expression {
+ public:
+  host_call(host_udf function, std::vector<std::reference_wrapper<expression const>> arguments)
+    : function_(std::move(function)), arguments_(std::move(arguments))
+  {
+  }
+  [[nodiscard]] host_udf const& function() const { return function_; }
+  [[nodiscard]] auto const& arguments() const { return arguments_; }
+  size_type accept(ast::detail::expression_parser&) const override;
+  std::reference_wrapper<expression const> accept(
+    ast::detail::expression_transformer&) const override;
+  std::unique_ptr<cudf::detail::row_ir::node> accept(
+    cudf::detail::row_ir::ast_converter&) const override;
+  bool may_evaluate_null(table_view const&, table_view const&, cuda::stream_ref) const override;
+
+ private:
+  host_udf function_;
+  std::vector<std::reference_wrapper<expression const>> arguments_;
+};
+
 }  // namespace cudf::ast::jit::detail

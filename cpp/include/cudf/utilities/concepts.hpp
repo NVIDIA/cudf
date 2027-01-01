@@ -223,7 +223,8 @@ concept user_data = cuda::std::same_as<cuda::std::remove_cv_t<T>, cudf::user_dat
 template <typename T>
 concept index_input = cuda::std::same_as<cuda::std::remove_cvref_t<T>, cudf::row_index> ||
                       cuda::std::same_as<cuda::std::remove_cvref_t<T>, cudf::left_row_index> ||
-                      cuda::std::same_as<cuda::std::remove_cvref_t<T>, cudf::right_row_index>;
+                      cuda::std::same_as<cuda::std::remove_cvref_t<T>, cudf::right_row_index> ||
+                      cuda::std::same_as<cuda::std::remove_cvref_t<T>, cudf::segment_index>;
 
 /**
  * @brief Satisfied if `T` is a nested type.

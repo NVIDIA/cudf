@@ -7,10 +7,29 @@
 
 #include "runtime/context.hpp"
 
+#include <cudf/aggregation.hpp>
+#include <cudf/ast/jit/aggregation.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/concatenate.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/detail/aggregation/aggregation.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/strings.hpp>
+#include <cudf/detail/utilities/vector_factories.hpp>
+#include <cudf/filling.hpp>
+#include <cudf/hashing.hpp>
 #include <cudf/hashing/detail/hashing.hpp>
+#include <cudf/labeling/label_bins.hpp>
+#include <cudf/reduction.hpp>
+#include <cudf/reduction/approx_distinct_count.hpp>
+#include <cudf/reduction/distinct_count.hpp>
+#include <cudf/replace.hpp>
+#include <cudf/scalar/scalar.hpp>
+#include <cudf/scalar/scalar_factories.hpp>
+#include <cudf/sorting.hpp>
+#include <cudf/unary.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <cuda/std/inplace_vector>
 
@@ -991,6 +1010,9 @@ std::unique_ptr<row_ir::node> ast_converter::add_ir_node(ast::literal const& exp
 
 std::unique_ptr<row_ir::node> ast_converter::add_ir_node(ast::column_reference const& expr)
 {
+  CUDF_EXPECTS(!aggregate_result_,
+               "Row-valued expressions require row evaluation, not aggregate evaluation",
+               std::invalid_argument);
   // resolve the table for a column input spec, preferring left_table/right_table for join cases,
   // falling back to args.table for the single-table case.
   auto resolve = [&](ast::table_reference ref) {
@@ -1058,6 +1080,648 @@ std::unique_ptr<row_ir::node> ast_converter::add_ir_node(ast::jit::detail::udf_c
     expr.get_function(), expr.get_error_policy(), std::move(args), expr.get_expression_id());
   calls_.emplace(&expr, call.get());
   return call;
+}
+
+namespace {
+using aggregate_kind = ast::jit::aggregation_kind;
+
+std::unique_ptr<column> first_column(std::unique_ptr<table> result)
+{
+  return std::move(result->release().front());
+}
+
+// Generate declarations and forwarding calls only. Aggregation algorithms live in operators.
+std::pair<std::string, std::vector<data_type>> aggregate_callbacks(
+  aggregate_kind kind,
+  ast::jit::aggregation_options options,
+  std::span<data_type const> inputs,
+  data_type output)
+{
+  auto type = to_cuda_type(output, false);
+  std::vector<data_type> states{output};
+  auto operation = [&]() -> std::string {
+    switch (kind) {
+      case aggregate_kind::SUM: return std::format("sum<{}>", type);
+      case aggregate_kind::BIT_AND: return std::format("bit_and<{}>", type);
+      case aggregate_kind::BIT_OR: return std::format("bit_or<{}>", type);
+      case aggregate_kind::BIT_XOR: return std::format("bit_xor<{}>", type);
+      case aggregate_kind::COUNT:
+        return std::format("count<{}>", options.null_handling == null_policy::INCLUDE);
+      case aggregate_kind::ALL: return "logical<true>";
+      case aggregate_kind::ANY: return "logical<false>";
+      case aggregate_kind::MIN: return std::format("extremum<true, {}>", type);
+      case aggregate_kind::MAX: return std::format("extremum<false, {}>", type);
+      case aggregate_kind::MEAN:
+        states.push_back(data_type{type_id::INT32});
+        return std::format("mean<{}>", type);
+      case aggregate_kind::COVARIANCE:
+      case aggregate_kind::CORRELATION:
+        states = {data_type{type_id::FLOAT64},
+                  data_type{type_id::FLOAT64},
+                  data_type{type_id::FLOAT64},
+                  data_type{type_id::FLOAT64},
+                  data_type{type_id::FLOAT64},
+                  data_type{type_id::INT32}};
+        return std::format("covariance<{}, {}>",
+                           kind == aggregate_kind::CORRELATION ? 1 : options.ddof,
+                           kind == aggregate_kind::CORRELATION);
+      case aggregate_kind::M2:
+      case aggregate_kind::VARIANCE:
+      case aggregate_kind::STDDEV:
+        states = {
+          data_type{type_id::FLOAT64}, data_type{type_id::FLOAT64}, data_type{type_id::INT32}};
+        return kind == aggregate_kind::M2
+                 ? "m2"
+                 : std::format("variance<{}, {}>", options.ddof, kind == aggregate_kind::STDDEV);
+      default: CUDF_FAIL("Aggregate requires a native cuDF invocation", std::invalid_argument);
+    }
+  }();
+  std::vector<std::string> pointers, values, pointer_args, value_args;
+  for (size_t i = 0; i < states.size(); ++i) {
+    auto t = to_cuda_type(states[i], true);
+    pointers.push_back(std::format("{}* s{}", t, i));
+    values.push_back(std::format("{} v{}", t, i));
+    pointer_args.push_back(std::format("*s{}", i));
+    value_args.push_back(std::format("v{}", i));
+  }
+  auto join = [](auto const& list) {
+    return detail::string_join(list, [](auto const& s) { return s; }, ", ");
+  };
+  auto p = join(pointers), v = join(values), pa = join(pointer_args), va = join(value_args);
+  std::vector<std::string> declarations, arguments;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    declarations.push_back(std::format("{} input_{}", to_cuda_type(inputs[i], true), i));
+    arguments.push_back(std::format("input_{}", i));
+  }
+  auto source = std::format(R"CUDA(
+#include <cudf/detail/operators/aggregations/aggregation.cuh>
+#include <cudf/detail/row_ir/aggregation.cuh>
+using operation = cudf::detail::ops::aggregations::{0};
+using adapter = cudf::detail::row_ir::aggregation_adapter<operation>;
+CUDF_ROW_IR_AGGREGATION_CALLBACK(row_ir_init, ({1}), ({3}), operation::init())
+CUDF_ROW_IR_AGGREGATION_CALLBACK(row_ir_update, ({1}, {5}), ({3}),
+  adapter::update<{8}>(cuda::std::make_tuple({3}), {7}))
+CUDF_ROW_IR_AGGREGATION_CALLBACK(row_ir_merge, ({1}, {2}), ({3}),
+  adapter::merge(cuda::std::make_tuple({3}), cuda::std::make_tuple({4})))
+CUDF_ROW_IR_AGGREGATION_CALLBACK(row_ir_finalize, ({6}* out, {2}), (*out),
+  adapter::finalize(cuda::std::make_tuple({4})))
+)CUDA",
+                            operation,
+                            p,
+                            v,
+                            pa,
+                            va,
+                            join(declarations),
+                            to_cuda_type(output, true),
+                            join(arguments),
+                            kind == aggregate_kind::COUNT);
+  return {std::move(source), std::move(states)};
+}
+
+data_type aggregate_type(aggregate_kind kind, data_type input)
+{
+  switch (kind) {
+    case aggregate_kind::COUNT:
+    case aggregate_kind::COUNT_DISTINCT: return data_type{type_id::INT32};
+    case aggregate_kind::APPROX_COUNT_DISTINCT: return data_type{type_id::INT64};
+    case aggregate_kind::MURMURHASH: return data_type{type_id::UINT32};
+    case aggregate_kind::XXHASH: return data_type{type_id::UINT64};
+    case aggregate_kind::BIT_AND:
+    case aggregate_kind::BIT_OR:
+    case aggregate_kind::BIT_XOR:
+      CUDF_EXPECTS(
+        is_integral(input), "Bitwise aggregates require integer inputs", std::invalid_argument);
+      return input;
+    case aggregate_kind::MIN_BY:
+    case aggregate_kind::MAX_BY: return input;
+    case aggregate_kind::COVARIANCE:
+    case aggregate_kind::CORRELATION:
+      CUDF_EXPECTS(is_numeric(input) || is_fixed_point(input),
+                   "Statistical aggregates require numeric inputs",
+                   std::invalid_argument);
+      return data_type{type_id::FLOAT64};
+    default: break;
+  }
+  auto native = [&] {
+    switch (kind) {
+      case aggregate_kind::ALL: return aggregation::ALL;
+      case aggregate_kind::ANY: return aggregation::ANY;
+      case aggregate_kind::M2: return aggregation::M2;
+      case aggregate_kind::VARIANCE: return aggregation::VARIANCE;
+      case aggregate_kind::STDDEV: return aggregation::STD;
+      case aggregate_kind::MAX: return aggregation::MAX;
+      case aggregate_kind::MEAN: return aggregation::MEAN;
+      case aggregate_kind::MIN: return aggregation::MIN;
+      case aggregate_kind::SUM: return aggregation::SUM;
+      default: CUDF_FAIL("Invalid built-in aggregate", std::invalid_argument);
+    }
+  }();
+  if (kind == aggregate_kind::ALL || kind == aggregate_kind::ANY) {
+    CUDF_EXPECTS(
+      is_numeric(input), "Logical aggregates require numeric inputs", std::invalid_argument);
+  }
+  if (kind == aggregate_kind::M2 || kind == aggregate_kind::VARIANCE ||
+      kind == aggregate_kind::STDDEV) {
+    CUDF_EXPECTS(is_numeric(input) || is_fixed_point(input),
+                 "Statistical aggregates require numeric inputs",
+                 std::invalid_argument);
+  }
+  auto result = detail::target_type(input, native);
+  CUDF_EXPECTS(result.id() != type_id::EMPTY && detail::is_valid_aggregation(input, native),
+               "Unsupported aggregate input type",
+               std::invalid_argument);
+  return result;
+}
+
+std::unique_ptr<column> native_aggregate(aggregate_kind kind,
+                                         ast::jit::aggregation_options options,
+                                         column_view input,
+                                         data_type output,
+                                         cuda::stream_ref stream,
+                                         memory_resources mr)
+{
+  if (kind == aggregate_kind::APPROX_COUNT_DISTINCT) {
+    cudf::approx_distinct_count sketch{table_view{},
+                                       options.precision,
+                                       options.null_handling,
+                                       nan_policy::NAN_IS_VALID,
+                                       stream,
+                                       mr.get_temporary_mr()};
+    sketch.add(table_view{{input}}, stream, mr.as_temporary());
+    auto count = static_cast<int64_t>(sketch.estimate(stream));
+    return make_column_from_scalar(
+      numeric_scalar<int64_t>{count, true, stream, mr.as_temporary()}, 1, stream, mr);
+  }
+  if (kind == aggregate_kind::COUNT_DISTINCT) {
+    auto count = cudf::distinct_count(
+      input, options.null_handling, nan_policy::NAN_IS_VALID, stream, mr.as_temporary());
+    return make_column_from_scalar(
+      numeric_scalar<size_type>{count, true, stream, mr.as_temporary()}, 1, stream, mr);
+  }
+  std::unique_ptr<column> hashes;
+  bool hash = kind == aggregate_kind::MURMURHASH || kind == aggregate_kind::XXHASH;
+  if (hash) {
+    // EXCLUDE removes null rows before hashing. INCLUDE hashes each null row as cuDF does.
+    std::unique_ptr<table> valid;
+    if (options.null_handling == null_policy::EXCLUDE) {
+      std::vector<size_type> keys{0};
+      valid = drop_nulls(table_view{{input}}, keys, 1, stream, mr.as_temporary());
+      input = valid->view().column(0);
+    }
+    hashes =
+      kind == aggregate_kind::MURMURHASH
+        ? hashing::murmurhash3_x86_32(
+            table_view{{input}}, static_cast<uint32_t>(options.seed), stream, mr.as_temporary())
+        : hashing::xxhash_64(table_view{{input}}, options.seed, stream, mr.as_temporary());
+    input = hashes->view();
+    if (input.size() == 0) {
+      std::unique_ptr<scalar> zero;
+      if (output.id() == type_id::UINT32)
+        zero = std::make_unique<numeric_scalar<uint32_t>>(0, true, stream, mr.as_temporary());
+      else
+        zero = std::make_unique<numeric_scalar<uint64_t>>(0, true, stream, mr.as_temporary());
+      return make_column_from_scalar(*zero, 1, stream, mr);
+    }
+  }
+  std::unique_ptr<column> widened;
+  std::unique_ptr<reduce_aggregation> operation;
+  if (hash) {
+    operation = make_sum_aggregation<reduce_aggregation>();
+  } else {
+    if (input.type() != output) {
+      widened = cudf::cast(input, output, stream, mr.as_temporary());
+      input   = widened->view();
+    }
+    auto checked  = cudf::reduce(input,
+                                *make_sum_overflow_aggregation<reduce_aggregation>(),
+                                data_type{type_id::STRUCT},
+                                stream,
+                                mr.as_temporary());
+    auto fields   = static_cast<struct_scalar const&>(*checked).view();
+    auto overflow = get_element(fields.column(1), 0, stream, mr.as_temporary());
+    bool failed   = static_cast<numeric_scalar<bool> const&>(*overflow).value(stream);
+    CUDF_EXPECTS(!failed || options.overflow != ast::jit::overflow_policy::ERROR,
+                 "SUM aggregation overflow",
+                 std::overflow_error);
+    auto result = std::make_unique<column>(fields.column(0), stream, mr);
+    if (failed) result->set_null_mask(create_null_mask(1, mask_state::ALL_NULL, stream, mr), 1);
+    return result;
+  }
+  auto result = cudf::reduce(input, *operation, output, stream, mr.as_temporary());
+  return make_column_from_scalar(*result, 1, stream, mr);
+}
+std::unique_ptr<column> native_extremum_by(aggregate_kind kind,
+                                           column_view values,
+                                           column_view order,
+                                           cuda::stream_ref stream,
+                                           memory_resources mr)
+{
+  auto operation = kind == aggregate_kind::MIN_BY ? make_argmin_aggregation<reduce_aggregation>()
+                                                  : make_argmax_aggregation<reduce_aggregation>();
+  auto position =
+    cudf::reduce(order, *operation, data_type{type_to_id<size_type>()}, stream, mr.as_temporary());
+  if (!position->is_valid(stream)) {
+    auto empty = make_empty_scalar_like(values, stream, mr.as_temporary());
+    return make_column_from_scalar(*empty, 1, stream, mr);
+  }
+  auto index = make_column_from_scalar(*position, 1, stream, mr.as_temporary());
+  return first_column(
+    gather(table_view{{values}}, index->view(), out_of_bounds_policy::DONT_CHECK, stream, mr));
+}
+
+void validate_offsets(std::optional<device_span<size_type const>> offsets,
+                      size_type rows,
+                      cuda::stream_ref stream)
+{
+  if (!offsets) return;
+  CUDF_EXPECTS(!offsets->empty(), "Offsets require at least one entry", std::invalid_argument);
+  auto bounds = detail::make_host_vector(*offsets, stream);
+  CUDF_EXPECTS(bounds.front() >= 0 && bounds.back() <= rows && std::ranges::is_sorted(bounds),
+               "Invalid aggregate offsets",
+               std::invalid_argument);
+}
+}  // namespace
+
+std::unique_ptr<table> ast_converter::materialize(
+  std::span<std::reference_wrapper<ast::expression const> const> expressions, bool aggregate_result)
+{
+  if (expressions.empty()) return std::make_unique<table>();
+  ast_converter converter{stream_, mr_, left_table_, right_table_};
+  converter.materialized_     = materialized_;
+  converter.fragments_        = fragments_;
+  converter.offsets_          = offsets_;
+  converter.aggregate_result_ = aggregate_result;
+  auto args = converter.make_transform_args(target::CUDA, expressions, "row_ir_projection");
+  return row_ir::transform(std::move(args), stream_, mr_);
+}
+
+std::unique_ptr<node> ast_converter::materialized_input(ast::expression const& expression,
+                                                        std::shared_ptr<column> result,
+                                                        bool aggregate)
+{
+  materialized_->insert_or_assign(&expression, result);
+  int32_t id;
+  if (aggregate && !offsets_) {
+    id = instance_.add_input(scalar_column_view{result->view()});
+  } else if (aggregate && !aggregate_result_) {
+    // Map a segment result back to each original row. Rows outside the offsets remain null.
+    auto rows = sequence(left_table_.num_rows(),
+                         numeric_scalar<size_type>{0, true, stream_, mr_.as_temporary()},
+                         stream_,
+                         mr_.as_temporary());
+    auto n    = static_cast<size_type>(offsets_->size() - 1);
+    column_view left{data_type{type_id::INT32}, n, offsets_->data(), nullptr, 0};
+    column_view right{data_type{type_id::INT32}, n, offsets_->data() + 1, nullptr, 0};
+    auto labels = label_bins(
+      rows->view(), left, inclusive::YES, right, inclusive::NO, stream_, mr_.as_temporary());
+    auto map      = replace_nulls(labels->view(),
+                             numeric_scalar<size_type>{n, true, stream_, mr_.as_temporary()},
+                             stream_,
+                             mr_.as_temporary());
+    auto expanded = first_column(gather(
+      table_view{{result->view()}}, map->view(), out_of_bounds_policy::NULLIFY, stream_, mr_));
+    auto owner    = std::shared_ptr<column>{std::move(expanded)};
+    // The original AST node owns its group result; retain the expanded view separately.
+    broadcast_columns_.push_back(owner);
+    id = instance_.add_input(owner->view());
+  } else {
+    id = instance_.add_input(result->view());
+  }
+  return std::make_unique<node>(input_reference{id});
+}
+
+std::unique_ptr<node> ast_converter::add_ir_node(ast::jit::detail::host_call const& expression)
+{
+  CUDF_EXPECTS(materialized_ != nullptr,
+               "Host and aggregate expressions require immediate Row IR evaluation",
+               std::invalid_argument);
+  if (auto found = materialized_->find(&expression); found != materialized_->end()) {
+    return materialized_input(expression, found->second, false);
+  }
+  auto arguments       = materialize(expression.arguments(), aggregate_result_);
+  auto views           = arguments->view();
+  auto const& function = expression.function();
+  CUDF_EXPECTS(views.num_columns() == static_cast<size_type>(function.input_types.size()),
+               "Host UDF arity mismatch",
+               std::invalid_argument);
+  for (size_t i = 0; i < function.input_types.size(); ++i) {
+    CUDF_EXPECTS(views.column(i).type() == function.input_types[i],
+                 "Host UDF argument type mismatch",
+                 std::invalid_argument);
+  }
+  auto result =
+    function.function(std::vector<column_view>{views.begin(), views.end()}, stream_, mr_);
+  auto rows = aggregate_result_ ? static_cast<size_type>(offsets_ ? offsets_->size() - 1 : 1)
+                                : left_table_.num_rows();
+  CUDF_EXPECTS(result && result->type() == function.output_type && result->size() == rows,
+               "Host UDF returned an incompatible column",
+               std::invalid_argument);
+  return materialized_input(expression, std::shared_ptr<column>{std::move(result)}, false);
+}
+
+std::unique_ptr<node> ast_converter::add_ir_node(ast::jit::aggregation_expression const& expression)
+{
+  CUDF_EXPECTS(materialized_ != nullptr,
+               "Host and aggregate expressions require immediate Row IR evaluation",
+               std::invalid_argument);
+  if (auto found = materialized_->find(&expression); found != materialized_->end()) {
+    return materialized_input(expression, found->second, true);
+  }
+  ast_converter arguments_converter{stream_, mr_, left_table_, right_table_};
+  arguments_converter.fragments_    = fragments_;
+  arguments_converter.materialized_ = materialized_;
+  std::unique_ptr<table> filtered;
+  std::optional<cuda::device_buffer<size_type>> filtered_offsets;
+  auto offsets = offsets_;
+  if (auto predicate = expression.predicate()) {
+    std::array<std::reference_wrapper<ast::expression const>, 1> predicates{*predicate};
+    auto selection = materialize(predicates, false);
+    CUDF_EXPECTS(selection->view().column(0).type().id() == type_id::BOOL8,
+                 "Aggregate predicate must be BOOL8",
+                 std::invalid_argument);
+    auto bounds = offsets_ ? detail::make_host_vector(*offsets_, stream_)
+                           : detail::make_host_vector<size_type>(2, stream_);
+    if (!offsets_) {
+      bounds[0] = 0;
+      bounds[1] = left_table_.num_rows();
+    }
+    std::vector<std::unique_ptr<table>> parts;
+    std::vector<table_view> views;
+    std::vector<size_type> new_offsets{0};
+    for (size_t i = 1; i < bounds.size(); ++i) {
+      std::array<size_type, 2> range{bounds[i - 1], bounds[i]};
+      auto input = slice(left_table_, range, stream_).front();
+      auto mask  = slice(selection->view().column(0), range, stream_).front();
+      parts.push_back(apply_retention_mask(input, mask, stream_, mr_.as_temporary()));
+      views.push_back(parts.back()->view());
+      new_offsets.push_back(new_offsets.back() + views.back().num_rows());
+    }
+    filtered =
+      views.empty() ? empty_like(left_table_) : concatenate(views, stream_, mr_.as_temporary());
+    if (offsets_) {
+      filtered_offsets.emplace(
+        detail::make_device_buffer(new_offsets, stream_, mr_.as_temporary()));
+      offsets = device_span<size_type const>{filtered_offsets->data(), filtered_offsets->size()};
+    }
+    arguments_converter.left_table_ = filtered->view();
+    // Materializations on the filtered table have a different row domain.
+    arguments_converter.materialized_ = std::make_shared<materializations>();
+  }
+  std::vector<std::reference_wrapper<ast::expression const>> expressions(expression.arguments());
+  expressions.insert(
+    expressions.end(), expression.filter_arguments().begin(), expression.filter_arguments().end());
+  std::unique_ptr<table> arguments = expressions.empty()
+                                       ? std::make_unique<table>()
+                                       : arguments_converter.materialize(expressions, false);
+  auto argument_views              = arguments->view();
+  std::vector<column_view> values(argument_views.begin(), argument_views.end());
+  auto rows          = arguments_converter.left_table_.num_rows();
+  auto num_arguments = expression.arguments().size();
+  std::unique_ptr<column> result;
+  if (auto host = expression.host_function()) {
+    CUDF_EXPECTS(
+      std::ranges::equal(values, host->input_types, {}, &column_view::type, std::identity{}),
+      "Host UDAF argument types differ from its declaration",
+      std::invalid_argument);
+    std::optional<cuda::device_buffer<size_type>> scalar_offsets;
+    if (!offsets) {
+      scalar_offsets.emplace(
+        detail::make_device_buffer(std::vector<size_type>{0, rows}, stream_, mr_.as_temporary()));
+      offsets = device_span<size_type const>{scalar_offsets->data(), scalar_offsets->size()};
+    }
+    result = host->function(values, *offsets, stream_, mr_);
+    CUDF_EXPECTS(result && result->type() == host->output_type &&
+                   result->size() == static_cast<size_type>(offsets->size() - 1),
+                 "Host UDAF returned an incompatible column",
+                 std::invalid_argument);
+  } else if (auto device = expression.device_function()) {
+    for (size_t i = 0; i < num_arguments; ++i)
+      CUDF_EXPECTS(values[i].type() == device->input_types[i],
+                   "Device UDAF input type mismatch",
+                   std::invalid_argument);
+    for (size_t i = 0; i < device->filter_input_types.size(); ++i)
+      CUDF_EXPECTS(values[num_arguments + i].type() == device->filter_input_types[i],
+                   "Device UDAF filter input type mismatch",
+                   std::invalid_argument);
+    std::vector<reduce_input> inputs, filters;
+    for (size_t i = 0; i < values.size(); ++i)
+      (i < num_arguments ? inputs : filters).push_back(values[i]);
+    std::vector<lto_fragment> modules(fragments_.begin(), fragments_.end());
+    modules.insert(modules.end(), device->fragments.begin(), device->fragments.end());
+    reduce_udf udf{modules,
+                   device->initialize,
+                   device->update,
+                   device->merge,
+                   device->finalize,
+                   device->filter,
+                   device->is_null_aware};
+    std::array<data_type, 1> outputs{device->output_type};
+    result = first_column(
+      offsets ? cudf::segmented_reduce(udf,
+                                       inputs,
+                                       *offsets,
+                                       device->state_types,
+                                       outputs,
+                                       std::nullopt,
+                                       filters,
+                                       stream_,
+                                       mr_)
+              : cudf::reduce(udf, inputs, device->state_types, outputs, filters, stream_, mr_));
+  } else {
+    auto kind   = expression.kind();
+    bool binary = kind == aggregate_kind::COVARIANCE || kind == aggregate_kind::CORRELATION ||
+                  kind == aggregate_kind::MIN_BY || kind == aggregate_kind::MAX_BY;
+    CUDF_EXPECTS(
+      kind == aggregate_kind::COUNT ? num_arguments <= 1 : num_arguments == (binary ? 2 : 1),
+      "Invalid aggregate arity",
+      std::invalid_argument);
+    if (num_arguments == 0) {
+      auto bounds = offsets ? detail::make_host_vector(*offsets, stream_)
+                            : detail::make_host_vector<size_type>(2, stream_);
+      if (!offsets) {
+        bounds[0] = 0;
+        bounds[1] = rows;
+      }
+      std::vector<size_type> counts;
+      for (size_t i = 1; i < bounds.size(); ++i)
+        counts.push_back(bounds[i] - bounds[i - 1]);
+      auto data = detail::make_device_buffer(counts, stream_, mr_);
+      result    = std::make_unique<column>(data_type{type_id::INT32},
+                                        counts.size(),
+                                        std::move(data),
+                                        create_null_mask(0, mask_state::UNALLOCATED, stream_, mr_),
+                                        0);
+    } else {
+      auto input       = values.front();
+      auto output      = aggregate_type(kind, input.type());
+      bool checked_sum = kind == aggregate_kind::SUM &&
+                         expression.options().overflow != ast::jit::overflow_policy::WRAP;
+      if (checked_sum) {
+        CUDF_EXPECTS((is_integral(output) && is_signed(output)) || is_fixed_point(output),
+                     "Checked SUM requires a signed integer or decimal result",
+                     std::invalid_argument);
+      }
+      if (binary) {
+        bool ordered = kind == aggregate_kind::MIN_BY || kind == aggregate_kind::MAX_BY;
+        CUDF_EXPECTS(
+          ordered ? detail::is_valid_aggregation(
+                      values[1].type(),
+                      kind == aggregate_kind::MIN_BY ? aggregation::ARGMIN : aggregation::ARGMAX)
+                  : is_numeric(values[1].type()) || is_fixed_point(values[1].type()),
+          "Unsupported second aggregate argument type",
+          std::invalid_argument);
+      }
+      bool spill = kind == aggregate_kind::COUNT_DISTINCT ||
+                   kind == aggregate_kind::APPROX_COUNT_DISTINCT || checked_sum ||
+                   kind == aggregate_kind::MURMURHASH || kind == aggregate_kind::XXHASH;
+      if (kind == aggregate_kind::MIN_BY || kind == aggregate_kind::MAX_BY) {
+        if (!offsets) {
+          result = native_extremum_by(kind, input, values[1], stream_, mr_);
+        } else {
+          auto bounds = detail::make_host_vector(*offsets, stream_);
+          std::vector<std::unique_ptr<column>> parts;
+          std::vector<column_view> views;
+          for (size_t i = 1; i < bounds.size(); ++i) {
+            std::array<size_type, 2> range{bounds[i - 1], bounds[i]};
+            parts.push_back(native_extremum_by(kind,
+                                               slice(input, range, stream_).front(),
+                                               slice(values[1], range, stream_).front(),
+                                               stream_,
+                                               mr_));
+            views.push_back(parts.back()->view());
+          }
+          result = views.empty() ? empty_like(input) : concatenate(views, stream_, mr_);
+        }
+      } else if (spill) {
+        if (!offsets) {
+          result = native_aggregate(kind, expression.options(), input, output, stream_, mr_);
+        } else if (kind == aggregate_kind::COUNT_DISTINCT) {
+          if (offsets->size() == 1) {
+            result = make_empty_column(output);
+          } else {
+            column_view boundaries{data_type{type_id::INT32},
+                                   static_cast<size_type>(offsets->size()),
+                                   offsets->data(),
+                                   nullptr,
+                                   0};
+            // Native segmented NUNIQUE counts adjacent runs; sort within each segment first.
+            auto sorted = segmented_sort_by_key(table_view{{input}},
+                                                table_view{{input}},
+                                                boundaries,
+                                                {},
+                                                {},
+                                                stream_,
+                                                mr_.as_temporary());
+            auto counts =
+              cudf::segmented_reduce(sorted->view().column(0),
+                                     *offsets,
+                                     *make_nunique_aggregation<segmented_reduce_aggregation>(
+                                       expression.options().null_handling),
+                                     output,
+                                     expression.options().null_handling,
+                                     stream_,
+                                     mr_.as_temporary());
+            result = replace_nulls(counts->view(),
+                                   numeric_scalar<size_type>{0, true, stream_, mr_.as_temporary()},
+                                   stream_,
+                                   mr_);
+          }
+        } else {
+          auto bounds = detail::make_host_vector(*offsets, stream_);
+          std::vector<std::unique_ptr<column>> parts;
+          std::vector<column_view> views;
+          for (size_t i = 1; i < bounds.size(); ++i) {
+            std::array<size_type, 2> range{bounds[i - 1], bounds[i]};
+            parts.push_back(native_aggregate(kind,
+                                             expression.options(),
+                                             slice(input, range, stream_).front(),
+                                             output,
+                                             stream_,
+                                             mr_));
+            views.push_back(parts.back()->view());
+          }
+          result = views.empty()
+                     ? empty_like(native_aggregate(kind,
+                                                   expression.options(),
+                                                   slice(input, {0, 0}, stream_).front(),
+                                                   output,
+                                                   stream_,
+                                                   mr_)
+                                    ->view())
+                     : concatenate(views, stream_, mr_);
+        }
+      } else {
+        std::vector<data_type> input_types;
+        for (auto const& value : values)
+          input_types.push_back(value.type());
+        auto [source, states] =
+          aggregate_callbacks(kind, expression.options(), input_types, output);
+        auto fragment = compile_cuda_to_lto_ir(source.c_str());
+        std::array<lto_fragment, 1> modules{fragment.view()};
+        reduce_udf udf{modules,
+                       "row_ir_init",
+                       "row_ir_update",
+                       "row_ir_merge",
+                       "row_ir_finalize",
+                       {},
+                       null_aware::YES};
+        std::vector<reduce_input> inputs(values.begin(), values.end());
+        std::array<data_type, 1> outputs{output};
+        result = first_column(
+          offsets ? cudf::segmented_reduce(
+                      udf, inputs, *offsets, states, outputs, std::nullopt, {}, stream_, mr_)
+                  : cudf::reduce(udf, inputs, states, outputs, {}, stream_, mr_));
+      }
+    }
+  }
+  return materialized_input(expression, std::shared_ptr<column>{std::move(result)}, true);
+}
+
+std::unique_ptr<table> ast_converter::evaluate(
+  std::span<std::reference_wrapper<ast::expression const> const> expressions,
+  cudf::lto_fragments fragments,
+  table_view table,
+  std::optional<device_span<size_type const>> offsets,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
+{
+  validate_offsets(offsets, table.num_rows(), stream);
+  if (expressions.empty())
+    return std::make_unique<cudf::table>(std::vector<std::unique_ptr<column>>{}, table.num_rows());
+  ast_converter converter{stream, mr, table, {}};
+  converter.materialized_ = std::make_shared<materializations>();
+  converter.fragments_    = fragments;
+  converter.offsets_      = offsets;
+  return converter.materialize(expressions, false);
+}
+
+std::unique_ptr<table> ast_converter::aggregate(
+  std::span<std::reference_wrapper<ast::expression const> const> expressions,
+  cudf::lto_fragments fragments,
+  table_view table,
+  std::optional<device_span<size_type const>> offsets,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
+{
+  validate_offsets(offsets, table.num_rows(), stream);
+  ast_converter converter{stream, mr, table, {}};
+  converter.materialized_     = std::make_shared<materializations>();
+  converter.aggregate_result_ = true;
+  converter.fragments_        = fragments;
+  converter.offsets_          = offsets;
+  std::vector<std::unique_ptr<column>> results;
+  for (auto const& expression : expressions) {
+    if (auto aggregate = dynamic_cast<ast::jit::aggregation_expression const*>(&expression.get())) {
+      auto ir = aggregate->accept(converter);
+      results.push_back(
+        std::make_unique<column>(converter.materialized_->at(aggregate)->view(), stream, mr));
+    } else {
+      std::array<std::reference_wrapper<ast::expression const>, 1> root{expression};
+      results.push_back(first_column(converter.materialize(root, true)));
+    }
+  }
+  return std::make_unique<cudf::table>(std::move(results),
+                                       static_cast<size_type>(offsets ? offsets->size() - 1 : 1));
 }
 
 namespace {
@@ -1236,18 +1900,26 @@ transform_args ast_converter::compute_table(
   cudf::memory_resources mr)
 {
   ast_converter converter{stream, mr, left_table, right_table};
+  converter.fragments_ = fragments;
+  return converter.make_transform_args(target_id, expressions, function_name);
+}
 
+transform_args ast_converter::make_transform_args(
+  target target_id,
+  std::span<std::reference_wrapper<ast::expression const> const> expressions,
+  std::string_view function_name)
+{
   // TODO(lamarrr): consider deduplicating ast expression's input column references. See
   // TransformTest/1.DeeplyNestedArithmeticLogicalExpression for reference
 
   auto [code, is_null_aware, output_nullabilities] =
-    converter.generate_code(target_id, expressions, function_name);
+    generate_code(target_id, expressions, function_name);
   std::vector<transform_input> inputs;
   std::vector<std::unique_ptr<column>> scalar_columns;
   std::vector<std::optional<int32_t>> table_sources;
   std::vector<std::optional<int32_t>> column_indices;
 
-  for (auto& input : converter.instance_.inputs_) {
+  for (auto& input : instance_.inputs_) {
     if (auto* col = std::get_if<column_input>(&input)) {
       table_sources.emplace_back(col->table_source);
       column_indices.emplace_back(col->column_index);
@@ -1267,24 +1939,24 @@ transform_args ast_converter::compute_table(
   }
 
   std::vector<transform_output> outputs;
-  for (size_t i = 0; i < converter.output_irs_.size(); ++i) {
-    outputs.push_back(transform_output{.type        = converter.output_irs_[i]->get_type(),
-                                       .nullability = output_nullabilities[i]});
+  for (size_t i = 0; i < output_irs_.size(); ++i) {
+    outputs.push_back(
+      transform_output{.type = output_irs_[i]->get_type(), .nullability = output_nullabilities[i]});
   }
-  auto row_size = std::max({left_table.num_rows(), right_table.num_rows()});
-  auto result =
-    transform_args{.scalar_columns       = std::move(scalar_columns),
-                   .input_table_sources  = std::move(table_sources),
-                   .input_column_indices = std::move(column_indices),
-                   .udf                  = std::move(code),
-                   .is_null_aware        = is_null_aware,
-                   .inputs               = inputs,
-                   .outputs              = std::move(outputs),
-                   .string_offsets{},
-                   .row_size           = row_size,
-                   .udf_expression     = std::string{function_name},
-                   .lto_fragments      = fragments,
-                   .error_operator_map = std::move(converter.instance_.error_operator_map_)};
+  auto row_size = aggregate_result_ ? static_cast<size_type>(offsets_ ? offsets_->size() - 1 : 1)
+                                    : std::max(left_table_.num_rows(), right_table_.num_rows());
+  auto result   = transform_args{.scalar_columns       = std::move(scalar_columns),
+                                 .input_table_sources  = std::move(table_sources),
+                                 .input_column_indices = std::move(column_indices),
+                                 .udf                  = std::move(code),
+                                 .is_null_aware        = is_null_aware,
+                                 .inputs               = inputs,
+                                 .outputs              = std::move(outputs),
+                                 .string_offsets{},
+                                 .row_size           = row_size,
+                                 .udf_expression     = std::string{function_name},
+                                 .lto_fragments      = fragments_,
+                                 .error_operator_map = std::move(instance_.error_operator_map_)};
   if (get_context().dump_codegen()) {
     std::cout << "Generated code for transform: \n" << result.udf << std::endl;
   }

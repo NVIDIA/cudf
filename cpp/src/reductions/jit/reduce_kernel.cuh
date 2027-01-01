@@ -14,6 +14,7 @@
 
 #include <cuda/cmath>
 #include <cuda/std/algorithm.min.h>
+#include <cuda/std/array>
 #include <cuda/std/cstdint>
 #include <cuda/std/optional>
 #include <cuda/std/tuple>
@@ -42,6 +43,7 @@ __device__ errc update_row(State& state,
                            column_device_view_core const* inputs,
                            column_device_view_core const* filter_inputs,
                            size_type row,
+                           size_type segment,
                            Filter&& filter,
                            Update&& update)
 {
@@ -55,7 +57,7 @@ __device__ errc update_row(State& state,
 
   bool selected     = false;
   auto filter_error = FilterInputs::map([&]<typename... A> {
-    return filter(&selected, A::template get<NullAware>(filter_inputs, row)...);
+    return filter(&selected, A::template get<NullAware>(filter_inputs, row, segment)...);
   });
 
   if (!selected || filter_error != errc::SUCCESS) { return filter_error; }
@@ -63,7 +65,7 @@ __device__ errc update_row(State& state,
   return Inputs::map([&]<typename... A> {
     return cuda::std::apply(
       [&](auto&... fields) {
-        return update(&fields..., A::template get<NullAware>(inputs, row)...);
+        return update(&fields..., A::template get<NullAware>(inputs, row, segment)...);
       },
       state);
   });
@@ -121,13 +123,15 @@ __device__ State block_combine(State local, Merge&& merge)
   return local;
 }
 
-template <bool NullAware, typename Outputs, typename State, typename Finalize>
+template <bool Segmented, bool NullAware, typename Outputs, typename State, typename Finalize>
 __device__ errc finalize(State const& state,
                          mutable_column_device_view_core const* __restrict__ outputs,
+                         size_type* null_counts,
+                         size_type row,
                          Finalize&& finalize)
 {
   return Outputs::map([&]<typename... A> {
-    auto values = cuda::std::tuple{A::template get_output_arg<NullAware>(outputs, 0)...};
+    auto values = cuda::std::tuple{A::template get_output_arg<NullAware>(outputs, row)...};
 
     auto err = cuda::std::apply(
       [&](auto const&... fields) {
@@ -139,14 +143,29 @@ __device__ errc finalize(State const& state,
       auto const& value = cuda::std::get<Out::index>(values);
       if constexpr (NullAware) {
         using value_type = typename cuda::std::remove_cvref_t<decltype(value)>::value_type;
-        Out::assign(outputs, 0, value.value_or(value_type{}));
-        Out::set_null_mask_word(outputs, 0, value.has_value());
+        Out::assign(outputs, row, value.value_or(value_type{}));
+        null_counts[Out::index] += !value.has_value();
+        if constexpr (Segmented) {
+          // Segments can share a mask word. Bits start valid, so only null outputs need an atomic.
+          if (!value.has_value()) { Out::column(outputs).set_null(row); }
+        } else {
+          Out::set_null_mask_word(outputs, 0, value.has_value());
+        }
       } else {
-        Out::assign(outputs, 0, value);
+        Out::assign(outputs, row, value);
       }
     });
 
     return err;
+  });
+}
+
+template <typename Outputs>
+__device__ void accumulate_null_counts(size_type* totals, size_type const* counts)
+{
+  Outputs::for_each([&]<typename Out> {
+    auto const count = counts[Out::index];
+    if (count != 0) { atomicAdd(totals + Out::index, count); }
   });
 }
 
@@ -177,6 +196,7 @@ __device__ void reduce_kernel(reduce_phase phase,
                               column_device_view_core const* __restrict__ inputs,
                               column_device_view_core const* __restrict__ filter_inputs,
                               mutable_column_device_view_core const* __restrict__ outputs,
+                              size_type* __restrict__ null_counts,
                               State const* __restrict__ partials,
                               State* __restrict__ results,
                               State* __restrict__ scratch,
@@ -208,7 +228,7 @@ __device__ void reduce_kernel(reduce_phase phase,
     }
 
     auto error = detail::update_row<NullAware, Inputs, FilterInputs>(
-      local, inputs, filter_inputs, row, filter, update);
+      local, inputs, filter_inputs, row, 0, filter, update);
     thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, row));
   }
 
@@ -236,7 +256,8 @@ __device__ void reduce_kernel(reduce_phase phase,
 
   // Thread zero wrote results[0] itself, so finalization needs no barrier.
   if (finalize_inline && threadIdx.x == 0) {
-    auto error    = detail::finalize<NullAware, Outputs>(results[0], outputs, finalize);
+    auto error =
+      detail::finalize<false, NullAware, Outputs>(results[0], outputs, null_counts, 0, finalize);
     thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, -1));
   }
 

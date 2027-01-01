@@ -165,7 +165,9 @@ Reindexing / selection / label manipulation
    DataFrame.drop_duplicates
    DataFrame.duplicated
    DataFrame.equals
+   DataFrame.first_valid_index
    DataFrame.head
+   DataFrame.last_valid_index
    DataFrame.reindex
    DataFrame.rename
    DataFrame.reset_index

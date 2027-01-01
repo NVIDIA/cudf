@@ -174,8 +174,10 @@ Reindexing / selection / label manipulation
    Series.drop_duplicates
    Series.duplicated
    Series.equals
+   Series.first_valid_index
    Series.head
    Series.isin
+   Series.last_valid_index
    Series.reindex
    Series.rename
    Series.reset_index

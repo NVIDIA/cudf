@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Array DSL nodes."""
 
@@ -66,6 +66,7 @@ class ArrayFunction(Expr):
         {
             Name.Length,
             Name.Max,
+            Name.Mean,
             Name.Min,
             Name.Sum,
             Name.ToList,
@@ -73,6 +74,7 @@ class ArrayFunction(Expr):
     )
     _REDUCTIONS: ClassVar[dict[Name, Callable[[], plc.aggregation.Aggregation]]] = {
         Name.Max: plc.aggregation.max,
+        Name.Mean: plc.aggregation.mean,
         Name.Min: plc.aggregation.min,
         Name.Sum: plc.aggregation.sum,
     }
@@ -121,7 +123,7 @@ class ArrayFunction(Expr):
             # Explode each row together with its row number and aggregate by
             # that number: one output row per input row, in order. Nulls
             # inside a row are skipped, so an empty sum is 0 while an empty
-            # min or max is null; a null row gives a null result.
+            # min, max or mean is null; a null row gives a null result.
             int32 = plc.DataType(plc.TypeId.INT32)
             row_ids = plc.filling.sequence(
                 column.size,
@@ -133,10 +135,11 @@ class ArrayFunction(Expr):
                 plc.Table([row_ids, column.obj]), 1, stream=stream
             ).columns()
             # Polars ignores NaN in min and max unless a row holds nothing
-            # else, in which case the result is NaN. Sum propagates NaN.
-            skip_nan = self.name is not ArrayFunction.Name.Sum and (
-                plc.traits.is_floating_point(values.type())
-            )
+            # else, in which case the result is NaN. Sum and mean propagate NaN.
+            skip_nan = self.name in {
+                ArrayFunction.Name.Max,
+                ArrayFunction.Name.Min,
+            } and plc.traits.is_floating_point(values.type())
             requests = [
                 plc.groupby.GroupByRequest(
                     plc.transform.column_nans_to_nulls(values, stream=stream)
@@ -192,9 +195,12 @@ class ArrayFunction(Expr):
                     plc.Scalar.from_py(0, result.type(), stream=stream),
                     stream=stream,
                 )
-            # libcudf sums integers as int64; other results keep the input type.
+            # libcudf sums integers as int64 and returns means as float64; other
+            # results keep the input type.
             inner = cast("pl.Array", column.dtype.polars_type).inner
-            if self.name is ArrayFunction.Name.Sum and inner.is_integer():
+            if self.name is ArrayFunction.Name.Mean:
+                inner = pl.Float64()
+            elif self.name is ArrayFunction.Name.Sum and inner.is_integer():
                 inner = pl.Int64()
             reduced = Column(result, dtype=DataType(inner)).astype(
                 self.dtype, stream=stream

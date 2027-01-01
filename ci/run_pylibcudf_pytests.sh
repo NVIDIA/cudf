@@ -39,15 +39,50 @@ EOF
 # Support invoking run_cudf_pytests.sh outside the script directory
 cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../python/pylibcudf/
 
-# If the stream testing library was found, split the tests into two passes.
+# If the stream testing library was found, split the tests into two disjoint passes.
 echo "RAPIDS_CUDA_VERSION: $RAPIDS_CUDA_VERSION"
 if [ -n "$TESTING_LIB" ] && [ -f "$TESTING_LIB" ] && [ "$RAPIDS_CUDA_VERSION" != "12.2.2" ]; then
-    # run the stream tests without xdist to ease the burden on the compute-sanitizer checks
+    # Forward caller args (including --cov / --junitxml) to the serial stream pass,
+    # stripping xdist flags and writing a separate JUnit XML so Pass 2 doesn't clobber it.
+    STREAM_PASS_ARGS=()
+    CUSTOM_PASS_EXTRA_ARGS=()
+    skip_next=0
+    for arg in "$@"; do
+        if [ "$skip_next" -eq 1 ]; then
+            skip_next=0
+            continue
+        fi
+        case "$arg" in
+            --numprocesses=*|--dist=*|--cov-report=*)
+                ;;
+            -n|--numprocesses|--dist|--cov-report)
+                skip_next=1
+                ;;
+            --junitxml=*.xml)
+                STREAM_PASS_ARGS+=("${arg%.xml}-stream.xml")
+                ;;
+            --cov|--cov=*)
+                STREAM_PASS_ARGS+=("$arg")
+                CUSTOM_PASS_EXTRA_ARGS=(--cov-append)
+                ;;
+            *)
+                STREAM_PASS_ARGS+=("$arg")
+                ;;
+        esac
+    done
+
+    # Run non-custom-stream tests without xdist because parallel workers interfere
+    # with compute-sanitizer stream checking, then run only custom-stream tests with
+    # the caller's flags so tests are not duplicated.
     LD_PRELOAD="$TESTING_LIB" PYLIBCUDF_STREAM_TESTING=1 \
         pytest --cache-clear -m "not uses_custom_stream" --ignore="benchmarks" \
         -p no:xdist \
-        --durations=50 \
-        --durations-min=1 \
+        "${STREAM_PASS_ARGS[@]}" \
         tests
+    pytest --cache-clear -m "uses_custom_stream" --ignore="benchmarks" \
+        "${CUSTOM_PASS_EXTRA_ARGS[@]}" \
+        "$@" \
+        tests
+else
+    pytest --cache-clear --ignore="benchmarks" "$@" tests
 fi
-pytest --cache-clear --ignore="benchmarks" "$@" tests

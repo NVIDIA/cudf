@@ -2226,6 +2226,100 @@ TEST_F(CsvReaderTest, nullHandling)
   }
 }
 
+TEST_F(CsvReaderTest, EmptyQuotedStringsAsNull)
+{
+  auto make_builder = [](std::string const& data) {
+    auto builder =
+      cudf::io::csv_reader_options::builder(cudf::io::source_info{cudf::host_span<std::byte const>{
+        reinterpret_cast<std::byte const*>(data.data()), data.size()}});
+    builder.compression(cudf::io::compression_type::NONE);
+    return builder;
+  };
+
+  std::string const multi = "s,n\n\"\",1\n,\n\"NA\",\"\"\nNA,2\n\"\"\"\",3\n";
+  for (bool empty_quoted_as_null : {true, false}) {
+    SCOPED_TRACE(empty_quoted_as_null);
+    auto const result = cudf::io::read_csv(
+      make_builder(multi)
+        .dtypes(std::vector<data_type>{dtype<cudf::string_view>(), dtype<int64_t>()})
+        .keep_default_na(false)
+        .na_values({"", "NA"})
+        .empty_quoted_strings_as_null(empty_quoted_as_null)
+        .build());
+    auto const view = result.tbl->view();
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      cudf::test::strings_column_wrapper({"", "", "", "", "\""},
+                                         {!empty_quoted_as_null, false, false, false, true}),
+      view.column(0));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::test::fixed_width_column_wrapper<int64_t>(
+                                     {1, 0, 0, 2, 3}, {true, false, false, true, true}),
+                                   view.column(1));
+  }
+
+  // Type inference: quoted "" infers STRING even when true_values contains ""; blank stays null
+  std::string const inferred = "a,b\n\"\",1\n,\n";
+  auto const inferred_result = cudf::io::read_csv(
+    make_builder(inferred).true_values({""}).empty_quoted_strings_as_null(false).build());
+  auto const inferred_view = inferred_result.tbl->view();
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::test::strings_column_wrapper({"", ""}, {true, false}),
+                                 inferred_view.column(0));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    cudf::test::fixed_width_column_wrapper<int64_t>({1, 0}, {true, false}),
+    inferred_view.column(1));
+
+  // Whitespace quotechar (tab) must be recognized before trimming whitespace, including at EOF
+  std::string const tab_quoted = "t,s\n2,\t\t";
+  for (bool empty_quoted_as_null : {true, false}) {
+    SCOPED_TRACE(empty_quoted_as_null);
+    auto const tab_result = cudf::io::read_csv(
+      make_builder(tab_quoted)
+        .dtypes(std::vector<data_type>{dtype<int64_t>(), dtype<cudf::string_view>()})
+        .quotechar('\t')
+        .detect_whitespace_around_quotes(true)
+        .keep_default_na(false)
+        .na_values({""})
+        .empty_quoted_strings_as_null(empty_quoted_as_null)
+        .build());
+    auto const expected_s = empty_quoted_as_null ? cudf::test::strings_column_wrapper({""}, {false})
+                                                 : cudf::test::strings_column_wrapper({""});
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_s, tab_result.tbl->view().column(1));
+  }
+}
+
+TEST_F(CsvReaderTest, NaTrieEdgeCases)
+{
+  auto read_single_col =
+    [](std::string const& data, std::vector<std::string> na_values, bool skip_blank_lines = true) {
+      return cudf::io::read_csv(cudf::io::csv_reader_options::builder(
+                                  cudf::io::source_info{cudf::host_span<std::byte const>{
+                                    reinterpret_cast<std::byte const*>(data.data()), data.size()}})
+                                  .compression(cudf::io::compression_type::NONE)
+                                  .dtypes(std::vector<data_type>{dtype<cudf::string_view>()})
+                                  .skip_blank_lines(skip_blank_lines)
+                                  .keep_default_na(false)
+                                  .na_values(std::move(na_values))
+                                  .empty_quoted_strings_as_null(false)
+                                  .build());
+    };
+
+  // Single-entry na_values={""} exercises the 1-node serialized trie on non-empty fields
+  auto const single_result = read_single_col("c0\n\"\"\n\n\"\"\"\"\nabc\n", {""}, false);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    cudf::test::strings_column_wrapper({"", "", "\"", "abc"}, {true, false, true, true}),
+    single_result.tbl->view().column(0));
+
+  // NA trie lookup must stop at childless leaves instead of stepping backward
+  auto const leaf_result = read_single_col("c0\n!\nX\nX!\n", {"", "!", "X"});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    cudf::test::strings_column_wrapper({"", "", "X!"}, {false, false, true}),
+    leaf_result.tbl->view().column(0));
+
+  auto const multiline_result = read_single_col("c0\nX\n\"X\n\"\n\"X\n\n\"\n", {"", "X"});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    cudf::test::strings_column_wrapper({"", "X\n", "X\n\n"}, {false, true, true}),
+    multiline_result.tbl->view().column(0));
+}
+
 TEST_F(CsvReaderTest, FailCases)
 {
   std::string buffer = "1,2,3";

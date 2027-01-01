@@ -127,6 +127,8 @@ class csv_reader_options {
   bool _na_filter = true;
   // Whether to parse dates as DD/MM versus MM/DD
   bool _dayfirst = false;
+  // Whether to treat empty quoted strings as null
+  bool _empty_quoted_strings_as_null = true;
   // Cast timestamp columns to a specific type
   data_type _timestamp_type{type_id::EMPTY};
 
@@ -471,6 +473,20 @@ class csv_reader_options {
    * @return `true` if null filter is enabled
    */
   [[nodiscard]] bool is_enabled_na_filter() const { return _na_filter; }
+
+  /**
+   * @brief Whether to treat empty quoted strings as null.
+   *
+   * Defaults to `true`. When `false`, quoted empty fields are preserved as empty strings during
+   * type inference and in string columns instead of being matched as NA values; explicit
+   * non-string columns still apply NA matching.
+   *
+   * @return `true` if empty quoted strings are treated as null
+   */
+  [[nodiscard]] bool is_enabled_empty_quoted_strings_as_null() const
+  {
+    return _empty_quoted_strings_as_null;
+  }
 
   /**
    * @brief Whether to parse dates as DD/MM versus MM/DD.
@@ -834,6 +850,17 @@ class csv_reader_options {
     if (!val) { _na_values.clear(); }
     _na_filter = val;
   }
+
+  /**
+   * @brief Sets whether to treat empty quoted strings as null.
+   *
+   * Defaults to `true`. When `false`, quoted empty fields are preserved as empty strings during
+   * type inference and in string columns instead of being matched as NA values; explicit
+   * non-string columns still apply NA matching.
+   *
+   * @param val Boolean value to enable/disable
+   */
+  void enable_empty_quoted_strings_as_null(bool val) { _empty_quoted_strings_as_null = val; }
 
   /**
    * @brief Sets whether to parse dates as DD/MM versus MM/DD.
@@ -1306,6 +1333,22 @@ class csv_reader_options_builder {
   csv_reader_options_builder& na_filter(bool val)
   {
     options.enable_na_filter(val);
+    return *this;
+  }
+
+  /**
+   * @brief Sets whether to treat empty quoted strings as null.
+   *
+   * Defaults to `true`. When `false`, quoted empty fields are preserved as empty strings during
+   * type inference and in string columns instead of being matched as NA values; explicit
+   * non-string columns still apply NA matching.
+   *
+   * @param val Boolean value to enable/disable
+   * @return this for chaining
+   */
+  csv_reader_options_builder& empty_quoted_strings_as_null(bool val)
+  {
+    options.enable_empty_quoted_strings_as_null(val);
     return *this;
   }
 

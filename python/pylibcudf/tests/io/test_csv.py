@@ -288,6 +288,34 @@ def test_read_csv_na_values(
     assert_table_and_meta_eq(expected, plc_table_w_meta)
 
 
+@pytest.mark.parametrize("empty_quoted_strings_as_null", [True, False])
+def test_read_csv_empty_quoted_strings_as_null(empty_quoted_strings_as_null):
+    options = (
+        plc.io.csv.CsvReaderOptions.builder(
+            plc.io.SourceInfo([io.StringIO('a,b\n"",\n')])
+        )
+        .empty_quoted_strings_as_null(empty_quoted_strings_as_null)
+        .build()
+    )
+    options.set_dtypes(
+        {
+            "a": plc.DataType(plc.TypeId.STRING),
+            "b": plc.DataType(plc.TypeId.STRING),
+        }
+    )
+    plc_table_w_meta = plc.io.csv.read_csv(options)
+    expected = pa.table(
+        {
+            "a": pa.array(
+                [None if empty_quoted_strings_as_null else ""],
+                type=pa.string(),
+            ),
+            "b": pa.array([None], type=pa.string()),
+        }
+    )
+    assert_table_and_meta_eq(expected, plc_table_w_meta)
+
+
 @pytest.mark.parametrize("header", [0, 10, -1])
 def test_read_csv_header(csv_table_data, source_or_sink, header):
     _, pa_table = csv_table_data

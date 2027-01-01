@@ -674,6 +674,29 @@ cdef class CsvReaderOptionsBuilder:
         csv_options.source = self.source
         return csv_options
 
+    cpdef CsvReaderOptionsBuilder empty_quoted_strings_as_null(
+        self, bool empty_quoted_strings_as_null
+    ):
+        """
+        Sets whether to treat empty quoted strings as null.
+
+        Defaults to ``True``. When ``False``, quoted empty fields are preserved
+        as empty strings during type inference and in string columns instead of
+        being matched as NA values; explicit non-string columns still apply NA
+        matching.
+
+        Parameters
+        ----------
+        empty_quoted_strings_as_null : bool
+            Boolean value to enable/disable
+
+        Returns
+        -------
+        CsvReaderOptionsBuilder
+        """
+        self.c_obj.empty_quoted_strings_as_null(empty_quoted_strings_as_null)
+        return self
+
 
 cpdef TableWithMetadata read_csv(
     CsvReaderOptions options,

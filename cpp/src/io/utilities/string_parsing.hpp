@@ -49,6 +49,7 @@ struct parse_options_view {
   cudf::detail::trie_view trie_false;
   cudf::detail::trie_view trie_na;
   bool multi_delimiter;
+  bool empty_quoted_strings_as_null{true};
 };
 
 struct parse_options {
@@ -69,6 +70,7 @@ struct parse_options {
   cudf::detail::optional_trie trie_false;
   cudf::detail::optional_trie trie_na;
   bool multi_delimiter;
+  bool empty_quoted_strings_as_null{true};
 
   [[nodiscard]] json_inference_options_view json_view() const
   {
@@ -96,7 +98,8 @@ struct parse_options {
             cudf::detail::make_trie_view(trie_true),
             cudf::detail::make_trie_view(trie_false),
             cudf::detail::make_trie_view(trie_na),
-            multi_delimiter};
+            multi_delimiter,
+            empty_quoted_strings_as_null};
   }
 };
 

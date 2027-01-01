@@ -71,6 +71,9 @@ cdef class CsvReaderOptionsBuilder:
     cpdef CsvReaderOptionsBuilder dayfirst(self, bool dayfirst)
     cpdef CsvReaderOptionsBuilder delimiter(self, str delimiter)
     cpdef CsvReaderOptions build(self)
+    cpdef CsvReaderOptionsBuilder empty_quoted_strings_as_null(
+        self, bool empty_quoted_strings_as_null
+    )
 
 cpdef TableWithMetadata read_csv(
     CsvReaderOptions options, object stream = *, DeviceMemoryResource mr=*

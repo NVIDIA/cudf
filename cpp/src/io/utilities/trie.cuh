@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2018-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -34,10 +34,14 @@ __device__ inline bool serialized_trie_contains(device_span<serial_trie_node con
 {
   if (trie.empty()) { return false; }
   if (key.empty()) { return trie.front().is_leaf; }
+  if (trie.size() == 1) { return false; }
   auto curr_node = trie.begin() + 1;
   for (auto curr_key = key.begin(); curr_key < key.end(); ++curr_key) {
     // Don't jump away from root node
-    if (curr_key != key.begin()) { curr_node += curr_node->children_offset; }
+    if (curr_key != key.begin()) {
+      if (curr_node->children_offset < 0) { return false; }
+      curr_node += curr_node->children_offset;
+    }
     // Search for the next character in the array of children nodes
     // Nodes are sorted - terminate search if the node is larger or equal
     while (curr_node->character != trie_terminating_character && curr_node->character < *curr_key) {

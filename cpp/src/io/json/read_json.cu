@@ -773,7 +773,8 @@ device_span<char> ingest_raw_input(device_span<char> buffer,
 
   std::size_t const num_streams =
     std::min<std::size_t>(sources.size() - start_source + 1, pools::tpool().get_thread_count());
-  auto stream_pool = cudf::detail::fork_streams(stream, num_streams);
+  cudf::detail::stream_fork_guard streams{stream, num_streams};
+  auto const forked_streams = streams.streams();
   std::vector<void*> batch_dsts;
   std::vector<void const*> batch_srcs;
   std::vector<std::size_t> batch_sizes;
@@ -785,8 +786,11 @@ device_span<char> ingest_raw_input(device_span<char> buffer,
     auto destination = reinterpret_cast<uint8_t*>(buffer.data()) + bytes_read +
                        (num_delimiter_chars * delimiter_map.size());
     if (sources[i]->supports_device_read()) {
-      thread_tasks.emplace_back(sources[i]->device_read_async(
-        range_offset, data_size, destination, stream_pool[cur_stream++ % stream_pool.size()]));
+      thread_tasks.emplace_back(
+        sources[i]->device_read_async(range_offset,
+                                      data_size,
+                                      destination,
+                                      forked_streams[cur_stream++ % forked_streams.size()]));
       bytes_read += data_size;
     } else {
       h_buffers.emplace_back(sources[i]->host_read(range_offset, data_size));
@@ -799,7 +803,7 @@ device_span<char> ingest_raw_input(device_span<char> buffer,
     range_offset = 0;
     delimiter_map.push_back(bytes_read + (num_delimiter_chars * delimiter_map.size()));
   }
-  cudf::detail::join_streams(stream_pool, stream);
+  streams.join();
   if (!batch_dsts.empty()) {
     CUDF_CUDA_TRY(cudf::detail::memcpy_batch_async(
       batch_dsts.data(), batch_srcs.data(), batch_sizes.data(), batch_dsts.size(), stream));

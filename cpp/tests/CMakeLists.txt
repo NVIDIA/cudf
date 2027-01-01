@@ -240,6 +240,20 @@ target_sources(
 target_include_directories(REDUCTIONS_TEST PRIVATE ${cudf_reduce_test_embed_SOURCE_DIR})
 add_dependencies(REDUCTIONS_TEST cudf_reduce_test_embed)
 
+rtcx_add_embed(cudf_hash_join_test_embed)
+add_fragment(cudf_hash_join_test_embed FRAGMENT udfs SOURCE join/udfs/hash_join.cu)
+rtcx_embed(
+  cudf_hash_join_test_embed COMPRESSION none OUTPUT_DIRECTORY
+  "${CMAKE_CURRENT_BINARY_DIR}/hash_join_jit_embed"
+)
+target_sources(
+  HASH_JOIN_JIT_TEST PRIVATE ${cudf_hash_join_test_embed_SOURCE_DIR}/cudf_hash_join_test_embed.s
+)
+target_include_directories(
+  HASH_JOIN_JIT_TEST PRIVATE ${cudf_hash_join_test_embed_SOURCE_DIR} ${CUDF_SOURCE_DIR}/src
+)
+add_dependencies(HASH_JOIN_JIT_TEST cudf_hash_join_test_embed)
+
 # ##################################################################################################
 # Install tests ####################################################################################
 # ##################################################################################################

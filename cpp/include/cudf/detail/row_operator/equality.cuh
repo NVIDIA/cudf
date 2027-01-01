@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,6 +8,7 @@
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/row_operator/common_utils.cuh>
+#include <cudf/detail/row_operator/physical_equality.cuh>
 #include <cudf/detail/row_operator/preprocessed_table.cuh>
 #include <cudf/detail/utilities/assert.cuh>
 #include <cudf/dictionary/dictionary_column_view.hpp>
@@ -32,76 +33,6 @@
 
 namespace CUDF_EXPORT cudf {
 namespace detail::row::equality {
-
-/**
- * @brief Equality comparator functor that compares physical values rather than logical
- * elements like lists, strings, or structs. It evaluates `NaN` not equal to all other values for
- * IEEE-754 compliance.
- *
- * @tparam EqualScale Whether corresponding decimal values are known to have identical scales
- */
-template <bool EqualScale = false>
-struct physical_equality_comparator {
-  /**
-   * @brief Operator for equality comparisons.
-   *
-   * Note that `NaN != NaN`, following IEEE-754.
-   *
-   * @param lhs First element
-   * @param rhs Second element
-   * @return `true` if `lhs == rhs` else `false`
-   */
-  template <typename Element>
-  __device__ constexpr bool operator()(Element const lhs, Element const rhs) const noexcept
-  {
-    if constexpr (EqualScale && cudf::is_fixed_point<Element>()) {
-      return lhs.value() == rhs.value();
-    } else {
-      return lhs == rhs;
-    }
-  }
-};
-
-/**
- * @brief Equality comparator functor that compares physical values rather than logical
- * elements like lists, strings, or structs. It evaluates `NaN` as equal to other `NaN`s.
- *
- * @tparam EqualScale Whether corresponding decimal values are known to have identical scales
- */
-template <bool EqualScale = false>
-struct nan_equal_physical_equality_comparator {
-  /**
-   * @brief Operator for equality comparison of non-floating point values.
-   *
-   * @param lhs First element
-   * @param rhs Second element
-   * @return `true` if `lhs == rhs` else `false`
-   */
-  template <typename Element>
-  __device__ constexpr bool operator()(Element const lhs, Element const rhs) const noexcept
-  {
-    if constexpr (EqualScale && cudf::is_fixed_point<Element>()) {
-      return lhs.value() == rhs.value();
-    } else {
-      return lhs == rhs;
-    }
-  }
-
-  /**
-   * @brief Operator for equality comparison of floating point values.
-   *
-   * Note that `NaN == NaN`.
-   *
-   * @param lhs First element
-   * @param rhs Second element
-   * @return `true` if `lhs` == `rhs` else `false`
-   */
-  template <cuda::std::floating_point Element>
-  __device__ constexpr bool operator()(Element const lhs, Element const rhs) const noexcept
-  {
-    return isnan(lhs) and isnan(rhs) ? true : lhs == rhs;
-  }
-};
 
 /**
  * @brief Computes the equality comparison between 2 rows.

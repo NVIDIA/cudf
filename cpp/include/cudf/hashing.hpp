@@ -1,9 +1,10 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
 
+#include <cudf/hashing/detail/types.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -21,18 +22,6 @@
  */
 
 namespace CUDF_EXPORT cudf {
-
-/**
- * @brief Type of hash value
- * @ingroup column_hash
- */
-using hash_value_type = uint32_t;
-
-/**
- * @brief The default seed value for hash functions
- * @ingroup column_hash
- */
-static constexpr uint32_t DEFAULT_HASH_SEED = 0;
 
 //! Hash APIs
 namespace hashing {

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2017-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2017-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,6 +8,7 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <cuda/std/cmath>
+#include <cuda/std/cstring>
 #include <cuda/std/limits>
 
 namespace cudf::hashing::detail {
@@ -60,7 +61,7 @@ __device__ inline void uint32ToLowercaseHexString(uint32_t num, char* destinatio
 
   x |= 0x3030'3030'3030'3030;
   x += offsets;
-  std::memcpy(destination, reinterpret_cast<uint8_t*>(&x), 8);
+  cuda::std::memcpy(destination, reinterpret_cast<uint8_t*>(&x), 8);
 }
 // SPDX-SnippetEnd
 

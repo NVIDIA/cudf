@@ -111,12 +111,14 @@ rtcx::blob get_user_fragment(char const* name,
  * @param headers Contents of any additional embedded header files to include during compilation
  * @param kernel_instance String identifier for the specific kernel instance being requested (used
  * for caching)
+ * @param use_minimal Omit CUDA runtime declarations when supported by NVRTC
  */
 rtcx::blob get_kernel_fragment(std::string const& name,
                                std::string const& source_file_id,
                                std::span<char const* const> header_include_names,
                                std::span<char const* const> headers,
-                               std::string const& kernel_instance);
+                               std::string const& kernel_instance,
+                               bool use_minimal = true);
 
 /// @brief Describes a kernel-facing callback and the UDF it forwards to.
 struct udf_adapter {

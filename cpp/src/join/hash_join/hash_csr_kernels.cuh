@@ -90,23 +90,6 @@ CUDF_KERNEL void hash_csr_build_count_kernel(size_type num_rows,
   }
 }
 
-__device__ inline void hash_csr_scatter_build_row(size_type index,
-                                                  size_type representative,
-                                                  size_type* offsets,
-                                                  size_type* values)
-{
-  auto const peers  = __match_any_sync(__activemask(), representative);
-  auto const lane   = threadIdx.x % cudf::detail::warp_size;
-  auto const leader = __ffs(peers) - 1;
-  size_type end{};
-  if (lane == leader) {
-    end = cuda::atomic_ref<size_type, cuda::thread_scope_device>{offsets[representative]}.fetch_sub(
-      __popc(peers), cuda::memory_order_relaxed);
-  }
-  end                    = __shfl_sync(peers, end, leader);
-  auto const rank        = __popc(peers & ((cuda::std::uint32_t{1} << lane) - 1));
-  values[end - rank - 1] = index;
-}
 
 CUDF_KERNEL void hash_csr_build_fill_cached_kernel(size_type num_rows,
                                                    size_type const* representatives,

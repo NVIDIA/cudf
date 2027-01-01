@@ -736,6 +736,16 @@ def default_target_partition_size(min_device_size: int | None) -> int:
     return min(max(int(min_device_size * 0.025), 1), _DEFAULT_TARGET_PARTITION_SIZE)
 
 
+def _sort_strategy_converter(value: str) -> Literal["in-memory", "external"]:
+    if not isinstance(value, str):
+        raise TypeError("sort_strategy must be a str")
+    if value == "in-memory":
+        return "in-memory"
+    if value == "external":
+        return "external"
+    raise ValueError(f"sort_strategy must be 'in-memory' or 'external', got {value!r}")
+
+
 def default_broadcast_limit(min_device_size: int | None) -> int:
     """Return the default broadcast limit."""
     # TODO: Need empirical data to determine the optimal value.
@@ -1133,6 +1143,17 @@ class StreamingExecutor:
         Run ``sink_batches`` callbacks on each rank when ``maintain_order=False``.
         Enable only when all callbacks are safe to invoke concurrently across
         ranks. Disabled by default.
+    sort_strategy
+        How multi-partition Sort nodes execute: "in-memory" (default) buffers
+        the local input, range-shuffles it and sorts each received partition in
+        device memory; "external" streams the input into the disk-spilling
+        shuffler and sorts each partition with an external merge sort whose
+        runs are written as parquet files under ``sort_run_dir``, which must
+        then be set.
+    sort_run_dir
+        Directory for the external sort's run pages (``sort_strategy="external"``),
+        written as parquet files. Required when ``sort_strategy="external"``.
+        Env: ``CUDF_POLARS__EXECUTOR__SORT_RUN_DIR``. Default: ``None``.
     dynamic_planning
         Runtime planning configuration, as a dict or
         :class:`~cudf_polars.utils.config.DynamicPlanningOptions` instance.
@@ -1301,6 +1322,18 @@ class StreamingExecutor:
             f"{_env_prefix}__PARALLEL_SINK_BATCHES", _bool_converter, default=False
         )
     )
+    sort_strategy: Literal["in-memory", "external"] = dataclasses.field(
+        default_factory=_make_default_factory(
+            f"{_env_prefix}__SORT_STRATEGY",
+            _sort_strategy_converter,
+            default="in-memory",
+        )
+    )
+    sort_run_dir: str | None = dataclasses.field(
+        default_factory=_make_default_factory(
+            f"{_env_prefix}__SORT_RUN_DIR", str, default=None
+        )
+    )
     dynamic_planning: DynamicPlanningOptions = dataclasses.field(
         default_factory=DynamicPlanningOptions
     )
@@ -1364,6 +1397,17 @@ class StreamingExecutor:
         assert self.cluster is not None, "Expected cluster to be set."
 
         # frozen dataclass, so use object.__setattr__
+        object.__setattr__(
+            self, "sort_strategy", _sort_strategy_converter(self.sort_strategy)
+        )
+        if self.sort_run_dir is not None and not isinstance(self.sort_run_dir, str):
+            raise TypeError("sort_run_dir must be a str or None")
+        if self.sort_strategy == "external" and not self.sort_run_dir:
+            raise ValueError(
+                'sort_run_dir must be set when sort_strategy="external": the '
+                "external sort writes its sorted runs there "
+                "(CUDF_POLARS__EXECUTOR__SORT_RUN_DIR)."
+            )
         object.__setattr__(
             self, "fallback_mode", StreamingFallbackMode(self.fallback_mode)
         )

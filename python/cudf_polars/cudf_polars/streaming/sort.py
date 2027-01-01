@@ -18,8 +18,39 @@ from cudf_polars.streaming.utils import (
 if TYPE_CHECKING:
     from collections.abc import MutableMapping
 
+    from cudf_polars.containers import DataType
     from cudf_polars.dsl.ir import IR
     from cudf_polars.streaming.dispatch import LowerIRTransformer
+
+
+def _contains_categorical(dtype: DataType) -> bool:
+    """Whether ``dtype`` is, or nests, a Categorical or Enum type."""
+    return dtype.is_categorical or any(
+        _contains_categorical(child) for child in dtype.children
+    )
+
+
+def _check_external_sort_dtypes(ir: Sort, rec: LowerIRTransformer) -> None:
+    """
+    Reject ``sort_strategy="external"`` for schemas it cannot sort.
+
+    The external sort writes its runs as parquet, and the libcudf parquet writer
+    does not support dictionary (Categorical/Enum) columns. Failing here, during
+    lowering, beats failing mid-sort after the input has been shuffled.
+    """
+    executor = rec.state["config_options"].executor
+    if getattr(executor, "sort_strategy", None) != "external" or ir.zlice is not None:
+        # Top-k sorts (``zlice``) never take the external path.
+        return
+    unsupported = [
+        name for name, dtype in ir.schema.items() if _contains_categorical(dtype)
+    ]
+    if unsupported:
+        raise NotImplementedError(
+            'sort_strategy="external" does not support Categorical or Enum '
+            f"columns (found in {unsupported}); use "
+            'sort_strategy="in-memory" for this query.'
+        )
 
 
 def _has_simple_zlice(zlice: tuple[int, int | None] | None) -> bool:
@@ -45,6 +76,8 @@ def _(
             rec,
             msg="sort currently only supports column names as `by` keys.",
         )
+
+    _check_external_sort_dtypes(ir, rec)
 
     if ir.zlice is not None and not _has_simple_zlice(ir.zlice):
         # Pull "complex" slices out of the Sort node altogether.

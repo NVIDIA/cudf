@@ -21,9 +21,11 @@
 #include <nvbench/nvbench.cuh>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <format>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -698,9 +700,10 @@ NVBENCH_BENCH(bench_variant_extract_fields)
 
 // Compares extracting many fields in one batched call against looping the single-field API. Every
 // path has `nesting_depth` "a" steps around its own leaf key, of which the first `prefix_depth` are
-// shared by all the paths, so each path does the same work whatever the prefix length. Type is
-// fixed to int32_t; both APIs decode, so the two sides of the comparison are end-to-end equivalent.
-// Every field holds a real leaf, so no path hits a filler value and skips its cast and copy
+// shared by all the paths, so each path does the same work whatever the prefix length. Every field
+// has the `type` leaf, or with "mixed" the fields cycle through int32, float, string, decimal64 and
+// bool. Both APIs decode, so the two sides of the comparison are end-to-end equivalent. Every field
+// holds a real leaf, so no path hits a filler value and skips its cast and copy
 static void bench_variant_extract_multi_field(nvbench::state& state)
 {
   auto stream = cudf::get_default_stream();
@@ -712,6 +715,18 @@ static void bench_variant_extract_multi_field(nvbench::state& state)
   auto const prefix_depth     = static_cast<int>(state.get_int64("prefix_depth"));
   constexpr int nesting_depth = 4;
   bool const batched          = state.get_string("api") == "batched";
+  auto const type_str         = state.get_string("type");
+
+  std::vector<bench_variant_type> field_types(num_fields);
+  for (int i = 0; i < num_fields; ++i) {
+    constexpr std::array mixed_types{bench_variant_type::INT32,
+                                     bench_variant_type::FLOAT,
+                                     bench_variant_type::STRING,
+                                     bench_variant_type::DECIMAL64,
+                                     bench_variant_type::BOOL};
+    field_types[i] = type_str == "mixed" ? mixed_types[i % mixed_types.size()]
+                                         : parse_bench_variant_type(type_str);
+  }
 
   // Dictionary: the shared parent key "a", the leaf keys f000..f{N-1}, and "z" for miss rows, in
   // sorted order. Field ids are dictionary indices, so "a" is 0 and leaf `i` is `i + 1`
@@ -723,14 +738,14 @@ static void bench_variant_extract_multi_field(nvbench::state& state)
   auto const meta_blob = build_metadata(keys);
 
   // Row layout: `prefix_depth` nested "a" objects around the leaf-key object, whose every field
-  // holds the int32 under the remaining `nesting_depth - prefix_depth` nested "a" objects
+  // holds its leaf under the remaining `nesting_depth - prefix_depth` nested "a" objects
   auto const leaf = build_leaf_value(bench_variant_type::INT32);
-  auto branch     = leaf;
-  for (int level = prefix_depth; level < nesting_depth; ++level) {
-    branch = build_object({{uint8_t{0}, branch}});
-  }
   std::vector<object_field> leaf_fields;
   for (int i = 0; i < num_fields; ++i) {
+    auto branch = build_leaf_value(field_types[i]);
+    for (int level = prefix_depth; level < nesting_depth; ++level) {
+      branch = build_object({{uint8_t{0}, branch}});
+    }
     leaf_fields.emplace_back(static_cast<uint8_t>(i + 1), branch);
   }
   auto hit_val = build_object(leaf_fields);
@@ -760,8 +775,8 @@ static void bench_variant_extract_multi_field(nvbench::state& state)
                            a_steps(nesting_depth - prefix_depth));
   }
   std::vector<std::string_view> const paths(path_strings.begin(), path_strings.end());
-  auto const target_type = cudf::data_type{cudf::type_id::INT32};
-  std::vector<cudf::data_type> const target_types(num_fields, target_type);
+  std::vector<cudf::data_type> target_types;
+  std::ranges::transform(field_types, std::back_inserter(target_types), get_target_type);
 
   auto const data_size = static_cast<std::size_t>(num_rows) * (meta_blob.size() + hit_val.size());
 
@@ -773,9 +788,9 @@ static void bench_variant_extract_multi_field(nvbench::state& state)
       std::ignore = cudf::io::parquet::experimental::extract_variant_fields(
         col->view(), paths, target_types, {}, stream, mr);
     } else {
-      for (auto const& path : path_strings) {
+      for (int i = 0; i < num_fields; ++i) {
         std::ignore = cudf::io::parquet::experimental::extract_variant_field(
-          col->view(), path, target_type, std::nullopt, stream, mr);
+          col->view(), paths[i], target_types[i], std::nullopt, stream, mr);
       }
     }
   });
@@ -792,4 +807,5 @@ NVBENCH_BENCH(bench_variant_extract_multi_field)
   .add_int64_axis("num_fields", {1, 4, 16, 64})
   .add_int64_axis("prefix_depth", {0, 2, 4})
   .add_string_axis("api", {"batched", "looped"})
+  .add_string_axis("type", {"int32_t", "string", "mixed"})
   .add_int64_axis("hit_rate", {80});

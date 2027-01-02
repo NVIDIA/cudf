@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import textwrap
@@ -1120,3 +1120,22 @@ def test_groupby_apply_jit_idxminmax_non_int64_index(index_dtype, func):
     expect = pdf.groupby("key").apply(func, include_groups=False)
     got = gdf.groupby("key").apply(func, engine="jit")
     assert_eq(expect, got, check_dtype=False)
+
+
+@pytest.mark.parametrize("group_keys", [True, False])
+@pytest.mark.parametrize(
+    "func",
+    [
+        lambda df: df[["v"]],
+        lambda df: df[["v"]].reset_index(drop=True),
+    ],
+)
+def test_groupby_apply_dataframe_result_as_index_false(group_keys, func):
+    pdf = pd.DataFrame(
+        {"a": [1, 2, 1, 2], "v": [1, 2, 3, 4]}, index=[10, 11, 12, 13]
+    )
+    gdf = cudf.from_pandas(pdf)
+    kwargs = {"as_index": False, "group_keys": group_keys}
+    expected = pdf.groupby("a", **kwargs).apply(func, include_groups=False)
+    result = gdf.groupby("a", **kwargs).apply(func, include_groups=False)
+    assert_eq(expected, result)

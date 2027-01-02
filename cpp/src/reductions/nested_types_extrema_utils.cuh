@@ -128,7 +128,7 @@ class arg_minmax_binop_generator {
                                                   nullptr,
                                                   input_.null_mask(),
                                                   input_.null_count(),
-                                                  0,
+                                                  input_.offset(),
                                                   {}};
             return cudf::detail::row::lexicographic::self_comparator{
               cudf::table_view{{dummy_struct, input_}}, {}, null_orders, stream_, mr};

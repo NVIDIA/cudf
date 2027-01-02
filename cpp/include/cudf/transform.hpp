@@ -442,6 +442,7 @@ std::pair<std::unique_ptr<cudf::table>, std::unique_ptr<cudf::column>> encode(
  * @endcode
  *
  * @throws cudf::logic_error if input and categories are of different types.
+ * @throws std::overflow_error if `input.size() * categories.size()` exceeds the column size limit
  *
  * @param input Column containing values to be encoded
  * @param categories Column containing categories

@@ -24,6 +24,7 @@
 #include <thrust/transform.h>
 
 #include <algorithm>
+#include <limits>
 
 namespace cudf {
 namespace detail {
@@ -63,6 +64,11 @@ std::pair<std::unique_ptr<column>, table_view> one_hot_encode(column_view const&
     std::vector<column_view> views(categories.size(), empty_data->view());
     return {std::move(empty_data), table_view{views}};
   }
+
+  CUDF_EXPECTS(
+    static_cast<int64_t>(input.size()) * categories.size() <= std::numeric_limits<size_type>::max(),
+    "Output size exceeds the column size limit",
+    std::overflow_error);
 
   auto const total_size = input.size() * categories.size();
   auto all_encodings =

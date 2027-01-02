@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -832,7 +832,10 @@ class NumericalColumn(NumericalBaseColumn):
             else:
                 common_dtype = np.result_type(self.dtype, other)  # noqa: TID251
             if common_dtype.kind in {"b", "i", "u", "f"}:
-                if self.dtype.kind == "b" and not isinstance(other, bool):
+                # Python ints and floats keep the dtype picked above
+                if self.dtype.kind == "b" and not isinstance(
+                    other, (bool, int, float)
+                ):
                     common_dtype = min_signed_type(other)
                 return pa.scalar(
                     other, type=cudf_dtype_to_pa_type(common_dtype)

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import datetime
 import decimal
@@ -1489,6 +1489,14 @@ def test_operator_func_between_series(
     )
 
     assert_eq(pdf_result, gdf_result)
+
+
+@pytest.mark.parametrize("scalar", [1, 320, 1.5])
+def test_bool_series_mul_scalar(scalar):
+    psr = pd.Series([True, False])
+    gsr = cudf.from_pandas(psr)
+    assert_eq(psr * scalar, gsr * scalar)
+    assert_eq(scalar * psr, scalar * gsr)
 
 
 @pytest.mark.parametrize("has_nulls", [True, False])

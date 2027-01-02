@@ -8,6 +8,7 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/detail/device_scalar.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
@@ -16,17 +17,43 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cub/device/device_partition.cuh>
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/concepts>
+#include <cuda/std/utility>
 #include <cuda/stream>
+#include <thrust/for_each.h>
 #include <thrust/sequence.h>
 #include <thrust/transform.h>
 
 namespace cudf {
 namespace detail {
 namespace {
+
+struct bool_row_matches_fn {
+  bool const* values;
+  bool first_val;
+
+  __device__ bool operator()(size_type row) const
+  {
+    return static_cast<bool>(values[row]) == first_val;
+  }
+};
+
+struct reverse_suffix_fn {
+  size_type* data;
+  size_type const* d_start;
+  size_type n;
+
+  __device__ void operator()(size_type i) const
+  {
+    auto const start = *d_start;
+    auto const len   = n - start;
+    if (i < len / 2) { cuda::std::swap(data[start + i], data[n - 1 - i]); }
+  }
+};
 
 template <typename F>
 struct float_to_pair_and_seq {
@@ -111,23 +138,36 @@ struct sorted_order_radix_fn {
     auto const end_bit    = sizeof(float_pair<T>) * 8;
     auto const sv         = stream.get();
     auto const n          = input.size();
-    // cub radix sort implementation is always stable
+    // Sort ascending; descending direction is encoded by `float_to_pair_fn`.
     std::size_t tmp_bytes = 0;
-    if (ascending) {
-      cub::DeviceRadixSort::SortPairs(
-        nullptr, tmp_bytes, d_in, d_out, dv_in, dv_out, n, decomposer, 0, end_bit, sv);
-      auto tmp_stg =
-        cuda::device_buffer<std::byte>(stream, mr.get_temporary_mr(), tmp_bytes, cuda::no_init);
-      cub::DeviceRadixSort::SortPairs(
-        tmp_stg.data(), tmp_bytes, d_in, d_out, dv_in, dv_out, n, decomposer, 0, end_bit, sv);
-    } else {
-      cub::DeviceRadixSort::SortPairsDescending(
-        nullptr, tmp_bytes, d_in, d_out, dv_in, dv_out, n, decomposer, 0, end_bit, sv);
-      auto tmp_stg =
-        cuda::device_buffer<std::byte>(stream, mr.get_temporary_mr(), tmp_bytes, cuda::no_init);
-      cub::DeviceRadixSort::SortPairsDescending(
-        tmp_stg.data(), tmp_bytes, d_in, d_out, dv_in, dv_out, n, decomposer, 0, end_bit, sv);
-    }
+    cub::DeviceRadixSort::SortPairs(
+      nullptr, tmp_bytes, d_in, d_out, dv_in, dv_out, n, decomposer, 0, end_bit, sv);
+    auto tmp_stg =
+      cuda::device_buffer<std::byte>(stream, mr.get_temporary_mr(), tmp_bytes, cuda::no_init);
+    cub::DeviceRadixSort::SortPairs(
+      tmp_stg.data(), tmp_bytes, d_in, d_out, dv_in, dv_out, n, decomposer, 0, end_bit, sv);
+  }
+
+  // Partition row indices in one async CUB pass and reverse the rejected suffix on-device to
+  // preserve stability without host stream synchronizations or bool DeviceRadixSort kernels.
+  template <typename T>
+    requires(cuda::std::same_as<T, bool>)
+  void operator()()
+  {
+    auto const n         = input.size();
+    auto* dv_out         = indices.begin<size_type>();
+    auto const first_val = !ascending;
+    cudf::detail::device_scalar<size_type> d_num_selected{0, stream, mr.get_temporary_mr()};
+    CUDF_CUDA_TRY(cub::DevicePartition::If(cuda::counting_iterator<size_type>{0},
+                                           dv_out,
+                                           d_num_selected.data(),
+                                           n,
+                                           bool_row_matches_fn{input.begin<bool>(), first_val},
+                                           cudf::detail::make_env(stream, mr)));
+    thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
+                       cuda::counting_iterator<size_type>{0},
+                       n / 2,
+                       reverse_suffix_fn{dv_out, d_num_selected.data(), n});
   }
 
   template <cudf::concepts::chrono T>
@@ -139,7 +179,8 @@ struct sorted_order_radix_fn {
 
   template <cudf::concepts::fixed_width T>
   void operator()()
-    requires(not cudf::concepts::chrono<T> and not cuda::std::floating_point<T>)
+    requires(not cudf::concepts::chrono<T> and not cuda::std::floating_point<T> and
+             not cuda::std::same_as<T, bool>)
   {
     radix_sort<T>();
   }

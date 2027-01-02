@@ -459,9 +459,9 @@ class LocalRepartitioner:
         self._br = shuffle.context.br()
         options = Options(get_environment_variables())
         local_comm = single_comm(options, shuffle.comm.progress_thread)
-        local_ctx = Context(local_comm.logger, self._br, options)
+        self._local_ctx = Context(local_comm.logger, self._br, options)
         self._local_shuffle = ShuffleManager(
-            local_ctx,
+            self._local_ctx,
             local_comm,
             local_count,
             shuffle.collective_id,
@@ -480,7 +480,13 @@ class LocalRepartitioner:
         tb: TracebackType | None,
     ) -> None:
         """Exit the context manager, releasing the local shuffle."""
-        await self._local_shuffle.__aexit__(exc_type, exc, tb)
+        try:
+            await self._local_shuffle.__aexit__(exc_type, exc, tb)
+        finally:
+            # Must happen on the thread that created the Context. If an
+            # exception's traceback keeps it alive, it may otherwise be freed
+            # on another thread, which aborts the process.
+            self._local_ctx.shutdown()
 
     def _iter_pieces(self) -> Iterator[Any]:
         for partition_id in self._global_shuffle.local_partitions():

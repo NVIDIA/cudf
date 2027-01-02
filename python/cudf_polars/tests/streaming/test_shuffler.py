@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -332,3 +334,33 @@ def test_local_repartitioner_index(spmd_engine, local_count) -> None:
             engine=spmd_engine, local_df=local_df, op_id=op_id
         )
     assert global_df.height == 12 * comm.nranks
+
+
+@pytest.mark.spmd
+def test_local_repartitioner_error_shuts_down_context(spmd_engine) -> None:
+    """A failed local repartition must not abort when its traceback is freed."""
+    context = spmd_engine.context
+    comm = spmd_engine.comm
+
+    async def _run() -> None:
+        with reserve_op_id() as op_id:
+            async with ShuffleManager(
+                context,
+                comm,
+                num_partitions=comm.nranks,
+                collective_id=op_id,
+                reservation_context=None,
+            ) as shuffle:
+                async with shuffle.inserting():
+                    pass
+                async with LocalRepartitioner(shuffle, local_count=2):
+                    raise ValueError("local repartition failed")
+
+    # Raise on one thread and free the traceback, which holds the local
+    # Context, on another. A Context that was not shut down aborts here.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(asyncio.run, _run())
+        with pytest.raises(ValueError, match="local repartition failed"):
+            future.result()
+    del future
+    gc.collect()

@@ -123,3 +123,39 @@ def test_pivot_table_sparse_int_fill_value(aggfunc, fill_value):
         fill_value=fill_value,
     )
     assert_eq(expected, result)
+
+
+@pytest.mark.parametrize("aggfunc", ["mean", "count"])
+@pytest.mark.parametrize("values", [None, "D", ["D", "E"]])
+@pytest.mark.parametrize(
+    "keys",
+    [
+        {"index": "A"},
+        {"index": ["A", "C"]},
+        {"columns": "A"},
+        {"columns": ["A", "C"]},
+    ],
+)
+def test_pivot_table_only_index_or_columns(keys, values, aggfunc):
+    data = {
+        "A": ["one", "one", "two", "three"] * 6,
+        "C": [2, 2, 2, 1, 1, 1] * 4,
+        "D": range(24),
+        "E": range(24),
+    }
+    result = cudf.DataFrame(data).pivot_table(
+        values=values, aggfunc=aggfunc, **keys
+    )
+    expected = pd.DataFrame(data).pivot_table(
+        values=values, aggfunc=aggfunc, **keys
+    )
+    assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("index", ["A", ["A", "C"]])
+def test_pivot_table_only_index_no_value_columns(index):
+    data = {"A": [True, False, True], "C": [1, 2, 1]}
+    data = {key: data[key] for key in index}
+    result = cudf.DataFrame(data).pivot_table(index=index, aggfunc="count")
+    expected = pd.DataFrame(data).pivot_table(index=index, aggfunc="count")
+    assert_eq(result, expected)

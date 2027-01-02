@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
@@ -2633,7 +2633,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             ty = Series if self._as_index else DataFrame
             result = ty._from_data(data, index=group_names)
             result.index.names = self.grouping.names
-            return result
+            return result if self._as_index else result.reset_index()
 
         elif isinstance(chunk_results[0], Series) and isinstance(
             self.obj, DataFrame
@@ -2695,9 +2695,13 @@ class GroupBy(Serializable, Reducible, Scannable):
                 mi = MultiIndex._from_data(index_data)
                 mi.names = [*self.grouping.names, inner_name]
                 result.index = mi
+            if not self._as_index:
+                result = result.reset_index()
         else:
+            # DataFrame results keep their own columns: with as_index=False,
+            # pandas does not add the group keys or the index to them.
             result = concat(chunk_results)
-            if self._group_keys:
+            if self._group_keys and self._as_index:
                 index_data = group_keys._data.copy(deep=True)
                 # The inner index level is the index returned by the UDF for
                 # each group (preserved through ``concat``), not the original
@@ -2712,8 +2716,10 @@ class GroupBy(Serializable, Reducible, Scannable):
                 # construction.
                 mi.names = [*mi.names[:-1], inner_name]
                 result.index = mi
-            elif len(result) == len(grouped_values) and result.index.equals(
-                grouped_values.index
+            elif (
+                not self._group_keys
+                and len(result) == len(grouped_values)
+                and result.index.equals(grouped_values.index)
             ):
                 # Every chunk result is indexed like its input chunk, i.e.
                 # the UDF acted as a transform. pandas restores the original
@@ -2899,8 +2905,6 @@ class GroupBy(Serializable, Reducible, Scannable):
         # Group-keyed results already use the requested group order. Preserve
         # the UDF's within-group row order and a transform's original row
         # order regardless of ``sort`` (pandas GH52444).
-        if self._as_index is False:
-            result = result.reset_index()
         return result
 
     @_performance_tracking

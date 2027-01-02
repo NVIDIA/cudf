@@ -78,17 +78,20 @@ __device__ inline void block_excl_sum(size_type* arr, size_type length, size_typ
   __shared__ typename block_scan::TempStorage scan_storage;
 
   // Do a series of block sums, storing results in arr as we go
-  auto const block = cooperative_groups::this_thread_block();
-  for (int pos = 0; pos < length; pos += block.size()) {
-    int const tidx = pos + block.thread_rank();
-    size_type tval = tidx < length ? arr[tidx] : 0;
+  // `pos` and `tidx` are unsigned because `pos + block_size` can pass INT32_MAX on the last pass
+  // when `length` is near INT32_MAX. Every `tidx` used as an index is below `length`.
+  auto const block      = cooperative_groups::this_thread_block();
+  auto const num_values = static_cast<uint32_t>(cuda::std::max(length, size_type{0}));
+  for (uint32_t pos = 0; pos < num_values; pos += block_size) {
+    uint32_t const tidx = pos + block.thread_rank();
+    size_type tval      = tidx < num_values ? arr[tidx] : 0;
 
     size_type block_sum;
     size_type new_tval;
     block_scan(scan_storage).ExclusiveSum(tval, new_tval, block_sum);
     block.sync();
 
-    if (tidx < length) { arr[tidx] = new_tval + initial_value; }
+    if (tidx < num_values) { arr[tidx] = new_tval + initial_value; }
     initial_value += block_sum;
   }
 }

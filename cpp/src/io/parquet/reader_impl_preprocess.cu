@@ -390,6 +390,7 @@ void reader_impl::allocate_level_decode_space()
       // the DELTA decode kernels treat as the identity.
       state.nz_idx            = nullptr;
       state.level_null_counts = nullptr;
+      state.leaf_value_count  = 0;
       // Both slices hold 4-byte elements, so packing them back to back keeps each aligned.
       if (rank_map_sizes[idx] != 0) {
         state.nz_idx = reinterpret_cast<uint32_t*>(map_data_ptr);

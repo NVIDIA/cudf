@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import operator
 from contextlib import contextmanager
@@ -869,3 +869,12 @@ def test_loc_setitem_bool_mask_dataframe_rhs_label_aligned():
     pdf.loc[[True] * 5, ["x", "y"]] = pval
     gdf.loc[[True] * 5, ["x", "y"]] = gval
     assert_eq(pdf, gdf)
+
+
+def test_dataframe_setitem_none_scalar_pandas_compat():
+    pdf = pd.DataFrame({"a": [1, 2]})
+    pdf["b"] = None
+    with cudf.option_context("mode.pandas_compatible", True):
+        gdf = cudf.DataFrame({"a": [1, 2]})
+        gdf["b"] = None
+        assert_eq(pdf, gdf)

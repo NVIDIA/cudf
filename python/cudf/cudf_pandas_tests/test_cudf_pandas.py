@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import collections
@@ -2384,3 +2384,11 @@ def test_shared_constructor_axes_have_independent_names(monkeypatch):
     result.index.name = "rows"
     assert result.columns.name is None
     assert labels.name is None
+
+
+def test_groupby_mean_of_all_none_column():
+    def mean(lib):
+        df = lib.DataFrame({"a": [1]}).assign(b=None)
+        return df.groupby("a", as_index=False)["b"].mean()
+
+    tm.assert_frame_equal(mean(pd), mean(xpd))

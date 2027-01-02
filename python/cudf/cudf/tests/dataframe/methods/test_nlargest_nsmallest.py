@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 
@@ -97,4 +97,15 @@ def test_dataframe_nlargest_with_nan():
     assert_eq(
         gdf.nlargest(2, ["b", "a"]),
         pdf.nlargest(2, ["b", "a"]),
+    )
+
+
+@pytest.mark.parametrize("op", ["nsmallest", "nlargest"])
+@pytest.mark.parametrize("columns", ["a", ["a", "b"]])
+def test_dataframe_nlargest_nsmallest_keep_last_all_rows(op, columns):
+    pdf = pd.DataFrame({"a": [1, 1, 2, 1], "b": [1, 1, 2, 2]})
+    gdf = cudf.DataFrame(pdf)
+    assert_eq(
+        getattr(gdf, op)(4, columns, keep="last"),
+        getattr(pdf, op)(4, columns, keep="last"),
     )

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Base class for Frame types that have an index."""
 
@@ -3956,7 +3956,8 @@ class IndexedFrame(Frame):
             )
         )
 
-        if keep == "first":
+        # pandas does a plain stable sort, ignoring keep, when n covers all rows
+        if keep == "first" or n >= len(self):
             if n < 0:
                 n = 0
 
@@ -3977,6 +3978,17 @@ class IndexedFrame(Frame):
             indices = by._get_sorted_inds(
                 ascending=largest, na_position="first"
             )
+            # Except for nulls, which pandas keeps in their original order.
+            # Reversing them here cancels out the reversed read below.
+            if by._num_columns == 1 and (nulls := by._columns[0].null_count):
+                indices = concat_columns(
+                    [
+                        indices.slice(0, nulls).slice(
+                            *slice(None, None, -1).indices(nulls)
+                        ),
+                        indices.slice(nulls, len(self)),
+                    ]
+                )
 
             if n <= 0:
                 # Empty slice.

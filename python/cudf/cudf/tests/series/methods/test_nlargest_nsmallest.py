@@ -85,7 +85,7 @@ def test_series_nlargest_nsmallest_keep_last_with_nulls(attr):
 @pytest.mark.parametrize(
     "data", [[None, None, 3.0, 4.0, 4.0], [1.0, 1.0, 2.0]]
 )
-@pytest.mark.parametrize("n", [1, 3, 5])
+@pytest.mark.parametrize("n", [1, 3, 4, 5])
 def test_series_nlargest_nsmallest_keep_last_order(attr, data, n):
     psr = pd.Series(data)
     sr = cudf.Series(data)

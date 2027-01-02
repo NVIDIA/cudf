@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -4186,6 +4186,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         dtype = np.dtype(f"{kind}[ns]")
                     else:
                         dtype = value.dtype
+                elif value is None or value is pd.NA:
+                    # pandas makes an all-None column object, not str
+                    dtype = np.dtype(object)
                 else:
                     dtype = DEFAULT_STRING_DTYPE
             value = as_column(

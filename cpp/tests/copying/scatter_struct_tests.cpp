@@ -246,3 +246,23 @@ TYPED_TEST(TypedStructScatterTest, IntStructNullMaskRegression)
   auto const result = scatter_structs(struct_col_src, struct_col_tgt, scatter_map);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*expected_struct, result, verbosity);
 }
+
+TYPED_TEST(TypedStructScatterTest, SlicedInputsTest)
+{
+  using col_wrapper = cudf::test::fixed_width_column_wrapper<TypeParam, int32_t>;
+
+  auto child_src         = col_wrapper({0, 1, 2, 3, null, 5, 6}, null_at(4));
+  auto structs_src       = structs_col{{child_src}, null_at(5)}.release();
+  auto child_tgt         = col_wrapper{10, 11, 12, 13, 14, 15};
+  auto structs_tgt       = structs_col{{child_tgt}, null_at(2)}.release();
+  auto const source      = cudf::slice(structs_src->view(), {3, 6})[0];  // {3, null child, null}
+  auto const target      = cudf::slice(structs_tgt->view(), {1, 6})[0];  // {11, null, 13, 14, 15}
+  auto const scatter_map = int32s_col{4, 0, 2};
+
+  auto expected_child = col_wrapper({null, XXX, XXX, 14, 3}, nulls_at({0}));
+  auto const expected = structs_col{{expected_child}, nulls_at({1, 2})};
+
+  auto const result =
+    cudf::scatter(cudf::table_view{{source}}, scatter_map, cudf::table_view{{target}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result->get_column(0), verbosity);
+}

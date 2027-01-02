@@ -6,6 +6,7 @@ set -euo pipefail
 
 source rapids-init-pip
 source rapids-init-uv
+source ./ci/utils/cuda_mps.sh
 
 RAPIDS_PY_CUDA_SUFFIX="$(rapids-wheel-ctk-name-gen "${RAPIDS_CUDA_VERSION}")"
 DASK_CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python dask-cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")
@@ -38,6 +39,7 @@ RAPIDS_TESTS_DIR=${RAPIDS_TESTS_DIR:-"${RESULTS_DIR}/test-results"}/
 mkdir -p "${RAPIDS_TESTS_DIR}"
 
 # Run tests in dask_cudf/tests and dask_cudf/io/tests
+start_cuda_mps
 rapids-logger "pytest dask_cudf"
 pushd python/dask_cudf/dask_cudf
 timeout 10m python -m pytest \

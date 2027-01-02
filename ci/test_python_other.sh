@@ -12,6 +12,7 @@ cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../
 
 # Common setup steps shared by Python test jobs
 source ./ci/test_python_common.sh test_python_other
+source ./ci/utils/cuda_mps.sh
 
 rapids-logger "Check GPU usage"
 nvidia-smi
@@ -21,6 +22,7 @@ trap "EXITCODE=1" ERR
 set +e
 
 if [[ "${RUN_DASK_CUDF_TESTS}" == "true" ]]; then
+  start_cuda_mps
   rapids-logger "pytest dask_cudf"
   timeout 10m ./ci/run_dask_cudf_pytests.sh \
     --junitxml="${RAPIDS_TESTS_DIR}/junit-dask-cudf.xml" \
@@ -33,6 +35,9 @@ if [[ "${RUN_DASK_CUDF_TESTS}" == "true" ]]; then
     --durations=50 \
     --durations-min=1
 fi
+
+# Stop MPS before distributed MPI/UCXX streaming tests to avoid interfering with multi-rank setup.
+stop_cuda_mps
 
 if [[ "${RUN_CUDF_STREAMING_TESTS}" == "true" ]]; then
   rapids-logger "pytest cudf_streaming"

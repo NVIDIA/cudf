@@ -6,6 +6,7 @@ set -euo pipefail
 
 source rapids-init-pip
 source rapids-init-uv
+source ./ci/utils/cuda_mps.sh
 
 rapids-logger "Download wheels"
 
@@ -86,6 +87,7 @@ EXITCODE=0
 trap set_exitcode ERR
 set +e
 
+start_cuda_mps
 rapids-logger "Run polars tests"
 ./ci/run_cudf_polars_polars_tests.sh "$@"
 

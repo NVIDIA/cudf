@@ -6,6 +6,7 @@ set -euo pipefail
 
 source rapids-init-pip
 source rapids-init-uv
+source ./ci/utils/cuda_mps.sh
 
 rapids-logger "Download wheels"
 
@@ -47,6 +48,8 @@ set +e
 
 PASSED=()
 FAILED=()
+
+start_cuda_mps
 
 for version in "${VERSIONS[@]}"; do
     rapids-logger "Testing cudf_polars with polars ${version}.*"

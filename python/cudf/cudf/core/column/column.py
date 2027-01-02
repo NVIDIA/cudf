@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -3740,6 +3740,8 @@ def as_column(
             plc_col = plc.Column.from_scalar(
                 pa_scalar_to_plc_scalar(pa_scalar), length
             )
+            # a datetime.date scalar is TIMESTAMP_DAYS, which has no dtype
+            plc_col = _normalize_types_column(plc_col)
             col = ColumnBase.create(
                 plc_col,
                 cudf_dtype_from_pa_type(pa_scalar.type),  # type: ignore[arg-type]  # (pyarrow scalar exposes a DataType)

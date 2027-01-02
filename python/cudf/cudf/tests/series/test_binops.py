@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import datetime
 import decimal
@@ -3404,3 +3404,21 @@ def test_float_pymod_series():
     np.testing.assert_equal(
         np.signbit(res_g.to_numpy()), np.signbit(res_p.to_numpy())
     )
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        operator.eq,
+        operator.ne,
+        operator.lt,
+        operator.le,
+        operator.gt,
+        operator.ge,
+    ],
+)
+@pytest.mark.parametrize("other", ["Y", pd.NA])
+def test_all_null_string_comparison_keeps_missing(op, other):
+    psr = pd.Series([None, None], dtype="string")
+    gsr = cudf.from_pandas(psr)
+    assert_eq(op(psr, other), op(gsr, other))

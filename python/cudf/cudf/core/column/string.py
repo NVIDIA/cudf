@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2019-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -568,6 +568,11 @@ class StringColumn(ColumnBase, Scannable):
         # division between an empty string column and a (nonempty) integer
         # column. Ideally we would disable these operators entirely, but until
         # the above issue is resolved we cannot avoid this problem.
+        # against strings or missing values the comparisons below already give
+        # the right result, including <NA> for NA semantics
+        string_like = isinstance(other, (StringColumn, str)) or is_na_like(
+            other
+        )
         if self.is_all_null:
             if op in {
                 "__add__",
@@ -579,9 +584,15 @@ class StringColumn(ColumnBase, Scannable):
                 "__floordiv__",
             }:
                 return self
-            elif op in {"__eq__", "__lt__", "__le__", "__gt__", "__ge__"}:
+            elif not string_like and op in {
+                "__eq__",
+                "__lt__",
+                "__le__",
+                "__gt__",
+                "__ge__",
+            }:
                 return self.notnull()
-            elif op == "__ne__":
+            elif not string_like and op == "__ne__":
                 return self.isnull()
 
         if is_scalar(other):

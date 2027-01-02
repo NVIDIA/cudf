@@ -1711,9 +1711,13 @@ def pivot_table(
     if sort is not True:
         raise NotImplementedError("sort is not supported yet")
 
-    if is_scalar(index):
+    if index is None:
+        index = []
+    elif is_scalar(index):
         index = [index]
-    if is_scalar(columns):
+    if columns is None:
+        columns = []
+    elif is_scalar(columns):
         columns = [columns]
 
     keys = index + columns
@@ -1752,12 +1756,12 @@ def pivot_table(
                 pass
         values = list(values)
 
-    grouped = data.groupby(keys)
+    grouped = data.groupby(keys, sort=sort)
     agged = grouped.agg(aggfunc)
 
     table = agged
 
-    if table.index.nlevels > 1 and index:
+    if table.index.nlevels > 1 and index and columns:
         # If index_names are integers, determine whether the integers refer
         # to the level position or name.
         index_names = agged.index.names[: len(index)]

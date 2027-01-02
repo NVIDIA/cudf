@@ -201,31 +201,16 @@ This information is primarily for developers looking to extend the types of obje
 
 ### Understanding `benchmark_with_object`
 
-Under the hood, `benchmark_with_object` is made up of two critical pieces, fixture unions and some decorator magic.
+Under the hood, `benchmark_with_object` uses native `pytest` indirect parametrization paired with thin function-scoped fixtures.
 
-#### Fixture unions
+#### Thin object fixtures
 
-Fixture unions are a feature of `pytest_cases`.
-A fixture union is a fixture that, when used as a test function parameter,
-will trigger the test to run once for each fixture contained in the union.
-Since most cuDF benchmarks can be run with the same relatively small set of objects,
-our benchmarks generate the Cartesian product of possible fixtures and then create all possible unions.
-
-This feature is critical to the design of our benchmarks.
-For each of the relevant parameter combinations (size, nullability, etc) we programmatically generate a new fixture.
-The resulting fixtures are unambiguously named according to the following scheme:
-`{classname}_dtype_{dtype}[_nulls_{true|false}][[_cols_{num_cols}]_rows_{num_rows}]`.
-If a fixture name does not contain a particular component, it represents a union of all values of that component.
-As an example, consider the fixture `dataframe_dtype_int_rows_100`.
-This fixture is a union of both nullable and non-nullable `DataFrame`s with different numbers of columns.
+`benchmarks/conftest.py` defines function-scoped fixtures for `series`, `index`, `dataframe`, `indexedframe`, and `frame_or_index` (and `benchmarks/internal/conftest.py` defines `column`).
+Each fixture receives a lightweight `_ObjectSpec(cls, dtype, nulls, cols, rows)` specification via `request.param` and constructs a fresh object on demand so that no GPU or DataFrame allocation occurs at test collection time and benchmarks that mutate their inputs remain isolated.
 
 #### The `benchmark_with_object` decorator
 
-The long names of the above unions are cumbersome when writing tests.
-Moreover, having this information embedded in the name means that in order to change the parameters used,
-the entire benchmark needs to have the fixture name replaced.
-The `benchmark_with_object` decorator is the solution to this problem.
-When used on a test function, it essentially replaces the function parameter name with the true fixture.
+The `benchmark_with_object` decorator validates the requested properties (`cls`, `dtype`, `nulls`, `cols`, `rows`), expands any unpinned dimensions using `NUM_ROWS` and `NUM_COLS` from `common/config.py`, and returns a `pytest.mark.parametrize(cls, params, indirect=True)` mark decorator with flat parameter IDs of the form `{cls}_dtype_{dtype}_nulls_{true|false}[_cols_{num_cols}]_rows_{num_rows}`.
 In our original example from above
 
 ```python
@@ -234,9 +219,4 @@ def bench_foo(benchmark, dataframe):
     benchmark(dataframe.foo)
 ```
 
-is functionally equivalent to
-
-```python
-def bench_foo(benchmark, dataframe_dtype_int_cols_6):
-    benchmark(dataframe_dtype_int_cols_6.foo)
-```
+expands to indirect parametrization of the `dataframe` fixture across `nulls` (`False`, `True`) and `NUM_ROWS` with `cols=6`, constructing each `DataFrame` lazily inside the `dataframe` fixture when each benchmark runs.

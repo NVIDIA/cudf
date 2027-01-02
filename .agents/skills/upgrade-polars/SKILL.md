@@ -185,7 +185,7 @@ Keep comments about polars behaviour short and link the polars issue/PR when the
 
 Use the environment from Step 2. If you add packages by hand, the unit tests need the test extras (`rich`, `pytest-httpserver`, `zstandard`, `psutil`, `cloudpickle`, `ray`,
 `rapids-dask-dependency`, `dask-cuda`) or ray/dask-parametrized tests error at import. Installing them can silently move
-`pytest` past the repo's `<9.1.0` pin, `pandas` past its pin, and even `polars`. Freeze the important pins into a constraints
+`pandas` past its pin, `pytest` to a different version, and even `polars`. Freeze the important pins into a constraints
 file and use it for every later `pip install`:
 `pip freeze | grep -iE '^(polars|polars-runtime-32|pandas|numpy|pyarrow|pylibcudf|narwhals|pytest|pytest-env)==' > constraints.txt`.
 

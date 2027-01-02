@@ -105,6 +105,8 @@ std::unique_ptr<column> spark_murmurhash3_x86_32(
  * This function takes a 64-bit seed value and returns hash values using the
  * MurmurHash3_x64_128 algorithm. The hash produces in two uint64 values per row.
  *
+ * @throws cudf::data_type_error if any column is a nested type (LIST or STRUCT)
+ *
  * @param input The table of columns to hash
  * @param seed Optional seed value to use for the hash function
  * @param stream CUDA stream used for device memory operations and kernel launches

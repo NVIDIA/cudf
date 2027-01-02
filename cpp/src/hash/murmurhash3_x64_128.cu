@@ -9,7 +9,9 @@
 #include <cudf/hashing/detail/hashing.hpp>
 #include <cudf/hashing/detail/murmurhash3_x64_128.cuh>
 #include <cudf/table/table_device_view.cuh>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/exec_policy.hpp>
 
@@ -18,6 +20,8 @@
 #include <cuda/std/limits>
 #include <cuda/stream>
 #include <thrust/for_each.h>
+
+#include <algorithm>
 
 namespace cudf {
 namespace hashing {
@@ -100,6 +104,14 @@ class murmur_device_row_hasher {
   uint64_t* _output2;
 };
 
+struct is_supported_type_fn {
+  template <typename T>
+  constexpr bool operator()() const noexcept
+  {
+    return column_device_view::has_element_accessor<T>();
+  }
+};
+
 }  // namespace
 
 std::unique_ptr<table> murmurhash3_x64_128(table_view const& input,
@@ -107,6 +119,14 @@ std::unique_ptr<table> murmurhash3_x64_128(table_view const& input,
                                            cuda::stream_ref stream,
                                            cudf::memory_resources mr)
 {
+  CUDF_EXPECTS(std::all_of(input.begin(),
+                           input.end(),
+                           [](auto const& col) {
+                             return cudf::type_dispatcher(col.type(), is_supported_type_fn{});
+                           }),
+               "Unsupported column type for hash function.",
+               cudf::data_type_error);
+
   auto output1 = make_numeric_column(
     data_type(type_id::UINT64), input.num_rows(), mask_state::UNALLOCATED, stream, mr);
   auto output2 = make_numeric_column(

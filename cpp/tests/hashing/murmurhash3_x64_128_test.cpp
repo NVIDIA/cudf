@@ -10,6 +10,7 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/hashing.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <limits>
 
@@ -186,4 +187,16 @@ TEST_F(MurmurHash3_x64_128_Test, ZeroColumns)
   cudf::test::fixed_width_column_wrapper<uint64_t> const expected2({0, 0, 0, 0, 0});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(output->view().column(0), expected1);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(output->view().column(1), expected2);
+}
+
+TEST_F(MurmurHash3_x64_128_Test, NestedTypesThrow)
+{
+  cudf::test::lists_column_wrapper<int32_t> lists{{1}, {1, 2}, {}};
+  cudf::test::fixed_width_column_wrapper<int32_t> child{1, 2, 3};
+  cudf::test::structs_column_wrapper structs{{child}};
+
+  EXPECT_THROW(cudf::hashing::murmurhash3_x64_128(cudf::table_view({lists})),
+               cudf::data_type_error);
+  EXPECT_THROW(cudf::hashing::murmurhash3_x64_128(cudf::table_view({structs})),
+               cudf::data_type_error);
 }

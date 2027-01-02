@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -16,6 +16,7 @@
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/logger.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/buffer>
@@ -145,6 +146,10 @@ std::vector<range> find_splits(host_span<T const> cumulative_sizes,
   std::size_t cur_cumulative_size{0};
 
   [[maybe_unused]] std::size_t cur_cumulative_rows{0};
+  // Number of rows in the last two splits. They are used to avoid merging the last split into the
+  // second last one if the merged range would have more rows than a cudf column can hold.
+  [[maybe_unused]] std::size_t second_last_split_rows{0};
+  [[maybe_unused]] std::size_t last_split_rows{0};
 
   auto const start = cuda::transform_iterator(cumulative_sizes.begin(), [&](auto const& size) {
     return size.size_bytes - cur_cumulative_size;
@@ -187,19 +192,30 @@ std::vector<range> find_splits(host_span<T const> cumulative_sizes,
     cur_cumulative_size = cumulative_sizes[split_pos].size_bytes;
 
     if constexpr (std::is_same_v<T, cumulative_size_and_row>) {
-      cur_cumulative_rows = cumulative_sizes[split_pos].num_rows;
+      second_last_split_rows = last_split_rows;
+      last_split_rows        = cumulative_sizes[split_pos].num_rows - cur_cumulative_rows;
+      cur_cumulative_rows    = cumulative_sizes[split_pos].num_rows;
     }
   }
 
   // If the last range has size smaller than `merge_threshold` the size of the second last one,
-  // merge it with the second last one.
+  // merge it with the second last one, unless the merged range would have more rows than a cudf
+  // column can hold.
   // This is to prevent having the last range too small.
   if (splits.size() > 1) {
     double constexpr merge_threshold = 0.15;
     if (auto const last = splits.back(), second_last = splits[splits.size() - 2];
         last.size() <= static_cast<std::size_t>(merge_threshold * second_last.size())) {
-      splits.pop_back();
-      splits.back().end = last.end;
+      bool merged_rows_fit = true;
+      if constexpr (std::is_same_v<T, cumulative_size_and_row>) {
+        merged_rows_fit = second_last_split_rows + last_split_rows <=
+                          static_cast<std::size_t>(std::numeric_limits<size_type>::max());
+      }
+
+      if (merged_rows_fit) {
+        splits.pop_back();
+        splits.back().end = last.end;
+      }
     }
   }
 
@@ -211,7 +227,8 @@ std::vector<range> find_splits(host_span<T const> cumulative_sizes,
 template std::vector<range> find_splits<cumulative_size>(host_span<cumulative_size const> sizes,
                                                          std::size_t total_count,
                                                          std::size_t size_limit);
-template std::vector<range> find_splits<cumulative_size_and_row>(
+// Exported so that the tests can call it.
+template CUDF_EXPORT std::vector<range> find_splits<cumulative_size_and_row>(
   host_span<cumulative_size_and_row const> sizes, std::size_t total_count, std::size_t size_limit);
 
 // In this step, the metadata of all stripes in the data sources is parsed, and information about

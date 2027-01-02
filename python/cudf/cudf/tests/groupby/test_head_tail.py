@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import itertools
@@ -108,3 +108,16 @@ def test_head_tail_empty():
     got = df.groupby(cudf.Series(values)).tail()
 
     assert_eq(expected, got, check_column_type=False)
+
+
+@pytest.mark.parametrize("dtype", ["str", "int64"])
+@pytest.mark.parametrize("preserve_order", [True, False])
+@pytest.mark.parametrize("method", ["head", "tail"])
+def test_head_tail_no_groups(method, preserve_order, dtype):
+    pdf = pd.DataFrame({"a": [], "b": []}, dtype=dtype)
+    gdf = cudf.from_pandas(pdf)
+
+    expected = getattr(pdf.groupby("a"), method)(1)
+    got = getattr(gdf.groupby("a"), method)(1, preserve_order=preserve_order)
+
+    assert_eq(expected, got)

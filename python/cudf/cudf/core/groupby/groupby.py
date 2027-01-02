@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
@@ -1838,9 +1838,9 @@ class GroupBy(Serializable, Reducible, Scannable):
         to_take_indices = np.arange(
             size_per_group.sum(), dtype=SIZE_TYPE_DTYPE
         )
-        fixup = np.empty_like(size_per_group)
-        fixup[0] = 0
-        np.cumsum(size_per_group[:-1], out=fixup[1:])
+        # Rows taken from the earlier groups; works with no groups too
+        fixup = np.cumsum(size_per_group, dtype=SIZE_TYPE_DTYPE)
+        fixup -= size_per_group
         to_take_indices += np.repeat(group_offsets - fixup, size_per_group)
         to_take = as_column(to_take_indices)
         result = group_values.iloc[to_take]

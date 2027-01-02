@@ -37,6 +37,7 @@
 #include <nanoarrow/nanoarrow.hpp>
 #include <nanoarrow/nanoarrow_device.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -118,9 +119,12 @@ std::pair<std::unique_ptr<cuda::device_buffer<cudf::bitmask_type>>, size_type> g
   auto const padded_words = bitmask_allocation_size_words(num_rows);
   auto const bit_index    = input->offset % bits_in_byte;
   auto const copy_size    = cudf::detail::div_rounding_up_safe(num_rows + bit_index, bits_in_byte);
+  // the copied bytes may span one more word than the output when the input is bit-offset
+  auto const source_words = std::max<int64_t>(
+    padded_words, cudf::detail::div_rounding_up_safe<int64_t>(copy_size, sizeof(bitmask_type)));
 
   auto mask =
-    cuda::device_buffer<bitmask_type>(stream, mr.get_temporary_mr(), padded_words, cuda::no_init);
+    cuda::device_buffer<bitmask_type>(stream, mr.get_temporary_mr(), source_words, cuda::no_init);
   CUDF_CUDA_TRY(cudf::detail::memcpy_async(mask.data(), bitmap + offset_index, copy_size, stream));
 
   if (mask_words > 0 && bit_index > 0) {
@@ -204,8 +208,12 @@ std::unique_ptr<column> dispatch_copy_from_arrow_host::operator()<bool>(ArrowSch
   auto const bit_index    = input->offset % bits_in_byte;
   auto const copy_size    = cudf::detail::div_rounding_up_safe(num_rows + bit_index, bits_in_byte);
 
-  auto data =
-    cuda::device_buffer<bitmask_type>(stream, mr.get_temporary_mr(), data_words, cuda::no_init);
+  // the copied bytes may span one more word than the output when the input is bit-offset
+  auto data = cuda::device_buffer<bitmask_type>(
+    stream,
+    mr.get_temporary_mr(),
+    cudf::detail::div_rounding_up_safe<int64_t>(copy_size, sizeof(bitmask_type)),
+    cuda::no_init);
   CUDF_CUDA_TRY(
     cudf::detail::memcpy_async(data.data(), data_buffer + offset_index, copy_size, stream));
 

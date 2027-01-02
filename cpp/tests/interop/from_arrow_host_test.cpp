@@ -1369,3 +1369,40 @@ TYPED_TEST(FromArrowHostDictionaryNarrowIndicesTest, WidenAboveSignedLimit)
             cudf::data_type{cudf::type_to_id<WiderType>()});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_sliced, got_sliced->view());
 }
+
+TEST_F(FromArrowHostDeviceTest, SlicedBitOffsetBuffers)
+{
+  // Bit-offset slices whose length is a multiple of the word size copy one more
+  // word than the output needs.
+  auto const num_rows = 1100;
+  auto data           = std::vector<bool>(num_rows);
+  auto validity       = std::vector<bool>(num_rows);
+  auto int_validity   = std::vector<uint8_t>(num_rows);
+  auto ints           = std::vector<int32_t>(num_rows);
+  for (int i = 0; i < num_rows; ++i) {
+    data[i]         = (i % 3) == 0;
+    validity[i]     = (i % 5) != 0;
+    int_validity[i] = validity[i];
+    ints[i]         = i;
+  }
+
+  for (auto [start, end] : {std::pair{1, 33}, std::pair{5, 517}, std::pair{3, 1027}}) {
+    auto expected_bools = cudf::test::fixed_width_column_wrapper<bool>(
+      data.begin() + start, data.begin() + end, validity.begin() + start);
+    auto bools = get_nanoarrow_array<bool>(data, validity);
+    slice_host_nanoarrow(bools.get(), start, end);
+    nanoarrow::UniqueSchema bool_schema;
+    NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(bool_schema.get(), NANOARROW_TYPE_BOOL));
+    auto result = cudf::from_arrow_column(bool_schema.get(), bools.get());
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->view(), expected_bools);
+
+    auto expected_ints = cudf::test::fixed_width_column_wrapper<int32_t>(
+      ints.begin() + start, ints.begin() + end, validity.begin() + start);
+    auto int_array = get_nanoarrow_array<int32_t>(ints, int_validity);
+    slice_host_nanoarrow(int_array.get(), start, end);
+    nanoarrow::UniqueSchema int_schema;
+    NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(int_schema.get(), NANOARROW_TYPE_INT32));
+    result = cudf::from_arrow_column(int_schema.get(), int_array.get());
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->view(), expected_ints);
+  }
+}

@@ -1,5 +1,6 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import datetime
 import operator
 from contextlib import contextmanager
 
@@ -869,3 +870,14 @@ def test_loc_setitem_bool_mask_dataframe_rhs_label_aligned():
     pdf.loc[[True] * 5, ["x", "y"]] = pval
     gdf.loc[[True] * 5, ["x", "y"]] = gval
     assert_eq(pdf, gdf)
+
+
+def test_dataframe_assign_date_scalar():
+    date = datetime.date(1969, 12, 26)
+    # same dtype as a column built from a list of dates
+    expected = cudf.Series([date, date], name="b")
+    gdf = cudf.DataFrame({"a": [1, 2]})
+    assert_eq(expected, gdf.assign(b=date)["b"])
+    gdf["b"] = date
+    assert_eq(expected, gdf["b"])
+    assert_eq(expected, cudf.Series(date, index=[0, 1], name="b"))

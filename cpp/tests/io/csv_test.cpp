@@ -3202,6 +3202,35 @@ TEST_F(CsvReaderTest, UseColsValidation)
       .names({"a", "b", "c"})
       .use_cols_names({"nonexistent_name"});
   EXPECT_THROW(cudf::io::read_csv(bad_name_options), cudf::logic_error);
+
+  for (auto const bad_idx : {-1, 3}) {
+    auto const bad_use_cols =
+      cudf::io::csv_reader_options::builder(
+        cudf::io::source_info{cudf::host_span<std::byte const>{
+          reinterpret_cast<std::byte const*>(buffer.c_str()), buffer.size()}})
+        .compression(cudf::io::compression_type::NONE)
+        .use_cols_indexes({bad_idx})
+        .build();
+    EXPECT_THROW(cudf::io::read_csv(bad_use_cols), std::out_of_range);
+
+    auto const bad_parse_dates =
+      cudf::io::csv_reader_options::builder(
+        cudf::io::source_info{cudf::host_span<std::byte const>{
+          reinterpret_cast<std::byte const*>(buffer.c_str()), buffer.size()}})
+        .compression(cudf::io::compression_type::NONE)
+        .parse_dates(std::vector<int>{bad_idx})
+        .build();
+    EXPECT_THROW(cudf::io::read_csv(bad_parse_dates), std::out_of_range);
+
+    auto const bad_parse_hex =
+      cudf::io::csv_reader_options::builder(
+        cudf::io::source_info{cudf::host_span<std::byte const>{
+          reinterpret_cast<std::byte const*>(buffer.c_str()), buffer.size()}})
+        .compression(cudf::io::compression_type::NONE)
+        .parse_hex(std::vector<int>{bad_idx})
+        .build();
+    EXPECT_THROW(cudf::io::read_csv(bad_parse_hex), std::out_of_range);
+  }
 }
 
 TEST_F(CsvReaderTest, CropColumns)
